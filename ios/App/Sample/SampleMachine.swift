@@ -13,7 +13,7 @@ enum DemoLaunch {
     /// machine panel at launch.
     static var opensMachine: Bool {
         #if DEBUG
-        scene?.hasPrefix("machine") == true || scene == "terminal"
+        scene?.hasPrefix("machine") == true
         #else
         false
         #endif
@@ -99,6 +99,19 @@ enum DemoLaunch {
     }
 
     @MainActor private static var agentTaken = false
+
+    /// `-demoScene terminal` opens the terminal sheet at launch, once.
+    @MainActor static func takeTerminal() -> Bool {
+        #if DEBUG
+        guard !terminalTaken else { return false }
+        terminalTaken = true
+        return scene == "terminal"
+        #else
+        return false
+        #endif
+    }
+
+    @MainActor private static var terminalTaken = false
 
     /// `-demoSheet machine` opens the thread's machine sheet at launch,
     /// once, over whichever scene.

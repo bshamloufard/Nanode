@@ -27,8 +27,8 @@ from stored events whenever the app wants; nothing in it is stored.
   - an artifact (`artifact.created`);
   - a notice; a pushed ref (`git.pushed`, linked to its approval);
   - a quiet line for `thread.state` (with its reason),
-    `thread.restored`, and nothing for `capsule.written` and
-    `context.compacted`;
+    `thread.restored`, and nothing for `capsule.written`;
+  - a compaction (`context.compacted`: the tokens before and after);
   - how a turn ended (`turn.completed`: status, `aborted_by`, the
     error's code and message, the turn's cost).
   - An event of an unknown type adds no entry. An item of an unknown
@@ -36,9 +36,14 @@ from stored events whenever the app wants; nothing in it is stored.
 - **An input's fate** (`events.md`, Conversation): queued until its
   `seq` appears in a `turn.started.input_seqs`, an
   `input.consumed.input_seq` or an `input.cancelled.input_seqs` (with
-  the reason).
+  the reason). An input that came while a turn was open also says which
+  event settled it (`heardSeq`): that is where in the thread the agent
+  heard it, and where the interface puts it.
 - **Summary state:** the open turn (its id and when it started, from the
-  event's `ts`), or none; the pending approvals, oldest first; the
+  event's `ts`), or none. A turn whose `turn.started` is in an older page
+  not held is known from what the agent does in it (`item.*`,
+  `context.compacted`, `input.consumed`: each names the open turn and no
+  other), without its start. Then the pending approvals, oldest first; the
   artifacts; the terminals and the desktop state as the events give
   them (the engine overlays `caught_up`); the thread's header from
   `thread.created`; the highest `seq` held and the lowest.

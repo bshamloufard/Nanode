@@ -31,6 +31,12 @@ struct ThreadLogBuilder {
             Call(id: id, title: command, input: ["command": .string(command)], agent: agent)
         }
 
+        static func edit(_ id: String, _ path: String, from old: String, to new: String) -> Call {
+            Call(
+                id: id, title: path, tool: "Edit", channel: .files,
+                input: ["file_path": .string(path), "old_string": .string(old), "new_string": .string(new)])
+        }
+
         static func subagent(_ id: String, title: String, prompt: String, context: String? = nil) -> Call {
             var input: [String: JSONValue] = ["title": .string(title), "prompt": .string(prompt)]
             if let context { input["context"] = .string(context) }
@@ -67,8 +73,13 @@ struct ThreadLogBuilder {
     }
 
     @discardableResult
-    mutating func userMessage(_ text: String) throws -> Int64 {
-        try add(.messageUser(MessageUser(clientMsgID: "msg-\(events.count + 1)", text: text)), inTurn: false)
+    mutating func userMessage(_ text: String, mode: MessageMode = .queue) throws -> Int64 {
+        try add(.messageUser(MessageUser(clientMsgID: "msg-\(events.count + 1)", text: text, mode: mode)), inTurn: false)
+    }
+
+    /// The agent takes a message into the turn it is in.
+    mutating func hear(_ seq: Int64) throws {
+        try add(.inputConsumed(InputConsumed(inputSeq: seq)))
     }
 
     mutating func endTurn() throws {
@@ -154,10 +165,11 @@ extension ThreadLogBuilder {
     /// What the mapper is given for this log.
     func inputs(
         thread: NanodeThread? = ThreadLogBuilder.thread(), tasks: [BackgroundTask] = [],
-        samples: [String: TaskSample] = [:], threads: [NanodeThread]? = nil, connection: ConnectionState = .live
+        samples: [String: TaskSample] = [:], threads: [NanodeThread]? = nil, connection: ConnectionState = .live,
+        streaming: [String: [DeltaKind: String]] = [:]
     ) -> ThreadInputs {
         ThreadInputs(
-            threadID: Self.threadID.rawValue, thread: thread, timeline: timeline, streaming: [:], pending: [],
+            threadID: Self.threadID.rawValue, thread: thread, timeline: timeline, streaming: streaming, pending: [],
             desktop: nil, connection: connection, isLoadingOlder: false, hasOlder: false,
             tasks: tasks, taskSamples: samples, threads: threads ?? thread.map { [$0] } ?? [])
     }

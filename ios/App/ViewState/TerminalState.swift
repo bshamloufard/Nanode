@@ -1,11 +1,11 @@
 import Foundation
 
-// The machine panel's terminal: which terminals the thread has, which one
+// The thread's terminal sheet: which terminals the thread has, which one
 // is on screen, and how its attach stands. The bytes themselves never go
 // through view state: they flow from the model to the emulator through a
 // `TerminalPipe`, and nothing keeps them.
 
-/// The terminal area of the machine panel.
+/// What the terminal sheet shows.
 nonisolated struct TerminalPanelState: Sendable, Equatable {
     /// The thread's terminals, the agent's first.
     var terminals: [TerminalTabState]
@@ -14,14 +14,11 @@ nonisolated struct TerminalPanelState: Sendable, Equatable {
     var phase: TerminalPhase
     /// A line about the last terminal that ended ("Exited with code 0").
     var notice: String?
-    /// Bumped when something asks for the terminal in front (a step's
-    /// "Open in terminal").
-    var expandRequest: Int
 
     static let agentID = "agent"
     static let idle = TerminalPanelState(
         terminals: [TerminalTabState(id: agentID, title: "Agent's terminal", isAgent: true)],
-        selectedID: agentID, phase: .idle, notice: nil, expandRequest: 0)
+        selectedID: agentID, phase: .idle, notice: nil)
 
     var isAgent: Bool { selectedID == Self.agentID }
     var selectedTitle: String {
@@ -55,7 +52,7 @@ nonisolated enum TerminalPhase: Sendable, Equatable {
 
 /// What the terminal area can do.
 struct TerminalActions {
-    /// The terminal area is on screen (the panel settled, the app active).
+    /// The sheet is up and the app active.
     var visible: @MainActor (Bool) -> Void
     var select: @MainActor (_ terminalID: String) -> Void
     /// Opens a new terminal of the user's own (once per tap).
@@ -87,8 +84,6 @@ protocol TerminalSurface: AnyObject {
     func press(_ key: TerminalKey)
     /// Text to paste (bracketed when the program asked for it).
     func paste(_ text: String)
-    /// Takes the keyboard.
-    func focus()
 }
 
 /// Carries output from the model to the emulator on screen, through
@@ -135,5 +130,4 @@ final class TerminalPipe {
     var gridSize: (cols: Int, rows: Int) { surface?.gridSize ?? (80, 24) }
     func press(_ key: TerminalKey) { surface?.press(key) }
     func paste(_ text: String) { surface?.paste(text) }
-    func focus() { surface?.focus() }
 }

@@ -32,6 +32,31 @@ nonisolated struct ThreadScreenState: Identifiable, Sendable, Equatable {
     var origin: ThreadOriginState? = nil
 }
 
+nonisolated extension ThreadScreenState {
+    /// The stretch of work a thought or a call is in, with the one that is
+    /// still going on at its end: what the step sheet pages through.
+    func work(telling partID: String) -> WorkState? {
+        var current: WorkPart?
+        if case .part(let part)? = status?.doing { current = part }
+        for entry in entries.reversed() {
+            switch entry {
+            case .work(var work):
+                if work.isLive, let part = current {
+                    work.parts.append(part)
+                    current = nil
+                }
+                if work.parts.contains(where: { $0.id == partID }) { return work }
+            case .landmark(let landmark):
+                if let step = landmark.step, step.id == partID { return WorkState(id: step.id, parts: [.step(step)]) }
+            default: continue
+            }
+        }
+        // The first thing of a stretch, with nothing over yet.
+        if let current, current.id == partID { return WorkState(id: current.id, parts: [current], isLive: true) }
+        return nil
+    }
+}
+
 /// What the thread's next turn runs on, and what it may change to.
 nonisolated struct ThreadModelState: Sendable, Equatable {
     /// The models the server offers, in the picker's order.
@@ -107,7 +132,7 @@ nonisolated struct ThreadStatusState: Sendable, Equatable {
     var mark: StatusMarkState
     /// Helpers (subagents) running now, which ride on the working blocks.
     var helpers: Int = 0
-    /// "Thinking", "Running a command", "Needs your decision", "Starting…",
+    /// "Working", "Running 2 helpers", "Needs your decision", "Starting…",
     /// "Waiting for a machine", "Done", "Failed", "Paused", "Shut down".
     var text: String
     /// When set, the live row shows a running clock counted from this
@@ -117,6 +142,8 @@ nonisolated struct ThreadStatusState: Sendable, Equatable {
     var line: StatusLine? = nil
     /// The task the words name; a tap on them opens its output.
     var taskID: String? = nil
+    /// What the open turn is doing, where there is something to follow.
+    var doing: ThreadDoing? = nil
 
     /// Something is happening that will end by itself: the thread is
     /// starting, thinking, working or waiting, not resting, asking or done.
@@ -126,6 +153,15 @@ nonisolated struct ThreadStatusState: Sendable, Equatable {
         case .rest, .ask, .done, .fail, .stop, .offline: false
         }
     }
+}
+
+/// What the agent is doing this moment.
+nonisolated enum ThreadDoing: Sendable, Equatable {
+    /// Thinking, or in a call: the timeline's last row names it, and a tap
+    /// on that opens it.
+    case part(WorkPart)
+    /// Writing to the user: its words are the timeline's to show.
+    case speaking
 }
 
 nonisolated enum StatusLine: Sendable, Hashable {

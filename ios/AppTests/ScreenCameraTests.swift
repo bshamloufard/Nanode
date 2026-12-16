@@ -39,7 +39,6 @@ struct ScreenCameraTests {
         #expect(near(camera.zoom, 0.4525))
         #expect(near(camera.centre, CGPoint(x: 640, y: 400)))
         #expect(near(camera.origin.y, 0))
-        #expect(camera.isCropped)
     }
 
     @Test func zoomStaysBetweenFitAndOne() {
@@ -68,7 +67,6 @@ struct ScreenCameraTests {
         #expect(near(camera.origin.x, 0))
         #expect(camera.origin.y > 0)
         #expect(near(camera.origin.y, (frame.height - 800 * camera.zoom) / 2))
-        #expect(!camera.isCropped)
         #expect(near(camera.visible.width, 1280) && near(camera.visible.height, 800))
         #expect(near(camera.visible.origin, .zero))
     }
@@ -106,21 +104,6 @@ struct ScreenCameraTests {
         #expect(near(camera.origin.x, 0))
         camera.pan(by: CGSize(width: -5000, height: 0))
         #expect(near(camera.origin.x + 1280 * camera.zoom, frame.width))
-    }
-
-    @Test func doubleTapTogglesFillAndCloseAboutThePoint() {
-        var camera = makeCamera()
-        let tap = CGPoint(x: 300, y: 200)
-        let under = camera.desktopPoint(at: tap)
-        camera.toggle(at: tap)
-        #expect(near(camera.zoom, 0.75))
-        #expect(near(camera.viewPoint(of: under), tap))
-        camera.toggle(at: tap)
-        #expect(near(camera.zoom, 0.4525))
-        // Nearer than Close goes back to Fill too.
-        camera.zoom(by: 2, about: tap)
-        camera.toggle(at: tap)
-        #expect(near(camera.zoom, 0.4525))
     }
 
     @Test func followLeavesAPointerInsideAlone() {
@@ -177,7 +160,6 @@ struct ScreenCameraTests {
         camera.zoom(by: 2, about: .zero)
         camera.pan(by: CGSize(width: 10, height: 10))
         camera.follow(CGPoint(x: 100, y: 100))
-        camera.toggle(at: .zero)
         #expect(camera.zoom.isFinite && camera.centre.x.isFinite && camera.centre.y.isFinite)
     }
 

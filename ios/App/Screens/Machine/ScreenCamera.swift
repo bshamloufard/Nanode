@@ -101,13 +101,6 @@ nonisolated struct ScreenCamera: Equatable, Sendable {
         clamp()
     }
 
-    /// A double tap: at Close or nearer it goes back to Fill, otherwise to
-    /// Close, keeping the point under the finger.
-    mutating func toggle(at viewPoint: CGPoint) {
-        let target: Stop = zoom >= zoom(of: .close) * 0.999 ? .fill : .close
-        zoom(by: zoom(of: target) / zoom, about: viewPoint)
-    }
-
     /// Pans just enough that `pointer` (desktop pixels) is at least `margin`
     /// points inside the frame on every side, as far as the desktop allows.
     mutating func follow(_ pointer: CGPoint, margin: CGFloat = 24) {
@@ -145,12 +138,6 @@ nonisolated struct ScreenCamera: Equatable, Sendable {
         let size = CGSize(width: viewport.width / zoom, height: viewport.height / zoom)
         let shown = CGRect(x: centre.x - size.width / 2, y: centre.y - size.height / 2, width: size.width, height: size.height)
         return shown.intersection(CGRect(origin: .zero, size: Self.desktop))
-    }
-
-    /// Some of the desktop is off-frame (never at Fit).
-    var isCropped: Bool {
-        let shown = visible
-        return shown.width < Self.desktop.width - 0.5 || shown.height < Self.desktop.height - 0.5
     }
 
     /// Desktop pixels the pointer moves per point of trackpad slide: a full

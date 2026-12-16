@@ -7,6 +7,9 @@ struct ThreadView: View {
     let actions: ThreadActions
     let workspace: WorkspaceActions
     let tasks: TaskActions
+    /// The terminal sheet. It reads the terminal itself, so the thread is
+    /// not drawn again for it.
+    let terminal: () -> TerminalSheet
     let openSidebar: () -> Void
     let openMachine: () -> Void
     @Binding var sheetUp: Bool
@@ -17,10 +20,13 @@ struct ThreadView: View {
     /// The user is writing a message: the composer is open on the keyboard.
     @State private var writing = false
     @State private var workspaceMode: WorkspaceMode?
+    @State private var terminalUp = false
     /// The Tasks sheet, and what it opened on.
     @State private var tasksRoute: TasksRoute?
     /// The subagent whose sheet is up.
     @State private var presentedAgentID: String?
+    /// The thought or the call whose sheet is up.
+    @State private var presentedPartID: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The approval the sheet shows: the pending one, or (once decided) the
@@ -38,65 +44,61 @@ struct ThreadView: View {
     private var presentedAgent: AgentState? {
         guard let id = presentedAgentID else { return nil }
         for entry in state.entries.reversed() {
-            if case .agents(let card) = entry, let agent = card.agents.first(where: { $0.id == id }) { return agent }
+            if case .agents(let fanOut) = entry, let agent = fanOut.agents.first(where: { $0.id == id }) { return agent }
         }
         return nil
     }
 
+    /// The work the step sheet pages through, as the timeline has it now.
+    private var presentedWork: WorkState? {
+        presentedPartID.flatMap(state.work(telling:))
+    }
+
     var body: some View {
-        ZStack {
-            TimelineList(
-                entries: state.entries,
-                status: state.status,
-                hasOlder: state.hasOlder,
-                isLoadingOlder: state.isLoadingOlder,
-                handlers: TimelineHandlers(
-                    decide: { id, approve in actions.decide(id, approve) },
-                    review: { id in present(id) },
-                    openArtifact: actions.openArtifact,
-                    loadOlder: actions.loadOlder,
-                    loadChanges: actions.loadChanges,
-                    openChanges: { workspaceMode = .changes },
-                    openTerminal: openTerminal,
-                    openTask: { tasksRoute = .output(taskID: $0) },
-                    openAgent: { presentedAgentID = $0 },
-                    openThread: actions.openThread
-                )
+        TimelineList(
+            entries: state.entries,
+            status: state.status,
+            hasOlder: state.hasOlder,
+            isLoadingOlder: state.isLoadingOlder,
+            handlers: TimelineHandlers(
+                decide: { id, approve in actions.decide(id, approve) },
+                review: { id in present(id) },
+                openArtifact: actions.openArtifact,
+                loadOlder: actions.loadOlder,
+                loadChanges: actions.loadChanges,
+                openChanges: { workspaceMode = .turnChanges($0, at: $1) },
+                openPart: { presentedPartID = $0 },
+                openTask: { tasksRoute = .output(taskID: $0) },
+                openAgent: { presentedAgentID = $0 },
+                openThread: actions.openThread
             )
-            .confirmsLinks()
-            .safeAreaBar(edge: .top, spacing: 0) {
-                VStack(spacing: 0) {
-                    ThreadHeader(
-                        title: state.title, connection: state.connection, status: state.status, power: state.power,
-                        pendingApprovalID: state.pendingApproval?.id,
-                        openSidebar: openSidebar, openScreen: openMachine, openPower: presentMachineSheet,
-                        openWorkspace: { workspaceMode = $0 }, openTasks: { tasksRoute = $0 }, openDecision: present
-                    )
-                    .equatable()
-                    if let origin = state.origin {
-                        OriginChip(origin: origin, open: actions.openThread)
-                            .padding(.horizontal, Layout.edge)
-                            .padding(.top, -Spacing.s)
-                            .transition(.opacity)
-                    }
-                }
-            }
-            .safeAreaBar(edge: .bottom, spacing: 0) {
-                ThreadBottomBar(
-                    tasks: state.tasks, turnOpen: state.turnOpen, model: state.model, writing: $writing,
-                    openTask: { tasksRoute = .output(taskID: $0) },
-                    send: actions.send, stop: actions.abort, changeModel: actions.changeModel
+        )
+        .confirmsLinks()
+        .safeAreaBar(edge: .top, spacing: 0) {
+            VStack(spacing: 0) {
+                ThreadHeader(
+                    title: state.title, connection: state.connection, status: state.status, power: state.power,
+                    pendingApprovalID: state.pendingApproval?.id,
+                    openSidebar: openSidebar, openScreen: openMachine, openPower: presentMachineSheet,
+                    openWorkspace: { workspaceMode = $0 }, openTasks: { tasksRoute = $0 },
+                    openTerminal: { terminalUp = true }, openDecision: present
                 )
                 .equatable()
+                if let origin = state.origin {
+                    OriginChip(origin: origin, open: actions.openThread)
+                        .padding(.horizontal, Layout.edge)
+                        .padding(.top, -Spacing.s)
+                        .transition(.opacity)
+                }
             }
-
-            if state.machine.status == .agentDriving && !sheetUp {
-                EdgeHint()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                    .padding(.trailing, Spacing.xs)
-                    .offset(y: -30)
-                    .transition(.opacity)
-            }
+        }
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            ThreadBottomBar(
+                tasks: state.tasks, turnOpen: state.turnOpen, model: state.model, writing: $writing,
+                openTask: { tasksRoute = .output(taskID: $0) },
+                send: actions.send, stop: actions.abort, changeModel: actions.changeModel
+            )
+            .equatable()
         }
         .bottomSheet(isPresented: presentedApproval != nil, dismiss: dismissSheet) {
             if let approval = presentedApproval {
@@ -116,7 +118,6 @@ struct ThreadView: View {
         .bottomSheet(isPresented: machineSheetUp, dismiss: dismissMachineSheet) {
             MachineSheet(power: state.power, pause: actions.pause, stopTurn: actions.abort)
         }
-        .animation(Motion.tone, value: state.machine.status == .agentDriving)
         // An approval that was already waiting does not spring up when the
         // thread opens; the status line and the card open it.
         .onAppear {
@@ -125,6 +126,7 @@ struct ThreadView: View {
             if let route = DemoLaunch.takeTasksRoute() { tasksRoute = route }
             if let agentID = DemoLaunch.takeAgentSheet() { presentedAgentID = agentID }
             if DemoLaunch.takeMachineSheet() { presentMachineSheet() }
+            if DemoLaunch.takeTerminal() { terminalUp = true }
         }
         .onChange(of: state.entries.count) { _, _ in actions.markRead() }
         .onChange(of: state.pendingApproval?.id) { old, new in
@@ -137,6 +139,7 @@ struct ThreadView: View {
                 asleep: state.machine.status.isOff || state.machine.status == .failed,
                 actions: workspace)
         }
+        .sheet(isPresented: $terminalUp) { terminal() }
         .sheet(item: $tasksRoute) { route in
             TasksSheet(threadID: state.id, route: route, tasks: state.tasks, actions: tasks)
         }
@@ -154,6 +157,21 @@ struct ThreadView: View {
                     })
             }
         }
+        .sheet(isPresented: Binding(get: { presentedWork != nil }, set: { if !$0 { presentedPartID = nil } })) {
+            if let work = presentedWork {
+                StepSheet(
+                    work: work,
+                    partID: Binding(get: { presentedPartID ?? "" }, set: { presentedPartID = $0 }),
+                    openTerminal: { id in
+                        presentedPartID = nil
+                        openTerminal(id)
+                    },
+                    openTask: { id in
+                        presentedPartID = nil
+                        tasksRoute = .output(taskID: id)
+                    })
+            }
+        }
         // The model samples a thread's running tasks only while they are
         // on screen, which is while this thread is and something runs.
         .onChange(of: state.tasks.running.isEmpty, initial: true) { _, none in
@@ -167,7 +185,7 @@ struct ThreadView: View {
 
     private func openTerminal(_ id: String) {
         actions.openTerminal(id)
-        openMachine()
+        terminalUp = true
     }
 
     private func present(_ approvalID: String) {
@@ -217,11 +235,16 @@ private struct ThreadHeader: View, Equatable {
     let openPower: () -> Void
     let openWorkspace: (WorkspaceMode) -> Void
     let openTasks: (TasksRoute) -> Void
+    let openTerminal: () -> Void
     let openDecision: (_ approvalID: String) -> Void
 
+    /// What the turn is doing changes with every word of output; the
+    /// header says only what sort of thing it is.
     nonisolated static func == (a: ThreadHeader, b: ThreadHeader) -> Bool {
-        a.title == b.title && a.connection == b.connection && a.status == b.status && a.power == b.power
+        a.title == b.title && a.connection == b.connection && a.power == b.power
             && a.pendingApprovalID == b.pendingApprovalID
+            && a.status?.mark == b.status?.mark && a.status?.helpers == b.status?.helpers
+            && a.status?.text == b.status?.text && a.status?.taskID == b.status?.taskID
     }
 
     var body: some View {
@@ -234,7 +257,7 @@ private struct ThreadHeader: View, Equatable {
         } trailing: {
             MachineMenu(
                 openScreen: openScreen, open: openWorkspace,
-                openTasks: { openTasks(.list) }, openPower: openPower)
+                openTasks: { openTasks(.list) }, openPower: openPower, openTerminal: openTerminal)
         }
     }
 
@@ -305,13 +328,14 @@ private struct ThreadBottomBar: View, Equatable {
 }
 
 /// The header's machine button: what is on the thread's machine. Its
-/// screen, its files, its changes, the tasks running on it, and whether
-/// it is on and what that costs.
+/// screen, its files, its changes, the tasks running on it, whether it is
+/// on and what that costs, and, last, a terminal in it.
 private struct MachineMenu: View {
     let openScreen: () -> Void
     let open: (WorkspaceMode) -> Void
     let openTasks: () -> Void
     let openPower: () -> Void
+    let openTerminal: () -> Void
 
     var body: some View {
         Menu {
@@ -321,6 +345,7 @@ private struct MachineMenu: View {
             Button("Tasks", systemImage: "square.stack.3d.up", action: openTasks)
             Divider()
             Button("Power and cost", systemImage: "power", action: openPower)
+            Button("Terminal", systemImage: "terminal", action: openTerminal)
         } label: {
             Glyph("display").iconControl(.glass)
         }

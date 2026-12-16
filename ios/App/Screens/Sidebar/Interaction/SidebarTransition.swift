@@ -133,7 +133,9 @@ final class SidebarTransition: NSObject, UIGestureRecognizerDelegate {
 
     @objc private func tick(_ link: CADisplayLink) {
         let now = link.targetTimestamp
-        motion.advance(by: max(0, now - previousTime))
+        // The thread that was picked is built in the first frame, which
+        // takes as long as many. The list leaves after it, not during it.
+        motion.advance(by: min(max(0, now - previousTime), 1 / 30))
         previousTime = now
         render()
     }

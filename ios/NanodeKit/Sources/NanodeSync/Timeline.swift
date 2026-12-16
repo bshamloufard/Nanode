@@ -112,6 +112,9 @@ public enum TimelineEntryKind: Sendable, Hashable {
     case taskEnded(TaskEnded, started: TaskStarted?)
     /// `thread.spawned`: the agent started another thread, to link to.
     case threadSpawned(ThreadSpawned)
+    /// `context.compacted`: the harness summarised the conversation so far
+    /// and carried on from the summary. The log itself is whole.
+    case compacted(ContextCompacted)
 }
 
 /// One row of the timeline.
@@ -129,13 +132,20 @@ public struct TimelineEntry: Identifiable, Sendable, Hashable {
     /// That event's `turn_id`.
     public var turnID: UUIDString?
     public var kind: TimelineEntryKind
+    /// For an input sent while a turn was open: the `seq` of the event that
+    /// gave it its fate, which is where in the thread the agent heard it.
+    /// Nil while it waits, and for every other row.
+    public var heardSeq: Int64?
 
-    public init(id: String, seq: Int64, ts: Timestamp, turnID: UUIDString?, kind: TimelineEntryKind) {
+    public init(
+        id: String, seq: Int64, ts: Timestamp, turnID: UUIDString?, kind: TimelineEntryKind, heardSeq: Int64? = nil
+    ) {
         self.id = id
         self.seq = seq
         self.ts = ts
         self.turnID = turnID
         self.kind = kind
+        self.heardSeq = heardSeq
     }
 
     /// The fate of a user message or trigger; nil for any other row.
@@ -164,14 +174,16 @@ public struct TimelineEntry: Identifiable, Sendable, Hashable {
 /// The open turn.
 public struct OpenTurn: Sendable, Hashable {
     public var id: UUIDString?
-    /// The `ts` of its `turn.started`.
-    public var startedAt: Timestamp
+    /// The `ts` of its `turn.started`. Nil while that is in an older page
+    /// not held, and so are its inputs and its trigger.
+    public var startedAt: Timestamp?
     public var inputSeqs: [Int64]
-    public var trigger: TurnTrigger
-    /// The `seq` of its `turn.started`.
+    public var trigger: TurnTrigger?
+    /// What comes after this `seq` came in the turn: that of its
+    /// `turn.started`, or the last one not held.
     public var seq: Int64
 
-    public init(id: UUIDString?, startedAt: Timestamp, inputSeqs: [Int64], trigger: TurnTrigger, seq: Int64) {
+    public init(id: UUIDString?, startedAt: Timestamp?, inputSeqs: [Int64], trigger: TurnTrigger?, seq: Int64) {
         self.id = id
         self.startedAt = startedAt
         self.inputSeqs = inputSeqs
@@ -251,9 +263,9 @@ public struct ThreadTimeline: Sendable, Equatable {
     /// The rows, in log order.
     public private(set) var entries: [TimelineEntry] = []
 
-    /// The open turn, or nil. Nil also when the open turn's `turn.started`
-    /// is older than ``lowSeq`` (a thread opened from its latest event):
-    /// ``openItems`` still shows that work is going on.
+    /// The open turn, or nil. One whose `turn.started` is older than
+    /// ``lowSeq`` (a long one, or a thread opened from its latest event) is
+    /// known from the first event held that names it.
     public private(set) var openTurn: OpenTurn?
     /// How the last turn held ended.
     public private(set) var lastTurnEnd: TurnEnd?
@@ -278,6 +290,8 @@ public struct ThreadTimeline: Sendable, Equatable {
     private var approvalIndex: [UUIDString: Int] = [:]
     private var inputIndex: [Int64: Int] = [:]
     private var fates: [Int64: InputFate] = [:]
+    /// Inputs that came while a turn was open.
+    private var sentMidTurn: Set<Int64> = []
     /// Resolutions whose request is not held (an older page not loaded).
     private var unmatchedResolutions: [UUIDString: ApprovalResolution] = [:]
     /// Open items by turn, to mark them interrupted when the turn ends.
@@ -388,6 +402,7 @@ public struct ThreadTimeline: Sendable, Equatable {
         records.append(r)
         highSeq = max(highSeq ?? r.seq, r.seq)
         lowSeq = min(lowSeq ?? r.seq, r.seq)
+        noteTurn(of: r)
 
         switch r.body {
         case .messageUser(let m):
@@ -396,11 +411,11 @@ public struct ThreadTimeline: Sendable, Equatable {
             addInput(r, .trigger(t, fate: fate(ofInputSeq: r.seq)))
         case .turnStarted(let t):
             openTurn = OpenTurn(id: r.turnID, startedAt: r.ts, inputSeqs: t.inputSeqs, trigger: t.trigger, seq: r.seq)
-            for seq in t.inputSeqs { setFate(.startedTurn(turnID: r.turnID), of: seq) }
+            for seq in t.inputSeqs { setFate(.startedTurn(turnID: r.turnID), of: seq, at: r.seq) }
         case .inputConsumed(let c):
-            setFate(.consumed(turnID: r.turnID), of: c.inputSeq)
+            setFate(.consumed(turnID: r.turnID), of: c.inputSeq, at: r.seq)
         case .inputCancelled(let c):
-            for seq in c.inputSeqs { setFate(.cancelled(c.reason), of: seq) }
+            for seq in c.inputSeqs { setFate(.cancelled(c.reason), of: seq, at: r.seq) }
         case .turnCompleted(let t):
             endTurn(r, t)
         case .itemStarted(let item):
@@ -454,8 +469,22 @@ public struct ThreadTimeline: Sendable, Equatable {
             add(r, .taskEnded(t, started: taskStarts[t.taskID]))
         case .threadSpawned(let t):
             add(r, .threadSpawned(t))
-        case .capsuleWritten, .contextCompacted, .unknown, .invalid:
+        case .contextCompacted(let c):
+            add(r, .compacted(c))
+        case .capsuleWritten, .unknown, .invalid:
             break
+        }
+    }
+
+    /// What the agent does names the turn that is open and no other
+    /// (events.md, What the daemon may write), so the turn is known even
+    /// when its start is not held.
+    private mutating func noteTurn(of r: Record) {
+        guard openTurn == nil, let turn = r.turnID else { return }
+        switch r.body {
+        case .itemStarted, .itemCompleted, .contextCompacted, .inputConsumed:
+            openTurn = OpenTurn(id: turn, startedAt: nil, inputSeqs: [], trigger: nil, seq: r.seq - 1)
+        default: break
         }
     }
 
@@ -465,14 +494,16 @@ public struct ThreadTimeline: Sendable, Equatable {
 
     private mutating func addInput(_ r: Record, _ kind: TimelineEntryKind) {
         inputIndex[r.seq] = entries.count
+        if openTurn != nil { sentMidTurn.insert(r.seq) }
         add(r, kind)
     }
 
-    private mutating func setFate(_ fate: InputFate, of seq: Int64) {
+    private mutating func setFate(_ fate: InputFate, of seq: Int64, at fateSeq: Int64) {
         // Every input has exactly one fate; a repeat is dropped.
         guard fates[seq] == nil else { return }
         fates[seq] = fate
         guard let i = inputIndex[seq] else { return }
+        if sentMidTurn.contains(seq) { entries[i].heardSeq = fateSeq }
         switch entries[i].kind {
         case .userMessage(let m, _): entries[i].kind = .userMessage(m, fate: fate)
         case .trigger(let t, _): entries[i].kind = .trigger(t, fate: fate)

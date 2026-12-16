@@ -74,6 +74,13 @@ nonisolated struct TaskLog: Sendable, Equatable {
 
     var isEmpty: Bool { lines.isEmpty }
 
+    /// A whole output, held already: its lines as the page draws them.
+    static func lines(of output: String) -> [LogLine] {
+        var log = TaskLog(limitBytes: .max)
+        log.reset(text: output, offset: 0, nextOffset: Int64(output.utf8.count))
+        return log.lines
+    }
+
     /// `lines` before they are made safe to draw, one for one.
     private var drafts: [LineDraft] = []
     /// The last line has no newline yet: what arrives next continues it.

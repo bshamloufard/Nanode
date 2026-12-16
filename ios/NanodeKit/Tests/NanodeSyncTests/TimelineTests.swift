@@ -125,6 +125,10 @@ struct TimelineTests {
         #expect(t.inputEntry(seq: c.m2)?.fate == .consumed(turnID: turn1))
         guard case .userMessage(let m2, _) = t.inputEntry(seq: c.m2)?.kind else { Issue.record("no m2"); return }
         #expect(m2.mode == .steer)
+        // Sent mid-turn, it was heard at the event that took it. One sent
+        // between turns is heard where it stands; one still waiting, nowhere.
+        #expect(t.inputEntry(seq: c.m2)?.heardSeq == c.m2 + 1)
+        #expect([c.m1, c.m3, c.ci, c.m4, c.m5].allSatisfy { t.inputEntry(seq: $0)?.heardSeq == nil })
         let trigger = try #require(t.inputEntry(seq: c.ci))
         guard case .trigger(let ci, .startedTurn) = trigger.kind else { Issue.record("no trigger"); return }
         #expect(ci.source == .githubCI)
@@ -186,12 +190,13 @@ struct TimelineTests {
             case .taskStarted: "task started"
             case .taskEnded: "task ended"
             case .threadSpawned: "spawned"
+            case .compacted: "compacted"
             }
         }
         #expect(
             kinds == [
                 "message", "state", "state", "item", "item", "message", "approval", "pushed", "approval", "artifact",
-                "item", "ended", "message", "trigger", "item", "item", "notice", "ended", "restored", "notice", "message",
+                "item", "compacted", "ended", "message", "trigger", "item", "item", "notice", "ended", "restored", "notice", "message",
                 "message", "item", "item",
             ])
         #expect(Set(t.entries.map(\.id)).count == t.entries.count, "ids are unique")
@@ -252,6 +257,35 @@ struct TimelineTests {
         #expect(split.itemEntry(id: "a") == nil && split.openTurn == nil)
         split.prepend(Array(s.events[..<3]))
         #expect(split == t)
+    }
+
+    @Test func aTurnWhoseStartIsNotHeldIsKnownFromWhatNamesIt() throws {
+        var s = Script()
+        s.add("turn.started", turn1, ["trigger": "user", "input_seqs": []])
+        s.item("item.started", turn1, "a", kind: "reasoning", text: "")
+        s.item("item.completed", turn1, "a", kind: "reasoning", text: "done")
+        let m = s.message("m", "And the docs.")
+        let all = ThreadTimeline(events: s.events)
+
+        // Between two steps no item is open, and the turn still is.
+        var page = ThreadTimeline(events: Array(s.events[2...]))
+        #expect(page.openItems.isEmpty && page.openTurn?.id == turn1)
+        // When it began is not known, only that all of this came after.
+        #expect(page.openTurn?.startedAt == nil && page.openTurn?.seq == 2)
+        page.prepend(Array(s.events[..<2]))
+        #expect(page == all)
+        #expect(page.openTurn?.startedAt != nil && page.openTurn?.seq == 1)
+
+        // A message sent meanwhile was sent in the turn.
+        s.add("input.consumed", turn1, ["input_seq": .int(m)])
+        let heard = ThreadTimeline(events: Array(s.events[2...]))
+        #expect(heard.inputEntry(seq: m)?.heardSeq == 5)
+
+        // It ends like any other. What the service adds to it later names
+        // it and does not open it.
+        s.add("turn.completed", turn1, try fixtureData("turn.completed__failed_daemon_restarted"))
+        try s.fixture("artifact.created__video", "artifact.created", turn1)
+        #expect(ThreadTimeline(events: Array(s.events[2...])).openTurn == nil)
     }
 
     @Test func approvalsRequestedResolvedPendingAndOrphaned() throws {

@@ -9,8 +9,8 @@ import Testing
 typealias Log = ThreadLogBuilder
 
 private extension ThreadScreenState {
-    var stepsCards: [StepsState] {
-        entries.compactMap { if case .steps(let s) = $0 { s } else { nil } }
+    var works: [WorkState] {
+        entries.compactMap { if case .work(let s) = $0 { s } else { nil } }
     }
     var agentsCards: [AgentsState] {
         entries.compactMap { if case .agents(let s) = $0 { s } else { nil } }
@@ -18,7 +18,7 @@ private extension ThreadScreenState {
     var moments: [TaskMomentState] {
         entries.compactMap { if case .taskMoment(let s) = $0 { s } else { nil } }
     }
-    /// The kind of each entry, in order: "steps", "agents", "task", ….
+    /// The kind of each entry, in order: "work", "agents", "task", ….
     var kinds: [String] {
         entries.map { String($0.id.prefix { $0 != ":" }) }
     }
@@ -48,8 +48,8 @@ struct StepsAndAgentsTests {
 
         let screen = ThreadMapper.screen(log.inputs(), now: log.now)
 
-        #expect(screen.kinds == ["user", "steps", "agents", "steps"])
-        #expect(screen.stepsCards.map { $0.steps.map(\.id) } == [["c1"], ["c2"]])
+        #expect(screen.kinds == ["user", "work", "agents", "work"])
+        #expect(screen.works.map { $0.parts.map(\.id) } == [["c1"], ["c2"]])
         let card = try #require(screen.agentsCards.first)
         #expect(card.id == "a1")
         #expect(card.agents.map(\.id) == ["a1", "a2", "a3"])
@@ -61,7 +61,7 @@ struct StepsAndAgentsTests {
         #expect(card.agents.map(\.durationText) == ["41s", "9s", "2s"])
         #expect(card.agents.allSatisfy { $0.status == .ok })
         // A subagent's step is built as a main one is.
-        #expect(card.agents[0].steps[0].detail == "ls")
+        #expect(card.agents[0].steps[0].action == .shell(command: "ls", note: nil))
         #expect(card.agents[0].steps[0].output == "ok")
     }
 
@@ -105,8 +105,8 @@ struct StepsAndAgentsTests {
         try log.run(.shell("o1", "rm -rf build", agent: "toolu_not_loaded"))
         try log.run(.shell("c2", "pwd"))
         let screen = ThreadMapper.screen(log.inputs(), now: log.now)
-        // Not the main agent's own, and it does not cut the card.
-        #expect(screen.stepsCards.map { $0.steps.map(\.id) } == [["c1", "c2"]])
+        // Not the main agent's own, and it does not cut the run.
+        #expect(screen.works.map { $0.parts.map(\.id) } == [["c1", "c2"]])
         #expect(screen.agentsCards.isEmpty)
     }
 
@@ -123,7 +123,7 @@ struct StepsAndAgentsTests {
         #expect(screen.agentsCards.first?.agents.first?.steps.map(\.id) == ["y1"])
     }
 
-    @Test func mainCallsAroundAFanOutMakeTwoStepsCards() throws {
+    @Test func mainCallsAroundAFanOutMakeTwoRuns() throws {
         var log = Log()
         try log.startTurn()
         try log.run(.shell("c1", "ls"))
@@ -131,7 +131,7 @@ struct StepsAndAgentsTests {
         try log.run(.shell("c2", "pwd"))
         try log.run(.subagent("a2", title: "Two", prompt: "p"))
         let screen = ThreadMapper.screen(log.inputs(), now: log.now)
-        #expect(screen.kinds == ["user", "steps", "agents", "steps", "agents"])
+        #expect(screen.kinds == ["user", "work", "agents", "work", "agents"])
         #expect(screen.agentsCards.map(\.id) == ["a1", "a2"])
     }
 
@@ -142,11 +142,10 @@ struct StepsAndAgentsTests {
         try log.taskStarted("task_1", title: "Test suite", item: "toolu_task")
         let screen = ThreadMapper.screen(
             log.inputs(tasks: [Log.task("task_1", item: "toolu_task")]), now: log.now)
-        let step = screen.stepsCards.first?.steps.first
+        let step = screen.works.first?.steps.first
         #expect(step?.taskID == "task_1")
-        // Named for the task, with the command as its detail.
-        #expect(step?.title == "Start Test suite")
-        #expect(step?.detail == "npm test")
+        // Named for the task, and it keeps the command.
+        #expect(step?.action == .startTask(title: "Test suite", command: "npm test"))
         // Its step says it started: no line of its own.
         #expect(screen.moments.isEmpty)
     }
@@ -156,10 +155,9 @@ struct StepsAndAgentsTests {
         var log = Log()
         try log.startTurn()
         try log.run(.taskStart("toolu_task", title: "Test suite", command: "npm test"))
-        let step = ThreadMapper.screen(log.inputs(), now: log.now).stepsCards.first?.steps.first
+        let step = ThreadMapper.screen(log.inputs(), now: log.now).works.first?.steps.first
         #expect(step?.taskID == nil)
-        #expect(step?.title == "Start Test suite")
-        #expect(step?.detail == "npm test")
+        #expect(step?.action == .startTask(title: "Test suite", command: "npm test"))
     }
 }
 
@@ -244,11 +242,12 @@ struct WaitingStatusTests {
         #expect(ThreadMapper.nextChange(log.inputs(tasks: [server]), now: log.now) == nil)
     }
 
-    @Test func anOpenMessageIsWriting() throws {
+    @Test func anOpenMessageIsNoWait() throws {
         var log = try waitingLog()
         try log.add(.itemStarted(Item(id: "m2", title: "Message", detail: .agentMessage(text: ""))))
         let screen = ThreadMapper.screen(log.inputs(tasks: [testSuite]), now: log.now.addingTimeInterval(5))
-        #expect(screen.status?.text == "Writing")
+        #expect(screen.status?.text == "Working")
+        #expect(screen.status?.doing == .speaking)
     }
 
     @Test func theMarkSaysWhatTheOpenItemIsAndCountsRunningSubagents() throws {
@@ -258,7 +257,8 @@ struct WaitingStatusTests {
         var log = try waitingLog()
         try log.add(.itemStarted(Item(id: "r1", title: "Thinking", detail: .reasoning(text: ""))))
         #expect(status(log)?.mark == .think)
-        #expect(status(log)?.text == "Thinking")
+        // The header's words hold still; the page says what it is at.
+        #expect(status(log)?.text == "Working")
 
         var edit = ThreadLogBuilder.Call.shell("e1", "edit")
         edit.channel = .files
@@ -273,7 +273,6 @@ struct WaitingStatusTests {
 
         try log.begin(.shell("c1", "ls"))
         #expect(status(log)?.mark == .work)
-        #expect(status(log)?.text == "Running a command")
     }
 
     @Test func aPendingApprovalComesFirst() throws {
@@ -472,7 +471,7 @@ struct TaskMomentTests {
         #expect(Set(screen.entries.map(\.id)).count == screen.entries.count)
     }
 
-    @Test func aLineInsideARunFollowsItsCardInsteadOfCuttingIt() throws {
+    @Test func aLineInsideARunFollowsItInsteadOfCuttingIt() throws {
         var log = Log()
         try log.startTurn()
         try log.taskStarted("task_2", title: "Dev server", notify: false, inTurn: false)
@@ -481,8 +480,8 @@ struct TaskMomentTests {
         try log.run(.shell("c2", "pwd"))
         try log.say("m1", "Done.")
         let screen = ThreadMapper.screen(log.inputs(), now: log.now)
-        #expect(screen.kinds == ["user", "task", "steps", "task", "text"])
-        #expect(screen.stepsCards.map { $0.steps.map(\.id) } == [["c1", "c2"]])
+        #expect(screen.kinds == ["user", "task", "work", "task", "text"])
+        #expect(screen.works.map { $0.parts.map(\.id) } == [["c1", "c2"]])
     }
 }
 
@@ -522,12 +521,12 @@ struct StartedThreadTests {
         #expect(screen.entries.map { entry -> String in
             switch entry {
             case .userMessage: "user"
-            case .steps: "steps"
+            case .work: "work"
             case .startedThread: "started"
             default: "other"
             }
-        } == ["user", "steps", "started", "steps"])
-        #expect(screen.stepsCards.map { $0.steps.map(\.id) } == [["c1"], ["c3"]])
+        } == ["user", "work", "started", "work"])
+        #expect(screen.works.map { $0.parts.map(\.id) } == [["c1"], ["c3"]])
     }
 
     @Test func aStartedThreadThatIsGoneHasNoRow() throws {
@@ -613,9 +612,8 @@ private extension ThreadInputs {
 
 @Suite("A thread with no background work")
 struct NoBackgroundWorkTests {
-    /// What the mapper drew before background work: written out by hand
-    /// from the rules it had then.
-    @Test func mapsExactlyAsBefore() throws {
+    /// A short turn written out by hand, whole.
+    @Test func mapsToWhatWasSaidAndWhatWasDone() throws {
         var log = Log()
         try log.startTurn("Fix the test")
         try log.think("r1", "Look at the test first.")
@@ -624,19 +622,20 @@ struct NoBackgroundWorkTests {
         try log.run(.shell("c2", "git diff"), output: "")
         let open = ThreadMapper.screen(log.inputs(), now: log.now.addingTimeInterval(30))
 
+        let thought = ThoughtState(id: "r1", text: "Look at the test first.", streaming: false, durationMs: 1_000)
         let steps = [
             StepState(
-                id: "c1", title: "npm test", status: .ok, detail: "npm test", output: "1 failed",
-                outputTruncated: false, durationText: "200ms", exitCode: nil, terminalID: nil),
+                id: "c1", action: .shell(command: "npm test", note: nil), status: .ok, output: "1 failed",
+                durationMs: 200),
             StepState(
-                id: "c2", title: "git diff", status: .ok, detail: "git diff", output: nil,
-                outputTruncated: false, durationText: "200ms", exitCode: nil, terminalID: nil),
+                id: "c2", action: .shell(command: "git diff", note: nil), status: .ok, durationMs: 200),
         ]
         let expected: [TimelineEntry] = [
-            .userMessage(UserMessageState(id: "1", text: "Fix the test", isSteer: false, fate: .taken)),
-            .reasoning(ReasoningState(id: "r1", text: "Look at the test first.", streaming: false, durationText: "1s")),
+            .userMessage(UserMessageState(id: "msg-1", text: "Fix the test", isSteer: false, fate: .taken)),
+            .work(WorkState(id: "item:r1", parts: [.thought(thought)])),
             .agentText(AgentTextState(id: "m1", text: "Let me look.", streaming: false)),
-            .steps(StepsState(id: "item:c1", steps: steps)),
+            // The turn is open and this is its latest work: more may come.
+            .work(WorkState(id: "item:c1", parts: steps.map(WorkPart.step), isLive: true)),
         ]
         #expect(open.entries == expected)
         #expect(open.status == ThreadStatusState(

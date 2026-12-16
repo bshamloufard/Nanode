@@ -5,45 +5,52 @@ import SwiftUI
 // own request and must never look verified. Approve and deny happen only on
 // an explicit tap on the card or the sheet.
 
-/// The approval in the timeline.
-struct ApprovalCard: View {
+/// The approval in the timeline. While it waits for the user it is the one
+/// card with buttons; once it is settled it is a line of the story, with
+/// what was asked a tap away.
+struct ApprovalRow: View {
     let state: ApprovalState
     let decide: (Bool) -> Void
     let review: () -> Void
 
-    private var pending: Bool { state.resolution == .pending }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.m) {
+        if state.resolution == .pending {
+            card.transition(.words)
+        } else {
+            MomentRow(text: "\(state.resolution.words) · \(state.heading)", action: review) {
+                StatusMark(state: state.resolution.mark, size: 16)
+                    .frame(width: 16, height: 16)
+                    .besideWords()
+            }
+            .accessibilityHint("Shows what was asked")
+            .transition(.words)
+        }
+    }
+
+    private var card: some View {
+        VStack(alignment: .leading, spacing: Spacing.l) {
             Button(action: review) {
-                VStack(alignment: .leading, spacing: Spacing.s) {
-                    ResolutionLabel(resolution: state.resolution)
-                    ApprovalTitle(state: state, settled: !pending)
-                    if !state.details.isEmpty {
-                        FactRows(facts: state.facts, settled: !pending)
-                    }
+                VStack(alignment: .leading, spacing: Spacing.m) {
+                    StatusLabel(state.resolution.words, tone: .user, mark: .status(state.resolution.mark))
+                    ApprovalTitle(state: state)
+                    if !state.details.isEmpty { FactRows(facts: state.facts) }
                     TrustNote(state: state)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            // Settled, it is a record: quieter greys, and nothing fades.
-            .buttonStyle(.press(.row, dimsWhenDisabled: false))
-            .disabled(!pending)
-            .accessibilityHint(pending ? "Opens the decision" : "")
+            .buttonStyle(.press(.row))
+            .accessibilityHint("Opens the decision")
 
-            if pending {
-                HStack(spacing: Spacing.s) {
-                    Button("Deny") { decide(false) }
-                        .buttonStyle(.action(.secondary, fullWidth: true))
-                    Button("Approve") { decide(true) }
-                        .buttonStyle(.action(.primary, fullWidth: true))
-                }
+            HStack(spacing: Spacing.s) {
+                Button("Deny") { decide(false) }
+                    .buttonStyle(.action(.secondary, fullWidth: true))
+                Button("Approve") { decide(true) }
+                    .buttonStyle(.action(.primary, fullWidth: true))
             }
         }
         // A card like any other: that it waits for the user is said by its
         // label's ringing mark and by its being the one with buttons.
         .card(padding: Layout.cardPadding)
-        .animation(Motion.tone, value: state.resolution)
     }
 }
 
@@ -61,7 +68,7 @@ struct DecisionSheet: View {
         SheetHeading(
             mark: approval.resolution.mark,
             title: approval.heading,
-            detail: pending ? approval.trust : approval.resolution.words)
+            detail: pending ? approval.trust : approval.resolution.account)
 
         if !approval.details.isEmpty {
             FactRows(facts: approval.facts)
@@ -84,37 +91,28 @@ struct DecisionSheet: View {
 
 // MARK: - Shared pieces
 
-/// "Needs your decision" while pending; how it was resolved after.
-private struct ResolutionLabel: View {
-    let resolution: ApprovalResolution
-
-    var body: some View {
-        StatusLabel(resolution.words, tone: resolution.tone, mark: .status(resolution.mark))
-    }
-}
-
 private extension ApprovalResolution {
     var words: String {
         switch self {
         case .pending: "Needs your decision"
+        case .sending(approved: true): "Approving…"
+        case .sending(approved: false): "Denying…"
         case .approved: "Approved"
         case .denied: "Denied"
-        case .cancelled(let by): "Cancelled · \(by)"
+        case .cancelled: "Cancelled"
         }
     }
 
-    var tone: Tone {
-        switch self {
-        case .pending: .user
-        case .approved: .done
-        case .denied: .failed
-        case .cancelled: .idle
-        }
+    /// The same in full, where there is room for how.
+    var account: String {
+        if case .cancelled(let how) = self { return "Cancelled \(how)" }
+        return words
     }
 
     var mark: StatusMarkState {
         switch self {
         case .pending: .ask
+        case .sending: .boot
         case .approved: .done
         case .denied: .fail
         case .cancelled: .stop
@@ -143,27 +141,21 @@ private extension ApprovalState {
 /// own words: "The agent asks: …".
 private struct ApprovalTitle: View {
     let state: ApprovalState
-    /// Decided already, in the timeline: a record, one step quieter.
-    var settled = false
 
     var body: some View {
-        if state.enforced {
-            Text(state.heading)
-                .type(.headline, weight: .bold)
-                .foregroundStyle(settled ? Palette.textSecondary : Palette.text)
-                .fixedSize(horizontal: false, vertical: true)
-        } else {
-            VStack(alignment: .leading, spacing: Spacing.xs) {
+        VStack(alignment: .leading, spacing: Spacing.xs) {
+            if !state.enforced {
                 Text("The agent asks:")
                     .type(.callout, weight: .regular)
-                    .foregroundStyle(settled ? Palette.textTertiary : Palette.textSecondary)
-                Text(state.heading)
-                    .type(.headline, weight: .semibold)
-                    .foregroundStyle(settled ? Palette.textSecondary : Palette.text)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(Palette.textSecondary)
             }
-            .accessibilityElement(children: .combine)
+            Text(state.heading)
+                .type(.headline, weight: .semibold)
+                .foregroundStyle(Palette.text)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .multilineTextAlignment(.leading)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -172,16 +164,15 @@ private struct TrustNote: View {
     let state: ApprovalState
 
     var body: some View {
-        if state.resolution == .pending {
-            HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
-                Image(systemName: state.enforced ? "lock.fill" : "text.bubble")
-                    .icon(.micro)
-                    .accessibilityHidden(true)
-                Text(state.trust)
-            }
-            .type(.caption)
-            .foregroundStyle(Palette.textTertiary)
-            .fixedSize(horizontal: false, vertical: true)
+        HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
+            Image(systemName: state.enforced ? "lock.fill" : "text.bubble")
+                .icon(.micro)
+                .accessibilityHidden(true)
+            Text(state.trust)
+                .multilineTextAlignment(.leading)
         }
+        .type(.caption)
+        .foregroundStyle(Palette.textTertiary)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

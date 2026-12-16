@@ -880,16 +880,11 @@ and then fails, telling the agent the user is using the terminal. The
 app's words: "A program left running here blocks the agent's next
 command."
 
-*In the app* (decision 0024). The terminal lives in the machine panel,
-in one of two places. **Docked**, under the machine's screen while the
-user watches: read-only, with the sentences above (the second in the
-agent's terminal only). **In front**, after a tap
-on it or on its expand button, or when a step's "Open in terminal" asks:
-it takes the screen's place and the keyboard, with a fixed key row (esc,
-tab, ctrl, the arrows, `|` `/` `~` `-`, paste) where the machine's key
-row sits. The screen does not close: it is a small live tile in the
-terminal's bar, the same view and so the same connection, and a tap on
-it brings the screen back. Only a terminal in front takes the keyboard.
+*In the app* (decision 0035). The terminal is a sheet, opened by the last
+line of the thread's machine menu or by a command's "Open in terminal":
+the sentences above, the terminal, and a fixed key row (esc, tab, ctrl,
+the arrows, `|` `/` `~` `-`, paste). It attaches only while the sheet is
+up.
 
 **Opening.**
 
@@ -1036,17 +1031,16 @@ The app owns every touch and sends the page's noVNC object what it
 decides to: view-only until `desktop.state` says the user holds control,
 then pointer positions, buttons, wheel steps and keys.
 
-- **One frame.** The screen has one frame at one place whether the user
-  watches, controls or types. Under it: the terminal and Take control;
-  or a key row and a trackpad; or the key row and the keyboard.
+- **One screen.** It is the same live page whether the user watches,
+  controls or types (decision 0035). Under it: what is happening and Take control; or a
+  trackpad and a key row; or the key row and the keyboard.
 - **A camera.** The 1280 × 800 desktop is seen at a zoom the user
-  chooses: the whole height when watching opens, nearer when control is
-  taken. Pinch, drag and a double tap move it, a small map shows where
-  the frame is and returns to the whole desktop, and in control it
+  chooses: the whole desktop when watching opens, nearer after a tap
+  and when control is taken. Pinch and drag move it, and in control it
   follows the pointer.
 - **The pointer.** A slide on the trackpad moves it, a tap clicks, two
-  fingers scroll, a hold then a slide drags, and there are Click and
-  Right click keys. A tap on the screen clicks where it lands. The app
+  fingers scroll, a hold then a slide drags, and two fingers tapped, or the
+  Right click key, are a right click. A tap on the screen clicks where it lands. The app
   draws the pointer and a "You" tag itself: noVNC draws no cursor when
   it is driven this way.
 - **Keys.** esc, tab, ctrl, ⌥, ⇧, return and the arrows are a fixed row;

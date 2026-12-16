@@ -39,6 +39,16 @@ nonisolated struct ModelChoice: Identifiable, Hashable, Sendable {
                   available: info.available)
     }
 
+    /// The model a new thread starts on: the pick, else the user's default,
+    /// else the first listed, whichever the user can run first. This is the
+    /// server's own order for a thread made with none (client-protocol.md).
+    /// When the user can run none, the one it would have been: the server
+    /// then says which account is missing.
+    static func forNewThread(picked: String?, preferred: String?, in models: [ModelChoice]) -> ModelChoice? {
+        let wanted = [picked, preferred].compactMap { id in models.first { $0.id == id } } + models
+        return wanted.first(where: \.available) ?? wanted.first
+    }
+
     /// The effort a thread runs at when `chosen` is what was picked: the
     /// pick if the model takes it, else the model's default.
     func effort(_ chosen: String?) -> String? {

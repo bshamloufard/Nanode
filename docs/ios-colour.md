@@ -59,7 +59,7 @@ Four solid greys, back to front.
 
 | Token | L | sRGB | What it is |
 |---|---|---|---|
-| `backdrop` | 0.115 | `#050505` | What panels slide over. The machine panel and the terminal sit on it. (The thread list has no place of its own: it sits on the main panel, blurred.) |
+| `backdrop` | 0.115 | `#050505` | What panels slide over. The terminal is drawn on it. (The thread list has no place of its own: it sits on the main panel, blurred.) |
 | `background` | 0.145 | `#0A0A0A` | A panel or a system sheet. A well shows it through a card. |
 | `card` | 0.20 | `#161616` | A card on a panel. |
 | `raised` | 0.25 | `#222222` | One step nearer than a card: a text field, the user's own words, a thumbnail's plate. |
@@ -101,9 +101,9 @@ placeholders and disabled text, 15 for a line that only has to be seen.
 
 ### Overlays
 
-The only translucent colours: white or black over whatever is there. They
-are for controls and lines that sit on any place and on glass, where a
-solid grey would be right on one of them and wrong on the rest.
+The only translucent colours: white, or a card's grey, over what is there. They are for
+controls and lines that sit on any place and on glass, where a solid grey
+would be right on one of them and wrong on the rest.
 
 | Token | Value | Use |
 |---|---|---|
@@ -111,6 +111,7 @@ solid grey would be right on one of them and wrong on the rest.
 | `fill` | white 10% | Chips, keys, secondary buttons, round controls inside a bar. |
 | `fillStrong` | white 18% | `fill`, pressed or switched on. |
 | `hairline` | white 10% | Dividers and the edge of imagery, one pixel wide. |
+| `shade` | `card` 75% | The pill that floats over a thread's pictures ([section 7](#7-glass)). |
 
 Solid when the place is known; an overlay when it is not.
 
@@ -147,7 +148,8 @@ can carry the signal:
 - a glyph (`StatusLabel`, `.flagged(_:)`): a warning on a line;
 - a sign: the `+14` and `−6` of a change, the `+` and `-` that open a
   diff's lines;
-- a step's mark in the steps card.
+- the sign of how a step, a task or a helper ended: the small cross
+  beside "3 failed".
 
 The words beside it stay grey. A sentence in a hue is harder to read and
 says nothing the mark has not said. And a mark never stands alone: words
@@ -179,9 +181,10 @@ The complete list of places where a hue is more than a mark. Adding to it
 is a decision ([section 11](#11-adding-or-changing-a-colour)), not a
 judgement made on one screen.
 
-1. **The focus ring.** While the user controls the machine, its screen
-   takes a 2 pt solid ring in the user's colour: input goes here
-   (`outlined(in:focused:)`). It is the only edge in the app with a hue.
+1. *None.* This was an edge in the colour of whoever controls the
+   machine: first a ring round its screen, then the side of its block.
+   Both are gone ([decision 0035](decisions/0035-ios-machine-is-a-block.md)),
+   and no edge in the app has a hue.
 2. **A diff's rows.** A run of added or removed lines sits on a solid
    dark tint: `rowAdded`, oklch(0.23 0.035 152), `#0F2215`; `rowRemoved`,
    oklch(0.22 0.04 23), `#2B1312`. Here the tint is the data. The code
@@ -206,7 +209,9 @@ judgement made on one screen.
    one of four loops (decision 0030), all in the same blue: the loop
    is variety, never a sign of what the work is. The shading is
    the form, not a sheen: without it the blocks read as a flat blot at
-   16 pt. It is the only shaded thing in the app. No glow, no outline,
+   16 pt. The machine's block while it is off (`Slab`) is shaded the
+   same way, in the quiet grey; the two are the only shaded things in
+   the app. No glow, no outline,
    nothing behind it, and it is drawn on nothing but its own clear
    layer. The dots elsewhere stay flat.
 7. **A model provider's mark.** Beside a provider's name in Settings
@@ -234,8 +239,8 @@ alone. `Color(hex:)` exists for sample content only.
   by space.
 - **The hairline** has two jobs: a divider between rows of one card, and
   the edge of what its place cannot set apart by lightness. That is
-  imagery (its own colours could run into the place) and the terminal
-  (the same grey as its place). White at 10%, one device pixel.
+  imagery, the machine's screen among it (its own colours could run
+  into the place). White at 10%, one device pixel.
 - **Shadows** are cast only by what floats over content. There are two,
   and each is two layers:
 
@@ -284,8 +289,16 @@ floating bars, the toast (`navGlass`, `floatingBar`,
 never sits on glass: a control inside a bar is a `fill`. Sheets hold
 text to read, so every sheet is solid `background`, the system's.
 
-- Glass is clear. It takes no hue as a tint and no ring. What a bar
-  reports is said by the mark and the words inside it.
+- **Glass is clear**: the system's own, with no tint. All of it was smoked
+  with a card's grey for a day, and the owner asked for the clear one
+  back. One piece still is (`shade`): the pill over a thread that goes to
+  its end. The page does not dim under it, and over a white screenshot
+  small clear glass turns white, its arrow with it.
+- It takes no hue and no ring. What a bar reports is said by the mark and
+  the words inside it.
+- **Words over a page stand on glass.** A thread's title is a pill of it,
+  beside its two buttons. Where nothing passes under a header (the
+  machine panel), its title needs none.
 - Text and marks on glass follow the same ladder as everywhere else.
 
 ## 8. Controls
@@ -328,8 +341,8 @@ same cloth all the same, in place of an emulator's stock neon in a black
 box: the four signals where the hue is shared, their lightness and chroma
 where it is not, and the app's greys for the rest (`TerminalPalette`).
 
-- Background `backdrop`, so the terminal has no box of its own. Text and
-  caret `textStrong`. Selection `raised`.
+- Background `backdrop`, the whole sheet of it, so the terminal has no
+  box of its own. Text and caret `textStrong`. Selection `raised`.
 
 | | Normal | Bright |
 |---|---|---|
@@ -384,7 +397,7 @@ Before a new colour, in order:
 1. **Is it a signal?** If it does not say whose turn it is or how
    something ended, it is grey. Decoration, branding and emphasis are
    grey.
-2. **Is there a tone for it already?** Connected is done. Offline is
+2. **Is there a tone for it already?** Offline is
    failed. A warning is the user's. A link is text. Use the tone.
 3. **Can a mark carry it?** A dot, a glyph or a sign, beside grey words
    that say the same thing.
@@ -422,13 +435,14 @@ For the record, and so the old habits are recognised if they come back.
 |---|---|
 | `AmbientGlow`: three blurred ellipses (240 to 320 pt wide, blur 60 to 80) in a pair of hues per state, drifting on 15 to 23 s loops behind sign-in, "not allowed" and every thread. | Deleted. The place is `background`. |
 | Washes: a state's hue at 12% (24% pressed) under panels, buttons and chips, and the hue at 45% as their outline; a tinted button kind for "attention" and "destructive". | Deleted. Surfaces and buttons are grey; the state is a mark. |
-| A coloured ring on the glass status pill and the machine's bars; a radial hue behind the machine's screen, with a coloured ring and shadow. | Clear glass. The screen has a hairline, and the 2 pt focus ring only while the user controls it. |
+| A coloured ring on the glass status pill and the machine's bars; a radial hue behind the machine's screen, with a coloured ring and shadow. | Glass with no hue. The screen has a hairline; the words under it say whose it is. |
+| A title with nothing behind it. | The title on the same clear glass as its buttons ([decision 0034](decisions/0034-ios-thread-as-a-story.md)). |
 | Text: one grey (`#F2F2F2`) at 80, 60, 45 and 30%, which measured Lc 71, 45, 28 and 14 on the panel and changed with whatever was behind it. | Five solid greys at Lc 97, 76, 61, 46 and 31. |
 | Coloured sentences: errors in red, warnings in amber, "N failed" in red, state words in the state's hue. | Grey words beside a coloured mark. |
 | Signals: four pastels at one chroma (0.12) and nearly one lightness (0.72 to 0.80). | Each near its hue's natural lightness, chroma 0.15 to 0.19, inside sRGB. |
 | Shadows: one soft layer (black 40%, radius 14; black 50%, radius 24). | Two layers, contact and ambient. |
 | The edge fade (`EdgeFade`): the place's colour under each bar, going to clear, first in three linear stops and then in thirteen eased. | Deleted. Content blurs out under the bars in the system's soft scroll edge effect. |
-| The terminal: the emulator's stock colours in a black box. | The app's table, on the backdrop. |
+| The terminal: the emulator's stock colours in a black box. | The app's table, on a sheet of its own grey. |
 | Opacity as state: a settled approval and an expired artifact faded to 40% or less on top of their own greys (their titles measured Lc 26 and 15 at best). | Greys (Lc 63 and 47). Nothing fades but a small control that cannot be used. |
 
 ## 13. Sources
@@ -449,7 +463,7 @@ Linear:
   plates were removed. Hence: no border on a surface, no tinted plate.
 - [A Linear spin on Liquid Glass](https://linear.app/now/linear-liquid-glass).
   Glass taken with discipline, for a tool people work in for hours.
-  Hence: clear glass, on the navigation layer only.
+  Hence: glass with no hue, on the navigation layer only.
 - [Why is quality so rare?](https://linear.app/now/why-is-quality-so-rare)
   Quality is deliberate attention, not a later pass.
 - Linear's shipped dark tokens, as extracted by a third party

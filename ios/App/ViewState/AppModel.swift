@@ -28,7 +28,7 @@ protocol AppModel: AnyObject, Observable {
     var workspaceActions: WorkspaceActions { get }
     /// A thread's background tasks: their output, and Stop.
     var taskActions: TaskActions { get }
-    /// The machine panel's terminal.
+    /// The thread's terminal.
     var terminal: TerminalPanelState { get }
     var terminalActions: TerminalActions { get }
     /// Carries the terminal's output to the emulator on screen.

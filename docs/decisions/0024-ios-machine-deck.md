@@ -1,6 +1,10 @@
 # 0024 The iOS machine panel: one screen frame that never moves, and the app owns every touch on it
 
 Date: 2026-12-07. Status: provisional (the agent that built step 1).
+How the panel looks, and that its frame never moves, was replaced by
+[0035](0035-ios-machine-is-a-block.md) on 2026-12-16. The camera, who owns
+the touches and what is sent to the machine stand.
+
 The owner asked for the machine panel to be redone, because the desktop
 was too small to read or hit and taking control was missing half of a
 mouse and a keyboard. The design is

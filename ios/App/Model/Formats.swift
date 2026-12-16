@@ -131,6 +131,12 @@ nonisolated enum Formats {
 
     static func plural(_ n: Int64, _ word: String) -> String { "\(n) \(word)\(n == 1 ? "" : "s")" }
 
+    /// "+38 −4": lines put in and taken out. A count of nothing is not said.
+    static func lines(added: Int, removed: Int) -> String? {
+        let said = [added > 0 ? "+\(added)" : nil, removed > 0 ? "−\(removed)" : nil].compactMap { $0 }
+        return said.isEmpty ? nil : said.joined(separator: " ")
+    }
+
     // MARK: Sizes and counts
 
     /// "1.4 GB", "12 KB".
@@ -139,15 +145,16 @@ nonisolated enum Formats {
     }
 
     /// "1.2M tokens", "840 tokens".
-    static func tokens(_ n: Int64) -> String {
-        let value: String
+    static func tokens(_ n: Int64) -> String { "\(short(n)) tokens" }
+
+    /// "1.2M", "840".
+    static func short(_ n: Int64) -> String {
         switch n {
-        case ..<1_000: value = "\(max(0, n))"
-        case ..<1_000_000: value = tenths(n, 1_000) + "K"
-        case ..<1_000_000_000: value = tenths(n, 1_000_000) + "M"
-        default: value = tenths(n, 1_000_000_000) + "B"
+        case ..<1_000: "\(max(0, n))"
+        case ..<1_000_000: tenths(n, 1_000) + "K"
+        case ..<1_000_000_000: tenths(n, 1_000_000) + "M"
+        default: tenths(n, 1_000_000_000) + "B"
         }
-        return "\(value) tokens"
     }
 
     /// `n / unit` with one decimal, in integers ("1.2", "12").
@@ -169,6 +176,20 @@ nonisolated enum Formats {
         if seconds < 86_400 { return "\(plural(seconds / 3_600, "hour")) ago" }
         if seconds < 86_400 * 60 { return "\(plural(seconds / 86_400, "day")) ago" }
         return date.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    /// When something in a thread happened: "Today 2:05 PM", "Yesterday
+    /// 9:12 AM", "Monday 2:05 PM" within the week, else "Dec 12, 2:05 PM".
+    static func moment(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let time = date.formatted(date: .omitted, time: .shortened)
+        let days = calendar.dateComponents(
+            [.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day ?? 0
+        switch days {
+        case ...0: return "Today \(time)"
+        case 1: return "Yesterday \(time)"
+        case 2...6: return "\(date.formatted(.dateTime.weekday(.wide))) \(time)"
+        default: return "\(date.formatted(.dateTime.month(.abbreviated).day())), \(time)"
+        }
     }
 
     /// When a limit lifts: "at 3:45 PM" today, "tomorrow at 9:00 AM", or

@@ -101,8 +101,14 @@ after.
 **Files and changes.** A thread that is awake offers its workspace
 (`GET …/files`) as a browser and its changes (`GET …/diff`) as a diff
 view, with the design's "Changes" card (files with lines added and
-removed, counted from the diff) once a turn has ended. Asleep: say so.
-Neither is cached on disk.
+removed, counted from the diff) once a turn has ended. Each turn keeps
+its card; one that left the files as the last card has them adds none. A
+tap on a file opens, at that file, the diff the card was drawn from: at
+once, and as that turn left it, also when the machine has paused since.
+They read file by file: the name, the folder, then what changed, with the
+line it is at. An empty file says that it is empty. From the thread's
+menu both are read from the machine as they are now; asleep, the page
+says so. Neither is cached on disk.
 
 ## How we will know it works
 

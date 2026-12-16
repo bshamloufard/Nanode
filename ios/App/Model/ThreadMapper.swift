@@ -9,7 +9,7 @@ nonisolated struct PendingSend: Sendable, Hashable {
     var clientMsgID: String
     var text: String
     var isSteer: Bool
-    /// The code of a refusal that will not change, when there is one.
+    /// Why it was refused, when it was and that will not change.
     var failure: String?
 }
 
@@ -35,9 +35,10 @@ nonisolated struct ThreadInputs: Sendable {
     var connection: ConnectionState
     var isLoadingOlder: Bool
     var hasOlder: Bool
-    /// A pending approval the user has already answered here; its card
-    /// stops offering buttons until the log says how it ended.
-    var answeredApprovals: Set<String> = []
+    /// Pending approvals the user has already answered here, and whether
+    /// they approved: the card stops offering buttons until the log says
+    /// how it ended.
+    var answeredApprovals: [String: Bool] = [:]
     /// Stored artifacts the server answered 404 `artifact_not_found` for.
     var expiredArtifacts: Set<String> = []
     /// Thumbnails made on this phone, by artifact id.
@@ -68,28 +69,34 @@ nonisolated enum ThreadMapper {
     static func screen(_ input: ThreadInputs, now: Date = Date()) -> ThreadScreenState {
         let thread = input.thread
         let timeline = input.timeline
-        let asleep = thread.map { isAsleep($0.state) } ?? false
+        /// What a message the agent has not heard is waiting for.
+        let queued: InputFate = thread.map { isAsleep($0.state) } ?? false
+            ? .waitingForWake : timeline.openTurn == nil ? .sent : .waiting
         let listed = threadsByID(input.threads)
 
         var seenClientMsgIDs = Set<String>()
         var lastToolLine: String?
 
-        // A run of tool calls is read in order into cards. A main call joins
-        // the open Steps card; a `run_subagent` call joins the open Agents
-        // card; either one starting a new card closes the other kind, so
-        // cards keep the order of their first calls (Steps, Agents, Steps
-        // for calls, a fan-out, then calls again). A subagent's own calls go
-        // into its row wherever its card is; they neither open nor close a
-        // card. Cards are kept apart from the entries while they grow, so a
-        // call is appended in place.
-        enum Piece { case entry(TimelineEntry), steps(Int), agents(Int) }
+        // What the agent thinks and does between two things it says is one
+        // run of work, in order. A `run_subagent` call joins the open
+        // fan-out instead; a run and a fan-out close each other, so they
+        // keep the order of their first calls (work, agents, work for calls,
+        // a fan-out, then calls again). A subagent's own calls go to it
+        // wherever its fan-out is; they neither open nor close anything.
+        // Runs and fan-outs are kept apart from the entries while they grow,
+        // so a call is appended in place.
+        enum Piece { case entry(TimelineEntry), work(Int), agents(Int) }
         var pieces: [Piece] = []
-        var stepCards: [(id: String, steps: [StepState])] = []
-        var agentCards: [(id: String, agents: [AgentState])] = []
-        var openSteps: Int?
-        var openAgents: Int?
-        /// Each subagent's card and row.
-        var agentRows: [String: (card: Int, row: Int)] = [:]
+        var runs: [(id: String, parts: [WorkPart])] = []
+        var fanOuts: [(id: String, agents: [AgentState])] = []
+        var openRun: Int?
+        var openFanOut: Int?
+        /// The main agent's latest thing that is not over.
+        var doing: ThreadDoing?
+        /// When the last thing before an entry happened.
+        var lastTime: Date?
+        /// Where each subagent is.
+        var agentPlaces: [String: (fanOut: Int, agent: Int)] = [:]
         /// Calls of a subagent whose own item comes later: a page that
         /// starts mid-fan-out holds only completed items, and a subagent's
         /// calls complete before it does.
@@ -99,44 +106,72 @@ nonisolated enum ThreadMapper {
                   call.channel == .agent else { return nil }
             return item.item.id
         })
-        /// The `start_thread` calls that worked. The thread's card says
-        /// so; a step beside it would say it twice. A call that failed has
-        /// no card and keeps its step.
-        let startedThreads = Set(timeline.entries.compactMap { entry -> String? in
-            guard case .threadSpawned(let spawned) = entry.kind else { return nil }
-            return spawned.itemID
-        })
+        let told = callsTold(timeline.entries)
+        /// Those calls, by the row that tells each.
+        var toldSteps: [Int64: StepState] = [:]
         /// Task lines met inside a run: they go after it, so a task ending
-        /// while the agent works does not cut its card in two.
+        /// while the agent works does not cut it in two.
         var heldLines: [TimelineEntry] = []
+        /// What was sent while a turn was open is told where the agent heard
+        /// it: until then the work goes on as if it had not been said.
+        var unheard: [(at: Int64, entry: TimelineEntry)] = []
+        /// Not heard yet: these come last.
+        var waiting: [TimelineEntry] = []
         let taskOfItem = Dictionary(
             input.tasks.compactMap { task in task.itemID.map { ($0, task.id) } }, uniquingKeysWith: { first, _ in first })
+        let taskTitles = Dictionary(
+            input.tasks.map { ($0.id, $0.info.title) }, uniquingKeysWith: { first, _ in first })
 
-        func add(_ entry: TimelineEntry) {
-            pieces.append(.entry(entry))
-        }
-        /// The run of tool calls is over: the task lines met in it follow it.
-        func flushSteps() {
-            openSteps = nil
-            openAgents = nil
+        /// Anything but work or a fan-out ends both: the task lines met in
+        /// them follow.
+        func endRun() {
+            openRun = nil
+            openFanOut = nil
             pieces.append(contentsOf: heldLines.map(Piece.entry))
             heldLines = []
         }
-        func addStep(_ step: StepState, entryID: String) {
-            if let open = openSteps {
-                stepCards[open].steps.append(step)
-            } else {
-                openSteps = stepCards.count
-                openAgents = nil
-                stepCards.append((entryID, [step]))
-                pieces.append(.steps(stepCards.count - 1))
+        func add(_ entry: TimelineEntry) {
+            endRun()
+            pieces.append(.entry(entry))
+        }
+        /// What is over joins the run; what is not is the status's to tell.
+        func addWork(_ part: WorkPart, entryID: String) {
+            if openRun == nil {
+                openRun = runs.count
+                openFanOut = nil
+                runs.append((entryID, []))
+                pieces.append(.work(runs.count - 1))
             }
+            if part.isOpen { doing = .part(part) } else if let openRun { runs[openRun].parts.append(part) }
         }
         func addLine(_ entry: TimelineEntry) {
-            if openSteps != nil || openAgents != nil { heldLines.append(entry) } else { add(entry) }
+            if openRun != nil || openFanOut != nil { heldLines.append(entry) } else { pieces.append(.entry(entry)) }
+        }
+        func addTime(_ entry: NanodeSync.TimelineEntry) {
+            let date = entry.ts.date
+            guard let lastTime, Self.isWorthTelling(date, after: lastTime) else { return }
+            add(.landmark(LandmarkState(id: "time:\(entry.seq)", kind: .time(Formats.moment(date, now: now)))))
+        }
+        func addInput(_ entry: NanodeSync.TimelineEntry, as row: TimelineEntry) {
+            if let heard = entry.heardSeq {
+                unheard.append((heard, row))
+            } else if entry.fate == .queued, timeline.openTurn != nil {
+                waiting.append(row)
+            } else {
+                addTime(entry)
+                add(row)
+            }
+        }
+        /// What the agent heard before this point.
+        func addHeard(before seq: Int64) {
+            while let next = unheard.indices.filter({ unheard[$0].at < seq }).min(by: { unheard[$0].at < unheard[$1].at }) {
+                add(unheard.remove(at: next).entry)
+            }
         }
 
         for entry in timeline.entries {
+            addHeard(before: entry.seq)
+            defer { lastTime = Self.endTime(entry) }
             switch entry.kind {
             case .taskStarted(let started):
                 // A task a step started is that step's to show.
@@ -152,8 +187,6 @@ nonisolated enum ThreadMapper {
                     kind: .ended(status), durationText: taskDurationText(ended.durationMs, status: status))))
 
             case .threadSpawned(let spawned):
-                // A card, like an artifact: it ends the run of steps.
-                flushSteps()
                 add(.startedThread(StartedThreadState(
                     id: entry.id, threadID: spawned.threadID.rawValue, title: spawned.title,
                     row: listed[spawned.threadID].flatMap {
@@ -166,139 +199,146 @@ nonisolated enum ThreadMapper {
                 case .toolCall(let call) where call.channel == .agent:
                     var agent = self.agent(item, call: call)
                     agent.steps = earlyCalls.removeValue(forKey: item.item.id) ?? []
-                    if let open = openAgents {
-                        agentRows[item.item.id] = (open, agentCards[open].agents.count)
-                        agentCards[open].agents.append(agent)
+                    if let open = openFanOut {
+                        agentPlaces[item.item.id] = (open, fanOuts[open].agents.count)
+                        fanOuts[open].agents.append(agent)
                     } else {
-                        openAgents = agentCards.count
-                        openSteps = nil
-                        agentRows[item.item.id] = (agentCards.count, 0)
-                        agentCards.append((item.item.id, [agent]))
-                        pieces.append(.agents(agentCards.count - 1))
+                        openFanOut = fanOuts.count
+                        openRun = nil
+                        agentPlaces[item.item.id] = (fanOuts.count, 0)
+                        fanOuts.append((item.item.id, [agent]))
+                        pieces.append(.agents(fanOuts.count - 1))
                     }
-                case .toolCall where startedThreads.contains(item.item.id):
-                    continue
                 case .toolCall(let call):
                     let step = self.step(
                         item, call: call, held: input.streaming[item.item.id]?[.toolOutput],
-                        taskID: taskOfItem[item.item.id])
+                        taskID: taskOfItem[item.item.id], taskTitles: taskTitles)
+                    if let row = told[item.item.id] {
+                        toldSteps[row] = step
+                        continue
+                    }
+                    let line = step.action.raw ?? (item.item.title.isEmpty ? call.tool : item.item.title)
                     if let owner = call.agentID {
                         // Never the main agent's own: in its subagent's row,
                         // or nowhere when that subagent is not loaded.
-                        if let slot = agentRows[owner] {
-                            agentCards[slot.card].agents[slot.row].steps.append(step)
+                        if let place = agentPlaces[owner] {
+                            fanOuts[place.fanOut].agents[place.agent].steps.append(step)
                         } else if owners.contains(owner) {
                             earlyCalls[owner, default: []].append(step)
                         } else {
                             continue
                         }
-                        lastToolLine = step.detail ?? step.title
+                        lastToolLine = line
                         continue
                     }
-                    lastToolLine = step.detail ?? step.title
-                    addStep(step, entryID: entry.id)
+                    lastToolLine = line
+                    addWork(.step(step), entryID: entry.id)
                 case .unknown:
-                    addStep(StepState(
-                        id: item.item.id, title: item.item.title.isEmpty ? "Step" : item.item.title,
-                        status: stepStatus(item.state, tool: nil), detail: nil, output: nil,
-                        outputTruncated: false, durationText: nil, exitCode: nil, terminalID: nil),
-                        entryID: entry.id)
+                    addWork(.step(StepState(
+                        id: item.item.id,
+                        action: .other(title: item.item.title.isEmpty ? "a tool" : item.item.title, input: nil),
+                        status: stepStatus(item.state, tool: nil))), entryID: entry.id)
                 case .agentMessage(let text):
-                    flushSteps()
+                    if item.state == .open { doing = .speaking }
                     let shown = item.state == .completed ? text : (input.streaming[item.item.id]?[.text] ?? text)
-                    if shown.isEmpty && item.state != .open { continue }
+                    // Until its first words there is nothing to show, and
+                    // the work before it is not over.
+                    if shown.isEmpty { continue }
                     add(.agentText(AgentTextState(
                         id: item.item.id, text: shown, streaming: item.state == .open)))
                 case .reasoning(let text):
-                    flushSteps()
                     let shown = item.state == .completed ? text : (input.streaming[item.item.id]?[.reasoning] ?? text)
-                    add(.reasoning(ReasoningState(
+                    addWork(.thought(ThoughtState(
                         id: item.item.id, text: shown, streaming: item.state == .open,
-                        durationText: duration(from: item.startedAt, to: item.completedAt))))
+                        durationMs: milliseconds(from: item.startedAt, to: item.completedAt))), entryID: entry.id)
                 }
 
             case .userMessage(let message, let fate):
-                flushSteps()
                 seenClientMsgIDs.insert(message.clientMsgID)
-                add(.userMessage(UserMessageState(
-                    id: String(entry.seq), text: message.text, isSteer: message.mode == .steer,
-                    fate: self.fate(fate, asleep: asleep))))
+                addInput(entry, as: .userMessage(UserMessageState(
+                    id: message.clientMsgID, text: message.text, isSteer: message.mode == .steer,
+                    fate: self.fate(fate, queued: queued))))
 
             case .trigger(let trigger, let fate):
-                flushSteps()
-                add(.trigger(TriggerState(
+                addInput(entry, as: .trigger(TriggerState(
                     id: String(entry.seq), source: sourceName(trigger.source), summary: trigger.summary,
                     prompt: triggerPrompt(trigger),
-                    runURL: entry.runURL.flatMap(webURL), fate: self.fate(fate, asleep: asleep))))
+                    runURL: entry.runURL.flatMap(webURL), fate: self.fate(fate, queued: queued))))
 
             case .approval(let request, let resolution):
-                flushSteps()
                 var state = approval(request, resolution: resolution)
-                if state.resolution == .pending, input.answeredApprovals.contains(state.id) {
-                    state.resolution = .cancelled(by: "sending")
+                if state.resolution == .pending, let approved = input.answeredApprovals[state.id] {
+                    state.resolution = .sending(approved: approved)
                 }
                 add(.approval(state))
 
             case .artifact(let artifact):
-                flushSteps()
                 var card = self.artifact(artifact, now: now)
                 if input.expiredArtifacts.contains(card.id) { card.expired = true }
                 if !card.expired { card.thumbnail = input.thumbnails[card.id] }
                 add(.artifact(card))
 
             case .notice(let notice):
-                flushSteps()
                 add(.notice(NoticeState(
                     id: String(entry.seq), level: level(notice.level), text: noticeText(notice))))
 
             case .gitPushed(let push):
-                flushSteps()
-                add(.quiet(QuietState(id: String(entry.seq), text: pushedText(push), mono: true)))
+                add(.landmark(LandmarkState(
+                    id: String(entry.seq), kind: pushed(push), step: toldSteps[entry.seq])))
+
+            case .compacted(let compaction):
+                add(.landmark(LandmarkState(
+                    id: String(entry.seq),
+                    kind: .compacted(before: compaction.tokensBefore, after: compaction.tokensAfter))))
 
             case .threadState(let change):
-                if let text = stateLine(change) {
-                    flushSteps()
-                    add(.quiet(QuietState(id: String(entry.seq), text: text, mono: false)))
-                }
+                guard let text = stateLine(change) else { continue }
+                add(.landmark(LandmarkState(id: String(entry.seq), kind: .machine(text))))
 
             case .restored:
-                flushSteps()
-                add(.quiet(QuietState(
-                    id: String(entry.seq), text: "Restored on a new machine", mono: false)))
+                add(.landmark(LandmarkState(id: String(entry.seq), kind: .machine("Restored on a new machine"))))
 
             case .turnEnded(let end):
-                flushSteps()
                 add(.turnEnd(turnEnd(end, id: String(entry.seq))))
             }
         }
-        flushSteps()
+        addHeard(before: .max)
+        let lastRun = openRun
+        endRun()
+        pieces.append(contentsOf: waiting.map(Piece.entry))
 
-        var entries: [TimelineEntry] = pieces.map { piece in
+        let pendingApproval = self.pendingApproval(input)
+        let working = timeline.openTurn != nil || !timeline.openItems.isEmpty
+        var entries: [TimelineEntry] = pieces.compactMap { piece in
             switch piece {
-            case .entry(let entry): entry
-            case .steps(let i): .steps(StepsState(id: stepCards[i].id, steps: stepCards[i].steps))
-            case .agents(let i): .agents(AgentsState(id: agentCards[i].id, agents: agentCards[i].agents))
+            case .entry(let entry): return entry
+            case .work(let i):
+                // Only just begun: the status tells it.
+                if runs[i].parts.isEmpty { return nil }
+                let isLive = working && pendingApproval == nil && i == lastRun
+                return .work(WorkState(id: runs[i].id, parts: runs[i].parts, isLive: isLive))
+            case .agents(let i): return .agents(AgentsState(id: fanOuts[i].id, agents: fanOuts[i].agents))
             }
         }
 
         // What the user sent that the log does not hold yet.
         for send in input.pending where !seenClientMsgIDs.contains(send.clientMsgID) {
-            let fate: InputFate = send.failure.map { .cancelled(reason: "Not sent (\($0))") }
-                ?? (asleep ? .waitingForWake : .waiting)
+            let fate: InputFate = send.failure.map { .cancelled(reason: "Not sent: \($0)") } ?? queued
             entries.append(.userMessage(UserMessageState(
-                id: "pending-" + send.clientMsgID, text: send.text, isSteer: send.isSteer, fate: fate)))
+                id: send.clientMsgID, text: send.text, isSteer: send.isSteer, fate: fate)))
         }
 
-        let pendingApproval = self.pendingApproval(input)
-        let working = timeline.openTurn != nil || !timeline.openItems.isEmpty
+        // A new thread's first message is its creation.
+        let refused = thread == nil && input.pending.first?.failure != nil
         let power = power(
-            thread: thread, repo: repo(thread: thread, header: timeline.header), working: working,
+            thread: thread, refused: refused, repo: repo(thread: thread, header: timeline.header), working: working,
             needsDecision: pendingApproval != nil, shutsDownAfterSecs: input.shutsDownAfterSecs)
         var status = self.status(
             power: power, timeline: timeline, needsDecision: pendingApproval != nil,
-            working: working, hasQueued: !input.pending.isEmpty)
+            working: working, hasQueued: input.pending.contains { $0.failure == nil })
+        if working, pendingApproval == nil { status?.doing = doing }
         if pendingApproval == nil, let wait = turnWait(input), now >= wait.from {
-            status = waitingStatus(wait, input: input, since: timeline.openTurn?.startedAt.date, now: now)
+            status = waitingStatus(wait, input: input, since: timeline.openTurn?.startedAt?.date, now: now)
         }
 
         let tone: Tone = pendingApproval != nil ? .user : (status?.tone ?? .idle)
@@ -322,6 +362,71 @@ nonisolated enum ThreadMapper {
             origin: origin(of: thread, listed: listed, needsDecision: input.needsDecision, now: now))
     }
 
+    /// The calls whose outcome has a row of its own, each with the seq of
+    /// that row: the thread a call started, the approval it asked for, the
+    /// pull request or recording it made, the branch it pushed. A step
+    /// beside the row would say it twice. A call that nothing came of has
+    /// no such row, and keeps its step.
+    private static func callsTold(_ entries: [NanodeSync.TimelineEntry]) -> [String: Int64] {
+        var told: [String: Int64] = [:]
+        /// The latest call, for an outcome that does not name its own.
+        var latest: (item: TimelineItem, call: ToolCall)?
+        for entry in entries {
+            switch entry.kind {
+            case .item(let item):
+                if case .toolCall(let call) = item.item.detail { latest = (item, call) }
+            case .threadSpawned(let spawned):
+                if let call = spawned.itemID { told[call] = entry.seq }
+            case .approval(let request, _):
+                if let call = request.itemID { told[call] = entry.seq }
+            case .artifact, .gitPushed:
+                guard let (item, call) = latest, call.agentID == nil, told[item.item.id] == nil,
+                      made(entry.kind, by: StepAction(call, title: item.item.title)),
+                      stepStatus(item.state, tool: call.status) != .error else { continue }
+                told[item.item.id] = entry.seq
+            default: continue
+            }
+        }
+        return told
+    }
+
+    /// This is all the call was for.
+    private static func made(_ outcome: TimelineEntryKind, by action: StepAction) -> Bool {
+        switch (outcome, action) {
+        case (.artifact(let artifact), .pullRequest): artifact.kind == .pullRequest
+        case (.artifact(let artifact), .record(starts: false, _)): artifact.kind == .video
+        case (.gitPushed, .shell): StepWords(action).isPush
+        default: false
+        }
+    }
+
+    /// What has changed goes before a turn's end, which stays the turn's
+    /// last word. `read` has the diff of every turn end it was asked for,
+    /// empty when none came. The last turn's may still be asked for, if
+    /// `mayAsk`: a marker stands in for it. A card stays when later turns
+    /// end, and a turn that left the files as that card has them adds none.
+    static func withChanges(_ entries: [TimelineEntry], read: [String: [RepoDiffState]], mayAsk: Bool) -> [TimelineEntry] {
+        guard mayAsk || !read.isEmpty,
+              let last = entries.lastIndex(where: { if case .turnEnd = $0 { true } else { false } }) else { return entries }
+        var result: [TimelineEntry] = []
+        result.reserveCapacity(entries.count + 1)
+        var shown: [RepoDiffState] = []
+        for (index, entry) in entries.enumerated() {
+            if case .turnEnd(let end) = entry {
+                if let repos = read[end.id] {
+                    if repos != shown, !repos.files.isEmpty {
+                        result.append(.changes(ChangesState(id: end.id, repos: repos)))
+                    }
+                    shown = repos
+                } else if mayAsk, index == last {
+                    result.append(.unreadChanges(turnEndID: end.id))
+                }
+            }
+            result.append(entry)
+        }
+        return result
+    }
+
     /// What the next turn runs on: a change picked here until the thread
     /// holds its answer, else the thread's. A model the list lacks shows
     /// its id. A thread offers only the models of its own harness: Claude
@@ -341,7 +446,7 @@ nonisolated enum ThreadMapper {
     private static func pendingApproval(_ input: ThreadInputs) -> ApprovalState? {
         input.timeline.pendingApprovals.first
             .map { approval($0, resolution: nil) }
-            .flatMap { input.answeredApprovals.contains($0.id) ? nil : $0 }
+            .flatMap { input.answeredApprovals[$0.id] == nil ? $0 : nil }
     }
 
     // MARK: Background work
@@ -574,7 +679,7 @@ nonisolated enum ThreadMapper {
         let running: Bool
         switch phase {
         case .starting, .waitingForMachine, .working, .running, .pausing: running = true
-        case .paused, .shuttingDown, .shutDown, .failed: running = false
+        case .paused, .shuttingDown, .shutDown, .failed, .refused: running = false
         }
         if phase == .failed {
             group = .needsYou; mark = .fail
@@ -643,9 +748,10 @@ nonisolated enum ThreadMapper {
     /// Whether the machine is on and what it has cost. Waiting on a
     /// decision is not work, but the open turn still keeps the machine on.
     private static func power(
-        thread: NanodeThread?, repo: String?, working: Bool, needsDecision: Bool, shutsDownAfterSecs: Int64?
+        thread: NanodeThread?, refused: Bool, repo: String?, working: Bool, needsDecision: Bool,
+        shutsDownAfterSecs: Int64?
     ) -> MachinePowerState {
-        let phase = phase(of: thread, working: working, needsDecision: needsDecision)
+        let phase = refused ? .refused : phase(of: thread, working: working, needsDecision: needsDecision)
         guard let thread else { return MachinePowerState(phase: phase, turnOpen: working, repo: repo) }
         return MachinePowerState(
             phase: phase, turnOpen: working,
@@ -661,7 +767,7 @@ nonisolated enum ThreadMapper {
     ) -> MachineState {
         let status: MachineStatus
         switch phase {
-        case .failed: status = .failed
+        case .failed, .refused: status = .failed
         case .waitingForMachine: status = .waitingForMachine
         case .starting: status = .starting
         case .working, .running, .pausing:
@@ -685,11 +791,13 @@ nonisolated enum ThreadMapper {
             let doing = activity(timeline)
             return ThreadStatusState(
                 tone: .agent, mark: doing.mark, helpers: doing.helpers, text: doing.text,
-                since: timeline.openTurn?.startedAt.date)
+                since: timeline.openTurn?.startedAt?.date)
         }
         switch power.phase {
         case .failed:
             return ThreadStatusState(tone: .failed, mark: .fail, text: "Failed · send a message to retry", since: nil)
+        case .refused:
+            return ThreadStatusState(tone: .failed, mark: .fail, text: power.word, since: nil)
         case .starting, .waitingForMachine:
             return ThreadStatusState(tone: .agent, mark: .boot, text: power.word, since: nil)
         case .paused, .shuttingDown, .shutDown:
@@ -718,60 +826,66 @@ nonisolated enum ThreadMapper {
     }
 
     /// What an open turn is doing, as its open items say. The main agent's
-    /// latest open item decides: reasoning is thinking, a call on the files
-    /// channel is writing (reading or editing a file), anything else is
-    /// working, in words for what it works with. Subagents still running
-    /// are its helpers, at most three of them drawn; with nothing of its own
-    /// open, the agent is running them.
+    /// latest open item decides the mark: reasoning is thinking, a call on
+    /// the files channel is writing (reading or editing a file), anything
+    /// else is working. Subagents still running are its helpers, at most
+    /// three of them drawn.
+    ///
+    /// The words stay: steps come and go several times a second, and which
+    /// one it is at is told where the steps are, in the timeline's live row.
     static func activity(_ timeline: ThreadTimeline) -> (mark: StatusMarkState, helpers: Int, text: String) {
-        var mark = StatusMarkState.work, text: String?, helpers = 0
+        var mark = StatusMarkState.work, helpers = 0
         for open in timeline.openItems {
             guard case .item(let item)? = timeline.itemEntry(id: open.itemID)?.kind else { continue }
             switch item.item.detail {
             case .toolCall(let call) where call.channel == .agent: helpers += 1
             case .toolCall(let call) where call.agentID != nil: continue
-            case .toolCall(let call): (mark, text) = (call.channel == .files ? .write : .work, words(for: call.channel))
-            case .reasoning: (mark, text) = (.think, "Thinking")
-            case .agentMessage: (mark, text) = (.work, "Writing")
-            case .unknown: (mark, text) = (.work, nil)
+            case .toolCall(let call): mark = call.channel == .files ? .write : .work
+            case .reasoning: mark = .think
+            case .agentMessage, .unknown: mark = .work
             }
         }
-        let running = helpers == 1 ? "Running a helper" : "Running \(helpers) helpers"
-        return (mark, min(3, helpers), text ?? (helpers > 0 ? running : "Working"))
+        let text = helpers == 0 ? "Working" : helpers == 1 ? "Running a helper" : "Running \(helpers) helpers"
+        return (mark, min(3, helpers), text)
     }
 
-    /// What a call works with, in words.
-    private static func words(for channel: ToolChannel) -> String {
-        switch channel {
-        case .shell: "Running a command"
-        case .files: "Working in files"
-        case .browser: "Using the browser"
-        case .pixels, .accessibility: "Using the computer"
-        default: "Working"
+    private static func step(
+        _ item: TimelineItem, call: ToolCall, held: String?, taskID: String?, taskTitles: [String: String]
+    ) -> StepState {
+        let output = item.state == .completed ? call.output?.text : (held ?? call.output?.text)
+        var action = StepAction(call, title: item.item.title)
+        // The call names a task by its id; the task list knows its title,
+        // unless the task is too old for the list.
+        let task = call.input["task_id"]?.stringValue.flatMap { taskTitles[$0] }
+        switch action {
+        case .readTask: action = .readTask(title: task)
+        case .stopTask: action = .stopTask(title: task)
+        default: break
         }
-    }
-
-    private static func step(_ item: TimelineItem, call: ToolCall, held: String?, taskID: String?) -> StepState {
-        let output: String?
-        if item.state == .completed {
-            output = call.output?.text
-        } else {
-            output = held ?? call.output?.text
-        }
-        // A step that starts a task is named for the task; its command is
-        // the detail line, as for any shell step. The call says so itself:
-        // the task list forgets old tasks, and a sleeping thread's is not
-        // known at all.
-        let task = call.tool != "task_start" ? nil : call.input["title"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
-        let title = task.map { "Start \($0)" } ?? (item.item.title.isEmpty ? call.tool : item.item.title)
         return StepState(
-            id: item.item.id, title: title,
+            id: item.item.id, action: action,
             status: stepStatus(item.state, tool: call.status),
-            detail: inputLine(call.input),
             output: (output?.isEmpty ?? true) ? nil : output,
             outputTruncated: call.output?.truncated ?? false,
-            durationText: call.durationMs.map(durationText),
+            durationMs: call.durationMs,
             exitCode: call.exitCode, terminalID: call.terminalID, taskID: taskID)
+    }
+
+    // MARK: Time
+
+    /// A message after an hour of nothing, or on another day, says when it
+    /// was sent. Within a sitting the order is enough.
+    static func isWorthTelling(_ date: Date, after last: Date) -> Bool {
+        date.timeIntervalSince(last) >= 3_600 || !Calendar.current.isDate(date, inSameDayAs: last)
+    }
+
+    /// When an entry was over.
+    private static func endTime(_ entry: NanodeSync.TimelineEntry) -> Date {
+        switch entry.kind {
+        case .item(let item): (item.completedAt ?? item.startedAt ?? entry.ts).date
+        case .approval(_, let resolution): (resolution?.ts ?? entry.ts).date
+        default: entry.ts.date
+        }
     }
 
     /// A `run_subagent` call (channel `agent`): its input is `{title,
@@ -808,24 +922,9 @@ nonisolated enum ThreadMapper {
         }
     }
 
-    /// The command of a shell call, or the call's input as compact JSON.
-    private static func inputLine(_ input: JSONValue) -> String? {
-        if case .object(let fields) = input {
-            for key in ["command", "cmd", "path", "url"] {
-                if case .string(let value)? = fields[key], !value.isEmpty { return value }
-            }
-            if fields.isEmpty { return nil }
-        }
-        if case .null = input { return nil }
-        guard let data = try? JSONEncoder().encode(input), let text = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        return text.count > 600 ? String(text.prefix(600)) + "…" : text
-    }
-
-    private static func fate(_ fate: NanodeSync.InputFate, asleep: Bool) -> InputFate {
+    private static func fate(_ fate: NanodeSync.InputFate, queued: InputFate) -> InputFate {
         switch fate {
-        case .queued: return asleep ? .waitingForWake : .waiting
+        case .queued: return queued
         case .startedTurn, .consumed: return .taken
         case .cancelled(let reason): return .cancelled(reason: cancelText(reason))
         }
@@ -868,7 +967,7 @@ nonisolated enum ThreadMapper {
             switch resolved.decision {
             case .approved: state = .approved
             case .denied: state = .denied
-            default: state = .cancelled(by: resolvedBy(resolved.by))
+            default: state = .cancelled(how: cancelled(resolved.by))
             }
         } else {
             state = .pending
@@ -878,14 +977,14 @@ nonisolated enum ThreadMapper {
             details: details, resolution: state, enforced: kind == .pushDefaultBranch && request.pushDetails != nil)
     }
 
-    private static func resolvedBy(_ by: ResolvedBy) -> String {
+    private static func cancelled(_ by: ResolvedBy) -> String {
         switch by {
-        case .user: return "you"
-        case .timeout: return "a timeout"
-        case .policy: return "policy"
-        case .daemon: return "the machine"
-        case .turnClosed: return "the turn ending"
-        default: return by.rawValue
+        case .user: return "by you"
+        case .timeout: return "when its time ran out"
+        case .policy: return "by a policy"
+        case .daemon: return "by the machine"
+        case .turnClosed: return "when the turn ended"
+        default: return "by \(by.rawValue)"
         }
     }
 
@@ -915,8 +1014,8 @@ nonisolated enum ThreadMapper {
 
     private static func turnEnd(_ end: TurnCompleted, id: String) -> TurnEndState {
         var bits: [String] = []
-        if let usage = end.usage, usage.modelCostUSDMicros > 0 { bits.append(money(usage.modelCostUSDMicros)) }
         if end.durationMs > 0 { bits.append(durationText(end.durationMs)) }
+        if let usage = end.usage, usage.modelCostUSDMicros > 0 { bits.append(money(usage.modelCostUSDMicros)) }
         let detail = bits.isEmpty ? nil : bits.joined(separator: " · ")
         if end.status == .completed {
             return TurnEndState(id: id, outcome: .completed, detail: detail)
@@ -981,12 +1080,12 @@ nonisolated enum ThreadMapper {
         }
     }
 
-    private static func pushedText(_ push: GitPushed) -> String {
+    private static func pushed(_ push: GitPushed) -> LandmarkKind {
         let zeros = String(repeating: "0", count: 40)
-        let branch = branchName(push.ref)
-        if push.newSHA == zeros { return "deleted \(branch) in \(push.repo)" }
-        if push.oldSHA == zeros { return "pushed new \(branch) in \(push.repo) at \(String(push.newSHA.prefix(7)))" }
-        return "pushed \(branch) in \(push.repo) \(String(push.oldSHA.prefix(7)))→\(String(push.newSHA.prefix(7)))"
+        let new = String(push.newSHA.prefix(7))
+        let commits = push.newSHA == zeros ? "deleted"
+            : push.oldSHA == zeros ? "new at \(new)" : "\(push.oldSHA.prefix(7)) → \(new)"
+        return .pushed(repo: push.repo, branch: branchName(push.ref), commits: commits)
     }
 
     private static func branchName(_ ref: String) -> String {
@@ -1043,10 +1142,13 @@ nonisolated enum ThreadMapper {
         return "\(seconds / 60)m \(seconds % 60)s"
     }
 
-    private static func duration(from start: Timestamp?, to end: Timestamp?) -> String? {
+    private static func milliseconds(from start: Timestamp?, to end: Timestamp?) -> Int64? {
         guard let start, let end else { return nil }
-        let ms = end.millisecondsSince1970 - start.millisecondsSince1970
-        return ms >= 1000 ? durationText(ms) : nil
+        return max(0, end.millisecondsSince1970 - start.millisecondsSince1970)
+    }
+
+    private static func duration(from start: Timestamp?, to end: Timestamp?) -> String? {
+        milliseconds(from: start, to: end).flatMap { $0 >= 1000 ? durationText($0) : nil }
     }
 
     static func size(_ bytes: Int64) -> String {

@@ -93,8 +93,7 @@ nonisolated enum Palette {
     // Four solid greys, back to front. A place is told from the one behind
     // it by its lightness alone: no border, no shadow, no tint.
 
-    /// What panels slide over. The thread list, the machine panel and the
-    /// terminal sit directly on it.
+    /// What panels slide over. The terminal sits directly on it.
     static let backdrop = Color(grey: 0.115)
     /// A panel or a system sheet; and a well, which shows it through a card.
     static let background = Color(grey: 0.145)
@@ -125,8 +124,8 @@ nonisolated enum Palette {
 
     // MARK: Overlays
     //
-    // The only translucent colours: white or black laid over whatever is
-    // there. For controls and lines that must work on every place and on
+    // The only translucent colours: white, or a card's grey, laid over
+    // whatever is there. For controls and lines that must work on every place and on
     // glass, where a solid grey would be wrong on all but one of them.
 
     /// A pressed or selected row, a panel inside a card or a sheet.
@@ -137,6 +136,9 @@ nonisolated enum Palette {
     static let fillStrong = Color.white.opacity(0.18)
     /// Dividers, and the edge of imagery. Drawn one pixel wide.
     static let hairline = Color.white.opacity(0.10)
+    /// Smokes the one piece of glass that floats over pictures: a card's
+    /// grey.
+    static let shade = card.opacity(0.75)
 
     // MARK: A diff's rows
     //

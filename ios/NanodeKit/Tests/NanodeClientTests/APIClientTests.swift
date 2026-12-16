@@ -65,6 +65,17 @@ import Testing
         #expect(APIError(status: 400, code: .invalidRequest, message: "m").isPermanent)
     }
 
+    /// A 400 is never sent again unchanged, whatever its code; what may
+    /// pass is.
+    @Test func every400IsPermanent() {
+        for code in ErrorCode.known where code.httpStatus == 400 {
+            #expect(APIError(status: 400, code: code, message: "m").isPermanent, "\(code)")
+        }
+        for code in [ErrorCode.rateLimited, .unavailable, .internal, .githubError, .unauthorized] {
+            #expect(!APIError(status: code.httpStatus ?? 0, code: code, message: "m").isPermanent, "\(code)")
+        }
+    }
+
     @Test func retryAfterIsHonouredThreeAttemptsInAll() async throws {
         let limited = (429, ["Retry-After": "2"], errorBody("rate_limited"))
         let (api, stub) = scripted([limited, limited, (200, [:], encoded(ModelList(models: [])))])

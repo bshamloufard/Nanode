@@ -1,9 +1,11 @@
 import Foundation
+import NanodeProto
+import NanodeSync
 
 /// Sample threads for background work: tasks running, a turn waiting on
 /// one, every way a task ends, a paused machine, subagents at work and
 /// done, a thread that started others and one that was started. Fiction,
-/// like the rest of the demo. Each thread's id is a `-demoScene`.
+/// like the rest of the demo.
 enum SampleBackground {
     static let devTaskID = "task-dev"
     static let e2eTaskID = "task-e2e"
@@ -11,270 +13,157 @@ enum SampleBackground {
     /// The agent `-demoScene agent-sheet` opens.
     static let sheetAgentID = "ag-2"
 
-    static func threads() -> [ThreadScreenState] {
+    static func threads() -> [DemoThread] {
         [waiting(), tasks(), agents(), child(), started(), agentsDone(), taskFailed(), tasksAsleep()]
-    }
-
-    /// The sidebar row of one of these threads.
-    static func row(for t: ThreadScreenState, unread: Bool) -> ThreadRowState? {
-        let found: (ThreadGroup, StatusMarkState, String, String?)? = switch t.id {
-        case "waiting": (.running, .wait, "Waiting for End-to-end tests · 4m", nil)
-        case "tasks": (.running, .work, "Reading the bundle report · 2m", nil)
-        case "agents": (.running, .work, "3 agents working · 1m", nil)
-        case "child": (.running, .work, "Running the renderer's tests · 6m", "Split the billing module out of the monolith")
-        case "started": (.earlier, .rest, "Done · 8m", nil)
-        case "agents-done": (.earlier, .rest, "Done · 1h", nil)
-        case "task-failed": (.earlier, .rest, "Done · 3h", nil)
-        case "tasks-asleep": (.earlier, .rest, "Paused · yesterday", nil)
-        default: nil
-        }
-        guard let (group, mark, subtitle, origin) = found else { return nil }
-        return ThreadRowState(id: t.id, title: t.title, subtitle: subtitle, mark: mark,
-                              unread: unread, group: group, origin: origin)
-    }
-
-    private static func ago(_ s: TimeInterval) -> Date { SampleData.ago(s) }
-
-    private static func step(
-        _ id: String, _ title: String, _ status: StepStatus = .ok, detail: String? = nil, output: String? = nil,
-        duration: String? = nil, exit: Int? = nil, terminal: String? = nil, task: String? = nil
-    ) -> StepState {
-        StepState(id: id, title: title, status: status, detail: detail, output: output, outputTruncated: false,
-                  durationText: duration, exitCode: exit, terminalID: terminal, taskID: task)
     }
 
     // MARK: Tasks
 
-    static func devServer(activity: [Double] = [0, 0.2, 0, 0, 0.1]) -> TaskRowState {
-        TaskRowState(
-            id: devTaskID, title: "Dev server", command: "pnpm dev --port 3000", status: .running, notifies: false,
-            startedAt: ago(9 * 60 + 12), durationText: nil, outputBytes: 18_240, activity: activity,
-            lastLine: "GET /checkout 200 in 41ms", lastOutputAt: ago(8))
-    }
-
-    static func e2eRun() -> TaskRowState {
-        TaskRowState(
-            id: e2eTaskID, title: "End-to-end tests", command: "pnpm test:e2e --workers=4 --reporter=line",
-            status: .running, notifies: true, startedAt: ago(4 * 60 + 6), durationText: nil,
-            outputBytes: Int64(SampleLog.e2e.utf8.count), activity: [0.3, 0.7, 0.4, 0.9, 0.6],
-            lastLine: "✓ 41 cart.spec.ts:88 keeps the cart after sign-in (2.1s)", lastOutputAt: ago(1))
-    }
-
-    /// A turn that is only waiting for a task: the orbit, the task's last
-    /// line, "Stop waiting".
-    static func waiting() -> ThreadScreenState {
-        ThreadScreenState(
-            id: "waiting",
-            title: "Fix the saved-card checkout test",
-            tone: .agent,
-            machine: MachineState(title: "web-runner", subtitle: "Ubuntu 24.04 · 4 vCPU · 1280×800", status: .agentDriving, detail: "Waiting for the end-to-end tests"),
-            power: MachinePowerState(phase: .working, turnOpen: true, shutsDownAfterSecs: 259_200, cost: "$0.38", repo: "northwind/checkout-web"),
-            entries: [
-                .userMessage(UserMessageState(id: "m1", text: "The saved-card test fails on main. Fix it and run the whole e2e suite before you say it's done.", isSteer: false, fate: .taken)),
-                .reasoning(ReasoningState(id: "r1", text: "The Pay button's label carries the total, which changed with the promo fix. Update the locator, then run everything against a dev server.", streaming: false, durationText: "3s")),
-                .steps(StepsState(id: "s1", steps: [
-                    step("s1a", "Update the Pay button locator", detail: "edit e2e/checkout.spec.ts", duration: "1.4s"),
-                    step("s1b", "Start the dev server", detail: "pnpm dev --port 3000", duration: "0.3s", task: devTaskID),
-                    step("s1c", "Start the end-to-end tests", detail: "pnpm test:e2e --workers=4 --reporter=line", duration: "0.2s", task: e2eTaskID),
-                ])),
-                .agentText(AgentTextState(id: "a1", text: "The locator is fixed. The whole suite is running against a local server now: 64 tests, usually about six minutes. I'll wait for it and report what it finds.", streaming: false)),
-            ],
-            status: ThreadStatusState(
-                tone: .agent, mark: .wait, text: "Waiting for End-to-end tests", since: ago(5 * 60 + 2),
-                line: .output("✓ 41 cart.spec.ts:88 keeps the cart after sign-in (2.1s)"), taskID: e2eTaskID),
-            pendingApproval: nil, turnOpen: true, connection: .live, isLoadingOlder: false, hasOlder: false,
-            tasks: TasksState(running: [devServer(), e2eRun()], ended: [], reach: .live)
-        )
+    /// A turn that only waits for a task, with the task's last line.
+    static func waiting() -> DemoThread {
+        var t = DemoThread("waiting", "Fix the saved-card checkout test", repo: "northwind/checkout-web", ago: 302, cents: 38)
+        t.ask("The saved-card test fails on main. Fix it and run the whole e2e suite before you say it's done.")
+        t.think("The Pay button's label carries the total, which changed with the promo fix. Read the total off the page instead, then run everything against a dev server.", 3)
+        t.run(
+            .read("e2e/checkout.spec.ts", SampleCode.checkoutSpec),
+            .edit("e2e/checkout.spec.ts", "  await page.getByRole(\"button\", { name: \"Pay $75.60\" }).click();",
+                  "  const total = await page.getByTestId(\"total\").innerText();\n  await page.getByRole(\"button\", { name: `Pay ${total}` }).click();"))
+        t.startTask(devTaskID, "Dev server", "pnpm dev --port 3000", notify: false)
+        t.pass(20)
+        t.startTask(e2eTaskID, "End-to-end tests", "pnpm test:e2e --workers=4 --reporter=line")
+        t.say("The spec reads the total from the page now. The whole suite is running against a local server: 64 tests, usually about six minutes. I'll wait for it and tell you what it finds.")
+        t.samples = [
+            devTaskID: TaskSample(activity: [0, 0.2, 0, 0, 0.1], lastLine: "GET /checkout 200 in 41ms", lastOutputAt: ago(8)),
+            e2eTaskID: TaskSample(activity: [0.3, 0.7, 0.4, 0.9, 0.6], lastLine: SampleLog.plain(40), lastOutputAt: ago(1)),
+        ]
+        return t
     }
 
     /// The agent at work with two tasks running beside it, one of them a
     /// server that never holds the turn.
-    static func tasks() -> ThreadScreenState {
-        let build = TaskRowState(
-            id: buildTaskID, title: "Bundle analysis for the product page route", command: "ANALYZE=1 pnpm build --filter=web",
-            status: .running, notifies: true, startedAt: ago(48), durationText: nil, outputBytes: 6_420,
-            activity: [0.8, 0.5, 0.9, 0.2, 0.7], lastLine: "○ Compiling /product/[slug] ...", lastOutputAt: ago(2))
-        let install = TaskRowState(
-            id: "task-install", title: "Install dependencies", command: "pnpm install --frozen-lockfile",
-            status: .finished, notifies: true, startedAt: ago(4 * 60), durationText: "21s", outputBytes: 2_112)
-        return ThreadScreenState(
-            id: "tasks",
-            title: "Speed up the product page",
-            tone: .agent,
-            machine: MachineState(title: "web-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .agentDriving, detail: "Reading the bundle report"),
-            power: MachinePowerState(phase: .working, turnOpen: true, shutsDownAfterSecs: 259_200, cost: "$0.29", repo: "northwind/checkout-web"),
-            entries: [
-                .userMessage(UserMessageState(id: "m1", text: "The product page takes four seconds to become interactive on a phone. Find out why and fix what you can.", isSteer: false, fate: .taken)),
-                .steps(StepsState(id: "s1", steps: [
-                    step("s1a", "Install dependencies", detail: "pnpm install --frozen-lockfile", duration: "0.2s", task: "task-install"),
-                ])),
-                .taskMoment(TaskMomentState(id: "tm1", taskID: "task-install", title: "Install dependencies", kind: .ended(.finished), durationText: "21s")),
-                .agentText(AgentTextState(id: "a1", text: "I'll keep a dev server up to measure against, and build with the analyzer on to see what the page ships.", streaming: false)),
-                .steps(StepsState(id: "s2", steps: [
-                    step("s2a", "Start the dev server", detail: "pnpm dev --port 3000", duration: "0.3s", task: devTaskID),
-                    step("s2b", "Start the bundle analysis", detail: "ANALYZE=1 pnpm build --filter=web", duration: "0.2s", task: buildTaskID),
-                    step("s2c", "Measure the page with Lighthouse", .running, detail: "pnpm lighthouse http://localhost:3000/product/aurora-lamp --preset=mobile", output: "Running Lighthouse 3 times…\n  run 1: TTI 4.1s", terminal: "agent"),
-                ])),
-            ],
-            status: ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: ago(4 * 60 + 30)),
-            pendingApproval: nil, turnOpen: true, connection: .live, isLoadingOlder: false, hasOlder: false,
-            tasks: TasksState(running: [devServer(), build], ended: [install], reach: .live)
-        )
+    static func tasks() -> DemoThread {
+        var t = DemoThread("tasks", "Speed up the product page", repo: "northwind/checkout-web", ago: 270, cents: 29)
+        t.ask("The product page takes four seconds to become interactive on a phone. Find out why and fix what you can.")
+        t.startTask("task-install", "Install dependencies", "pnpm install --frozen-lockfile")
+        t.run(.read("app/product/[slug]/page.tsx"), .read("next.config.mjs"), .grep("\"use client\"", in: "app/product", "app/product/gallery.tsx:1:\"use client\"\napp/product/reviews.tsx:1:\"use client\"\napp/product/layout.tsx:1:\"use client\""))
+        t.pass(16)
+        t.endTask("task-install", .exited, exit: 0)
+        t.say("The whole layout is a client component, so the page ships everything. I'll keep a server up to measure against, and build with the analyzer on to see how much that is.")
+        t.startTask(devTaskID, "Dev server", "pnpm dev --port 3000", notify: false)
+        t.startTask(buildTaskID, "Bundle analysis for the product page route", "ANALYZE=1 pnpm build --filter=web")
+        let measure = DemoCall.bash("pnpm lighthouse http://localhost:3000/product/aurora-lamp --preset=mobile", "Measure the page with Lighthouse")
+        t.begin(measure)
+        t.streaming[measure.id] = [.toolOutput: "Running Lighthouse 3 times…\n  run 1: TTI 4.1s\n"]
+        t.samples = [
+            devTaskID: TaskSample(activity: [0, 0.2, 0, 0, 0.1], lastLine: "GET /product/aurora-lamp 200 in 212ms", lastOutputAt: ago(8)),
+            buildTaskID: TaskSample(activity: [0.8, 0.5, 0.9, 0.2, 0.7], lastLine: "○ Compiling /product/[slug] ...", lastOutputAt: ago(2)),
+        ]
+        return t
     }
 
     /// Every way a task ends, in the timeline and in the sheet.
-    static func taskFailed() -> ThreadScreenState {
-        func ended(_ id: String, _ title: String, _ command: String, _ status: TaskStatus, _ duration: String?, ago seconds: TimeInterval) -> TaskRowState {
-            TaskRowState(id: id, title: title, command: command, status: status, notifies: true,
-                         startedAt: ago(seconds), durationText: duration, outputBytes: 4_096)
-        }
-        let rows = [
-            ended("t-lost", "Thumbnail backfill", "node scripts/backfill-thumbs.mjs --all", .lost, nil, ago: 3 * 3600),
-            ended("t-timeout", "Full image re-encode", "node scripts/reencode.mjs --quality=82", .timedOut, "1h", ago: 2.6 * 3600),
-            ended("t-agent", "Preview server", "pnpm preview --port 4173", .stopped(by: .agent), "20m", ago: 2.4 * 3600),
-            ended("t-user", "Watch mode for the image worker with a very long title that has to be cut", "pnpm --filter image-worker dev --watch --inspect=0.0.0.0:9229 --max-old-space-size=4096", .stopped(by: .user), "3.2s", ago: 2.2 * 3600),
-            ended(e2eTaskID, "Image pipeline tests", "pnpm vitest run packages/images", .failed(exitCode: 1), "3m 43s", ago: 2 * 3600),
-            ended("t-ok", "Type check", "pnpm tsc --noEmit", .finished, "5.0s", ago: 1.9 * 3600),
-        ]
-        func moment(_ row: TaskRowState) -> TimelineEntry {
-            .taskMoment(TaskMomentState(id: "tm-\(row.id)", taskID: row.id, title: row.title, kind: .ended(row.status), durationText: row.durationText))
-        }
-        return ThreadScreenState(
-            id: "task-failed",
-            title: "Migrate the image pipeline to sharp",
-            tone: .idle,
-            machine: MachineState(title: "api-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .agentDriving, detail: nil),
-            power: MachinePowerState(phase: .running, shutsDownAfterSecs: 259_200, cost: "$1.12", repo: "northwind/api"),
-            entries: [
-                .userMessage(UserMessageState(id: "m1", text: "Move image resizing from ImageMagick to sharp and re-encode what we have.", isSteer: false, fate: .taken)),
-                .taskMoment(TaskMomentState(id: "tm-start", taskID: "t-lost", title: "Thumbnail backfill", kind: .started, durationText: nil)),
-                .agentText(AgentTextState(id: "a1", text: "The worker is ported. The backfill and the re-encode are long, so they run in the background while I fix the tests.", streaming: false)),
-                moment(rows[0]),
-                .notice(NoticeState(id: "n1", level: .warning, text: "The machine was replaced. Work that was not pushed is restored from the last checkpoint.")),
-                moment(rows[1]), moment(rows[2]), moment(rows[3]), moment(rows[4]), moment(rows[5]),
-                .agentText(AgentTextState(id: "a2", text: "Types check. The pipeline tests still fail on **two** of the AVIF cases; the output shows which. The backfill was lost with the old machine and has to be started again.", streaming: false)),
-                .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "1h 12m · $1.04")),
-            ],
-            status: ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil),
-            pendingApproval: nil, turnOpen: false, connection: .live, isLoadingOlder: false, hasOlder: false,
-            tasks: TasksState(running: [], ended: rows.reversed(), reach: .live)
-        )
+    static func taskFailed() -> DemoThread {
+        var t = DemoThread("task-failed", "Migrate the image pipeline to sharp", ago: 3.2 * 3600, cents: 112)
+        t.ask("Move image resizing from ImageMagick to sharp and re-encode what we have.")
+        t.run(.read("src/images/worker.ts"), .edit("src/images/worker.ts", "  await exec(`convert ${input} -resize ${w} ${output}`);", "  await sharp(input).resize(w).toFile(output);"))
+        t.startTask("t-lost", "Thumbnail backfill", "node scripts/backfill-thumbs.mjs --all")
+        t.say("The worker is ported. The backfill and the re-encode are long, so they run in the background while I fix the tests.")
+        t.startTask("t-timeout", "Full image re-encode", "node scripts/reencode.mjs --quality=82")
+        t.pass(1_200)
+        t.endTask("t-lost", .lost)
+        t.notice(.warning, "The machine was replaced. Work that was not pushed is restored from the last checkpoint.")
+        t.startTask("t-agent", "Preview server", "pnpm preview --port 4173", notify: false)
+        t.pass(1_200)
+        t.endTask("t-timeout", .timedOut, after: 3_600_000)
+        t.endTask("t-agent", .stopped, by: .agent)
+        t.startTask("t-user", "Watch mode for the image worker with a very long title that has to be cut",
+                    "pnpm --filter image-worker dev --watch --inspect=0.0.0.0:9229 --max-old-space-size=4096", notify: false)
+        t.pass(3.2)
+        t.endTask("t-user", .stopped, by: .user)
+        t.startTask(e2eTaskID, "Image pipeline tests", "pnpm vitest run packages/images")
+        t.startTask("t-ok", "Type check", "pnpm tsc --noEmit")
+        t.pass(5)
+        t.endTask("t-ok", .exited, exit: 0)
+        t.pass(218)
+        t.endTask(e2eTaskID, .exited, exit: 1)
+        t.say("Types check. The pipeline tests still fail on **two** of the AVIF cases; the output shows which. The backfill was lost with the old machine and has to be started again.")
+        t.endTurn(cents: 104)
+        return t
     }
 
     /// A paused machine: its tasks are frozen with it.
-    static func tasksAsleep() -> ThreadScreenState {
-        ThreadScreenState(
-            id: "tasks-asleep",
-            title: "Storybook for the design tokens",
-            tone: .idle,
-            machine: MachineState(title: "web-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .paused, detail: nil),
-            power: MachinePowerState(phase: .paused, shutsDownAt: SampleData.ahead(60 * 3600), cost: "$0.18", repo: "northwind/checkout-web"),
-            entries: [
-                .userMessage(UserMessageState(id: "m1", text: "Set up Storybook for the token package and leave it running so I can look later.", isSteer: false, fate: .taken)),
-                .steps(StepsState(id: "s1", steps: [
-                    step("s1a", "Add Storybook to the tokens package", detail: "pnpm dlx storybook@latest init --package-manager pnpm", duration: "38s", exit: 0, terminal: "agent"),
-                    step("s1b", "Start Storybook", detail: "pnpm storybook --port 6006 --no-open", duration: "0.3s", task: "t-story"),
-                ])),
-                .agentText(AgentTextState(id: "a1", text: "Storybook is set up and running on port 6006. It stays up while the machine does.", streaming: false)),
-                .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "1m 31s · $0.16")),
-                .quiet(QuietState(id: "q1", text: "Machine paused", mono: false)),
-            ],
-            status: ThreadStatusState(tone: .idle, mark: .rest, text: "Paused", since: nil),
-            pendingApproval: nil, turnOpen: false, connection: .live, isLoadingOlder: false, hasOlder: false,
-            tasks: TasksState(
-                running: [TaskRowState(id: "t-story", title: "Storybook", command: "pnpm storybook --port 6006 --no-open",
-                                       status: .running, notifies: false, startedAt: ago(26 * 3600), durationText: nil,
-                                       outputBytes: 9_800)],
-                ended: [], reach: .asleep)
-        )
+    static func tasksAsleep() -> DemoThread {
+        var t = DemoThread("tasks-asleep", "Storybook for the design tokens", repo: "northwind/checkout-web", ago: 26 * 3600, cents: 18)
+        t.ask("Set up Storybook for the token package and leave it running so I can look later.")
+        t.run(
+            .bash("pnpm dlx storybook@latest init --package-manager pnpm", "Add Storybook to the tokens package", "Storybook was successfully installed.", took: 38),
+            .write("packages/tokens/stories/colour.stories.tsx", "export default { title: \"Colour\" };\n\nexport const Greys = () => <Swatches of={greys} />;"))
+        t.startTask("t-story", "Storybook", "pnpm storybook --port 6006 --no-open", notify: false)
+        t.say("Storybook is set up and running on port 6006. It stays up while the machine does.")
+        t.endTurn(cents: 16)
+        t.pass(300)
+        t.machine(.warm)
+        t.shutsDownAt = SampleData.ahead(60 * 3600)
+        return t
     }
 
     // MARK: Subagents
 
-    /// Three subagents at work in one turn; the demo moves them along.
-    static func agents() -> ThreadScreenState {
-        let card = AgentsState(id: "ag", agents: [
-            AgentState(
-                id: "ag-1", title: "Map every place the cart total is computed", forked: false, status: .ok,
-                prompt: "Find every function that computes or rounds the cart total, in the web app and the API. List file, function and how it rounds.",
-                steps: [
-                    step("ag1-a", "Search for total calculations", detail: "rg -n \"total\" --type ts src packages", duration: "0.8s", exit: 0),
-                    step("ag1-b", "Read the cart reducer", detail: "read src/cart/reducer.ts", duration: "0.3s"),
-                    step("ag1-c", "Read the API's order builder", detail: "read api/src/orders/build.ts", duration: "0.3s"),
-                    step("ag1-d", "Read the tax helper", detail: "read packages/money/src/tax.ts", duration: "0.2s"),
-                ],
-                result: "Four places compute the total: the cart reducer, the order builder, the receipt email and the promo preview. Only the order builder rounds per line; the others round the sum.",
-                startedAt: ago(74), durationText: "38s"),
-            AgentState(
-                id: "ag-2", title: "Reproduce the one-cent difference with a failing test and narrow it down to a single cart", forked: true, status: .running,
-                prompt: "Using what we know about the promo fix, write a failing test that shows the web total and the API total differing by one cent. Narrow it to the smallest cart that shows it.",
-                steps: [
-                    step("ag2-a", "Read the promo fix", detail: "git show 9b07d3f --stat", duration: "0.4s", exit: 0),
-                    step("ag2-b", "Write a property test", detail: "edit packages/money/test/total.prop.test.ts", duration: "2.2s"),
-                    step("ag2-c", "Run it", .error, detail: "pnpm vitest run packages/money/test/total.prop.test.ts", output: " ✘ totals agree for any cart\n   Counterexample: [{price: 3335, qty: 3, promo: 0.15}]\n   web 8504  api 8505", duration: "6.1s", exit: 1),
-                    step("ag2-d", "Shrink the counterexample", .running, detail: "pnpm vitest run packages/money/test/total.prop.test.ts --seed 1841"),
-                ],
-                result: nil, startedAt: ago(74), durationText: nil),
-            AgentState(
-                id: "ag-3", title: "Check how refunds round", forked: false, status: .running,
-                prompt: "Read the refund path in the API and say whether it rounds per line or on the sum.",
-                steps: [], result: nil, startedAt: ago(74), durationText: nil),
-        ])
-        return ThreadScreenState(
-            id: "agents",
-            title: "Totals differ by one cent",
-            tone: .agent,
-            machine: MachineState(title: "api-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .agentDriving, detail: "Three agents are looking into it"),
-            power: MachinePowerState(phase: .working, turnOpen: true, shutsDownAfterSecs: 259_200, cost: "$0.44", repo: "northwind/api"),
-            entries: [
-                .userMessage(UserMessageState(id: "m1", text: "Support says the total in the app and on the receipt sometimes differ by a cent. Find out why.", isSteer: false, fate: .taken)),
-                .reasoning(ReasoningState(id: "r1", text: "Rounding in more than one place. Split it: one maps where totals are computed, one reproduces it from what we already know, one checks refunds.", streaming: false, durationText: "5s")),
-                .agentText(AgentTextState(id: "a1", text: "This smells like rounding done in two different orders. I'm looking at it from three sides at once.", streaming: false)),
-                .agents(card),
-            ],
-            status: ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: ago(82)),
-            pendingApproval: nil, turnOpen: true, connection: .live, isLoadingOlder: false, hasOlder: false
-        )
+    /// The fan-out `DemoStories.fanOut` moves along.
+    static let fanOut: [DemoCall] = [
+        .subagent("ag-1", "Map every place the cart total is computed",
+                  "Find every function that computes or rounds the cart total, in the web app and the API. List file, function and how it rounds."),
+        .subagent(sheetAgentID, "Reproduce the one-cent difference and shrink it to the smallest cart",
+                  "Using what we know about the promo fix, write a failing test that shows the web total and the API total differing by one cent. Narrow it to the smallest cart that shows it.", forked: true),
+        .subagent("ag-3", "Check how refunds round", "Read the refund path in the API and say whether it rounds per line or on the sum."),
+    ]
+
+    /// Three subagents at work in one turn.
+    static func agents() -> DemoThread {
+        var t = DemoThread("agents", "Totals differ by one cent", ago: 82, cents: 44)
+        t.ask("Support says the total in the app and on the receipt sometimes differ by a cent. Find out why.")
+        t.think("Rounding in more than one place. Split it: one maps where totals are computed, one reproduces it from what we already know, one checks refunds.", 5)
+        t.say("This smells like rounding done in two different orders. I'm looking at it from three sides at once.")
+        for agent in fanOut { t.begin(agent) }
+        t.pass(2)
+        t.run(
+            DemoCall.grep("total", in: "src", "src/cart/reducer.ts:31\nsrc/receipt/email.ts:12").by("ag-1"),
+            DemoCall.bash("git show 9b07d3f --stat", "Read the promo fix", " src/cart/promo.ts | 8 ++--", took: 0.4).by("ag-2"),
+            DemoCall.read("src/cart/reducer.ts").by("ag-1"),
+            DemoCall.write("packages/money/test/total.prop.test.ts", "test(\"totals agree for any cart\", () => {\n  fc.assert(fc.property(cart, (c) => web(c) === api(c)));\n});").by("ag-2"),
+            DemoCall.read("api/src/orders/build.ts").by("ag-1"),
+            DemoCall.bash("pnpm vitest run packages/money", "Run it", " ✘ totals agree for any cart\n   Counterexample: [{price: 3335, qty: 3, promo: 0.15}]\n   web 8504  api 8505\n\n      Tests  1 failed | 11 passed (12)", exit: 1, took: 6.1).by("ag-2"),
+            DemoCall.read("packages/money/src/tax.ts").by("ag-1"))
+        t.finish(fanOut[0].done("Four places compute the total: the cart reducer, the order builder, the receipt email and the promo preview. Only the order builder rounds per line; the others round the sum.", took: 38))
+        return t
     }
 
     /// A finished fan-out: done, a fork done, a failure, one interrupted.
-    static func agentsDone() -> ThreadScreenState {
-        func calls(_ prefix: String, _ statuses: [StepStatus]) -> [StepState] {
-            statuses.enumerated().map { i, status in
-                step("\(prefix)-\(i)", "Step \(i + 1)", status, detail: "read src/file-\(i).ts", duration: "0.4s")
+    static func agentsDone() -> DemoThread {
+        var t = DemoThread("agents-done", "Security pass before the audit", ago: 3_700, cents: 83)
+        t.ask("Go through auth, billing, webhooks and admin for unchecked input before the audit next week.")
+        let agents: [(call: DemoCall, reads: Int, trouble: Set<Int>)] = [
+            (.subagent("agd-1", "Audit the auth module", "Audit src/auth for unchecked input."), 9, []),
+            (.subagent("agd-2", "Audit the billing module", "Audit src/billing the same way.", forked: true), 41, []),
+            (.subagent("agd-3", "Audit the webhooks module", "Audit src/webhooks the same way."), 5, [2, 4]),
+            (.subagent("agd-4", "Audit the admin routes", "Audit src/admin the same way."), 3, []),
+        ]
+        for agent in agents { t.begin(agent.call) }
+        for agent in agents {
+            for i in 0..<agent.reads {
+                var call = DemoCall.bash("rg -n 'req\\.(body|query)' src/part-\(i)", "Look for raw input", "src/part-\(i)/routes.ts:12").by(agent.call.id)
+                if agent.trouble.contains(i) { call = call.done("rg: src/part-\(i): No such file", exit: 2) }
+                t.begin(call)
+                t.pass(0.4)
+                t.finish(call)
             }
         }
-        let card = AgentsState(id: "agd", agents: [
-            AgentState(id: "agd-1", title: "Audit the auth module", forked: false, status: .ok, prompt: "Audit src/auth for unchecked input.",
-                       steps: calls("d1", Array(repeating: .ok, count: 9)),
-                       result: "No unchecked input reaches a query. Two handlers trust `x-forwarded-for` without a proxy allowlist.",
-                       startedAt: ago(3700), durationText: "41s"),
-            AgentState(id: "agd-2", title: "Audit the billing module", forked: true, status: .ok, prompt: "Audit src/billing the same way.",
-                       steps: calls("d2", Array(repeating: .ok, count: 41)),
-                       result: "Clean. Every amount goes through `Money.parse`.",
-                       startedAt: ago(3700), durationText: "1m 12s"),
-            AgentState(id: "agd-3", title: "Audit the webhooks module", forked: false, status: .error, prompt: "Audit src/webhooks the same way.",
-                       steps: calls("d3", [.ok, .ok, .error, .ok, .error]),
-                       result: "It ran out of steps before it finished (30 of 30).",
-                       startedAt: ago(3700), durationText: "2m 4s"),
-            AgentState(id: "agd-4", title: "Audit the admin routes", forked: false, status: .interrupted, prompt: "Audit src/admin the same way.",
-                       steps: calls("d4", [.ok, .ok, .interrupted]), result: nil, startedAt: ago(3700), durationText: nil),
-        ])
-        return ThreadScreenState(
-            id: "agents-done",
-            title: "Security pass before the audit",
-            tone: .done,
-            machine: MachineState(title: "api-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .agentDriving, detail: nil),
-            power: MachinePowerState(phase: .running, shutsDownAfterSecs: 259_200, cost: "$0.83", repo: "northwind/api"),
-            entries: [
-                .userMessage(UserMessageState(id: "m1", text: "Go through auth, billing, webhooks and admin for unchecked input before the audit next week.", isSteer: false, fate: .taken)),
-                .agents(card),
-                .agentText(AgentTextState(id: "a1", text: "Auth and billing are clean apart from one thing: two auth handlers trust `x-forwarded-for`. The webhooks pass ran out of steps and the admin pass was cut short when you sent your message, so those two still need doing.", streaming: false)),
-                .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "2m 31s · $0.71")),
-            ],
-            status: ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil),
-            pendingApproval: nil, turnOpen: false, connection: .live, isLoadingOlder: false, hasOlder: false
-        )
+        t.finish(agents[0].call.done("No unchecked input reaches a query. Two handlers trust `x-forwarded-for` without a proxy allowlist.", took: 41))
+        t.finish(agents[1].call.done("Clean. Every amount goes through `Money.parse`.", took: 72))
+        t.finish(agents[2].call.done("It ran out of steps before it finished (30 of 30).", exit: 1, took: 124))
+        t.say("Auth and billing are clean apart from one thing: two auth handlers trust `x-forwarded-for`. The webhooks pass ran out of steps and the admin pass was cut short, so those two still need doing.")
+        t.endTurn(cents: 71)
+        return t
     }
 
     // MARK: Threads an agent started
@@ -282,52 +171,42 @@ enum SampleBackground {
     static let childTitle = "Extract the invoice PDF renderer"
 
     /// A thread whose agent started two others: one still there, one deleted.
-    static func started() -> ThreadScreenState {
-        let childRow = row(for: child(), unread: false)
-        return ThreadScreenState(
-            id: "started",
-            title: "Split the billing module out of the monolith",
-            tone: .done,
-            machine: MachineState(title: "api-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .agentDriving, detail: nil),
-            power: MachinePowerState(phase: .running, shutsDownAfterSecs: 259_200, cost: "$0.52", repo: "northwind/api"),
-            entries: [
-                .userMessage(UserMessageState(id: "m1", text: "Plan how to split billing out of the monolith, and start on whatever can be done separately.", isSteer: false, fate: .taken)),
-                .agentText(AgentTextState(id: "a1", text: "The plan is in `docs/billing-split.md`. Two pieces don't depend on the rest, so I've started a thread for each. They have their own machines and carry on by themselves; I'm not waiting for them.", streaming: false)),
-                .startedThread(StartedThreadState(id: "st1", threadID: "child", title: childTitle, row: childRow.map { var r = $0; r.origin = nil; return r })),
-                .startedThread(StartedThreadState(id: "st2", threadID: "gone", title: "Move the dunning emails to the new templates", row: nil)),
-                .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "3m 2s · $0.47")),
-            ],
-            status: ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil),
-            pendingApproval: nil, turnOpen: false, connection: .live, isLoadingOlder: false, hasOlder: false
-        )
+    static func started() -> DemoThread {
+        var t = DemoThread("started", "Split the billing module out of the monolith", ago: 480, cents: 52)
+        t.ask("Plan how to split billing out of the monolith, and start on whatever can be done separately.")
+        t.run(
+            .bash("madge --json src/billing | jq 'keys | length'", "See what billing depends on", "64", took: 2.2),
+            .read("src/billing/index.ts"), .read("src/billing/invoice/render.ts"), .read("src/billing/dunning/send.ts"),
+            .write("docs/billing-split.md", "# Splitting billing out\n\n1. The invoice renderer, which depends on nothing else\n2. Dunning emails\n3. The ledger, last"))
+        t.say("The plan is in `docs/billing-split.md`. Two pieces don't depend on the rest, so I've started a thread for each. They have their own machines and carry on by themselves; I'm not waiting for them.")
+        t.spawned("child", childTitle)
+        t.spawned("gone", "Move the dunning emails to the new templates")
+        t.endTurn(cents: 47)
+        return t
     }
 
     /// A thread another thread's agent started: its first input says so,
     /// and the chip under the header leads back.
-    static func child() -> ThreadScreenState {
-        ThreadScreenState(
-            id: "child",
-            title: childTitle,
-            tone: .agent,
-            machine: MachineState(title: "api-runner-2", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .agentDriving, detail: "Running the renderer's tests"),
-            power: MachinePowerState(phase: .working, turnOpen: true, shutsDownAfterSecs: 259_200, cost: "$0.19", repo: "northwind/api"),
-            entries: [
-                .trigger(TriggerState(
-                    id: "t1", source: "Thread", summary: "Started by the agent in another thread",
-                    prompt: "Extract the invoice PDF renderer from src/billing/invoice into packages/invoice-pdf.\n\nKeep its public function `renderInvoice(invoice)` as it is. Move its tests with it. Do not change how invoices are numbered. Open a draft PR when the tests pass.",
-                    runURL: nil, fate: .taken)),
-                .reasoning(ReasoningState(id: "r1", text: "The renderer imports two helpers from billing; they move with it or get injected.", streaming: false, durationText: "4s")),
-                .steps(StepsState(id: "s1", steps: [
-                    step("s1a", "Read the renderer and what it imports", detail: "read src/billing/invoice/render.ts", duration: "0.5s"),
-                    step("s1b", "Create packages/invoice-pdf", detail: "mkdir -p packages/invoice-pdf/src && git mv src/billing/invoice/render.ts packages/invoice-pdf/src/", duration: "0.4s", exit: 0, terminal: "agent"),
-                    step("s1c", "Run the renderer's tests", .running, detail: "pnpm vitest run packages/invoice-pdf", terminal: "agent"),
-                ])),
-            ],
-            status: ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: ago(6 * 60 + 10)),
-            pendingApproval: nil, turnOpen: true, connection: .live, isLoadingOlder: false, hasOlder: false,
-            origin: ThreadOriginState(threadID: "started", title: "Split the billing module out of the monolith", mark: .rest)
-        )
+    static func child() -> DemoThread {
+        var t = DemoThread("child", childTitle, ago: 370, cents: 19)
+        t.parent = "started"
+        t.trigger(.thread, "Started by the agent in another thread", """
+            Another thread's agent started this thread.
+
+            Extract the invoice PDF renderer from src/billing/invoice into packages/invoice-pdf.
+
+            Keep its public function `renderInvoice(invoice)` as it is. Move its tests with it. Do not change how invoices are numbered. Open a draft PR when the tests pass.
+            """)
+        t.think("The renderer imports two helpers from billing. They move with it, or it takes them as arguments.", 4)
+        t.run(
+            .read("src/billing/invoice/render.ts"), .grep("import", in: "src/billing/invoice", "render.ts:3:import { money } from \"../money\";\nrender.ts:4:import { address } from \"../address\";"),
+            .bash("mkdir -p packages/invoice-pdf/src && git mv src/billing/invoice/render.ts packages/invoice-pdf/src/", "Move the renderer", took: 0.4),
+            .write("packages/invoice-pdf/package.json", "{\n  \"name\": \"@northwind/invoice-pdf\",\n  \"main\": \"src/render.ts\"\n}"))
+        t.begin(.bash("pnpm vitest run packages/invoice-pdf", "Run the renderer's tests"))
+        return t
     }
+
+    private static func ago(_ s: TimeInterval) -> Date { SampleData.ahead(-s) }
 }
 
 /// A test run's output, as a terminal would get it: colours, a progress

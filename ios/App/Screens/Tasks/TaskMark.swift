@@ -14,9 +14,7 @@ struct TaskMark: View {
             switch status {
             case .running:
                 if frozen {
-                    Image(systemName: "pause.fill")
-                        .icon(.micro)
-                        .foregroundStyle(Palette.textTertiary)
+                    StepMark.Sign("pause.fill")
                         .transition(.swap)
                 } else {
                     ActivityTrace(samples: activity)
@@ -29,13 +27,8 @@ struct TaskMark: View {
                 StepMark(status: .error)
                     .transition(.swap)
             case .stopped:
-                ZStack {
-                    Circle().fill(Palette.fill)
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(Palette.textStrong)
-                        .frame(width: 6, height: 6)
-                }
-                .transition(.swap)
+                StepMark.Sign("stop.fill")
+                    .transition(.swap)
             case .lost:
                 StepMark(status: .interrupted)
                     .transition(.swap)

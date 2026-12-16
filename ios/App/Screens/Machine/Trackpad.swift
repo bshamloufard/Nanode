@@ -1,154 +1,57 @@
 import SwiftUI
 import UIKit
 
-/// The lower half while the user drives the machine: a laptop's trackpad, the size of the keyboard it trades places with.
+/// A laptop's trackpad, while the user drives: a card under the screen.
 struct Trackpad: View {
-    /// The legend in the middle; the panel hides it after the first move of a visit.
+    /// What each touch does, while nothing has been done yet this visit.
     var showsLegend: Bool
     /// The finger slid by this many points: the pointer moves (the panel applies the gain).
     let move: (CGSize) -> Void
     /// A tap: a left click where the pointer is.
     let click: () -> Void
+    /// A tap with two fingers, or the key in the corner.
     let rightClick: () -> Void
     /// Two fingers slid by this many points (their centroid): the panel scrolls.
     let scroll: (CGSize) -> Void
-    /// The left button went down (true) or up (false): hold-then-drag, and the Click key held.
+    /// The left button went down (true) or up (false): a hold, then a slide.
     let hold: (Bool) -> Void
-    /// The terminal key: bring the terminal in front.
-    let showTerminal: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(spacing: 0) {
-            surface
-            BottomRowLayout(spacing: Layout.barInset) {
-                ClickKey(hold: hold)
-                Button("Right click", action: rightClick)
-                    .buttonStyle(KeyStyle())
-                Button(action: showTerminal) {
-                    Glyph("terminal", size: .medium, color: Palette.textStrong)
+        ZStack(alignment: .bottomLeading) {
+            Palette.card
+                .contentShape(.rect)
+                .overlay {
+                    if showsLegend { legend.transition(.opacity) }
                 }
-                .buttonStyle(KeyStyle())
-                .accessibilityLabel("Terminal. Brings the terminal in front")
-            }
-            .frame(height: Layout.largeControl)
-            .padding([.horizontal, .bottom], Layout.barInset)
+                .animation(Motion.dismiss(reduced: reduceMotion), value: showsLegend)
+                .gesture(TrackpadTouches(move: move, click: click, rightClick: rightClick, scroll: scroll, hold: hold))
+                .accessibilityElement()
+                .accessibilityLabel("Trackpad")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction(.default, click)
+                .accessibilityAction(named: "Click", click)
+                .accessibilityAction(named: "Right click", rightClick)
+            Button(action: rightClick) { ChipLabel(text: "Right click") }
+                .buttonStyle(.press())
+                .padding([.leading, .bottom], Spacing.m)
         }
-        .card()
-        .outlined(in: .rounded(Radius.card))
-    }
-
-    /// Everything above the bottom row takes the touches of a laptop's trackpad.
-    private var surface: some View {
-        Color.clear
-            .contentShape(.rect)
-            .overlay {
-                if showsLegend { legend.transition(.opacity) }
-            }
-            .animation(Motion.dismiss(reduced: reduceMotion), value: showsLegend)
-            .gesture(TrackpadTouches(move: move, click: click, scroll: scroll, hold: hold))
-            .accessibilityElement()
-            .accessibilityLabel("Trackpad")
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction(.default, click)
-            .accessibilityAction(named: "Click", click)
-            .accessibilityAction(named: "Right click", rightClick)
+        .clipShape(.rounded(Radius.card))
     }
 
     private var legend: some View {
-        VStack(spacing: Spacing.m) {
-            Glyph("cursorarrow", size: .large, color: Palette.textFaint)
-            VStack(spacing: Spacing.xs) {
-                Text("Slide to move · tap to click")
-                Text("Two fingers to scroll · hold, then drag")
-            }
-            .type(.callout)
-            .foregroundStyle(Palette.textTertiary)
-            .multilineTextAlignment(.center)
+        VStack(spacing: Spacing.xs) {
+            Text("Slide to move, tap to click")
+            Text("Two fingers to scroll")
+            Text("Hold, then slide to drag")
         }
+        .type(.callout)
+        .foregroundStyle(Palette.textTertiary)
+        .multilineTextAlignment(.center)
         .padding(Layout.cardPadding)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-    }
-}
-
-// MARK: - The bottom row
-
-/// Click holds the left button for as long as it is pressed, so one thumb
-/// can hold while the other hand slides on the surface.
-private struct ClickKey: View {
-    let hold: (Bool) -> Void
-    @GestureState private var pressed = false
-    /// What the machine was last told, so every down has exactly one up,
-    /// however the press ends.
-    @State private var down = false
-
-    var body: some View {
-        Text("Click")
-            .keyFace(pressed: pressed)
-            .gesture(DragGesture(minimumDistance: 0).updating($pressed) { _, pressed, _ in pressed = true })
-            .onChange(of: pressed) { _, pressed in send(pressed) }
-            // A press the view outlives is still let go.
-            .onDisappear { send(false) }
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction {
-                send(true)
-                send(false)
-            }
-    }
-
-    private func send(_ pressed: Bool) {
-        guard pressed != down else { return }
-        down = pressed
-        hold(pressed)
-    }
-}
-
-/// Right click and the terminal key: a tap.
-private struct KeyStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.keyFace(pressed: configuration.isPressed)
-    }
-}
-
-private extension View {
-    /// A key of the bottom row. A press lightens its fill.
-    func keyFace(pressed: Bool) -> some View {
-        type(.rowTitle)
-            .foregroundStyle(Palette.textStrong)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(pressed ? Palette.fillStrong : Palette.fill, in: .rounded(Radius.row))
-            .contentShape(.rounded(Radius.row))
-            .modifier(PressEffect(isPressed: pressed))
-    }
-}
-
-/// The bottom row's widths: the last key is square, and the two before it
-/// share what is left, three fifths to Click and the rest to Right click.
-private struct BottomRowLayout: SwiftUI.Layout {
-    var spacing: CGFloat
-    /// Click's share of the width the square key leaves.
-    private static let clickShare: CGFloat = 3 / 5
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        proposal.replacingUnspecifiedDimensions()
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let square = bounds.height
-        let shared = max(0, bounds.width - square - spacing * 2)
-        let widths = [shared * Self.clickShare, shared * (1 - Self.clickShare), square]
-        var x = bounds.minX
-        for (subview, width) in zip(subviews, widths) {
-            subview.place(
-                at: CGPoint(x: x, y: bounds.minY),
-                proposal: ProposedViewSize(width: width, height: bounds.height)
-            )
-            x += width + spacing
-        }
     }
 }
 
@@ -158,6 +61,7 @@ private struct BottomRowLayout: SwiftUI.Layout {
 private struct TrackpadTouches: UIGestureRecognizerRepresentable {
     let move: (CGSize) -> Void
     let click: () -> Void
+    let rightClick: () -> Void
     let scroll: (CGSize) -> Void
     let hold: (Bool) -> Void
 
@@ -170,6 +74,7 @@ private struct TrackpadTouches: UIGestureRecognizerRepresentable {
     func updateUIGestureRecognizer(_ recognizer: TrackpadRecognizer, context: Context) {
         recognizer.move = move
         recognizer.click = click
+        recognizer.rightClick = rightClick
         recognizer.scroll = scroll
         recognizer.hold = hold
     }
@@ -182,6 +87,7 @@ private struct TrackpadTouches: UIGestureRecognizerRepresentable {
 private final class TrackpadRecognizer: UIGestureRecognizer {
     var move: (CGSize) -> Void = { _ in }
     var click: () -> Void = {}
+    var rightClick: () -> Void = {}
     var scroll: (CGSize) -> Void = { _ in }
     var hold: (Bool) -> Void = { _ in }
 
@@ -199,7 +105,10 @@ private final class TrackpadRecognizer: UIGestureRecognizer {
         case sliding
         /// One finger with the left button down.
         case holding
-        /// Two or more fingers.
+        /// Two fingers that came down together, still within the slop: a
+        /// right click so far.
+        case pairing
+        /// Two or more fingers on the move.
         case scrolling
     }
 
@@ -226,8 +135,9 @@ private final class TrackpadRecognizer: UIGestureRecognizer {
         } else {
             holdTimer?.cancel()
             if phase == .holding { hold(false) }
-            phase = .scrolling
-            reference = point
+            phase = (phase == .touching || phase == .idle) && fingers.count == 2 ? .pairing : .scrolling
+            landing = point
+            reference = landing
         }
     }
 
@@ -242,6 +152,10 @@ private final class TrackpadRecognizer: UIGestureRecognizer {
             move(delta)
         case .sliding, .holding:
             move(delta)
+        case .pairing:
+            guard hypot(now.x - landing.x, now.y - landing.y) > Self.slop else { return }
+            phase = .scrolling
+            scroll(delta)
         case .scrolling:
             scroll(delta)
         case .idle:
@@ -255,12 +169,15 @@ private final class TrackpadRecognizer: UIGestureRecognizer {
         fingers.subtract(touches)
         if fingers.isEmpty {
             if phase == .touching { click() }
+            if phase == .pairing { rightClick() }
             state = .ended
         } else {
             // A finger of several lifted: the rest carry on from where they
-            // are, so neither the pointer nor the page jumps.
-            if fingers.count == 1 { phase = .sliding }
-            reference = point
+            // are, so neither the pointer nor the page jumps. The two of a
+            // right click never lift in the same instant.
+            if fingers.count == 1, phase == .scrolling { phase = .sliding }
+            landing = point
+            reference = landing
         }
     }
 
@@ -279,11 +196,12 @@ private final class TrackpadRecognizer: UIGestureRecognizer {
         fingers.removeAll()
     }
 
-    /// The one finger, or the centroid of several.
+    /// The one finger, or the centroid of several. On the screen and not on
+    /// the pad, which gives under them.
     private var point: CGPoint {
         guard !fingers.isEmpty else { return reference }
         let sum = fingers.reduce(CGPoint.zero) { sum, touch in
-            let p = touch.location(in: view)
+            let p = touch.location(in: nil)
             return CGPoint(x: sum.x + p.x, y: sum.y + p.y)
         }
         let n = CGFloat(fingers.count)

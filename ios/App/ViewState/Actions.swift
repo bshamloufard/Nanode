@@ -24,7 +24,7 @@ struct ThreadActions {
     /// The "Changes" card after `turnEndID` came on screen: read the diff
     /// (at most once per turn end, never for a sleeping thread).
     var loadChanges: @MainActor (_ turnEndID: String) -> Void
-    /// A step's "Open in terminal": that terminal, in front.
+    /// A step's "Open in terminal": the one the terminal sheet shows.
     var openTerminal: @MainActor (_ terminalID: String) -> Void
     /// Run the thread's next turns on this model; nil effort is its default.
     var changeModel: @MainActor (_ modelID: String, _ effort: String?) -> Void

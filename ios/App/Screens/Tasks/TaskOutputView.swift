@@ -23,13 +23,11 @@ struct TaskOutputView: View {
     @State private var stale: TaskProblem?
     @State private var loadingEarlier = false
     @State private var attempt = 0
-    @State private var commandOpen = false
 
     @State private var stopping = false
     @State private var stopProblem: TaskProblem?
     @State private var stops = 0
 
-    @State private var position = ScrollPosition(idType: Int.self)
     @State private var following = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -81,25 +79,9 @@ struct TaskOutputView: View {
     @ViewBuilder
     private var command: some View {
         if let task {
-            Button {
-                withAnimation(Motion.disclose) { commandOpen.toggle() }
-            } label: {
-                Text(DisplayText.visible(task.command))
-                    .type(.monoSmall)
-                    .foregroundStyle(Palette.textStrong)
-                    .lineLimit(commandOpen ? nil : 2)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, Spacing.m)
-                    .padding(.vertical, Spacing.s + Spacing.xxs)
-                    .background(Palette.card, in: .rounded(Radius.inset))
-            }
-            .buttonStyle(.press(.row))
-            .padding(.horizontal, Layout.pageMargin)
-            .padding(.top, Spacing.s)
-            .padding(.bottom, Spacing.s)
-            .accessibilityLabel("Command: \(task.command)")
-            .accessibilityHint(commandOpen ? "Shows less of the command" : "Shows the whole command")
+            CommandBlock(command: task.command)
+                .padding(.horizontal, Layout.pageMargin)
+                .padding(.vertical, Spacing.s)
         }
     }
 
@@ -128,30 +110,27 @@ struct TaskOutputView: View {
     }
 
     private var lines: some View {
-        ScrollView {
+        FollowingScroll(following: $following, stride: .line, rows: log.lines, id: \.id) { lines, _ in
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(log.lines) { line in
-                    // A line keeps its margin inside, so holding the
-                    // page's place on a line never shifts it sideways.
+                ForEach(lines) { line in
                     LogLineView(line: line).equatable()
                         .padding(.horizontal, Layout.pageMargin)
+                        .scrollRow(line.id)
                 }
                 ScrollEnd(height: Spacing.l)
             }
-            .scrollTargetLayout()
             .padding(.top, Spacing.s)
             .textSelection(.enabled)
         }
-        .followsEnd(position: $position, following: $following, shown: log.endOffset)
         .overlay(alignment: .topLeading) {
             // Reading back a log held only in part: how much is above, and
             // a way to it. It floats, so a long tail need not be scrolled
             // to its top to find it.
             if !following, log.startOffset > 0 {
-                floatingChip("\(ThreadMapper.size(log.startOffset)) earlier", systemImage: "arrow.up", busy: loadingEarlier,
-                             hint: "Loads the output before what is shown") {
+                FloatingPill("\(ThreadMapper.size(log.startOffset)) earlier", systemImage: "arrow.up", busy: loadingEarlier) {
                     Task { await loadEarlier() }
                 }
+                .accessibilityHint("Loads the output before what is shown")
                 .disabled(loadingEarlier || reach != .live)
                 .padding(.leading, Layout.pageMargin)
                 .padding(.top, Spacing.xs)
@@ -160,36 +139,16 @@ struct TaskOutputView: View {
         }
         .overlay(alignment: .bottomTrailing) {
             if !following {
-                floatingChip("Latest", systemImage: "arrow.down", hint: "Goes to the end of the output and follows it") {
+                FloatingPill("Latest", systemImage: "arrow.down") {
                     following = true
                 }
+                .accessibilityHint("Goes to the end of the output and follows it")
                 .padding(.trailing, Layout.pageMargin)
                 .padding(.bottom, Spacing.xs)
                 .transition(.opacity.combined(with: .offset(y: Spacing.s)))
             }
         }
         .animation(Motion.pop(reduced: reduceMotion), value: following)
-    }
-
-    /// A control that floats over the log while reading back.
-    private func floatingChip(
-        _ text: String, systemImage: String, busy: Bool = false, hint: String, action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: Spacing.xs) {
-                if busy {
-                    ProgressView().controlSize(.mini)
-                }
-                ChipLabel(text: text, systemImage: busy ? nil : systemImage).chipContent()
-            }
-            .foregroundStyle(Palette.text)
-            .padding(.horizontal, Spacing.m)
-            .frame(height: 36)
-            .navGlass(in: .capsule, interactive: true)
-            .frame(minHeight: Layout.tapTarget)
-        }
-        .buttonStyle(.press())
-        .accessibilityHint(hint)
     }
 
     @ViewBuilder
@@ -333,44 +292,7 @@ struct TaskOutputView: View {
         // The user is reading back: do not pull them to the end.
         following = false
         guard case .success(let page) = await actions.read(threadID, taskID, from, limit) else { return }
-        // What was loaded goes above; the scroll position holds on to the
-        // line being read, so the page does not move.
+        // What was loaded goes above, and the line being read stays.
         log.prepend(text: page.text, offset: page.offset, nextOffset: page.nextOffset)
-    }
-}
-
-/// One line of a log: its runs in the terminal's colours, wrapped to the
-/// page's width.
-private struct LogLineView: View, Equatable {
-    let line: LogLine
-
-    var body: some View {
-        Text(Self.attributed(line))
-            .type(.monoSmall)
-            .lineSpacing(2)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 1)
-    }
-
-    private static func attributed(_ line: LogLine) -> AttributedString {
-        var out = AttributedString()
-        for run in line.runs {
-            var piece = AttributedString(run.text)
-            piece.foregroundColor = color(run)
-            if run.bold { piece.inlinePresentationIntent = .stronglyEmphasized }
-            out.append(piece)
-        }
-        // An empty line still takes a line's height.
-        if out.characters.isEmpty { out = AttributedString(" ") }
-        return out
-    }
-
-    /// The terminal's sixteen colours. Backgrounds are not drawn, so black
-    /// (0) would vanish into the page: it reads as the default instead.
-    private static func color(_ run: LogRun) -> Color {
-        if let index = run.color, index > 0, TerminalPalette.ansi.indices.contains(index) {
-            return TerminalPalette.ansi[index]
-        }
-        return run.dim ? Palette.textTertiary : Palette.textStrong
     }
 }

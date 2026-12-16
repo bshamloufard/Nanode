@@ -6,16 +6,19 @@ import Foundation
 nonisolated enum TimelineEntry: Identifiable, Sendable, Equatable {
     case userMessage(UserMessageState)
     case trigger(TriggerState)
-    case reasoning(ReasoningState)
     case agentText(AgentTextState)
-    case steps(StepsState)
+    /// What the agent thought and did between two things it said.
+    case work(WorkState)
     case approval(ApprovalState)
     case artifact(ArtifactState)
     case notice(NoticeState)
-    case quiet(QuietState)
+    /// A point the thread passes: the hour, a compaction, a push.
+    case landmark(LandmarkState)
     case turnEnd(TurnEndState)
-    /// The files the turn changed (an awake thread's latest turn only).
+    /// The files as a turn left them, for the turns whose diff was read.
     case changes(ChangesState)
+    /// Stands where they will, and has them read by coming on the page.
+    case unreadChanges(turnEndID: String)
     /// The subagents one message of the agent started.
     case agents(AgentsState)
     /// A background task ended (or started with no step to say so).
@@ -27,15 +30,15 @@ nonisolated enum TimelineEntry: Identifiable, Sendable, Equatable {
         switch self {
         case .userMessage(let s): "user:\(s.id)"
         case .trigger(let s): "trigger:\(s.id)"
-        case .reasoning(let s): "reasoning:\(s.id)"
         case .agentText(let s): "text:\(s.id)"
-        case .steps(let s): "steps:\(s.id)"
+        case .work(let s): "work:\(s.id)"
         case .approval(let s): "approval:\(s.id)"
         case .artifact(let s): "artifact:\(s.id)"
         case .notice(let s): "notice:\(s.id)"
-        case .quiet(let s): "quiet:\(s.id)"
+        case .landmark(let s): "landmark:\(s.id)"
         case .turnEnd(let s): "turnEnd:\(s.id)"
         case .changes(let s): "changes:\(s.id)"
+        case .unreadChanges(let turnEndID): "unreadChanges:\(turnEndID)"
         case .agents(let s): "agents:\(s.id)"
         case .taskMoment(let s): "task:\(s.id)"
         case .startedThread(let s): "started:\(s.id)"
@@ -47,15 +50,20 @@ nonisolated enum TimelineEntry: Identifiable, Sendable, Equatable {
 nonisolated enum InputFate: Sendable, Hashable {
     /// It started a turn or was taken into one.
     case taken
-    /// Queued: "Waiting for the agent".
+    /// On its way to a thread that is doing nothing else: what the thread
+    /// says of itself ("Starting…") is about this message.
+    case sent
+    /// Queued behind an open turn: "Waiting for the agent".
     case waiting
     /// Queued while the thread sleeps: "Will be delivered when the thread wakes".
     case waitingForWake
-    /// Dropped; `reason` is shown ("You cancelled it", "The turn closed").
+    /// Dropped; `reason` says so and why ("Not delivered: you stopped the turn").
     case cancelled(reason: String)
 }
 
 nonisolated struct UserMessageState: Identifiable, Sendable, Equatable {
+    /// The message's own, from before the server has it: the row is the
+    /// same row once it does.
     var id: String
     var text: String
     /// Sent as a steer: gets a small mark.
@@ -77,53 +85,11 @@ nonisolated struct TriggerState: Identifiable, Sendable, Equatable {
     var fate: InputFate
 }
 
-/// The agent's reasoning summary: "Thinking" while it streams, a collapsed
-/// "Thought" after.
-nonisolated struct ReasoningState: Identifiable, Sendable, Equatable {
-    var id: String
-    var text: String
-    var streaming: Bool
-    /// "4s", shown as "Thought 4s".
-    var durationText: String?
-}
-
-/// The agent's own words, streamed. Rendered as inline Markdown.
+/// The agent's own words, streamed. Rendered as Markdown.
 nonisolated struct AgentTextState: Identifiable, Sendable, Equatable {
     var id: String
     var text: String
     var streaming: Bool
-}
-
-/// A run of tool calls, shown as one Steps card.
-nonisolated struct StepsState: Identifiable, Sendable, Equatable {
-    var id: String
-    var steps: [StepState]
-}
-
-nonisolated struct StepState: Identifiable, Sendable, Equatable {
-    var id: String
-    var title: String
-    var status: StepStatus
-    /// The command or input, monospaced, shown when expanded.
-    var detail: String?
-    /// The tail of the output, monospaced, shown when expanded.
-    var output: String?
-    /// The output was cut: the UI says so above the tail.
-    var outputTruncated: Bool
-    /// "1.2s", "41s".
-    var durationText: String?
-    var exitCode: Int?
-    /// The terminal the command ran in (for "open in terminal", later).
-    var terminalID: String?
-    /// The background task this step started (for "open output").
-    var taskID: String? = nil
-}
-
-nonisolated enum StepStatus: Sendable, Hashable {
-    case running
-    case ok
-    case error
-    case interrupted
 }
 
 /// An approval. Only `pushDefaultBranch` is enforced by Nanode; every other
@@ -156,10 +122,12 @@ nonisolated struct ApprovalDetail: Sendable, Hashable {
 
 nonisolated enum ApprovalResolution: Sendable, Hashable {
     case pending
+    /// The user has answered and the server has not yet said so.
+    case sending(approved: Bool)
     case approved
     case denied
-    /// "the turn closed", "a policy", "time ran out".
-    case cancelled(by: String)
+    /// How: "by a policy", "when the turn ended".
+    case cancelled(how: String)
 }
 
 nonisolated struct ArtifactState: Identifiable, Sendable, Equatable {
@@ -180,8 +148,9 @@ nonisolated struct ArtifactState: Identifiable, Sendable, Equatable {
     /// A recording's length ("0:42"), for its picture.
     var length: String? = nil
 
-    /// A screenshot or a recording: its card shows the picture.
-    var isMedia: Bool { kind == .screenshot || kind == .video }
+    /// A screenshot or a recording is its picture, for as long as there is
+    /// one to show. The rest are a name and what opens it.
+    var isPicture: Bool { !expired && (kind == .screenshot || kind == .video) }
 }
 
 nonisolated enum ArtifactKind: Sendable, Hashable {
@@ -206,19 +175,33 @@ nonisolated enum NoticeLevel: Sendable, Hashable {
     case error
 }
 
-/// A quiet one-line entry: a state change, a push, a restore.
-nonisolated struct QuietState: Identifiable, Sendable, Equatable {
+/// A point the thread passes that is neither the user's words nor the
+/// agent's: it stands in the middle of the page.
+nonisolated struct LandmarkState: Identifiable, Sendable, Equatable {
     var id: String
-    var text: String
-    /// Set for lines made of identifiers ("pushed main in acme/web abc123→def456").
-    var mono: Bool
+    var kind: LandmarkKind
+    /// The call that brought it here, when this is where that is told.
+    var step: StepState? = nil
+}
+
+nonisolated enum LandmarkKind: Sendable, Hashable {
+    /// When what follows happened, after a while of nothing: "Today 2:05 PM".
+    case time(String)
+    /// The agent's memory was full: it summarised the conversation and
+    /// carried on from the summary. Tokens before and after.
+    case compacted(before: Int64, after: Int64)
+    /// What Nanode's git proxy let through: the repository, the branch,
+    /// and "9f2c1ab → 4e1d0aa".
+    case pushed(repo: String, branch: String, commits: String)
+    /// The machine's life: "Machine paused".
+    case machine(String)
 }
 
 /// How a turn ended.
 nonisolated struct TurnEndState: Identifiable, Sendable, Equatable {
     var id: String
     var outcome: TurnOutcome
-    /// "2m 4s · $0.38", optional.
+    /// "2m 4s · $0.38": how long it took and what it cost.
     var detail: String?
 }
 

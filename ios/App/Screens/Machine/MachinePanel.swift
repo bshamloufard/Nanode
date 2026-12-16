@@ -1,24 +1,26 @@
 import SwiftUI
+import UIKit
 
-/// The thread's machine, the third place. The top is the machine: a header
-/// that says who is driving, and one screen frame that never moves. The
-/// bottom is the user's hands: the terminal's dock and "Take control"
-/// while watching; a key row over a trackpad, or over the system keyboard,
-/// while in control. The terminal can come in front, in the frame's place;
-/// the screen then stays live as a tile in the terminal's top bar.
+/// The thread's machine, the third place: one thing on the page, its screen
+/// live on its face (`Slab`, decision 0035).
+///
+/// Its screen faces the user, whole, from the moment the page opens
+/// (`MachineStance`). A tap brings it near enough to read; taking control
+/// brings it to the top and slides the trackpad out from under it; off, it
+/// is a block lying on its back. Under it are the words (`MachineStory`), and in the
+/// composer's place the one thing to do next.
 ///
 /// The first "Take control" of a visit shows the warning handoff 8.1
 /// requires; only its own "Take control" asks the backend. In control is
-/// what the backend says, never what was asked: then the focus ring is
-/// around the screen, and the header says "You're in control" and holds
-/// "Hand back", the one primary button.
-///
-/// The panel itself is grey whatever the machine is doing. Its state is the
-/// header's dot and words; the hues on a surface are the focus ring and the
-/// user's own pointer, there only while the user's input goes to the screen.
-struct MachinePanel<Screen: View, Terminal: View>: View {
+/// what the backend says, never what was asked.
+struct MachinePanel<Screen: View>: View {
     let state: MachineState
+    let power: MachinePowerState
     let view: MachineViewState
+    /// What the screen shows, the page's own connection counted in.
+    let shown: LiveViewPhase
+    /// Asking for the page again may help.
+    var canRetry = true
     let actions: MachineActions
     let close: () -> Void
     /// Whether the panel is settled on screen; a new visit shows the
@@ -27,52 +29,79 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
     /// The page's keyboard and mouse: keys, text and the pointer go here
     /// while in control.
     let remote: LiveViewRemote?
-    /// The screen is connected and can be driven.
-    var screenConnected = true
     /// How much of the panel the keyboard covers, from its bottom safe
     /// edge up; zero while the keyboard is down.
     var keyboard: CGFloat = 0
     @ViewBuilder var screen: (ScreenStage) -> Screen
-    /// The terminal area; its binding says whether it is in front.
-    @ViewBuilder var terminal: (Binding<Bool>) -> Terminal
 
+    /// How the user looks at the machine. What it is doing may still stand
+    /// it otherwise: see `stance`.
+    @State private var place = Place.whole
+    /// The stance on the page, with the camera that goes with it: the two
+    /// change together.
+    @State private var stance = MachineStance.whole
+    @State private var camera = ScreenCamera()
     @State private var warned = false
     @State private var warningUp = false
     @State private var keyboardUp = false
     @State private var latched: Set<LiveViewRemote.Key> = []
-    /// The terminal in the screen's place; the screen is its live tile.
-    @State private var terminalFront = false
-    @State private var camera = ScreenCamera()
     /// The user's pointer, in desktop pixels.
     @State private var pointer = CGPoint.zero
-    /// The left button is down: a hold on the trackpad, or its Click key.
+    /// What the user tapped to see nearer, in desktop pixels.
+    @State private var looksAt: CGPoint?
+    /// The left button is down: a hold on the trackpad.
     @State private var buttonDown = false
     /// The pointer has moved this visit: the trackpad's legend has gone.
     @State private var pointerMoved = false
     /// The system keyboard's height above the bottom safe edge, as last
     /// measured: the room the lower half always keeps for it.
     @AppStorage("machineKeyboardHeight") private var keyboardHeight: Double = 302
+    @ScaledMetric(relativeTo: .title2) private var wordsHeight: CGFloat = 52
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
+    private enum Place: Equatable {
+        case whole, near
+        case level(clockwise: Bool)
+    }
+
+    /// The machine's screen is on and live.
+    private var lit: Bool {
+        switch shown {
+        case .showing, .sample: true
+        default: false
+        }
+    }
     /// This visit drives: the backend says so, this visit asked after its
     /// warning, and the screen is connected.
-    private var inControl: Bool { view.userInControl && screenConnected }
-    /// The backend says the user holds control, whatever the page shows:
-    /// Hand back stays reachable.
-    private var userHolds: Bool { view.control == .user }
+    private var inControl: Bool { view.userInControl && lit }
     /// The user's hands are on the screen: the key row and the trackpad.
-    private var driving: Bool { inControl && !terminalFront }
+    private var driving: Bool { stance == .hands }
+
+    private var story: MachineStory {
+        MachineStory(power: power, view: view, shown: shown, canRetry: canRetry, detail: state.detail)
+    }
+
+    /// How the machine should stand, from what it is doing and where the
+    /// user looks at it.
+    private var wanted: MachineStance {
+        if shown == .asleep { return .asleep }
+        guard lit else { return .whole }
+        if inControl { return .hands }
+        return switch place {
+        case .near: .near
+        case .level(let clockwise): .level(clockwise: clockwise)
+        case .whole: .whole
+        }
+    }
 
     var body: some View {
         ZStack {
-            Palette.backdrop.ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                header
-                GeometryReader { geo in
-                    deck(DeckLayout(size: geo.size, keyboard: max(keyboardHeight, keyboard)))
-                }
+            Palette.background.ignoresSafeArea()
+            GeometryReader { geo in
+                page(MachineLayout(
+                    size: geo.size, keyboard: keyboard > 100 ? keyboard : 0, keyboardRoom: max(keyboardHeight, keyboard),
+                    words: wordsHeight))
             }
         }
         // Over the bottom bar too.
@@ -89,37 +118,30 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
         // The app switcher's snapshot does not show the desktop: covered
         // whenever the app is not active.
         .overlay {
-            if scenePhase != .active {
-                EmptyState(mark: .symbol("display"), title: "")
-                    .background(Palette.backdrop)
-                    .ignoresSafeArea()
-            }
+            if scenePhase != .active { Palette.background.ignoresSafeArea() }
         }
         .sensoryFeedback(.impact(weight: .light), trigger: inControl) { _, now in now }
         .sensoryFeedback(.impact(weight: .light), trigger: buttonDown) { _, down in down }
         .sensoryFeedback(.impact(weight: .light), trigger: latched) { old, new in new.count > old.count }
+        .sensoryFeedback(.impact(weight: .medium), trigger: place) { _, _ in visible }
         .onChange(of: visible) { _, now in
-            if !now {
-                terminalFront = false
+            if now {
+                UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            } else {
+                UIDevice.current.endGeneratingDeviceOrientationNotifications()
+                place = .whole
                 warned = false
                 warningUp = false
                 pointerMoved = false
                 letGo()
-                camera = ScreenCamera(viewport: camera.viewport)
             }
         }
         .onChange(of: inControl) { _, now in
             if now {
-                // The pointer starts in the middle of what the user sees.
-                pointer = camera.centre
-                remote?.movePointer(to: pointer)
+                place = .whole
             } else {
                 letGo()
             }
-            withAnimation(reduceMotion ? nil : Motion.navigation()) { camera.go(to: now ? .close : .fill) }
-        }
-        .onChange(of: terminalFront) { _, front in
-            if front { letGo() }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { letGo() }
@@ -129,187 +151,212 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
             // keyboard's bar): the lower half keeps this much for it.
             if keyboardUp, height > 100 { keyboardHeight = max(keyboardHeight, height) }
         }
-    }
-
-    // MARK: Header: who is driving
-
-    private var header: some View {
-        let words = headerWords
-        return ScreenHeader(
-            title: words.title, titleTone: words.tone, titlePulsing: userHolds || state.pulsing,
-            detail: view.offline ? "Offline" : words.detail
-        ) {
-            IconButton("chevron.left", label: "Back to thread", action: close)
-        } trailing: {
-            if inControl {
-                handBackButton(fullWidth: false)
-            } else {
-                HeaderSpacer()
-            }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            phoneTurned(to: UIDevice.current.orientation)
         }
     }
 
-    private var headerWords: (tone: Tone, title: String, detail: String?) {
-        if view.handBackPending { return (.user, "Handing back…", "Nanode keeps trying") }
-        if view.controlFromElsewhere { return (.user, "In control from elsewhere", "Hand back, or continue here") }
-        if userHolds, !inControl { return (.user, "You're in control", "The screen isn't showing") }
-        if inControl { return (.user, "You're in control", "The agent sees this too") }
-        if view.control == .agent, view.showsScreen { return (state.tone, "Agent is driving", state.detail) }
-        return (state.tone, state.statusText, state.detail)
+    /// The machine stays level while the phone turns round it.
+    private func phoneTurned(to orientation: UIDeviceOrientation) {
+        guard visible, lit, !inControl else { return }
+        switch orientation {
+        case .landscapeLeft: place = .level(clockwise: true)
+        case .landscapeRight: place = .level(clockwise: false)
+        case .portrait:
+            if case .level = place { place = .whole }
+        default: break
+        }
     }
 
-    // MARK: The deck: the frame, and what is under it
+    // MARK: The page
 
-    private func deck(_ layout: DeckLayout) -> some View {
-        ZStack(alignment: .topLeading) {
-            // Always there, so its session is not opened again each time
-            // it comes back; out of sight while the hands are on the screen.
-            terminal($terminalFront)
-                .opacity(driving ? 0 : 1)
-                .allowsHitTesting(!driving)
-                .accessibilityHidden(driving)
-                .placed(in: terminalFront ? layout.front : layout.dock)
+    private func page(_ layout: MachineLayout) -> some View {
+        let story = story
+        return ZStack(alignment: .topLeading) {
+            // Wherever nothing else takes it, a tap ends a machine that fills
+            // the phone.
+            Color.clear.contentShape(.rect)
+                .onTapGesture { if isLevel { place = .whole } }
 
-            // One view, in the frame or as the terminal's tile: the page
-            // is never loaded a second time.
-            screen(ScreenStage(
-                camera: terminalFront ? .constant(ScreenTile.camera) : $camera,
-                isTile: terminalFront,
-                tap: driving ? { point in
-                    place(point)
-                    remote?.click()
-                } : nil,
-                pointer: driving ? pointer : nil))
-                // One layer, so the corners are one clip on the whole
-                // screen. Clipped piece by piece, SwiftUI loses the
-                // pointer's arrow near the frame's bottom edge.
-                .compositingGroup()
-                .clipShape(.rounded(terminalFront ? Radius.inset : Radius.card))
-                .outlined(in: .rounded(terminalFront ? Radius.inset : Radius.card), focused: driving)
-                .opacity(view.offline ? 0.5 : 1)
-                .overlay {
-                    if terminalFront {
-                        Color.clear
-                            .contentShape(.rect)
-                            .onTapGesture { terminalFront = false }
-                            .accessibilityElement()
-                            .accessibilityLabel("The screen, live. Brings the screen back")
-                            .accessibilityAddTraits(.isButton)
-                    }
-                }
-                .placed(in: terminalFront ? layout.tile : layout.screen)
+            trackpad(layout)
+            machine(layout)
 
-            if driving {
-                Trackpad(
-                    showsLegend: !pointerMoved,
-                    move: { slide in
-                        pointerMoved = true
-                        place(CGPoint(x: pointer.x + slide.width * camera.pointerGain,
-                                      y: pointer.y + slide.height * camera.pointerGain))
-                    },
-                    click: { remote?.click() },
-                    rightClick: { remote?.click(.right) },
-                    // The page follows the fingers, as on a laptop.
-                    scroll: { slide in
-                        remote?.scroll(dx: -slide.width * camera.pointerGain, dy: -slide.height * camera.pointerGain)
-                    },
-                    hold: { down in
-                        buttonDown = down
-                        remote?.button(.left, down: down)
-                    },
-                    showTerminal: { terminalFront = true })
-                    // The keyboard rises over the same rectangle.
-                    .opacity(keyboardUp ? 0 : 1)
-                    .allowsHitTesting(!keyboardUp)
-                    .accessibilityHidden(keyboardUp)
-                    .placed(in: layout.hands)
-                    .transition(.opacity)
-                    .zIndex(1)
-
-                // Last: the arrow key's pad opens over the frame.
-                keyRow
-                    .placed(in: layout.keys)
-                    .transition(.opacity)
-                    .zIndex(2)
+            VStack(spacing: 0) {
+                header
+                Spacer(minLength: 0)
             }
+            .opacity(isLevel ? 0 : 1)
+            .allowsHitTesting(!isLevel)
+
+            foot(layout, story)
+                .frame(width: layout.size.width, height: layout.size.height, alignment: .bottomLeading)
         }
         .frame(width: layout.size.width, height: layout.size.height, alignment: .topLeading)
-        .overlay(alignment: .bottom) {
-            if !inControl { bar }
+        .onChange(of: wanted, initial: true) { old, new in
+            withAnimation(old == new || !visible ? nil : Motion.turn(reduced: reduceMotion)) { stand(new, in: layout) }
         }
-        .animation(Motion.arrive(reduced: reduceMotion), value: inControl)
-        .animation(Motion.arrive(reduced: reduceMotion), value: userHolds)
-        .animation(Motion.arrive(reduced: reduceMotion), value: terminalFront)
+        .onChange(of: layout.face(stance)) { _, size in camera.resize(to: size) }
+        .animation(Motion.tone, value: lit)
+        .animation(Motion.rise(reduced: reduceMotion), value: layout.bar)
         .animation(Motion.rise(reduced: reduceMotion), value: keyboardUp)
-        .onChange(of: layout.screen.size, initial: true) { _, size in camera.resize(to: size) }
+    }
+
+    private var isLevel: Bool {
+        if case .level = stance { true } else { false }
+    }
+
+    /// Takes a stance, and the camera that goes with it.
+    private func stand(_ new: MachineStance, in layout: MachineLayout) {
+        stance = new
+        camera.resize(to: layout.face(new))
+        switch new {
+        case .hands:
+            // The pointer starts in the middle of what the user sees.
+            camera.go(to: new.stop)
+            pointer = camera.centre
+            remote?.movePointer(to: pointer)
+        default:
+            camera.go(to: new.stop, centredOn: new == .near ? looksAt : nil)
+        }
+    }
+
+    // MARK: The machine
+
+    private func machine(_ layout: MachineLayout) -> some View {
+        Slab(pose: layout.pose(stance)) {
+            screen(ScreenStage(
+                camera: $camera,
+                gestures: stance == .near || stance == .hands || isLevel,
+                tap: tapped,
+                pointer: driving ? pointer : nil))
+                .opacity(lit ? (view.offline ? 0.5 : 1) : 0)
+                .background(Palette.card)
+                .contentShape(.rect)
+                // Off, a tap on it starts it.
+                .onTapGesture { if shown == .asleep { actions.wake() } }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(lit ? "The machine's screen" : story.title)
+        }
+    }
+
+    private func tapped(_ point: CGPoint) {
+        switch stance {
+        case .hands:
+            place(pointerAt: point)
+            remote?.click()
+        case .whole:
+            looksAt = point
+            place = .near
+        case .near, .level: place = .whole
+        case .asleep: break
+        }
+    }
+
+    private func trackpad(_ layout: MachineLayout) -> some View {
+        let open = driving && !keyboardUp
+        return Trackpad(
+            showsLegend: !pointerMoved,
+            move: { slide in
+                pointerMoved = true
+                place(pointerAt: CGPoint(x: pointer.x + slide.width * camera.pointerGain,
+                                         y: pointer.y + slide.height * camera.pointerGain))
+            },
+            click: { remote?.click() },
+            rightClick: { remote?.click(.right) },
+            // The page follows the fingers, as on a laptop.
+            scroll: { slide in
+                remote?.scroll(dx: -slide.width * camera.pointerGain, dy: -slide.height * camera.pointerGain)
+            },
+            hold: { down in
+                buttonDown = down
+                remote?.button(.left, down: down)
+            })
+            .frame(width: layout.pad.width, height: layout.pad.height)
+            // It slides out from under the screen, and back to make room
+            // for the keyboard.
+            .offset(x: layout.pad.minX, y: open ? layout.pad.minY : layout.pad.minY - Spacing.xxl)
+            .opacity(open ? 1 : 0)
+            .allowsHitTesting(open)
+            .accessibilityHidden(!open)
     }
 
     /// Puts the pointer on a desktop pixel: on the machine, and in the
     /// frame, which pans to keep it in sight.
-    private func place(_ point: CGPoint) {
+    private func place(pointerAt point: CGPoint) {
         pointer = ScreenCamera.clamped(point)
         remote?.movePointer(to: pointer)
         camera.follow(pointer)
     }
 
-    // MARK: Watching: Take control. Held without a live screen here: Hand back, or Continue
+    // MARK: Over it
 
-    private var bar: some View {
-        ZStack {
-            if userHolds {
-                heldBar
-                    .transition(.opacity.combined(with: .offset(y: Spacing.m)))
-            } else if !terminalFront {
-                // In front, the terminal's key row is the bar.
-                watchBar
-                    .transition(.opacity.combined(with: .offset(y: Spacing.m)))
+    private var header: some View {
+        ScreenHeader(
+            title: driving ? "You're driving" : nil, detail: driving ? "The agent sees this too" : nil, overContent: false
+        ) {
+            IconButton("chevron.left", label: "Back to thread", action: close)
+        } trailing: {
+            if driving {
+                Button(action: actions.handBack) { BusyLabel("Hand back", busy: view.controlPending) }
+                    .buttonStyle(.action(.primary, fullWidth: false))
+                    .disabled(view.controlPending)
+                    .transition(.swap)
             }
         }
-        .floatingBarInset()
     }
 
-    private var canTakeControl: Bool {
-        guard !view.offline, !view.controlPending, screenConnected, view.showsScreen else { return false }
-        return view.control != .user
-    }
+    // MARK: Under it: the words, and the bar
 
-    private var watchBar: some View {
-        Button {
-            if warned {
-                actions.takeControl()
-            } else {
-                withAnimation(Motion.arrive(reduced: reduceMotion)) { warningUp = true }
-            }
-        } label: {
-            BusyLabel("Take control", busy: view.controlPending)
-        }
-        .buttonStyle(.action(.primary, fullWidth: true))
-        .disabled(!canTakeControl)
-        .padding(.horizontal, Layout.barInset)
-        .floatingBar()
-    }
-
-    private var heldBar: some View {
-        HStack(spacing: Spacing.s) {
-            if !view.takenHere {
-                Button("Continue") {
-                    withAnimation(Motion.arrive(reduced: reduceMotion)) { warningUp = true }
+    @ViewBuilder
+    private func foot(_ layout: MachineLayout, _ story: MachineStory) -> some View {
+        VStack(alignment: .leading, spacing: MachineLayout.gap) {
+            switch stance {
+            case .hands:
+                keyRow
+                    .padding(.horizontal, Layout.barInset + Spacing.xxs)
+                    .floatingBar()
+                    .transition(.foot)
+            case .level:
+                EmptyView()
+            case .asleep, .whole, .near:
+                MachineWords(story: story, height: wordsHeight)
+                    .transition(.words)
+                HStack(spacing: Spacing.s) {
+                    bar(story.next)
+                    if lit {
+                        IconButton(
+                            "arrow.up.left.and.arrow.down.right", label: "Fill the phone, sideways",
+                            diameter: Layout.barHeight
+                        ) { place = .level(clockwise: true) }
+                            .transition(.swap)
+                    }
                 }
-                .buttonStyle(.action(.secondary, fullWidth: true))
-                .disabled(!screenConnected || view.controlPending)
+                .transition(.foot)
             }
-            handBackButton(fullWidth: view.takenHere)
         }
-        .padding(.horizontal, Layout.barInset)
-        .floatingBar()
+        .padding(.horizontal, Layout.edge)
+        .padding(.bottom, layout.size.height - layout.bar - Layout.barHeight)
     }
 
-    private func handBackButton(fullWidth: Bool) -> some View {
-        Button(action: actions.handBack) {
-            BusyLabel("Hand back", busy: view.controlPending)
+    private func bar(_ next: MachineStory.Next) -> some View {
+        MachineBar(title: next.title, symbol: next.symbol, enabled: next != .wait, busy: view.controlPending) {
+            switch next {
+            case .takeControl: takeControl(asks: !warned)
+            case .continueHere: takeControl(asks: true)
+            case .handBack: actions.handBack()
+            case .start: actions.wake()
+            case .retry: actions.retry()
+            case .wait: break
+            }
         }
-        .buttonStyle(.action(.primary, fullWidth: fullWidth))
-        .disabled(view.controlPending)
+    }
+
+    private func takeControl(asks: Bool) {
+        if asks {
+            withAnimation(Motion.arrive(reduced: reduceMotion)) { warningUp = true }
+        } else {
+            actions.takeControl()
+        }
     }
 
     // MARK: In control: the key row and typing
@@ -362,8 +409,7 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
         return held
     }
 
-    /// Control was lost, the terminal came in front, the panel closed or
-    /// the app went inactive: the keyboard goes, what was still queued is
+    /// Control was lost, the panel closed or the app went inactive: the keyboard goes, what was still queued is
     /// dropped, and a button held on the trackpad is released.
     private func letGo() {
         keyboardUp = false
@@ -379,6 +425,16 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
 
     private func dismissWarning() {
         withAnimation(Motion.dismiss(reduced: reduceMotion)) { warningUp = false }
+    }
+}
+
+private extension AnyTransition {
+    /// One bar giving way to another at the foot of the page: out, then in,
+    /// and the new one rises into its place.
+    static var foot: AnyTransition {
+        .asymmetric(
+            insertion: .opacity.combined(with: .offset(y: Motion.riseDistance)).animation(Motion.swapIn),
+            removal: .opacity.animation(Motion.swapOut))
     }
 }
 
@@ -403,66 +459,12 @@ private extension ArrowKey.Direction {
 /// user's pointer over it.
 struct ScreenStage {
     var camera: Binding<ScreenCamera>
-    /// The screen is the terminal's live tile: it only shows.
-    var isTile: Bool
-    /// In control: a tap on the screen, as a desktop pixel.
-    var tap: ((CGPoint) -> Void)?
+    /// Two fingers zoom and one pans.
+    var gestures: Bool
+    /// A tap on the screen, as a desktop pixel.
+    var tap: (CGPoint) -> Void
     /// The user's pointer, in desktop pixels, while it is drawn.
     var pointer: CGPoint?
-}
-
-/// The screen as a live tile in the terminal's top bar, while the terminal
-/// is in front.
-enum ScreenTile {
-    static let size = CGSize(width: 64, height: 40)
-    /// From the terminal's top and trailing edges.
-    static let inset: CGFloat = 10
-    /// The whole desktop: the tile has the desktop's shape, so Fill is Fit.
-    static let camera = ScreenCamera(viewport: size)
-}
-
-/// Where the deck's parts sit under the header. The frame is 16:15 unless
-/// the phone is too short for it over the key row and the keyboard; then it
-/// is shorter in every state, so it never resizes.
-private struct DeckLayout {
-    let size: CGSize
-    /// The screen frame.
-    let screen: CGRect
-    /// The key row, 8 under the frame.
-    let keys: CGRect
-    /// Under the key row: the trackpad, over the keyboard's rectangle.
-    let hands: CGRect
-    /// The terminal docked: under the frame, above the bottom bar.
-    let dock: CGRect
-    /// The terminal in front: the frame's place, and its key row's.
-    let front: CGRect
-    /// The screen as the terminal's tile.
-    let tile: CGRect
-
-    init(size: CGSize, keyboard: CGFloat) {
-        self.size = size
-        let width = max(0, size.width - Layout.sheetInset * 2)
-        let rowHeight = Spacing.s + Layout.tapTarget
-        let height = max(0, min(width * 15 / 16, size.height - rowHeight - Layout.edgeVertical - keyboard))
-        let bottom = size.height - Layout.edgeVertical
-        screen = CGRect(x: Layout.sheetInset, y: 0, width: width, height: height)
-        keys = CGRect(x: Layout.edge, y: height + Spacing.s, width: max(0, size.width - Layout.edge * 2),
-                      height: Layout.tapTarget)
-        hands = CGRect(x: Layout.sheetInset, y: keys.maxY + Spacing.s, width: width,
-                       height: max(0, bottom - keys.maxY - Spacing.s))
-        dock = CGRect(x: Layout.sheetInset, y: height + Spacing.s, width: width,
-                      height: max(0, bottom - Layout.barHeight - Spacing.s - height - Spacing.s))
-        front = CGRect(x: Layout.sheetInset, y: 0, width: width, height: keys.maxY)
-        tile = CGRect(origin: CGPoint(x: screen.maxX - ScreenTile.inset - ScreenTile.size.width, y: ScreenTile.inset),
-                      size: ScreenTile.size)
-    }
-}
-
-private extension View {
-    /// At a rectangle of the deck, measured from its top-left corner.
-    func placed(in rect: CGRect) -> some View {
-        frame(width: rect.width, height: rect.height).offset(x: rect.minX, y: rect.minY)
-    }
 }
 
 /// What taking control means, in plain words (handoff 8.1). Presented
@@ -496,83 +498,6 @@ private struct TakeControlWarning: View {
                 .type(.body)
                 .foregroundStyle(Palette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-}
-
-// MARK: - The screen area's states
-
-/// What the screen area shows for each phase but the live page. Asleep, a
-/// tap on the frame (or its button) starts the machine: looking at the
-/// panel never does.
-struct MachineScreenMessage: View {
-    let phase: LiveViewPhase
-    let retry: () -> Void
-    var allowsRetry = true
-    var wake: () -> Void = {}
-
-    var body: some View {
-        EmptyState(mark: mark, title: title, detail: detail) {
-            if canRetry {
-                Button("Try again", action: retry)
-                    .buttonStyle(.action(.secondary, size: .small))
-            } else if phase == .asleep {
-                Button("Start the machine", action: wake)
-                    .buttonStyle(.action(.secondary, size: .small))
-            }
-        }
-        .background(Palette.card)
-        // Asleep, a tap anywhere on the frame starts it too.
-        .contentShape(.rect)
-        .onTapGesture { if phase == .asleep { wake() } }
-    }
-
-    private var mark: EmptyMark {
-        switch phase {
-        case .loading, .starting, .waitingForMachine: .progress
-        default: .symbol(symbol)
-        }
-    }
-
-    private var symbol: String {
-        switch phase {
-        case .asleep: "moon.zzz"
-        case .unavailable: "display.trianglebadge.exclamationmark"
-        case .failed: "exclamationmark.triangle"
-        case .error: "exclamationmark.circle"
-        default: "display"
-        }
-    }
-
-    private var title: String {
-        switch phase {
-        case .idle: ""
-        case .loading: "Opening the screen…"
-        case .starting: "Starting the machine…"
-        case .waitingForMachine: "Waiting for a machine"
-        case .asleep: "The machine isn't running"
-        case .unavailable: "No screen right now"
-        case .failed: "The thread failed"
-        case .error(let text): text
-        case .showing, .sample: ""
-        }
-    }
-
-    private var detail: String? {
-        switch phase {
-        case .waitingForMachine: "It starts by itself when one is free."
-        case .asleep: "Tap to start it. A message starts it too."
-        case .unavailable: "The machine has no screen to show at the moment."
-        case .failed: "Its next message tries again on a new machine."
-        default: nil
-        }
-    }
-
-    private var canRetry: Bool {
-        guard allowsRetry else { return false }
-        switch phase {
-        case .unavailable, .error: return true
-        default: return false
         }
     }
 }

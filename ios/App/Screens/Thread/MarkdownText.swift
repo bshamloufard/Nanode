@@ -1,8 +1,9 @@
 import SwiftUI
+import UIKit
 
-/// Renders the agent's Markdown safely: inline Markdown through
-/// `AttributedString` (bold, italics, code, links), fenced code blocks as
-/// monospaced wells, headings as bold lines and list markers as bullets.
+/// The agent's words, set as a page is: headings, lists with their text
+/// hanging past the marker, quotes, tables and code, from the blocks
+/// `MarkdownBlocks` reads.
 ///
 /// Nothing is ever loaded: images are not rendered (an image's alt text is
 /// shown instead) and links go through the environment's `openURL`, which
@@ -17,136 +18,286 @@ struct MarkdownText: View {
 
     var body: some View {
         let blocks = MarkdownBlocks.split(source)
-        VStack(alignment: .leading, spacing: Spacing.m) {
+        VStack(alignment: .leading, spacing: 0) {
             ForEach(blocks.indices, id: \.self) { i in
-                MarkdownBlock(block: blocks[i]).equatable()
+                MarkdownBlock(block: blocks[i], gap: i == 0 ? 0 : Self.gap(between: blocks[i - 1], and: blocks[i]))
+                    .equatable()
             }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// A heading stands nearer to what it opens than to what it ends, and
+    /// the items of a list nearer to one another than to the rest.
+    private static func gap(between above: MarkdownBlocks.Block, and below: MarkdownBlocks.Block) -> CGFloat {
+        switch (above, below) {
+        case (.item, .item): Spacing.s
+        case (.heading, _): Spacing.s
+        case (_, .heading): Spacing.xl
+        case (.paragraph, .item): Spacing.s + Spacing.xxs
+        case (.rule, _), (_, .rule): Spacing.l
+        default: Spacing.m + Spacing.xxs
         }
     }
 }
 
 private struct MarkdownBlock: View, Equatable {
     let block: MarkdownBlocks.Block
+    /// The room above it.
+    let gap: CGFloat
 
-    nonisolated static func == (a: MarkdownBlock, b: MarkdownBlock) -> Bool { a.block == b.block }
+    nonisolated static func == (a: MarkdownBlock, b: MarkdownBlock) -> Bool { a.block == b.block && a.gap == b.gap }
 
     var body: some View {
+        content.padding(.top, gap)
+    }
+
+    @ViewBuilder
+    private var content: some View {
         switch block {
-        case .text(let markdown):
-            Text(MarkdownBlocks.inline(markdown))
-                .type(.body)
-                .lineSpacing(5)
-                .foregroundStyle(Palette.text)
-                .tint(Palette.text)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        case .code(let code):
-            ScrollView(.horizontal) {
-                Text(code)
-                    .type(.mono)
-                    .foregroundStyle(Palette.textStrong)
-                    .textSelection(.enabled)
-                    .fixedSize()
-                    .padding(Spacing.m)
-            }
-            .scrollIndicators(.hidden)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Palette.card, in: .rounded(Radius.inset))
+        case .paragraph(let text):
+            MarkdownLine(text)
+        case .heading(let text, let level):
+            MarkdownLine(text, style: level < 3 ? .headline : .body, weight: .semibold)
+                .accessibilityAddTraits(.isHeader)
+        case .item(let item):
+            ListItem(item: item)
+        case .quote(let text):
+            MarkdownLine(text, color: Palette.textSecondary)
+                .padding(.leading, Spacing.l)
+                .overlay(alignment: .leading) {
+                    Capsule().fill(Palette.fillStrong).frame(width: 2)
+                }
+        case .code(let code, let language):
+            CodeBlock(code: code, language: language)
+        case .table(let rows, let hasHeader):
+            MarkdownTable(rows: rows, hasHeader: hasHeader)
+        case .rule:
+            RowDivider(inset: 0)
         }
     }
 }
 
-nonisolated enum MarkdownBlocks {
-    enum Block: Equatable {
-        /// A paragraph, still as Markdown: see ``inline(_:)``.
-        case text(String)
-        case code(String)
+/// A run of text, its inline Markdown applied.
+private struct MarkdownLine: View {
+    let text: String
+    let style: TypeStyle
+    let weight: Font.Weight?
+    let color: Color
+    @ScaledMetric private var codeSize: CGFloat
+
+    init(_ text: String, style: TypeStyle = .body, weight: Font.Weight? = nil, color: Color = Palette.text) {
+        self.text = text
+        self.style = style
+        self.weight = weight
+        self.color = color
+        _codeSize = ScaledMetric(wrappedValue: MarkdownBlocks.codeSize(in: style), relativeTo: style.relativeTo)
     }
 
-    /// The message's paragraphs and code blocks, their text not yet read.
-    static func split(_ source: String) -> [Block] {
-        var blocks: [Block] = []
-        var paragraph: [String] = []
-        var code: [String]?
+    var body: some View {
+        Text(MarkdownBlocks.inline(text, code: .system(size: codeSize, weight: weight, design: .monospaced)))
+            .type(style, weight: weight)
+            .lineSpacing(5)
+            .foregroundStyle(color)
+            .tint(Palette.text)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
 
-        func flushParagraph() {
-            let text = paragraph.joined(separator: "\n").trimmingCharacters(in: .newlines)
-            paragraph.removeAll()
-            guard !text.isEmpty else { return }
-            blocks.append(.text(text))
+/// An item of a list: its marker in a column of its own, so every line of
+/// its text starts where the first one does.
+private struct ListItem: View {
+    let item: MarkdownBlocks.Item
+    @ScaledMetric(relativeTo: .body) private var column: CGFloat = 20
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            marker
+                .frame(minWidth: isNumber ? column + Spacing.xs : column, alignment: .leading)
+            MarkdownLine(item.text, color: isDone ? Palette.textSecondary : Palette.text)
         }
+        .padding(.leading, CGFloat(min(item.depth, 3)) * column)
+        .accessibilityElement(children: .combine)
+    }
 
-        for rawLine in source.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = String(rawLine)
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                if let open = code {
-                    blocks.append(.code(open.joined(separator: "\n")))
-                    code = nil
-                } else {
-                    flushParagraph()
-                    code = []
+    private var isNumber: Bool {
+        if case .number = item.marker { return true }
+        return false
+    }
+
+    private var isDone: Bool { item.marker == .task(done: true) }
+
+    @ViewBuilder
+    private var marker: some View {
+        switch item.marker {
+        case .bullet:
+            Text(item.depth == 0 ? "•" : "◦")
+                .type(.body)
+                .foregroundStyle(Palette.textTertiary)
+        case .number(let number):
+            Text(number)
+                .type(.body)
+                .monospacedDigit()
+                .foregroundStyle(Palette.textTertiary)
+        case .task(let done):
+            Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                .icon(.small, weight: .regular)
+                .foregroundStyle(done ? Palette.textSecondary : Palette.textFaint)
+                .accessibilityLabel(done ? "Done" : "To do")
+        }
+    }
+}
+
+// MARK: - Code
+
+/// A block of code: what to type, or what something says. It scrolls
+/// sideways rather than wrapping, and copies in one tap.
+private struct CodeBlock: View {
+    let code: String
+    let language: String?
+    @State private var copies = 0
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            Text(code)
+                .type(.mono)
+                .lineSpacing(4)
+                .foregroundStyle(Palette.textStrong)
+                .textSelection(.enabled)
+                .fixedSize()
+                .padding(.vertical, Spacing.m + Spacing.xxs)
+                .padding(.leading, Spacing.l)
+                // The first line ends clear of the copy button.
+                .padding(.trailing, Layout.tapTarget)
+        }
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.card, in: .rounded(Radius.row))
+        .overlay(alignment: .topTrailing) { copy }
+        .accessibilityLabel(language.map { "\($0) code" } ?? "Code")
+    }
+
+    private var copy: some View {
+        Button {
+            UIPasteboard.general.string = code
+            copies += 1
+        } label: {
+            CopyGlyph(copies: copies)
+                .frame(width: Layout.tapTarget, height: Layout.tapTarget)
+                // The code scrolls under it.
+                .background(Palette.card, in: .rounded(Radius.row))
+        }
+        .buttonStyle(.press(.icon))
+        .sensoryFeedback(.success, trigger: copies)
+        .accessibilityLabel("Copy the code")
+    }
+}
+
+/// The copy glyph, a check for a moment after each copy.
+struct CopyGlyph: View {
+    let copies: Int
+    @State private var copied = false
+
+    var body: some View {
+        Image(systemName: copied ? "checkmark" : "square.on.square")
+            .icon(.small, weight: .medium)
+            .foregroundStyle(copied ? Palette.text : Palette.textTertiary)
+            .contentTransition(.symbolEffect(.replace))
+            .task(id: copies) {
+                guard copies > 0 else { return }
+                copied = true
+                try? await Task.sleep(for: .seconds(1.6))
+                if !Task.isCancelled { copied = false }
+            }
+    }
+}
+
+// MARK: - Tables
+
+/// A table as wide as what it says, scrolled sideways past the page. A
+/// long cell wraps before it makes the table too wide to follow.
+private struct MarkdownTable: View {
+    let rows: [[String]]
+    let hasHeader: Bool
+    @ScaledMetric(relativeTo: .callout) private var codeSize = MarkdownBlocks.codeSize(in: .callout)
+
+    private var columns: Int { rows.map(\.count).max() ?? 0 }
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            Grid(alignment: .topLeading, horizontalSpacing: Spacing.xl, verticalSpacing: 0) {
+                ForEach(rows.indices, id: \.self) { row in
+                    if row > 0 {
+                        RowDivider(inset: 0).gridCellColumns(columns).gridCellUnsizedAxes(.horizontal)
+                    }
+                    GridRow {
+                        ForEach(0..<columns, id: \.self) { column in
+                            cell(row, column)
+                        }
+                    }
                 }
-                continue
-            }
-            if code != nil {
-                code?.append(line)
-            } else if line.trimmingCharacters(in: .whitespaces).isEmpty {
-                flushParagraph()
-            } else {
-                paragraph.append(rewrite(line))
             }
         }
-        if let open = code {
-            // A fence still streaming: show what has arrived.
-            blocks.append(.code(open.joined(separator: "\n")))
-        }
-        flushParagraph()
-        return blocks
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .scrollClipDisabled()
     }
 
-    /// Block syntax that inline parsing leaves alone: headings become bold
-    /// lines, list markers become bullets, quotes lose their marker.
-    private static func rewrite(_ line: String) -> String {
-        let trimmed = line.drop { $0 == " " }
-        let indent = String(repeating: " ", count: line.count - trimmed.count)
-        if let hashes = trimmed.firstIndex(where: { $0 != "#" }), hashes != trimmed.startIndex,
-           trimmed.distance(from: trimmed.startIndex, to: hashes) <= 6, trimmed[hashes] == " " {
-            let title = trimmed[hashes...].trimmingCharacters(in: .whitespaces)
-            return "**\(title)**"
+    private func cell(_ row: Int, _ column: Int) -> some View {
+        let isHeader = hasHeader && row == 0
+        return AtMost(width: 220) {
+            Text(MarkdownBlocks.inline(
+                rows[row].indices.contains(column) ? rows[row][column] : "",
+                code: .system(size: codeSize, design: .monospaced)))
+                .type(.callout, weight: isHeader ? .semibold : .regular)
+                .lineSpacing(3)
+                .foregroundStyle(isHeader || column == 0 ? Palette.text : Palette.textStrong)
+                .tint(Palette.text)
+                .textSelection(.enabled)
         }
-        if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
-            return indent + "•  " + trimmed.dropFirst(2)
-        }
-        if trimmed.hasPrefix("> ") {
-            return indent + trimmed.dropFirst(2)
-        }
-        return line
+        .padding(.vertical, Spacing.s + Spacing.xxs)
+    }
+}
+
+/// As wide as its content asks, up to a width past which it wraps. (A
+/// frame's maximum does not do this where nothing is proposed, as inside a
+/// sideways scroll view.)
+private struct AtMost: SwiftUI.Layout {
+    let width: CGFloat
+
+    private func proposal(for subview: LayoutSubview) -> ProposedViewSize {
+        subview.sizeThatFits(.unspecified).width <= width ? .unspecified : ProposedViewSize(width: width, height: nil)
     }
 
-    /// The words of some Markdown without its markers, for a preview of a
-    /// line or two where a code span's backticks would only be noise.
-    static func words(_ raw: String) -> String {
-        let lines = raw.split(separator: "\n", omittingEmptySubsequences: true).map { rewrite(String($0)) }
-        return String(inline(lines.joined(separator: "\n")).characters)
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        return subview.sizeThatFits(self.proposal(for: subview))
     }
 
-    /// The text of a paragraph, its inline Markdown applied.
-    static func inline(_ raw: String) -> AttributedString {
-        // While text streams, close an unfinished ** or ` so the markers
-        // never flash as literal characters.
-        var text = raw
-        if raw.components(separatedBy: "**").count % 2 == 0 { text += "**" }
-        if raw.filter({ $0 == "`" }).count % 2 == 1 { text += "`" }
-        let options = AttributedString.MarkdownParsingOptions(
-            allowsExtendedAttributes: false,
-            interpretedSyntax: .inlineOnlyPreservingWhitespace,
-            failurePolicy: .returnPartiallyParsedIfPossible
-        )
-        var attributed = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        subview.place(at: bounds.origin, proposal: self.proposal(for: subview))
+    }
+}
+
+// MARK: - Inline
+
+extension MarkdownBlocks {
+    /// Monospaced letters look larger than the text they stand in: a step
+    /// smaller, they are as tall.
+    static func codeSize(in style: TypeStyle) -> CGFloat { style.size * 0.91 }
+
+    /// The text of a paragraph, its inline Markdown applied. Code is set in
+    /// its own letters and nothing more: a page full of names does not
+    /// become a page full of boxes.
+    static func inline(_ raw: String, code: Font) -> AttributedString {
+        let text = closed(raw)
+        var attributed = (try? AttributedString(markdown: text, options: inlineOptions)) ?? AttributedString(text)
         for run in attributed.runs {
             if let intent = run.inlinePresentationIntent, intent.contains(.code) {
-                attributed[run.range].font = .system(size: 14.5, design: .monospaced)
-                attributed[run.range].backgroundColor = Palette.fillQuiet
+                attributed[run.range].font = code
             }
             if run.link != nil {
                 attributed[run.range].underlineStyle = .single

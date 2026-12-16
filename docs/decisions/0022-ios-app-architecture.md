@@ -80,7 +80,7 @@ all:
 | "VM ready" before a thread exists | No machine until a thread is created | The connection's state in that place |
 | "Pick up where you left off" suggestions | Nothing | The three most recent threads, or nothing |
 | "Plan first" | No plan mode | Left out; the chips are repository, base branch and model |
-| A plan card, "2 of 4" steps | No plan; tool calls as items | A Steps card in the same language: one row per tool call, its state, tap for the command and output. No count of a total |
+| A plan card, "2 of 4" steps | No plan; tool calls as items | Each stretch of work as one sentence that unfolds to its steps, each a tap from its command and output (decision [0034](0034-ios-thread-as-a-story.md)). No count of a total |
 | A thumbnail of the live VM in the thread | No screenshot route | A machine card with its state and the newest tool line; the live view itself is in the machine panel (phase C) |
 | A decision sheet with options to choose between | Approvals: approve or deny | The same sheet with the request, its details, Approve and Deny. Only a push to a default branch is shown as enforced; every other kind reads as the agent's own request (handoff, section 8) |
 | "Changes" with per-file counts, checks | `GET …/diff` (only while the thread is awake), no checks | Counts parsed from the diff when the thread is awake (phase D); no checks row |

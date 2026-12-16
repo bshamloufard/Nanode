@@ -50,7 +50,7 @@ final class LiveAppModel: AppModel {
     /// The open thread's screenshot and recording thumbnails.
     @ObservationIgnored private let thumbnails = ArtifactThumbnails()
     @ObservationIgnored private let push = PushCoordinator.shared
-    /// The machine panel's terminal (phase D).
+    /// The thread's terminal (phase D).
     @ObservationIgnored private let terminals = TerminalController()
     /// A thread a push's tap asked for before the session was running.
     @ObservationIgnored private var pushThread: String?
@@ -79,10 +79,12 @@ final class LiveAppModel: AppModel {
         var hasOlder = false
         var isLoadingOlder = false
         var loaded = false
-        var answered: Set<String> = []
+        /// The approvals decided here that the log does not hold yet.
+        var answered: [String: Bool] = [:]
         var expiredArtifacts: Set<String> = []
-        /// The "Changes" card's files per turn end (nil: read, nothing to show).
-        var changes: [String: [FileChangeState]?] = [:]
+        /// What had changed as each turn ended, by turn end. Empty: asked
+        /// for, and none came.
+        var changes: [String: [RepoDiffState]] = [:]
         /// The model last picked here, and which request carries it.
         var modelChange: ModelChange?
         var modelRequest = 0
@@ -171,7 +173,7 @@ final class LiveAppModel: AppModel {
             openMachine: {},
             markRead: { [weak self] in self?.markRead() },
             loadChanges: { [weak self] id in self?.loadChanges(after: id) },
-            openTerminal: { [weak self] id in self?.terminals.show(id) },
+            openTerminal: { [weak self] id in self?.terminals.select(id) },
             changeModel: { [weak self] id, effort in self?.changeModel(id, effort: effort) },
             // A thread this one started, or the one that started it: as a
             // tap on its row in the thread list.
@@ -698,7 +700,7 @@ final class LiveAppModel: AppModel {
     /// Only ever called from a tap on the approval's own card or sheet.
     private func decide(_ approvalID: String, approve: Bool) {
         guard let current = open, let approval = UUIDString(approvalID), let engine = signedIn?.engine else { return }
-        open?.answered.insert(approvalID)
+        open?.answered[approvalID] = approve
         redrawThread()
         Task {
             do {
@@ -706,7 +708,7 @@ final class LiveAppModel: AppModel {
                     threadID: current.id, approvalID: approval, decision: approve ? .approved : .denied)
             } catch {
                 if self.open?.id == current.id {
-                    self.open?.answered.remove(approvalID)
+                    self.open?.answered[approvalID] = nil
                     self.redrawThread()
                 }
                 self.show(Self.message(error))
@@ -790,7 +792,9 @@ final class LiveAppModel: AppModel {
             var steer = false
             if case .message(let message) = row.kind { steer = message.mode == .steer }
             var failure: String?
-            if case .failed(let code, _) = row.state { failure = code.rawValue }
+            if case .failed(let code, let message) = row.state {
+                failure = message.isEmpty ? code.rawValue : message
+            }
             return PendingSend(clientMsgID: Self.messageID(row), text: text, isSteer: steer, failure: failure)
         }
         let inputs = ThreadInputs(
@@ -815,7 +819,8 @@ final class LiveAppModel: AppModel {
             needsDecision: needsDecision)
         let now = Date()
         var next = ThreadMapper.screen(inputs, now: now)
-        next.entries = withChanges(next.entries, current: current, turnOpen: next.turnOpen)
+        let awake = threads.first { $0.id == current.id }?.state == .active
+        next.entries = ThreadMapper.withChanges(next.entries, read: current.changes, mayAsk: awake && !next.turnOpen)
         if thread != next { thread = next }
         machine.update(
             threadID: current.id, thread: threads.first { $0.id == current.id },
@@ -1053,38 +1058,16 @@ final class LiveAppModel: AppModel {
     /// once for that turn end, only while the thread is awake. A failure
     /// or an empty diff shows nothing.
     private func loadChanges(after turnEndID: String) {
-        guard let current = open, current.changes.index(forKey: turnEndID) == nil,
+        guard let current = open, current.changes[turnEndID] == nil,
               threads.first(where: { $0.id == current.id })?.state == .active else { return }
-        open?.changes[turnEndID] = .some(nil)
+        open?.changes[turnEndID] = []
         let threadID = current.id
         Task {
             let result = await self.readDiff(threadID.rawValue)
             guard self.open?.id == threadID else { return }
-            if case .success(let repos) = result {
-                let files = DiffParser.changedFiles(repos)
-                self.open?.changes[turnEndID] = files.isEmpty ? .some(nil) : .some(files)
-            }
+            if case .success(let repos) = result { self.open?.changes[turnEndID] = repos }
             self.redrawThread()
         }
-    }
-
-    /// The "Changes" card goes after the latest turn end: as a marker that
-    /// asks for the diff while the thread is awake and it was never read,
-    /// with its files once read.
-    private func withChanges(_ entries: [TimelineEntry], current: OpenThread, turnOpen: Bool) -> [TimelineEntry] {
-        guard let index = entries.lastIndex(where: { if case .turnEnd = $0 { true } else { false } }),
-              case .turnEnd(let end) = entries[index] else { return entries }
-        let card: ChangesState
-        if let read = current.changes[end.id] {
-            guard let files = read else { return entries }
-            card = ChangesState(id: end.id, files: files)
-        } else {
-            guard !turnOpen, threads.first(where: { $0.id == current.id })?.state == .active else { return entries }
-            card = ChangesState(id: end.id, files: nil)
-        }
-        var result = entries
-        result.insert(.changes(card), at: index + 1)
-        return result
     }
 
     // MARK: Background tasks

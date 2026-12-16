@@ -2,7 +2,7 @@ import Foundation
 import NanodeClient
 import NanodeProto
 
-/// The machine panel's terminal (handoff section 6, Terminal; section 8,
+/// The thread's terminal sheet (handoff section 6, Terminal; section 8,
 /// items 6 and 7), on the engine's terminal channels.
 ///
 /// Attached only while the terminal area is on screen with an emulator,
@@ -109,7 +109,7 @@ final class TerminalController {
             newSince = nil
             state = TerminalPanelState(
                 terminals: Self.tabs([]), selectedID: state.selectedID, phase: .idle,
-                notice: nil, expandRequest: state.expandRequest)
+                notice: nil)
             setSelected(TerminalPanelState.agentID)
             wakeAsked = false
         }
@@ -157,12 +157,6 @@ final class TerminalController {
         reconsider()
     }
 
-    /// The thread on screen asks for a terminal (a step's "Open in terminal").
-    func show(_ terminalID: String) {
-        state.expandRequest += 1
-        select(terminalID)
-    }
-
     // MARK: What the screen asks
 
     var actions: TerminalActions {
@@ -192,7 +186,7 @@ final class TerminalController {
         }
     }
 
-    private func select(_ id: String) {
+    func select(_ id: String) {
         guard id != state.selectedID || handle == nil else { return }
         leave()
         setSelected(id)
