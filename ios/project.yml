@@ -160,9 +160,14 @@ targets:
       - path: App/Model/DiffParser.swift
       - path: App/Model/WorkStory.swift
       - path: App/Model/StepEvidence.swift
+      - path: App/Model/TurnReading.swift
       - path: App/Model/MarkdownBlocks.swift
+      # What the Live Activity shows, from what the control plane sends it.
+      - path: App/Live/LiveCard.swift
+      - path: App/Live/LiveHand.swift
       # The status mark's model (shapes, states and morphs) and its shader source.
       - path: App/DesignSystem/StatusMark/StatusMarkModel.swift
+      - path: App/DesignSystem/Palette.swift
       - path: App/DesignSystem/StatusMark/StatusMarkPalette.swift
       - path: App/DesignSystem/StatusMark/StatusMarkShader.swift
       # Its view and renderer: which of a mark's layers is up.

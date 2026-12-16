@@ -842,9 +842,7 @@ nonisolated enum ThreadMapper {
             switch item.item.detail {
             case .toolCall(let call) where call.channel == .agent: helpers += 1
             case .toolCall(let call) where call.agentID != nil: continue
-            case .toolCall(let call): mark = call.channel == .files ? .write : .work
-            case .reasoning: mark = .think
-            case .agentMessage, .unknown: mark = .work
+            case .toolCall, .reasoning, .agentMessage, .unknown: mark = item.item.mark
             }
         }
         let text = helpers == 0 ? "Working" : helpers == 1 ? "Running a helper" : "Running \(helpers) helpers"
@@ -916,11 +914,7 @@ nonisolated enum ThreadMapper {
         switch state {
         case .open: return .running
         case .interrupted: return .interrupted
-        case .completed:
-            guard let tool else { return .ok }
-            if tool == .error { return .error }
-            if tool == .running { return .interrupted }
-            return .ok
+        case .completed: return StepStatus(ended: tool)
         }
     }
 
@@ -956,7 +950,7 @@ nonisolated enum ThreadMapper {
         if kind == .pushDefaultBranch, let push = request.pushDetails {
             details = [
                 ApprovalDetail(label: "Repository", value: push.repo, mono: true),
-                ApprovalDetail(label: "Branch", value: branchName(push.ref), mono: true),
+                ApprovalDetail(label: "Branch", value: push.ref.branchName, mono: true),
                 ApprovalDetail(label: "Commits", value: "\(shortSHA(push.oldSHA, created: true)) → \(shortSHA(push.newSHA, created: false))", mono: true),
             ]
         } else {
@@ -1023,18 +1017,9 @@ nonisolated enum ThreadMapper {
             return TurnEndState(id: id, outcome: .completed, detail: detail)
         }
         if end.status == .aborted {
-            let reason: String
-            switch end.abortedBy {
-            case .some(.user): reason = "Stopped by you"
-            case .some(.maxTurn): reason = "Stopped: the turn reached its longest time"
-            case .some(.noEvents): reason = "Stopped: the machine went quiet"
-            case .some(.offline): reason = "Stopped: the machine was lost"
-            default: reason = "Stopped"
-            }
-            return TurnEndState(id: id, outcome: .stopped(reason: reason), detail: detail)
+            return TurnEndState(id: id, outcome: .stopped(reason: end.stopReason), detail: detail)
         }
-        let message = end.error.map { $0.message.isEmpty ? $0.code.rawValue : $0.message } ?? "The turn failed"
-        return TurnEndState(id: id, outcome: .failed(message: message), detail: detail)
+        return TurnEndState(id: id, outcome: .failed(message: end.failure), detail: detail)
     }
 
     /// The states worth a line in the conversation; the rest only move the
@@ -1093,11 +1078,7 @@ nonisolated enum ThreadMapper {
         let new = String(push.newSHA.prefix(7))
         let commits = push.newSHA == zeros ? "deleted"
             : push.oldSHA == zeros ? "new at \(new)" : "\(push.oldSHA.prefix(7)) → \(new)"
-        return .pushed(repo: push.repo, branch: branchName(push.ref), commits: commits)
-    }
-
-    private static func branchName(_ ref: String) -> String {
-        ref.hasPrefix("refs/heads/") ? String(ref.dropFirst("refs/heads/".count)) : ref
+        return .pushed(repo: push.repo, branch: push.ref.branchName, commits: commits)
     }
 
     private static func shortSHA(_ sha: String, created: Bool) -> String {
