@@ -74,14 +74,11 @@ final class DemoAppModel: AppModel {
                 try await DemoStories.flake(p)
                 try await DemoStories.flakePushed(p)
             }
-        case "machine", "files", "diff", "working": select("node22")
+        case "machine", "files", "diff", "terminal", "working": select("node22")
         case "task-output", "tasks-list": select("waiting")
         case "agent-sheet": select("agents")
         case "paused": select("ratelimit")
         case "shutdown": select("cimondays")
-        case "terminal":
-            select("node22")
-            demoStartsInTerminal = true
         case "machine-control":
             select("node22")
             demoControl = (.user, true)
@@ -109,8 +106,6 @@ final class DemoAppModel: AppModel {
     @ObservationIgnored private var demoServer: ServerConfig = .empty
     /// Who holds control when the panel first opens, and whether it was taken on this device.
     @ObservationIgnored private var demoControl: (holder: ControlState, here: Bool) = (.agent, false)
-    /// `-demoScene terminal`: the terminal comes in front once the panel is up to hear it.
-    @ObservationIgnored private var demoStartsInTerminal = false
     /// `-demoScene machine-asleep`: the machine waits for the user's tap.
     @ObservationIgnored private var demoMachineAsleep = false
 
@@ -126,10 +121,6 @@ final class DemoAppModel: AppModel {
                         offline: false, lastToolLine: self.thread?.machine.detail,
                         takenHere: self.demoControl.here)
                     self.demoControl = (.agent, false)
-                    if self.demoStartsInTerminal {
-                        self.demoStartsInTerminal = false
-                        self.terminal.expandRequest += 1
-                    }
                 } else {
                     // What it says stays: only control goes back.
                     self.machineView.control = .agent
@@ -167,7 +158,6 @@ final class DemoAppModel: AppModel {
             self.machineView.control = holder
             self.machineView.takenHere = holder == .user
             self.machineView.controlPending = false
-            self.toast = ToastState(text: holder == .user ? "You're driving. The agent still sees the screen." : "Back to the agent")
         }
     }
 
@@ -230,10 +220,7 @@ final class DemoAppModel: AppModel {
                     self.change(id) { $0.readChanges(after: turnEndID) }
                 }
             },
-            openTerminal: { [weak self] id in
-                self?.terminal.selectedID = id
-                self?.terminal.expandRequest += 1
-            },
+            openTerminal: { [weak self] id in self?.terminal.selectedID = id },
             changeModel: { [weak self] modelID, effort in
                 guard let self, let id = self.thread?.id else { return }
                 self.change(id) { t in

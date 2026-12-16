@@ -50,7 +50,7 @@ final class LiveAppModel: AppModel {
     /// The open thread's screenshot and recording thumbnails.
     @ObservationIgnored private let thumbnails = ArtifactThumbnails()
     @ObservationIgnored private let push = PushCoordinator.shared
-    /// The machine panel's terminal (phase D).
+    /// The thread's terminal (phase D).
     @ObservationIgnored private let terminals = TerminalController()
     /// A thread a push's tap asked for before the session was running.
     @ObservationIgnored private var pushThread: String?
@@ -173,7 +173,7 @@ final class LiveAppModel: AppModel {
             openMachine: {},
             markRead: { [weak self] in self?.markRead() },
             loadChanges: { [weak self] id in self?.loadChanges(after: id) },
-            openTerminal: { [weak self] id in self?.terminals.show(id) },
+            openTerminal: { [weak self] id in self?.terminals.select(id) },
             changeModel: { [weak self] id, effort in self?.changeModel(id, effort: effort) },
             // A thread this one started, or the one that started it: as a
             // tap on its row in the thread list.

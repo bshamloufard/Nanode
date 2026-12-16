@@ -1,5 +1,9 @@
 # Spec: the machine panel, redone as "Deck"
 
+> Replaced on 2026-12-16, except for the camera and the input, by
+> [decision 0035](../decisions/0035-ios-machine-is-a-block.md). Kept for
+> the record.
+
 A redesign of the iOS app's machine panel (watching the agent's desktop,
 taking control of it, and the terminal). One implementer, then a second
 agent reviews. The pictures in

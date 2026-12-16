@@ -114,6 +114,15 @@ in `DesignSystem/Motion.swift`.
 15. **A spring that bounces is for size and place.** Colour and opacity
     take a plain curve.
 
+16. **The machine is one block, and is never swapped.** Off, watched,
+    driven and held sideways are ways it stands, and it goes from one to
+    the other (`Motion.turn`, [decision 0035](decisions/0035-ios-machine-is-a-block.md)).
+    All of a pose is one vector (`SlabPose`), so whatever interrupts it,
+    what is drawn is still a block. It moves only when something happened,
+    and its screen always faces the user, flat: the block's side closes as
+    it turns. With Reduce Motion it does not
+    move; it is simply there.
+
 ## What SwiftUI does not tell
 
 Each of these was a bug in the thread screen first.
@@ -133,6 +142,8 @@ Each of these was a bug in the thread screen first.
   animated.
 - **What leaves a `ZStack`** is drawn under what stays, and no longer counts
   towards its size.
+- **A `ZStack`** is as wide as its widest child, and hands that width to
+  the others. What is bigger than the page goes in an overlay.
 - **A button's release** eases its place along with its scale. One that
   moves when it is tapped needs `.geometryGroup()` around it.
 - **A display link's first tick** after the main thread was busy carries

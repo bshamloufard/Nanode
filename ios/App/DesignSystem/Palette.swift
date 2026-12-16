@@ -93,8 +93,7 @@ nonisolated enum Palette {
     // Four solid greys, back to front. A place is told from the one behind
     // it by its lightness alone: no border, no shadow, no tint.
 
-    /// What panels slide over. The thread list, the machine panel and the
-    /// terminal sit directly on it.
+    /// What panels slide over. The terminal sits directly on it.
     static let backdrop = Color(grey: 0.115)
     /// A panel or a system sheet; and a well, which shows it through a card.
     static let background = Color(grey: 0.145)

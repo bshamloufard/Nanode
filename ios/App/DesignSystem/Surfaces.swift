@@ -62,27 +62,21 @@ extension View {
     }
 
     /// A one-pixel hairline around what its place cannot set apart by
-    /// lightness: imagery (the machine's screen), whose own colours could
-    /// run into the place behind it, and the terminal, which is the same
-    /// grey as the panel it sits on. Cards and panels never take one.
-    ///
-    /// While `focused`, it is the focus ring instead: two points of the
-    /// user's colour, solid, saying the user's input goes here. That ring
-    /// is the one edge in the app that takes a hue.
-    func outlined<S: InsettableShape>(in shape: S, focused: Bool = false) -> some View {
-        modifier(Outline(shape: shape, focused: focused))
+    /// lightness: imagery, whose own colours could run into the place
+    /// behind it. Cards and panels never take one.
+    func outlined<S: InsettableShape>(in shape: S) -> some View {
+        modifier(Outline(shape: shape))
     }
 }
 
 private struct Outline<S: InsettableShape>: ViewModifier {
     let shape: S
-    let focused: Bool
     @Environment(\.pixelLength) private var pixel
 
     func body(content: Content) -> some View {
         content.overlay {
             shape
-                .strokeBorder(focused ? Tone.user.color : Palette.hairline, lineWidth: focused ? 2 : pixel)
+                .strokeBorder(Palette.hairline, lineWidth: pixel)
                 .allowsHitTesting(false)
         }
     }

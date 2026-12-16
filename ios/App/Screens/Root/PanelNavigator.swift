@@ -8,8 +8,8 @@ struct PanelNavigator: View {
 
     @State private var motion = PanelMotion()
     /// The machine panel is on screen: from when it settles open until it
-    /// has gone, close animation included. Only then do its live view and
-    /// terminal attach. What it says never waits for this: that comes from
+    /// has gone, close animation included. Only then does its live view
+    /// attach. What it says never waits for this: that comes from
     /// the thread's state, so it is the same while it is dragged in and out.
     @State private var machineShown = false
     @State private var decisionSheetUp = false
@@ -346,6 +346,9 @@ private struct MainPanel: View {
                     actions: model.threadActions,
                     workspace: model.workspaceActions,
                     tasks: model.taskActions,
+                    terminal: {
+                        TerminalSheet(state: model.terminal, actions: model.terminalActions, pipe: model.terminalPipe)
+                    },
                     openSidebar: openSidebar,
                     openMachine: openMachine,
                     sheetUp: $decisionSheetUp
@@ -413,8 +416,10 @@ private struct MachineHost: View {
     let close: () -> Void
 
     var body: some View {
-        if let machine = model.thread?.machine {
-            ThreadMachine(model: model, machine: machine, visible: visible, keyboard: keyboard, close: close)
+        if let thread = model.thread {
+            ThreadMachine(
+                model: model, threadID: thread.id, machine: thread.machine, power: thread.power, visible: visible,
+                keyboard: keyboard, close: close)
                 .equatable()
         }
     }
@@ -422,98 +427,73 @@ private struct MachineHost: View {
 
 private struct ThreadMachine: View, Equatable {
     let model: any AppModel
+    let threadID: String
     let machine: MachineState
+    let power: MachinePowerState
     let visible: Bool
     let keyboard: CGFloat
     let close: () -> Void
     @State private var remote = LiveViewRemote()
     @State private var pageState: LiveViewRemote.PageState = .loading
-    @Environment(\.scenePhase) private var scenePhase
 
     /// The model is the app's one; what is read of it here is observed.
     nonisolated static func == (a: ThreadMachine, b: ThreadMachine) -> Bool {
-        a.machine == b.machine && a.visible == b.visible && a.keyboard == b.keyboard
+        a.threadID == b.threadID && a.machine == b.machine && a.power == b.power && a.visible == b.visible
+            && a.keyboard == b.keyboard
     }
 
     var body: some View {
         let view = model.machineView
         MachinePanel(
-            state: machine, view: view, actions: model.machineActions, close: close,
-            visible: visible, remote: remote, screenConnected: screenConnected(view), keyboard: keyboard
+            state: machine, power: power, view: view, shown: shown(view.phase), canRetry: pageState != .disconnected,
+            actions: model.machineActions, close: close, visible: visible,
+            remote: remote, keyboard: keyboard
         ) { stage in
-            MachineScreen(
-                view: view, stage: stage, remote: remote, pageState: $pageState,
-                retry: model.machineActions.retry, wake: model.machineActions.wake)
-        } terminal: { inFront in
-            TerminalPane(
-                state: model.terminal, actions: model.terminalActions, pipe: model.terminalPipe,
-                onScreen: visible && scenePhase == .active, inFront: inFront)
+            MachineScreen(view: view, stage: stage, remote: remote, pageState: $pageState)
         }
+        .markOwner(threadID)
     }
 
-    /// Whether the screen can take control: the page is connected (or the
-    /// demo's sample is showing).
-    private func screenConnected(_ view: MachineViewState) -> Bool {
-        switch view.phase {
-        case .showing: pageState == .ready
-        case .sample: true
-        default: false
+    /// The phase with the page's own connection in it: there is a screen
+    /// to see and to drive only once the page has it.
+    private func shown(_ phase: LiveViewPhase) -> LiveViewPhase {
+        guard case .showing = phase else { return phase }
+        return switch pageState {
+        case .ready: phase
+        case .loading: .loading
+        case .failed: .error("The screen stopped answering")
+        // noVNC's own overlay is hidden; nothing to do but wait or leave.
+        case .disconnected: .unavailable
         }
     }
 }
 
-/// The screen area: the live page or the demo's sample, seen through the
-/// panel's camera, or what is said when there is nothing to show.
+/// The machine's screen: the live page or the demo's sample, seen through
+/// the panel's camera. With neither there is nothing on it.
 private struct MachineScreen: View {
     let view: MachineViewState
     let stage: ScreenStage
     let remote: LiveViewRemote
     @Binding var pageState: LiveViewRemote.PageState
-    let retry: () -> Void
-    let wake: () -> Void
 
     var body: some View {
         switch view.phase {
         case .showing(let page):
-            ZStack {
-                camera {
-                    LiveViewScreen(page: page, interactive: view.userInControl && pageState == .ready, remote: remote,
-                                   onState: { state in pageState = state })
-                        .id(page.id)
-                }
-                switch pageState {
-                case .ready:
-                    EmptyView()
-                case .loading:
-                    message(.loading).allowsHitTesting(false)
-                case .failed:
-                    message(.error("The screen stopped answering"))
-                case .disconnected:
-                    // noVNC's own overlay is hidden; nothing to do but wait or leave.
-                    message(.unavailable, allowsRetry: false)
-                }
+            camera {
+                LiveViewScreen(page: page, interactive: view.userInControl && pageState == .ready, remote: remote,
+                               onState: { state in pageState = state })
+                    .id(page.id)
             }
             .onChange(of: page.id) { _, _ in pageState = .loading }
         case .sample:
             camera { SampleMachineScreen() }
         default:
-            message(view.phase)
+            Palette.card
         }
     }
 
     private func camera(@ViewBuilder _ content: @escaping () -> some View) -> some View {
-        CameraStage(camera: stage.camera, gestures: !stage.isTile, tap: stage.tap, pointer: stage.pointer,
+        CameraStage(camera: stage.camera, gestures: stage.gestures, tap: stage.tap, pointer: stage.pointer,
                     content: content)
-    }
-
-    /// What the frame says in place of the screen. A tile has no room for
-    /// words: it is the frame's grey, and the terminal says the rest.
-    @ViewBuilder
-    private func message(_ phase: LiveViewPhase, allowsRetry: Bool = true) -> some View {
-        if stage.isTile {
-            Palette.card
-        } else {
-            MachineScreenMessage(phase: phase, retry: retry, allowsRetry: allowsRetry, wake: wake)
-        }
     }
 }

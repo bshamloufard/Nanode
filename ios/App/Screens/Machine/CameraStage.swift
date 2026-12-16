@@ -9,9 +9,9 @@ import UIKit
 /// never takes one.
 struct CameraStage<Content: View>: View {
     @Binding var camera: ScreenCamera
-    /// Pinch, pan, taps and the map: off when the stage is only a small live tile.
+    /// Pinch and pan: off while the machine is only looked at.
     var gestures = true
-    /// In control: a tap sends this desktop point to the machine. Nil while watching, where a double tap toggles Fill and Close at the point.
+    /// A tap, as a desktop point: a click while the user drives, a step back while they look.
     var tap: ((CGPoint) -> Void)?
     /// The user's pointer, in desktop pixels, drawn over the content. Nil draws nothing.
     var pointer: CGPoint?
@@ -23,12 +23,11 @@ struct CameraStage<Content: View>: View {
     /// the content is laid out at the new zoom. Nil until it first rests:
     /// the content is laid out at the camera's zoom.
     @State private var layoutZoom: CGFloat? = nil
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// How long the zoom rests before the content is laid out again: longer
     /// than a camera move's animation, so the real size never lands while
     /// the transform is still moving.
-    private static var settleDelay: Duration { .seconds(Motion.navDuration + 0.1) }
+    private static var settleDelay: Duration { .seconds(Motion.turnDuration + 0.2) }
 
     var body: some View {
         let layout = layoutZoom ?? camera.zoom
@@ -45,35 +44,15 @@ struct CameraStage<Content: View>: View {
             .contentShape(.rect)
             .gesture(CameraPan(isEnabled: gestures) { camera.pan(by: $0) })
             .gesture(CameraPinch(isEnabled: gestures) { camera.zoom(by: $0, about: $1) })
-            .gesture(SpatialTapGesture(count: tap == nil ? 2 : 1).onEnded { tapped(at: $0.location) }, isEnabled: gestures)
+            .gesture(SpatialTapGesture().onEnded { tap?(camera.desktopPoint(at: $0.location)) }, isEnabled: tap != nil)
             .overlay(alignment: .topLeading) { pointerMark }
-            .overlay(alignment: .bottomLeading) { map }
             .task(id: camera.zoom) {
-                // A tile only shrinks what is there: laid out at a tile's
-                // size, it would come back soft until it settled again.
-                guard gestures, layoutZoom != camera.zoom else { return }
+                guard layoutZoom != camera.zoom else { return }
                 do { try await Task.sleep(for: Self.settleDelay) } catch { return }
                 var settle = Transaction()
                 settle.disablesAnimations = true
                 withTransaction(settle) { layoutZoom = camera.zoom }
             }
-    }
-
-    private func tapped(at location: CGPoint) {
-        if let tap {
-            tap(camera.desktopPoint(at: location))
-        } else {
-            move { $0.toggle(at: location) }
-        }
-    }
-
-    /// A camera move the user asked for in one go. With Reduce Motion it cuts.
-    private func move(_ change: (inout ScreenCamera) -> Void) {
-        if reduceMotion {
-            change(&camera)
-        } else {
-            withAnimation(Motion.navigation()) { change(&camera) }
-        }
     }
 
     // MARK: The pointer
@@ -92,53 +71,6 @@ struct CameraStage<Content: View>: View {
                     .accessibilityHidden(true)
             }
         }
-    }
-
-    // MARK: The map
-
-    private static var mapSize: CGSize { CGSize(width: 64, height: 40) }
-    private static var mapInset: CGFloat { 10 }
-
-    private var showsMap: Bool { gestures && camera.isCropped }
-
-    private var map: some View {
-        // The plate is drawn 40 high and touched 44 high, so it still sits 10 inside the corner.
-        let reach = (Layout.tapTarget - Self.mapSize.height) / 2
-        return ZStack {
-            if showsMap {
-                Button {
-                    move { $0.go(to: .fit) }
-                } label: {
-                    MapPlate(visible: camera.visible, size: Self.mapSize)
-                        .padding(.vertical, reach)
-                }
-                .buttonStyle(.press(.icon))
-                .accessibilityLabel("Show the whole screen")
-                .transition(.opacity)
-            }
-        }
-        .padding(.leading, Self.mapInset)
-        .padding(.bottom, Self.mapInset - reach)
-        .animation(Motion.navigation(reduced: reduceMotion), value: showsMap)
-    }
-}
-
-/// The whole desktop in small, with what the frame shows outlined.
-private struct MapPlate: View {
-    let visible: CGRect
-    let size: CGSize
-
-    var body: some View {
-        let scale = size.width / ScreenCamera.desktop.width
-        Rectangle()
-            .fill(Palette.fill)
-            .strokeBorder(Palette.text, lineWidth: 1.5)
-            .frame(width: visible.width * scale, height: visible.height * scale)
-            .offset(x: visible.minX * scale, y: visible.minY * scale)
-            .frame(width: size.width, height: size.height, alignment: .topLeading)
-            .background(Palette.raised)
-            .clipShape(.rounded(Radius.inset))
-            .elevation(.bar)
     }
 }
 

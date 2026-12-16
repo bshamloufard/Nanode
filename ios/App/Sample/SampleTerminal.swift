@@ -11,7 +11,7 @@ enum SampleTerminal {
             TerminalTabState(id: TerminalPanelState.agentID, title: "Agent's terminal", isAgent: true),
             TerminalTabState(id: "u1", title: "Terminal 1", isAgent: false),
         ],
-        selectedID: TerminalPanelState.agentID, phase: .live, notice: nil, expandRequest: 0)
+        selectedID: TerminalPanelState.agentID, phase: .live, notice: nil)
 
     static let prompt = "\u{1b}[1;34magent@node22\u{1b}[0m:\u{1b}[1;36m~/api\u{1b}[0m$ "
 

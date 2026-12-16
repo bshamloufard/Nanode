@@ -22,7 +22,7 @@ nonisolated enum Radius {
     static let inset: CGFloat = 10
     /// Rows that highlight, and panels inside a card or a sheet.
     static let row: CGFloat = 16
-    /// Cards and the machine's screen and terminal.
+    /// Cards, the machine's screen and its trackpad.
     static let card: CGFloat = 22
     /// Floating glass bars. A one-row bar is as tall as twice this at most,
     /// so it reads as a capsule; a taller bar keeps the same corners.
@@ -129,7 +129,7 @@ extension View {
 /// shadow is drawn, and Core Animation keeps it while the panel slides.
 /// The same two layers and values as `.elevation(.sheet)`. Put it behind
 /// an opaque panel clipped to a rounded rectangle of `radius`.
-struct PanelShadow: UIViewRepresentable, Animatable {
+struct PanelShadow: UIViewRepresentable, @MainActor Animatable {
     var radius: CGFloat
     /// 0 none … 1 the whole shadow. It fades as the panel comes to rest.
     var strength: CGFloat

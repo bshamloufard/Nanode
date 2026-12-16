@@ -93,8 +93,6 @@ private extension SwiftUI.Color {
 struct TerminalSurfaceView: UIViewRepresentable {
     let pipe: TerminalPipe
     let actions: TerminalActions
-    /// In front: takes touches and the keyboard. Otherwise it only shows.
-    let interactive: Bool
     /// A link was tapped: the host shows its target first.
     let openLink: (String) -> Void
     /// Paste from the menu or the key row: the host may ask first.
@@ -127,6 +125,11 @@ struct TerminalSurfaceView: UIViewRepresentable {
         view.linkHighlightMode = .always
         // The design's key row is below the terminal, not SwiftTerm's own.
         view.inputAccessoryView = nil
+        // While the keyboard moves the emulator's edge, what it last drew
+        // stays as it is and is not stretched to the new height.
+        view.contentMode = .topLeft
+        // A drag down into the keyboard takes it away, as in a thread.
+        view.keyboardDismissMode = .interactive
         view.onPaste = { text in context.coordinator.parent.paste(text) }
         view.onResponseVerdicts = { verdicts in Self.note(verdicts) }
         context.coordinator.view = view
@@ -137,8 +140,6 @@ struct TerminalSurfaceView: UIViewRepresentable {
 
     func updateUIView(_ view: GuardedTerminalView, context: Context) {
         context.coordinator.parent = self
-        view.isUserInteractionEnabled = interactive
-        if !interactive && view.isFirstResponder { _ = view.resignFirstResponder() }
     }
 
     static func dismantleUIView(_ view: GuardedTerminalView, coordinator: Coordinator) {
@@ -296,9 +297,5 @@ extension TerminalSurfaceView.Coordinator {
     /// Pasted text, through the emulator's bracketed paste.
     func paste(_ text: String) {
         view?.paste(text: text)
-    }
-
-    func focus() {
-        _ = view?.becomeFirstResponder()
     }
 }

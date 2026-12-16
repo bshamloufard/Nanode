@@ -37,6 +37,14 @@ enum Motion {
         reduced ? .easeOut(duration: reducedDuration) : .spring(duration: 0.5, bounce: 0.3)
     }
 
+    /// The machine getting up, lying down, or going to the top or level:
+    /// something solid, with a weight. It goes a little past and comes to
+    /// rest. With Reduce Motion nothing moves: it is simply there.
+    static func turn(reduced: Bool = false) -> Animation? {
+        reduced ? nil : .spring(duration: turnDuration, bounce: 0.14)
+    }
+    static let turnDuration: Double = 0.75
+
     /// The release of a press.
     static let pressRelease: Animation = .spring(duration: 0.3, bounce: 0.5)
     static let pressDown: Animation = .easeOut(duration: 0.12)

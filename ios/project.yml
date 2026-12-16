@@ -130,6 +130,12 @@ targets:
       - path: App/ViewState/ModelChoice.swift
       - path: App/Screens/Machine/TerminalResponseFilter.swift
       - path: App/Screens/Machine/ScreenCamera.swift
+      # The machine's page: how its block stands, where, and what is said.
+      - path: App/DesignSystem/Tokens.swift
+      - path: App/DesignSystem/Slab/SlabPose.swift
+      - path: App/Screens/Machine/MachineLayout.swift
+      - path: App/ViewState/MachineStory.swift
+      - path: App/ViewState/MachineViewState.swift
       # The thread mapper and the view state it draws (background work).
       - path: App/Model/ThreadMapper.swift
       - path: App/Model/TaskSampler.swift

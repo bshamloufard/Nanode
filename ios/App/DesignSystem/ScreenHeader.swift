@@ -3,14 +3,9 @@ import SwiftUI
 /// The floating header every full-screen place shares: a leading control,
 /// a centred title with an optional subtitle, and trailing controls, each
 /// on its own piece of glass. With no trailing controls the title still
-/// centres. A `status` in place of the subtitle makes the title a control;
-/// a `titleTone` and a `detail` make the title itself the state (the
-/// machine's "Agent is driving").
+/// centres. A `status` in place of the subtitle makes the title a control.
 struct ScreenHeader<Leading: View, Trailing: View>: View {
     var title: String?
-    /// The title is a state: a dot in its colour goes before the words.
-    var titleTone: Tone?
-    var titlePulsing = false
     var subtitle: String?
     /// A state the subtitle reports ("Offline"): a dot in its colour goes
     /// before the words, which stay grey.
@@ -68,21 +63,13 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
     private var titles: some View {
         VStack(spacing: Spacing.xxs) {
             if let title {
-                HStack(spacing: Spacing.s) {
-                    if let titleTone {
-                        StatusDot(color: titleTone.color, pulsing: titlePulsing)
-                            .animation(Motion.tone, value: titleTone)
-                    }
-                    ZStack {
-                        Text(title)
-                            .type(.rowTitle, weight: .semibold)
-                            .foregroundStyle(Palette.text)
-                            .lineLimit(1)
-                            // A state's words shrink before they are cut short.
-                            .minimumScaleFactor(titleTone == nil ? 1 : 0.7)
-                            .id(title)
-                            .transition(.fittedWords)
-                    }
+                ZStack {
+                    Text(title)
+                        .type(.rowTitle, weight: .semibold)
+                        .foregroundStyle(Palette.text)
+                        .lineLimit(1)
+                        .id(title)
+                        .transition(.fittedWords)
                 }
             }
             if let status {
@@ -178,12 +165,10 @@ struct HeaderSpacer: View {
 
 extension ScreenHeader where Trailing == HeaderSpacer {
     init(
-        title: String? = nil, titleTone: Tone? = nil, titlePulsing: Bool = false,
-        subtitle: String? = nil, subtitleTone: Tone? = nil, detail: String? = nil,
+        title: String? = nil, subtitle: String? = nil, subtitleTone: Tone? = nil, detail: String? = nil,
         @ViewBuilder leading: () -> Leading
     ) {
-        self.init(title: title, titleTone: titleTone, titlePulsing: titlePulsing, subtitle: subtitle,
-                  subtitleTone: subtitleTone, detail: detail,
+        self.init(title: title, subtitle: subtitle, subtitleTone: subtitleTone, detail: detail,
                   leading: leading, trailing: { HeaderSpacer() })
     }
 }

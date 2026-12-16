@@ -7,6 +7,9 @@ struct ThreadView: View {
     let actions: ThreadActions
     let workspace: WorkspaceActions
     let tasks: TaskActions
+    /// The terminal sheet. It reads the terminal itself, so the thread is
+    /// not drawn again for it.
+    let terminal: () -> TerminalSheet
     let openSidebar: () -> Void
     let openMachine: () -> Void
     @Binding var sheetUp: Bool
@@ -17,6 +20,7 @@ struct ThreadView: View {
     /// The user is writing a message: the composer is open on the keyboard.
     @State private var writing = false
     @State private var workspaceMode: WorkspaceMode?
+    @State private var terminalUp = false
     /// The Tasks sheet, and what it opened on.
     @State private var tasksRoute: TasksRoute?
     /// The subagent whose sheet is up.
@@ -76,7 +80,8 @@ struct ThreadView: View {
                     title: state.title, connection: state.connection, status: state.status, power: state.power,
                     pendingApprovalID: state.pendingApproval?.id,
                     openSidebar: openSidebar, openScreen: openMachine, openPower: presentMachineSheet,
-                    openWorkspace: { workspaceMode = $0 }, openTasks: { tasksRoute = $0 }, openDecision: present
+                    openWorkspace: { workspaceMode = $0 }, openTasks: { tasksRoute = $0 },
+                    openTerminal: { terminalUp = true }, openDecision: present
                 )
                 .equatable()
                 if let origin = state.origin {
@@ -121,6 +126,7 @@ struct ThreadView: View {
             if let route = DemoLaunch.takeTasksRoute() { tasksRoute = route }
             if let agentID = DemoLaunch.takeAgentSheet() { presentedAgentID = agentID }
             if DemoLaunch.takeMachineSheet() { presentMachineSheet() }
+            if DemoLaunch.takeTerminal() { terminalUp = true }
         }
         .onChange(of: state.entries.count) { _, _ in actions.markRead() }
         .onChange(of: state.pendingApproval?.id) { old, new in
@@ -133,6 +139,7 @@ struct ThreadView: View {
                 asleep: state.machine.status.isOff || state.machine.status == .failed,
                 actions: workspace)
         }
+        .sheet(isPresented: $terminalUp) { terminal() }
         .sheet(item: $tasksRoute) { route in
             TasksSheet(threadID: state.id, route: route, tasks: state.tasks, actions: tasks)
         }
@@ -178,7 +185,7 @@ struct ThreadView: View {
 
     private func openTerminal(_ id: String) {
         actions.openTerminal(id)
-        openMachine()
+        terminalUp = true
     }
 
     private func present(_ approvalID: String) {
@@ -228,6 +235,7 @@ private struct ThreadHeader: View, Equatable {
     let openPower: () -> Void
     let openWorkspace: (WorkspaceMode) -> Void
     let openTasks: (TasksRoute) -> Void
+    let openTerminal: () -> Void
     let openDecision: (_ approvalID: String) -> Void
 
     /// What the turn is doing changes with every word of output; the
@@ -249,7 +257,7 @@ private struct ThreadHeader: View, Equatable {
         } trailing: {
             MachineMenu(
                 openScreen: openScreen, open: openWorkspace,
-                openTasks: { openTasks(.list) }, openPower: openPower)
+                openTasks: { openTasks(.list) }, openPower: openPower, openTerminal: openTerminal)
         }
     }
 
@@ -320,13 +328,14 @@ private struct ThreadBottomBar: View, Equatable {
 }
 
 /// The header's machine button: what is on the thread's machine. Its
-/// screen, its files, its changes, the tasks running on it, and whether
-/// it is on and what that costs.
+/// screen, its files, its changes, the tasks running on it, whether it is
+/// on and what that costs, and, last, a terminal in it.
 private struct MachineMenu: View {
     let openScreen: () -> Void
     let open: (WorkspaceMode) -> Void
     let openTasks: () -> Void
     let openPower: () -> Void
+    let openTerminal: () -> Void
 
     var body: some View {
         Menu {
@@ -336,6 +345,7 @@ private struct MachineMenu: View {
             Button("Tasks", systemImage: "square.stack.3d.up", action: openTasks)
             Divider()
             Button("Power and cost", systemImage: "power", action: openPower)
+            Button("Terminal", systemImage: "terminal", action: openTerminal)
         } label: {
             Glyph("display").iconControl(.glass)
         }
