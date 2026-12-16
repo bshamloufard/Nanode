@@ -302,6 +302,8 @@ the queue tries the provider again at once.
   first takes a transaction-scoped advisory lock on the user, counts the
   slots the user holds (Thread lifecycle), and either moves the thread or
   sets `waiting_for_slot_at`. Simultaneous wakes cannot exceed the cap.
+  A change of the user's settings takes the same lock, so once a lowered
+  `max_active_threads` is answered, no thread starts above it.
   When `NANODE_MAX_SANDBOXES` is set, a second lock, one for the whole
   service, is taken after the user's and the same count is made across all
   users. Slots are counted nowhere else. A `failed` thread's kept paused

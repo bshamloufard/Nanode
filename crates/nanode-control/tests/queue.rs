@@ -1144,6 +1144,51 @@ async fn startable_and_cap(app: &TestApp, user: Uuid) -> (i64, i64) {
     .unwrap()
 }
 
+/// The user's `max_active_threads` now.
+async fn cap_in_force(app: &TestApp, user: Uuid) -> u32 {
+    let settings = app.core.store.settings(user).await.unwrap();
+    u32::try_from(settings.expect("a settings row").max_active_threads).unwrap()
+}
+
+/// Waits until the threads of `users` have settled: nothing changes, and no
+/// thread waits beside a slot it could take (under `max` in all, when the
+/// service has a cap). The reaper never ticks here, so a start that was
+/// lost is never made up for, and this fails.
+///
+/// Quiet alone is not settled: a start queued by a freed slot runs in the
+/// background, and on a busy machine it can take longer than any pause
+/// between two looks.
+async fn settled(app: &TestApp, users: &[Uuid], max: Option<i64>, seed: u64) {
+    let deadline = Instant::now() + WAIT;
+    let mut last = None;
+    loop {
+        let all = awake_all(app).await;
+        let mut now = Vec::new();
+        let mut idle_slot = None;
+        for &user in users {
+            let mine = awake(app, user).await;
+            let (startable, cap) = startable_and_cap(app, user).await;
+            if startable > 0 && mine < cap && max.is_none_or(|max| all < max) {
+                idle_slot = Some(format!(
+                    "{startable} queued with {mine} of the user's awake under a cap of {cap}, {all} in all"
+                ));
+            }
+            now.push((mine, queued(app, user).await));
+        }
+        let now = Some((all, now));
+        if idle_slot.is_none() && now == last {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "seed {seed}: never settled: {}",
+            idle_slot.as_deref().unwrap_or("still changing")
+        );
+        last = now;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
 /// The stub's high-water mark of running machines, started again from what
 /// runs now.
 fn take_high_water(app: &TestApp) -> i64 {
@@ -1175,9 +1220,6 @@ async fn random_interleavings_keep_the_cap_and_leave_no_slot_idle() {
         take_high_water(&app);
         let mut cap = 2_u32;
         let mut awake_before = awake(&app, user).await;
-        // The highest cap of each of the last rounds: a wake sent in one
-        // round may start in the next, under the cap it read.
-        let mut recent = VecDeque::from([cap; 3]);
         for round in 0..20_u64 {
             let mut ops = Vec::new();
             let mut allowed = cap;
@@ -1205,11 +1247,9 @@ async fn random_interleavings_keep_the_cap_and_leave_no_slot_idle() {
             )
             .await;
             // Starts happen only below the cap in force at the time, so
-            // the count passes neither what it was nor a recent cap.
-            recent.pop_front();
-            recent.push_back(allowed);
+            // the count passes neither what it was nor a cap of this round.
             let now = awake(&app, user).await;
-            let bound = awake_before.max(i64::from(recent.iter().copied().max().unwrap_or(cap)));
+            let bound = awake_before.max(i64::from(allowed));
             assert!(
                 now <= bound,
                 "seed {seed} round {round}: {now} awake, bound {bound}, ops {ops:?}"
@@ -1220,28 +1260,12 @@ async fn random_interleavings_keep_the_cap_and_leave_no_slot_idle() {
                 "seed {seed} round {round}: {hw} machines ran at once, bound {bound}, ops {ops:?}"
             );
             awake_before = now;
+            // Of two changes sent at once, either may have come last.
+            cap = cap_in_force(&app, user).await;
         }
-        // Settled: no change for a while.
-        let settle = Instant::now();
-        let mut last = (awake(&app, user).await, queued(&app, user).await);
-        loop {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let snapshot = (awake(&app, user).await, queued(&app, user).await);
-            if snapshot == last {
-                break;
-            }
-            assert!(settle.elapsed() < WAIT, "seed {seed}: never settled");
-            last = snapshot;
-        }
-        let (startable, cap) = startable_and_cap(&app, user).await;
+        settled(&app, &[user], None, seed).await;
         let now = awake(&app, user).await;
-        assert!(
-            startable == 0 || now >= cap,
-            "seed {seed}: {startable} queued with {now} awake under a cap of {cap}"
-        );
-        // A start still in flight at the last round's end may have read a
-        // cap that round replaced.
-        let bound = awake_before.max(i64::from(recent.iter().copied().max().unwrap_or(2)));
+        let bound = awake_before.max(i64::from(cap));
         assert!(now <= bound, "seed {seed}: {now} awake, cap {cap}, bound {bound}");
         let hw = take_high_water(&app) - others;
         assert!(
@@ -1298,34 +1322,7 @@ async fn random_interleavings_of_two_users_keep_the_service_wide_cap() {
                 "seed {seed} round {round}: {hw} machines ran at once, ops {ops:?}"
             );
         }
-        let settle = Instant::now();
-        let mut last = (
-            awake_all(&app).await,
-            queued(&app, users[0].0).await,
-            queued(&app, users[1].0).await,
-        );
-        loop {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let now = (
-                awake_all(&app).await,
-                queued(&app, users[0].0).await,
-                queued(&app, users[1].0).await,
-            );
-            if now == last {
-                break;
-            }
-            assert!(settle.elapsed() < WAIT, "seed {seed}: never settled");
-            last = now;
-        }
-        let all = awake_all(&app).await;
-        for (u, _) in &users {
-            let (startable, cap) = startable_and_cap(&app, *u).await;
-            let mine = awake(&app, *u).await;
-            assert!(
-                startable == 0 || mine >= cap || all >= MAX,
-                "seed {seed}: {startable} queued with {mine} of the user's and {all} in all awake"
-            );
-        }
+        settled(&app, &[users[0].0, users[1].0], Some(MAX), seed).await;
         // Clear the seed's threads: their machines would count against the
         // next seed's cap.
         for ((_, token), ts) in users.iter().zip(&threads) {
@@ -1452,6 +1449,33 @@ async fn a_slow_destroy_holds_the_slot_until_the_machine_is_gone() {
     let rb = run(&app, &next_boot(&app, &mut seen).await).await;
     assert_eq!(rb.thread, b);
     assert!(high_water(&app) <= 1, "high-water mark {}", high_water(&app));
+}
+
+/// Under the service-wide cap, a queued thread that its own user's cap
+/// keeps waiting holds nobody else back: here its earlier machine, which
+/// could not be destroyed, fills its user's only slot, so it cannot start
+/// beside it, and another user's thread takes the free slot.
+#[tokio::test]
+async fn a_thread_its_own_machine_keeps_waiting_holds_no_other_user_back() {
+    let db = need_db!();
+    let app = TestApp::start_full(db, tunables, |c| c.max_sandboxes = 3, None).await;
+    let (x, x_token) = user(&app, 1).await;
+    let (_, y_token) = user(&app, 5).await;
+    let mut seen = 0;
+    let a = app.thread(&x_token).await;
+    let b = app.thread(&y_token).await;
+    app.message(&x_token, a, "m-a1", "go").await;
+    let ra = run(&app, &next_boot(&app, &mut seen).await).await;
+    app.provider.with(|s| s.destroy_fails = true);
+    app.core.fail(a, &["active"], "test".to_owned()).await.unwrap();
+    drop(ra);
+    app.message(&x_token, a, "m-a2", "go").await;
+    eventually("a queued", || async { queued(&app, x).await == [a] }).await;
+
+    app.message(&y_token, b, "m-b", "go").await;
+    let rb = run(&app, &next_boot(&app, &mut seen).await).await;
+    assert_eq!(rb.thread, b);
+    assert_eq!(queued(&app, x).await, [a], "its machine still runs");
 }
 
 /// S4: under the service-wide cap, a freed slot goes to the waiting user

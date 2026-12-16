@@ -412,6 +412,44 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// Waits until the browser that a start opens on a bare screen is open and
+/// the window manager lists its window. `desktop.start` waits for it a
+/// while, not for ever, so on a slow machine it comes after the answer.
+/// The window alone is not enough: it is listed while the browser still
+/// starts, and the browser takes the focus again when it has.
+async fn until_the_browser_shows(sb: &Sandbox, display: &str) {
+    until("the browser to open", || {
+        sb.log(1)
+            .contains("the browser was opened for the screen's viewer")
+    })
+    .await;
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let windows = as_agent("xprop", display)
+            .args(["-root", "_NET_CLIENT_LIST"])
+            .output()
+            .await
+            .expect("xprop");
+        let listed = String::from_utf8_lossy(&windows.stdout).into_owned();
+        if listed.contains("0x") {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the screen is bare: {listed}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Waits until `n` `desktop.state` events have come; all of them then. An
+/// event and the answer to the request that caused it come in either order
+/// (daemon-protocol.md, The desktop).
+async fn wait_states(cp: &Cp, n: usize) -> Vec<DesktopState> {
+    cp.wait(&format!("{n} desktop.state events"), |cp| {
+        let states = states(cp);
+        (states.len() >= n).then_some(states)
+    })
+    .await
+}
+
 /// A viewer, once the desktop takes one again after a restart.
 async fn reconnect(web_port: u16, web_path: &str) -> Viewer {
     for _ in 0..100 {
@@ -470,25 +508,8 @@ async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("1024x768 pixels"));
     // A viewer never gets the bare X root (black but for the pointer): the
-    // start found no window and opened the browser. Start waits for it a
-    // while, not forever, so a slow machine sees it a little later.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-    loop {
-        let windows = as_agent("xprop", &started.display)
-            .args(["-root", "_NET_CLIENT_LIST"])
-            .output()
-            .await
-            .expect("xprop");
-        let listed = String::from_utf8_lossy(&windows.stdout).into_owned();
-        if listed.contains("0x") {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the screen is bare: {listed}"
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    // start found no window and opened the browser.
+    until_the_browser_shows(&sb, &started.display).await;
     // The window manager is up by the time start answers: before it is,
     // xdotool cannot move the pointer.
     let moved = as_agent("xdotool", &started.display)
@@ -569,7 +590,7 @@ async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
     assert_eq!(desktop_start(&cp, Some((800, 600))).await, started);
     let again: HashSet<i32> = members(pgid).iter().map(|m| m.0).collect();
     assert_eq!(again, first.iter().map(|m| m.0).collect::<HashSet<_>>());
-    let running = states(&cp);
+    let running = wait_states(&cp, 1).await;
     assert_eq!(running.len(), 1, "{running:?}");
     assert!(running[0].running && running[0].control == ControlHolder::Agent);
     cp.wait_status(|s| s.desktop.running).await;
@@ -597,7 +618,7 @@ async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
     assert_eq!(left_on_display(&started.display, &ours), Vec::<i32>::new());
     assert_eq!(group(&sb), None);
     assert_eq!(std::fs::read_to_string(&env_file).expect("env file"), "");
-    let stopped = states(&cp);
+    let stopped = wait_states(&cp, 2).await;
     assert_eq!(stopped.len(), 2, "{stopped:?}");
     assert!(!stopped[1].running);
     cp.wait_status(|s| !s.desktop.running).await;
@@ -611,6 +632,10 @@ async fn a_viewer_types_only_while_the_user_holds_control() {
     skip_without_programs!("a_viewer_types_only_while_the_user_holds_control");
     let (cp, sb, mut daemon) = start().await;
     let started = desktop_start(&cp, None).await;
+
+    // The browser takes the focus as it opens, so it is open before the
+    // test's own window is.
+    until_the_browser_shows(&sb, &started.display).await;
 
     // A window that prints the key presses it gets.
     let mut xev = as_agent("xev", &started.display)
@@ -681,7 +706,7 @@ async fn a_viewer_types_only_while_the_user_holds_control() {
 
     // Repeating a hand-over changes nothing.
     set_holder(&cp, ControlHolder::Agent).await;
-    let changes: Vec<ControlHolder> = states(&cp).into_iter().map(|s| s.control).collect();
+    let changes: Vec<ControlHolder> = wait_states(&cp, 3).await.into_iter().map(|s| s.control).collect();
     assert_eq!(
         changes,
         [ControlHolder::Agent, ControlHolder::User, ControlHolder::Agent]

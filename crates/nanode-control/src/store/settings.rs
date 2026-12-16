@@ -4,6 +4,7 @@ use nanode_proto::client::{Notify, Settings};
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::lifecycle::lock_user;
 use super::{Store, StoreResult};
 
 /// A `user_settings` row.
@@ -99,6 +100,9 @@ impl Store {
     /// not move a user who chose it.
     /// `s.default_model` is not stored: `default_model` is, with `None`
     /// meaning the server's default, whatever it is at the time.
+    /// Under the user's lock, as the slot gate is: a start that read the old
+    /// `max_active_threads` is committed before this returns, and every
+    /// later one reads the new.
     pub async fn put_settings(
         &self,
         user_id: Uuid,
@@ -123,7 +127,9 @@ impl Store {
                updated_at = now()
              RETURNING {SETTINGS_COLS}"
         );
-        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let mut tx = self.pool.begin().await?;
+        lock_user(&mut tx, user_id).await?;
+        let row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(user_id)
             .bind(clamp_i32(s.idle_to_warm_secs))
             .bind(clamp_i32(s.warm_to_cold_secs))
@@ -133,7 +139,9 @@ impl Store {
             .bind(s.monthly_budget_usd_micros)
             .bind(default_model)
             .bind(notify)
-            .fetch_one(&self.pool)
-            .await?)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(row)
     }
 }
