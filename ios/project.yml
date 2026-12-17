@@ -41,6 +41,7 @@ targets:
         product: NanodeClient
       - package: SwiftTerm
         product: SwiftTerm
+      - target: NanodeWidgets
     sources:
       - path: App
         excludes:
@@ -51,6 +52,8 @@ targets:
       path: App/Resources/Nanode.entitlements
       properties:
         aps-environment: development
+        # Shared with the widget extension: the Live Activity's key.
+        com.apple.security.application-groups: [group.dev.nanode.app]
     info:
       path: App/Resources/Info.plist
       properties:
@@ -72,7 +75,11 @@ targets:
         # SwiftUI animation, the panels' settle) are held to 60 Hz while
         # the system's scrolling runs at 120. See docs/ios-motion.md.
         CADisableMinimumFrameDurationOnPhone: true
-        # GitHub linking's callback, `nanode://github-link` (handoff section 6).
+        # An agent at work tells something every few seconds (decision 0036).
+        NSSupportsLiveActivities: true
+        NSSupportsLiveActivitiesFrequentUpdates: true
+        # GitHub linking's callback, `nanode://github-link` (handoff section 6),
+        # and the Live Activity's links (`LiveLink`).
         # The control plane's NANODE_APP_LINK_URL is set to that address.
         CFBundleURLTypes:
           - CFBundleURLName: dev.nanode.app.github-link
@@ -106,6 +113,71 @@ targets:
         CODE_SIGN_ENTITLEMENTS: "$(NANODE_ENTITLEMENTS)"
         SUPPORTS_MACCATALYST: NO
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+  # The Live Activity (docs/decisions/0036). Its words are worked out by the
+  # app's own pure files, compiled in here too, so that a step reads the same
+  # on the Lock Screen as in the thread.
+  NanodeWidgets:
+    type: app-extension
+    platform: iOS
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    dependencies:
+      - package: NanodeKit
+        product: NanodeProto
+      - package: NanodeKit
+        product: NanodeClient
+    sources:
+      - path: Widget
+      - path: App/Live
+        excludes: [LiveActivityController.swift]
+      - path: App/Model/DisplayText.swift
+      - path: App/Model/Formats.swift
+      - path: App/Model/LineDiff.swift
+      - path: App/Model/MarkdownBlocks.swift
+      - path: App/Model/ShellReader.swift
+      - path: App/Model/ShellWords.swift
+      - path: App/Model/StepOutcome.swift
+      - path: App/Model/StepWords.swift
+      - path: App/Model/Syntax.swift
+      - path: App/Model/ToolReading.swift
+      - path: App/Model/TurnReading.swift
+      - path: App/Model/Verb.swift
+      - path: App/ViewState/BackgroundState.swift
+      - path: App/ViewState/CommonState.swift
+      - path: App/ViewState/SidebarState.swift
+      - path: App/ViewState/WorkState.swift
+      - path: App/ViewState/WorkspaceState.swift
+      - path: App/DesignSystem/Motion.swift
+      - path: App/DesignSystem/Palette.swift
+      - path: App/DesignSystem/Tokens.swift
+      - path: App/DesignSystem/Typography.swift
+      - path: App/DesignSystem/StatusMark/StatusMarkFaces.swift
+      - path: App/DesignSystem/StatusMark/StatusMarkModel.swift
+      - path: App/DesignSystem/StatusMark/StatusMarkPalette.swift
+    entitlements:
+      path: Widget/NanodeWidgets.entitlements
+      properties:
+        com.apple.security.application-groups: [group.dev.nanode.app]
+    info:
+      path: Widget/Info.plist
+      properties:
+        CFBundleDisplayName: Nanode
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.nanode.app.widgets
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        SWIFT_APPROACHABLE_CONCURRENCY: YES
+        SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY: YES
+        SWIFT_STRICT_CONCURRENCY: complete
+        CODE_SIGN_STYLE: Automatic
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
   # Logic tests of the app's pure types (no host app): the money parser,
   # the terminal's output and answer filters, what links and file names
   # show, the image check, what the header says about the machine, how a
@@ -160,9 +232,16 @@ targets:
       - path: App/Model/DiffParser.swift
       - path: App/Model/WorkStory.swift
       - path: App/Model/StepEvidence.swift
+      - path: App/Model/TurnReading.swift
       - path: App/Model/MarkdownBlocks.swift
+      # What the Live Activity shows, from what the control plane sends it.
+      - path: App/Live/LiveCard.swift
+      - path: App/Live/LiveSeal.swift
+      - path: App/Live/LiveHand.swift
+      - path: App/Live/LiveLink.swift
       # The status mark's model (shapes, states and morphs) and its shader source.
       - path: App/DesignSystem/StatusMark/StatusMarkModel.swift
+      - path: App/DesignSystem/Palette.swift
       - path: App/DesignSystem/StatusMark/StatusMarkPalette.swift
       - path: App/DesignSystem/StatusMark/StatusMarkShader.swift
       # Its view and renderer: which of a mark's layers is up.

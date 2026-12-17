@@ -6,6 +6,7 @@ import SwiftUI
 enum TypeStyle {
     case display        // 30 bold, the new-thread headline
     case sheetTitle     // 22 bold
+    case glance         // 20 semibold, the one line a Live Activity is read for
     case headline       // 17 regular, composer input; semibold for a card's or an empty state's title
     case body           // 16 regular, timeline text
     case rowTitle       // 15 medium
@@ -22,6 +23,7 @@ enum TypeStyle {
         switch self {
         case .display: 30
         case .sheetTitle: 22
+        case .glance: 20
         case .headline: 17
         case .body: 16
         case .rowTitle, .button: 15
@@ -36,7 +38,7 @@ enum TypeStyle {
     var weight: Font.Weight {
         switch self {
         case .display, .sheetTitle: .bold
-        case .button: .semibold
+        case .button, .glance: .semibold
         case .rowTitle, .callout, .label: .medium
         default: .regular
         }
@@ -53,6 +55,7 @@ enum TypeStyle {
         switch self {
         case .display: .largeTitle
         case .sheetTitle: .title2
+        case .glance: .title3
         case .headline: .body
         case .body: .body
         case .rowTitle, .button: .subheadline
@@ -67,6 +70,7 @@ enum TypeStyle {
         switch self {
         case .display: -0.6
         case .sheetTitle: -0.33
+        case .glance: -0.45
         default: 0
         }
     }

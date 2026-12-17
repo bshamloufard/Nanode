@@ -13,13 +13,16 @@ nonisolated enum StepOutcome {
     /// How much of the end of an output is read: a summary comes last.
     private static let tail = 4_000
 
-    static func read(_ check: StepCheck, output: String, failed: Bool) -> Result? {
+    /// `truncated`: the output was cut. One cut shorter than what is read
+    /// here may lack some of a run that is told in parts.
+    static func read(_ check: StepCheck, output: String, failed: Bool, truncated: Bool = false) -> Result? {
+        let isPart = truncated && output.utf8.count < tail
         let lines = end(of: output).split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         switch check {
-        case .tests: return tests(lines)
+        case .tests: return tests(lines, isPart: isPart)
         case .types, .lint: return problems(lines, failed: failed)
         case .build: return nil
-        case .several: return tests(lines) ?? problems(lines, failed: failed)
+        case .several: return tests(lines, isPart: isPart) ?? problems(lines, failed: failed)
         }
     }
 
@@ -62,7 +65,7 @@ nonisolated enum StepOutcome {
 
     // MARK: Tests
 
-    private static func tests(_ lines: [String]) -> Result? {
+    private static func tests(_ lines: [String], isPart: Bool) -> Result? {
         var passed = 0, failed = 0, seen = false
 
         // cargo prints a summary per binary: together they are the run.
@@ -72,12 +75,13 @@ nonisolated enum StepOutcome {
             failed += counts.failed ?? 0
             seen = true
         }
-        if seen { return result(passed, failed) }
+        if seen { return isPart ? nil : result(passed, failed) }
 
         // go prints a line per package, and a line per failed test.
         let packages = lines.filter { $0.hasPrefix("ok ") || $0.hasPrefix("ok\t") }.count
         let broken = lines.filter { $0.hasPrefix("--- FAIL") }.count
         let failedPackages = lines.filter { $0.hasPrefix("FAIL\t") }.count
+        if isPart, broken + failedPackages + packages > 0 { return nil }
         if broken > 0 { return Result(text: "\(broken) failed", bad: true) }
         if failedPackages > 0 { return Result(text: Formats.plural(Int64(failedPackages), "package") + " failed", bad: true) }
         if packages > 0 { return Result(text: Formats.plural(Int64(packages), "package") + " passed", bad: false) }

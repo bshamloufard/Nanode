@@ -156,12 +156,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         PushCoordinator.shared.configure()
+        // Before iOS runs a Live Activity's button, which may be what launched us.
+        LiveActivityController.shared.configure()
         // Rule lists from earlier builds named the live view's host.
         LiveViewScreen.removeRetiredRuleLists()
         // The status mark's shader, compiled off the main thread.
         StatusMarkRenderer.prepare()
         #if DEBUG
         PushCoordinator.shared.simulateTapFromLaunchArguments()
+        LiveActivityDemo.runIfRequested()
         #endif
         return true
     }

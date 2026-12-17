@@ -6,13 +6,19 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use common::*;
 use nanode_control::config::{ApnsConfig, Config};
+use nanode_control::push::live::LiveTimings;
 use nanode_control::push::{ApnsSettings, Pusher, apns::ApnsSender};
 use nanode_control::{Deps, ProviderHandle};
 use nanode_fakes::apns::{Answer, ApnsPush, FakeApns, FakeApnsConfig};
 use nanode_proto::Secret;
-use nanode_proto::daemon::ControlToDaemon;
+use nanode_proto::client::{LIVE_NEWS_SEAL_CONTEXT, LiveNews, LivePhase, LiveThread};
+use nanode_proto::daemon::{ControlToDaemon, DaemonToControl};
+use nanode_proto::events::ItemDetail;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -1031,4 +1037,504 @@ async fn a_committed_video_sends_a_push() {
     assert_eq!(payload["kind"], "artifact");
     assert_eq!(payload["seq"], video_seq);
     assert_eq!(payload["thread_id"], thread.to_string());
+}
+
+// ---- Live Activities --------------------------------------------------------
+
+/// The key of a test's phone. Not a secret: it opens only the fake's pushes.
+const LIVE_KEY: [u8; 32] = [7; 32];
+
+/// The next news comes soon, and the same news again never.
+fn live_timings(s: &mut ApnsSettings) {
+    s.live = LiveTimings {
+        settle: Duration::from_millis(20),
+        gap: Duration::from_millis(50),
+        urgent_gap: Duration::from_millis(20),
+        beat: LiveTimings::default().heartbeat,
+        ..LiveTimings::default()
+    };
+}
+
+/// What a phone with [`LIVE_KEY`] reads in a push.
+fn opened(push: &ApnsPush) -> LiveNews {
+    let sealed = push.payload.as_ref().unwrap()["aps"]["content-state"]["sealed"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no news in {push:?}"));
+    let sealed = BASE64.decode(sealed).unwrap();
+    let (nonce, text) = sealed.split_at(NONCE_LEN);
+    let mut text = text.to_vec();
+    let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &LIVE_KEY).unwrap());
+    let plain = key
+        .open_in_place(
+            Nonce::try_assume_unique_for_key(nonce).unwrap(),
+            Aad::from(LIVE_NEWS_SEAL_CONTEXT),
+            &mut text,
+        )
+        .expect("the phone's key opens it");
+    serde_json::from_slice(plain).unwrap()
+}
+
+impl World {
+    async fn put_activity(&self, token: &str, device: Uuid, body: Value) -> u16 {
+        let r = self
+            .app
+            .http
+            .put(self.app.url(&format!("/v1/devices/{device}/activity")))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .expect("request");
+        r.status().as_u16()
+    }
+
+    /// Have `device` show an activity.
+    async fn activity(&self, token: &str, device: Uuid, push_token: &str) {
+        let status = self.put_activity(token, device, live_body(push_token)).await;
+        assert_eq!(status, 204);
+    }
+
+    /// Wait for the news in which the first thread is as `is` wants it, and
+    /// return the push and the thread.
+    async fn news(&self, is: impl Fn(&LiveThread) -> bool) -> (ApnsPush, LiveThread) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            for push in self.apns.pushes().into_iter().rev() {
+                if push.push_type.as_deref() == Some("liveactivity")
+                    && push.payload.as_ref().unwrap()["aps"]["event"] == "update"
+                    && let Some(thread) = opened(&push).threads.into_iter().next().filter(&is)
+                {
+                    return (push, thread);
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no such news: {:#?}",
+                self.apns.pushes()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn activities(&self, user: Uuid) -> usize {
+        self.app.core.store.live_activities(user).await.unwrap().len()
+    }
+
+    /// Wait until the user has no activity left.
+    async fn no_activity(&self, user: Uuid) {
+        let deadline = Instant::now() + WAIT;
+        while self.activities(user).await > 0 {
+            assert!(Instant::now() < deadline, "the activity is still there");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+fn live_body(push_token: &str) -> Value {
+    json!({
+        "token": push_token,
+        "key": BASE64.encode(LIVE_KEY),
+        "environment": "production",
+        "bundle_id": TOPIC,
+        "started_at": chrono::Utc::now() - chrono::TimeDelta::minutes(1),
+    })
+}
+
+fn call(
+    n: i64,
+    event_type: &str,
+    turn: Uuid,
+    id: &str,
+    command: &str,
+    output: Option<&str>,
+) -> DaemonToControl {
+    let mut item = json!({
+        "id": id, "title": command, "kind": "tool_call", "tool": "bash", "channel": "shell",
+        "input": { "command": command },
+        "status": if output.is_some() { "ok" } else { "running" },
+    });
+    if let Some(text) = output {
+        item["output"] = json!({ "text": text, "truncated": false, "total_bytes": text.len() });
+    }
+    ev(n, event_type, Some(turn), json!({ "item": item }))
+}
+
+fn input_of(item: Option<&nanode_proto::events::Item>) -> Option<String> {
+    match &item?.detail {
+        ItemDetail::ToolCall(call) => call.input["command"].as_str().map(str::to_owned),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn a_live_activity_is_told_what_the_agent_is_at() {
+    let db = need_db!();
+    let w = World::start_tuned(db, live_timings).await;
+    let (_, token) = w.app.user().await;
+    let phone = w.device(&token, &tok(1), "production").await;
+    w.device(&token, &tok(2), "production").await;
+    let thread = w.app.thread_with_repo(&token).await;
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+    w.activity(&token, phone, &tok(9)).await;
+
+    // The message waits for its turn.
+    let (_, first) = w.news(|_| true).await;
+    assert_eq!((first.thread_id, &first.phase), (thread, &LivePhase::Starting));
+
+    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    let (_, t) = w.news(|t| t.phase == LivePhase::Working).await;
+    assert!(t.now.is_none() && t.last.is_none());
+
+    d.event(call(2, "item.started", turn, "c1", "pnpm vitest run", None))
+        .await;
+    let (push, t) = w
+        .news(|t| input_of(t.now.as_ref()).as_deref() == Some("pnpm vitest run"))
+        .await;
+    assert!(t.last.is_none());
+    assert!(push.delivered() && push.http2, "{push:?}");
+    assert_eq!(push.device_token, tok(9));
+    assert_eq!(push.topic, Some(format!("{TOPIC}.push-type.liveactivity")));
+    assert_eq!(push.priority.as_deref(), Some("5"), "no one waits for a step");
+    let aps = &push.payload.as_ref().unwrap()["aps"];
+    assert!(aps["stale-date"].as_i64() > aps["timestamp"].as_i64());
+    assert!(aps.get("alert").is_none());
+    // Nothing of the thread is there for Apple to read.
+    let seen = push.payload.as_ref().unwrap().to_string();
+    assert!(
+        !seen.contains("vitest") && !seen.contains(&thread.to_string()),
+        "{seen}"
+    );
+
+    d.event(call(
+        3,
+        "item.completed",
+        turn,
+        "c1",
+        "pnpm vitest run",
+        Some("241 passed"),
+    ))
+    .await;
+    d.event(call(4, "item.started", turn, "c2", "git push", None))
+        .await;
+    let (_, t) = w
+        .news(|t| input_of(t.now.as_ref()).as_deref() == Some("git push"))
+        .await;
+    assert_eq!(input_of(t.last.as_ref()).as_deref(), Some("pnpm vitest run"));
+
+    // A question is for the activity on the one phone, and an ordinary push
+    // on the other.
+    approval(&mut d, 1).await;
+    let (push, t) = w.news(|t| t.phase == LivePhase::Asking).await;
+    let ask = t.ask.unwrap();
+    assert_eq!(ask.summary, "May I?");
+    assert_eq!(push.priority.as_deref(), Some("10"));
+    assert_eq!(
+        push.payload.as_ref().unwrap()["aps"]["alert"]["body"],
+        "An approval is waiting for you."
+    );
+    let before = w.apns.pushes().len();
+    let (status, body) = w
+        .app
+        .post(
+            &token,
+            &format!("/v1/threads/{thread}/approvals/{}", ask.approval_id),
+            json!({ "decision": "approved" }),
+        )
+        .await;
+    assert_eq!(status, 204, "{body}");
+    let deadline = Instant::now() + WAIT;
+    while !w.apns.pushes()[before..].iter().any(|p| {
+        p.push_type.as_deref() == Some("liveactivity") && opened(p).threads[0].phase == LivePhase::Working
+    }) {
+        assert!(Instant::now() < deadline, "the answer was not told");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    d.event(call(5, "item.completed", turn, "c2", "git push", Some("ok")))
+        .await;
+    d.event(item(6, "item.completed", turn, "m1", "The flash is gone."))
+        .await;
+    d.event(turn_completed(7, turn)).await.unwrap();
+    let (push, t) = w.news(|t| t.phase == LivePhase::Ended).await;
+    assert_eq!(t.said.as_deref(), Some("The flash is gone."));
+    assert!(t.until.is_some() && t.end.is_some());
+    let aps = &push.payload.as_ref().unwrap()["aps"];
+    assert_eq!(aps["alert"]["body"], "A turn has ended.");
+    assert!(aps.get("stale-date").is_none(), "an end does not go stale");
+
+    // Each update has its own number, and the numbers rise.
+    let numbers: Vec<i64> = w
+        .apns
+        .pushes()
+        .iter()
+        .filter(|p| p.push_type.as_deref() == Some("liveactivity"))
+        .map(|p| opened(p).n)
+        .collect();
+    assert!(numbers.windows(2).all(|n| n[0] < n[1]), "{numbers:?}");
+    let ordinary: Vec<String> = w
+        .apns
+        .pushes()
+        .iter()
+        .filter(|p| p.push_type.as_deref() == Some("alert"))
+        .map(|p| p.device_token.clone())
+        .collect();
+    assert!(
+        !ordinary.is_empty() && ordinary.iter().all(|t| *t == tok(2)),
+        "{ordinary:?}"
+    );
+}
+
+#[tokio::test]
+async fn steps_that_come_fast_are_told_together() {
+    let db = need_db!();
+    let w = World::start_tuned(db, |s| {
+        live_timings(s);
+        s.live.gap = Duration::from_millis(700);
+    })
+    .await;
+    let (_, token) = w.app.user().await;
+    let thread = w.app.thread_with_repo(&token).await;
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    w.activity(&token, Uuid::new_v4(), &tok(9)).await;
+    w.news(|t| t.phase == LivePhase::Working).await;
+    let began = Instant::now();
+    for i in 0..20 {
+        let (id, command) = (format!("c{i}"), format!("step {i}"));
+        d.event(call(2 + 2 * i, "item.started", turn, &id, &command, None))
+            .await;
+        d.event(call(3 + 2 * i, "item.completed", turn, &id, &command, Some("ok")))
+            .await;
+    }
+    w.news(|t| input_of(t.last.as_ref()).as_deref() == Some("step 19"))
+        .await;
+    let most = 2 + began.elapsed().as_millis() / 700;
+    let sent = w.apns.pushes().len() as u128;
+    assert!(sent <= most + 1, "{sent} pushes, at most {most} gaps");
+}
+
+#[tokio::test]
+async fn an_activity_that_is_gone_is_forgotten_and_its_question_pushed() {
+    let db = need_db!();
+    let w = World::start_tuned(db, live_timings).await;
+    let (user, token) = w.app.user().await;
+    let phone = w.device(&token, &tok(1), "production").await;
+    let thread = w.app.thread_with_repo(&token).await;
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+    open_turn(&w.app, thread, &mut d, 1).await;
+    w.activity(&token, phone, &tok(9)).await;
+    w.news(|t| t.phase == LivePhase::Working).await;
+    w.apns.answer(&tok(9), Answer::error(410, "Unregistered"));
+    approval(&mut d, 1).await;
+    w.no_activity(user).await;
+    let deadline = Instant::now() + WAIT;
+    while !w
+        .apns
+        .pushes()
+        .iter()
+        .any(|p| p.device_token == tok(1) && p.payload.as_ref().unwrap()["kind"] == "needs_input")
+    {
+        assert!(Instant::now() < deadline, "{:#?}", w.apns.pushes());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The device itself is still there.
+    assert_eq!(w.stored_token(phone).await, Some(tok(1)));
+}
+
+#[tokio::test]
+async fn an_activity_with_nothing_to_show_is_taken_down() {
+    let db = need_db!();
+    let w = World::start_tuned(db, |s| {
+        live_timings(s);
+        s.live.grace = Duration::from_secs(1);
+    })
+    .await;
+    let (user, token) = w.app.user().await;
+    w.activity(&token, Uuid::new_v4(), &tok(9)).await;
+    w.no_activity(user).await;
+    let pushes = w.pushes(1).await;
+    assert_eq!(pushes.len(), 1);
+    assert_eq!(pushes[0].payload.as_ref().unwrap()["aps"]["event"], "end");
+}
+
+#[tokio::test]
+async fn an_activity_comes_down_once_the_user_has_seen_the_end() {
+    let db = need_db!();
+    let w = World::start_tuned(db, |s| {
+        live_timings(s);
+        s.live.settle = Duration::from_millis(300);
+    })
+    .await;
+    let (user, token) = w.app.user().await;
+    let thread = w.app.thread_with_repo(&token).await;
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    w.activity(&token, Uuid::new_v4(), &tok(9)).await;
+    w.news(|t| t.phase == LivePhase::Working).await;
+    // The thread is open in the app, which reads on as it comes.
+    let seq = d.event(turn_completed(2, turn)).await.unwrap();
+    w.app.core.store.mark_read(user, thread, seq).await.unwrap();
+    w.no_activity(user).await;
+    let last = w.apns.pushes().pop().unwrap();
+    assert_eq!(last.payload.unwrap()["aps"]["event"], "end");
+}
+
+#[tokio::test]
+async fn an_activity_hears_from_the_service_while_nothing_changes_and_after_a_restart() {
+    let db = need_db!();
+    let w = World::start_tuned(db, |s| {
+        live_timings(s);
+        s.live.beat = Duration::from_millis(300);
+    })
+    .await;
+    let (_, token) = w.app.user().await;
+    let thread = w.app.thread_with_repo(&token).await;
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+    open_turn(&w.app, thread, &mut d, 1).await;
+    w.activity(&token, Uuid::new_v4(), &tok(9)).await;
+    let pushes = w.pushes(4).await;
+    assert_eq!(pushes.last().unwrap().priority.as_deref(), Some("5"));
+
+    // A sender that has only the database to go by.
+    let again = FakeApns::start(FakeApnsConfig::default())
+        .await
+        .expect("fake apns");
+    let mut settings = fast_settings(&again);
+    live_timings(&mut settings);
+    ApnsSender::new(settings).expect("sender").started(&w.app.core);
+    let after = World {
+        app: w.app,
+        apns: again,
+    };
+    let (push, _) = after.news(|t| t.phase == LivePhase::Working).await;
+    assert!(opened(&push).n > opened(pushes.last().unwrap()).n);
+}
+
+#[tokio::test]
+async fn activity_routes_check_what_they_are_given() {
+    let db = need_db!();
+    let w = World::start_tuned(db, live_timings).await;
+    let (user, token) = w.app.user().await;
+    let (other, other_token) = w.app.user().await;
+    let device = Uuid::new_v4();
+    let bad = |key: &str, value: Value| {
+        let mut body = live_body(&tok(9));
+        body[key] = value;
+        body
+    };
+    for body in [
+        bad("token", json!("not hex")),
+        bad("token", json!("")),
+        bad("key", json!("c2hvcnQ=")),
+        bad("key", json!("not base64")),
+        bad("environment", json!("staging")),
+        bad("bundle_id", json!("com.example.other")),
+    ] {
+        assert_eq!(w.put_activity(&token, device, body.clone()).await, 400, "{body}");
+    }
+    assert_eq!(w.put_activity("nonsense", device, live_body(&tok(9))).await, 401);
+    assert_eq!(w.activities(user).await, 0);
+
+    // The key is not kept as it came.
+    w.activity(&token, device, &tok(9)).await;
+    let kept: Vec<u8> = sqlx::query_scalar("SELECT key_ciphertext FROM live_activities WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&w.app.db.pool)
+        .await
+        .unwrap();
+    let key = BASE64.encode(LIVE_KEY);
+    assert!(!kept.windows(8).any(|w| key.as_bytes().windows(8).any(|k| k == w)));
+
+    // A token belongs to one device, also across users.
+    w.activity(&other_token, device, &tok(9)).await;
+    assert_eq!((w.activities(user).await, w.activities(other).await), (0, 1));
+    // Another user's route says nothing about it.
+    for (token, left) in [(&token, 1), (&other_token, 0), (&other_token, 0)] {
+        let (status, _) = w
+            .app
+            .delete(token, &format!("/v1/devices/{device}/activity"))
+            .await;
+        assert_eq!((status, w.activities(other).await), (204, left));
+    }
+
+    // A device that signs out takes its activity with it.
+    w.activity(&token, device, &tok(9)).await;
+    let (status, _) = w.app.delete(&token, &format!("/v1/devices/{device}")).await;
+    assert_eq!((status, w.activities(user).await), (204, 0));
+
+    for n in 0..10 {
+        w.activity(&token, Uuid::new_v4(), &tok(20 + n)).await;
+    }
+    assert_eq!(
+        w.put_activity(&token, Uuid::new_v4(), live_body(&tok(40))).await,
+        400
+    );
+}
+
+#[tokio::test]
+async fn with_push_off_an_activity_is_refused() {
+    let db = need_db!();
+    let app = start_with_pusher(db, None, |_| {}).await;
+    let (_, token) = app.user().await;
+    let r = app
+        .http
+        .put(app.url(&format!("/v1/devices/{}/activity", Uuid::new_v4())))
+        .bearer_auth(&token)
+        .json(&live_body(&tok(9)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+}
+
+#[tokio::test]
+async fn an_activity_says_what_the_agent_waits_for_and_why_a_turn_failed() {
+    let db = need_db!();
+    let w = World::start_tuned(db, live_timings).await;
+    let (_, token) = w.app.user().await;
+    let thread = w.app.thread_with_repo(&token).await;
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    w.activity(&token, Uuid::new_v4(), &tok(9)).await;
+    let task =
+        json!({ "task_id": "t1", "title": "the checks", "command": "gh pr checks --watch", "notify": true });
+    d.event(ev(2, "task.started", Some(turn), task)).await;
+    d.event(item(3, "item.completed", turn, "m1", "I'll wait for the checks."))
+        .await;
+    let (_, t) = w.news(|t| t.phase == LivePhase::Waiting).await;
+    assert_eq!(t.task.as_deref(), Some("the checks"));
+
+    // It ended: the agent is at work again, though it has not said at what.
+    let seen = w.apns.pushes().len();
+    d.event(ev(
+        4,
+        "task.ended",
+        Some(turn),
+        json!({ "task_id": "t1", "status": "exited", "exit_code": 0, "duration_ms": 9 }),
+    ))
+    .await;
+    let pushes = w.pushes(seen + 1).await;
+    let t = &opened(pushes.last().unwrap()).threads[0];
+    assert_eq!((&t.phase, &t.task), (&LivePhase::Working, &None));
+
+    d.event(ev(
+        5,
+        "turn.completed",
+        Some(turn),
+        json!({ "status": "failed", "duration_ms": 5, "error": { "code": "internal", "message": "It broke." } }),
+    ))
+    .await
+    .unwrap();
+    let (_, t) = w.news(|t| t.phase == LivePhase::Ended).await;
+    assert_eq!(t.end.unwrap().error.unwrap().message, "It broke.");
+    assert!(t.said.is_none());
+
+    // The user opened the thread: there is nothing left to tell them.
+    let seq = seq_of(&w.app, thread, "turn.completed").await;
+    let store = &w.app.core.store;
+    let user = w.app.user_of(&token).await;
+    let hour_ago = chrono::Utc::now() - chrono::TimeDelta::hours(1);
+    assert_eq!(store.live_threads(user, hour_ago).await.unwrap().len(), 1);
+    store.mark_read(user, thread, seq).await.unwrap();
+    assert!(store.live_threads(user, hour_ago).await.unwrap().is_empty());
 }

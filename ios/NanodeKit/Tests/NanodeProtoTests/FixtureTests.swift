@@ -45,6 +45,8 @@ let httpBodies: [String: @Sendable (Data) throws -> Void] = [
     "usage.report": { try roundtrip(UsageReport.self, $0) },
     "models.response": { try roundtrip(ModelList.self, $0) },
     "devices.register.request": { try roundtrip(RegisterDeviceRequest.self, $0) },
+    "devices.activity.request": { try roundtrip(RegisterLiveActivityRequest.self, $0) },
+    "live.news": { try roundtrip(LiveNews.self, $0) },
     "secrets.list.response": { try roundtrip(SecretList.self, $0) },
     "secrets.put.request": { try roundtrip(PutSecretRequest.self, $0) },
     "github.repos.response": { try roundtrip(GitHubRepos.self, $0) },

@@ -439,6 +439,7 @@ async fn deleting_a_user_removes_their_rows_and_keeps_their_spend() {
         "events",
         "client_messages",
         "devices",
+        "live_activities",
         "user_secrets",
         "github_installations",
         "github_links",

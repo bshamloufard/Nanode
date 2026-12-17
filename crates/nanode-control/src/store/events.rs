@@ -214,7 +214,7 @@ pub(crate) async fn owed_inputs(
         .await?)
 }
 
-fn event_from_row(row: &sqlx::postgres::PgRow) -> StoreResult<Event> {
+pub(super) fn event_from_row(row: &sqlx::postgres::PgRow) -> StoreResult<Event> {
     Ok(Event {
         thread_id: row.try_get("thread_id")?,
         seq: row.try_get("seq")?,

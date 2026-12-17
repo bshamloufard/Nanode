@@ -187,7 +187,7 @@ nonisolated extension StepWords {
         let output = step.output ?? ""
         let failed = step.status == .error
         if let check {
-            if let result = StepOutcome.read(check, output: output, failed: failed) {
+            if let result = StepOutcome.read(check, output: output, failed: failed, truncated: step.outputTruncated) {
                 outcome = result.text
                 if result.bad { ending = .found }
                 return

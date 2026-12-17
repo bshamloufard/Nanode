@@ -2,6 +2,8 @@
 //! Text). Offsets on the wire count Unicode scalar values (`char`s); size
 //! caps count bytes.
 
+use serde_json::Value;
+
 /// Bytes kept from the start of a truncated tool output (events.md, Items).
 pub const TOOL_OUTPUT_HEAD_BYTES: usize = 8 * 1024;
 /// Bytes kept from the end of a truncated tool output.
@@ -29,6 +31,31 @@ pub fn cut_to_chars(s: &str, max_chars: usize) -> &str {
         Some((end, _)) => &s[..end],
         None => s,
     }
+}
+
+/// `value` with every string in it longer than `max_bytes` cut to that and
+/// marked as cut: `…[1234 bytes cut]` at its end, which readers look for.
+pub fn cut_strings(value: &Value, max_bytes: usize) -> Value {
+    match value {
+        Value::String(s) => Value::String(cut_marked(s, max_bytes)),
+        Value::Array(items) => Value::Array(items.iter().map(|v| cut_strings(v, max_bytes)).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), cut_strings(v, max_bytes)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// `s`, cut and marked as [`cut_strings`] does when it is longer than
+/// `max_bytes`.
+pub fn cut_marked(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let kept = cut_to_bytes(s, max_bytes);
+    format!("{kept}…[{} bytes cut]", s.len() - kept.len())
 }
 
 /// The longest suffix of `s` that is at most `max_bytes` long and starts on a
@@ -103,6 +130,15 @@ mod tests {
         assert_eq!(tail_bytes(s, 5), "🦀b");
         assert_eq!(tail_bytes(s, 8), "日🦀b");
         assert_eq!(tail_bytes(s, 100), s);
+    }
+
+    #[test]
+    fn cut_strings_say_so() {
+        let input = serde_json::json!({ "path": "a.ts", "edits": [{ "new": "aé日🦀b" }], "n": 3 });
+        assert_eq!(
+            cut_strings(&input, 5),
+            serde_json::json!({ "path": "a.ts", "edits": [{ "new": "aé…[8 bytes cut]" }], "n": 3 })
+        );
     }
 
     #[test]

@@ -1,0 +1,52 @@
+{
+  "n": 12,
+  "at": "2026-12-02T22:03:10.120Z",
+  "threads": [
+    {
+      "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+      "title": "Fix flaky login test",
+      "phase": "asking",
+      "since": "2026-12-02T22:00:24.101Z",
+      "until": "2026-12-02T22:03:08.400Z",
+      "ask": {
+        "approval_id": "0193a6c5-0f00-7a1b-9c2d-4e5f6a7b8c02",
+        "kind": "deploy",
+        "summary": "Put it on staging?",
+        "details": { "command": "fly deploy --app acme-web-staging" }
+      }
+    },
+    {
+      "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f02",
+      "title": "Speed up the checkout",
+      "phase": "working",
+      "since": "2026-12-02T22:01:00.000Z",
+      "last": {
+        "id": "toolu_01A",
+        "kind": "tool_call",
+        "title": "Edit src/retry.ts",
+        "tool": "edit",
+        "channel": "files",
+        "input": { "path": "src/retry.ts", "new_text": "export async function retry(…[812 bytes cut]" },
+        "status": "ok",
+        "output": { "text": "Edited.", "truncated": false, "total_bytes": 7 }
+      },
+      "now": {
+        "id": "toolu_01B",
+        "kind": "tool_call",
+        "title": "pnpm vitest run",
+        "tool": "bash",
+        "channel": "shell",
+        "input": { "command": "pnpm vitest run" },
+        "status": "running"
+      }
+    },
+    {
+      "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f03",
+      "title": "Write the release notes",
+      "phase": "waiting",
+      "since": "2026-12-02T22:02:00.000Z",
+      "task": "GitHub checks"
+    }
+  ],
+  "more": 1
+}

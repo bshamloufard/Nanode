@@ -1,3 +1,4 @@
+import SwiftUI
 import simd
 
 /// The status mark's shading palettes, in OKLab.
@@ -35,6 +36,15 @@ nonisolated enum MarkPalette {
         let s = sum == 0 ? 1 : sum
         for j in 0..<4 { out[j] /= s }
         return out
+    }
+
+    /// The colour `t` of the way along a ramp, as the shader mixes it: 0 is
+    /// deep, 0.5 bright, 1 pale, and below 0 is shadow.
+    static func color(_ ramp: Ramp, at t: Double) -> Color {
+        let lab = if t <= 0 { simd_mix(ramp[1], ramp[0], SIMD3(repeating: min(1, -t / 0.45))) }
+            else if t < 0.5 { simd_mix(ramp[1], ramp[2], SIMD3(repeating: t / 0.5)) }
+            else { simd_mix(ramp[2], ramp[3], SIMD3(repeating: min(1, (t - 0.5) / 0.5))) }
+        return Color(oklch: lab.x, simd_length(SIMD2(lab.y, lab.z)), atan2(lab.z, lab.y) * 180 / .pi)
     }
 
     /// The shadow stop is the deep one, a step darker and a little calmer.

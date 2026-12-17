@@ -18,9 +18,14 @@
 //! alert per kind: never a thread title, message text, file or repository
 //! name.
 //!
+//! A device that shows a Live Activity is told of a turn's end and of an
+//! approval there, and of everything before them ([`live`]). What the
+//! activity shows is sealed for that phone.
+//!
 //! No device token, provider token, private key or payload is ever logged.
 
 pub mod apns;
+pub mod live;
 mod queue;
 
 use std::sync::Arc;
@@ -29,7 +34,8 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::put;
-use nanode_proto::client::RegisterDevice;
+use nanode_proto::Secret;
+use nanode_proto::client::{ApnsEnvironment, RegisterDevice};
 use nanode_proto::events::Event;
 use uuid::Uuid;
 
@@ -47,6 +53,12 @@ pub trait Pusher: Send + Sync {
     /// thread's lock: queue what is needed and return at once. Never wait
     /// on the network or the database here.
     fn committed(&self, core: &Core, user_id: Uuid, events: &[Event]);
+
+    /// The service has started: take up what outlives it.
+    fn started(&self, _core: &Core) {}
+
+    /// A device of `user_id` has put up a Live Activity.
+    fn follow(&self, _core: &Core, _user_id: Uuid) {}
 }
 
 /// A pusher that sends nothing.
@@ -79,10 +91,12 @@ pub fn from_config(config: &Config, _http: &reqwest::Client) -> Result<Arc<dyn P
     }
 }
 
-/// The device routes (`PUT` and `DELETE /v1/devices/{device_id}`), merged
-/// into the API router.
+/// The device routes (`PUT` and `DELETE /v1/devices/{device_id}`, and the
+/// same of its Live Activity), merged into the API router.
 pub fn routes() -> Router<Core> {
-    Router::new().route("/v1/devices/{device_id}", put(put_device).delete(delete_device))
+    Router::new()
+        .route("/v1/devices/{device_id}", put(put_device).delete(delete_device))
+        .merge(live::routes())
 }
 
 struct Off;
@@ -122,6 +136,12 @@ impl PushKind {
         }
     }
 
+    /// Whether a Live Activity says it too. It has no place for an artifact
+    /// until the turn is over.
+    fn is_on_activity(self) -> bool {
+        self != Self::Artifact
+    }
+
     /// The alert shown. Fixed text: nothing of the thread's content.
     fn alert_body(self) -> &'static str {
         match self {
@@ -151,11 +171,14 @@ pub fn kind_of(event: &Event) -> Option<PushKind> {
     }
 }
 
+/// The title of every alert.
+const ALERT_TITLE: &str = "Nanode";
+
 /// The APNs payload for a push about `seq` of `thread_id`.
 pub fn payload(thread_id: Uuid, seq: i64, kind: PushKind) -> serde_json::Value {
     serde_json::json!({
         "aps": {
-            "alert": { "title": "Nanode", "body": kind.alert_body() },
+            "alert": { "title": ALERT_TITLE, "body": kind.alert_body() },
             "sound": "default",
             "thread-id": thread_id.to_string(),
         },
@@ -188,16 +211,41 @@ async fn put_device(
     Body(body): Body<RegisterDevice>,
 ) -> ApiResult<StatusCode> {
     let device = device_id(&raw)?;
-    let token = body.apns_token.expose().trim();
-    if token.is_empty() || token.len() > MAX_TOKEN_CHARS || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ApiError::invalid("apns_token must be the device token in hex."));
+    let token = token_in_hex(&body.apns_token)
+        .ok_or_else(|| ApiError::invalid("apns_token must be the device token in hex."))?;
+    check_app(&core, &body.environment, &body.bundle_id)?;
+    let registered = core
+        .store
+        .put_device(
+            user,
+            device,
+            token.expose(),
+            body.environment.as_str(),
+            &body.bundle_id,
+            MAX_DEVICES,
+        )
+        .await?;
+    if !registered {
+        return Err(ApiError::invalid(format!(
+            "At most {MAX_DEVICES} devices can be registered; remove one first."
+        )));
     }
-    let token = token.to_ascii_lowercase();
-    let environment = body.environment.as_str();
-    if !body.environment.is_known() {
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A push token as it is kept: lowercase hex. `None` when it is not one.
+fn token_in_hex(token: &Secret) -> Option<Secret> {
+    let token = token.expose().trim();
+    let is_one =
+        !token.is_empty() && token.len() <= MAX_TOKEN_CHARS && token.bytes().all(|b| b.is_ascii_hexdigit());
+    is_one.then(|| Secret::new(token.to_ascii_lowercase()))
+}
+
+/// Whether the service can push to this app in this environment.
+fn check_app(core: &Core, environment: &ApnsEnvironment, bundle: &str) -> ApiResult<()> {
+    if !environment.is_known() {
         return Err(ApiError::invalid("environment must be sandbox or production."));
     }
-    let bundle = body.bundle_id.as_str();
     if !is_bundle_id(bundle) {
         return Err(ApiError::invalid("bundle_id is not a bundle id."));
     }
@@ -210,16 +258,7 @@ async fn put_device(
             "bundle_id is not an app this service sends pushes to.",
         ));
     }
-    let registered = core
-        .store
-        .put_device(user, device, &token, environment, bundle, MAX_DEVICES)
-        .await?;
-    if !registered {
-        return Err(ApiError::invalid(format!(
-            "At most {MAX_DEVICES} devices can be registered; remove one first."
-        )));
-    }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 /// Whether `s` looks like a bundle id: letters, digits, dots and dashes,

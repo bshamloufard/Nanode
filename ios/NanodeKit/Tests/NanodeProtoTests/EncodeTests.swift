@@ -69,6 +69,11 @@ struct EncodeTests {
             RegisterDeviceRequest(
                 apnsToken: "nanode-dummy-apns-token-1111111111111111", environment: .production, bundleID: "dev.nanode.app"),
             as: "\(dir)/devices.register.request__production.json")
+        try expectEncodes(
+            RegisterLiveActivityRequest(
+                token: "nanode-dummy-activity-token-0000000000000000", key: "nanode-dummy-key-0000000000000000",
+                environment: .sandbox, bundleID: "dev.nanode.app", startedAt: Timestamp(millisecondsSince1970: 1_796_248_820_000)),
+            as: "\(dir)/devices.activity.request.json")
         try expectEncodes(EventsQuery.after(96, limit: 100), as: "\(dir)/events.query__after.json")
         try expectEncodes(EventsQuery.before(97), as: "\(dir)/events.query__before.json")
         try expectEncodes(EventsQuery(), as: "\(dir)/events.query__default.json")

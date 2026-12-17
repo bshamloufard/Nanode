@@ -268,7 +268,7 @@ impl Items {
         let call = ToolCall {
             tool: tool.clone(),
             channel,
-            input: cap_input(&redactor.json(&args)),
+            input: nanode_proto::text::cut_strings(&redactor.json(&args), INPUT_STRING_BYTES),
             status: ToolStatus::Running,
             output: None,
             exit_code: None,
@@ -710,20 +710,6 @@ fn channel_and_title(tool: &str, args: &Value) -> (ToolChannel, String) {
 fn one_line(s: &str) -> String {
     let line = s.lines().next().unwrap_or("");
     nanode_proto::text::cut_to_chars(line, 200).to_owned()
-}
-
-/// `input` with every long string cut (see [`INPUT_STRING_BYTES`]).
-fn cap_input(input: &Value) -> Value {
-    match input {
-        Value::String(s) if s.len() > INPUT_STRING_BYTES => Value::String(format!(
-            "{}…[{} bytes cut]",
-            nanode_proto::text::cut_to_bytes(s, INPUT_STRING_BYTES),
-            s.len() - nanode_proto::text::cut_to_bytes(s, INPUT_STRING_BYTES).len()
-        )),
-        Value::Array(items) => Value::Array(items.iter().map(cap_input).collect()),
-        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), cap_input(v))).collect()),
-        other => other.clone(),
-    }
 }
 
 #[cfg(test)]

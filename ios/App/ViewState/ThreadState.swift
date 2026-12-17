@@ -30,6 +30,15 @@ nonisolated struct ThreadScreenState: Identifiable, Sendable, Equatable {
     var tasks: TasksState = .none
     /// The thread whose agent started this one, while it exists.
     var origin: ThreadOriginState? = nil
+    /// What a link from the Live Activity opened the thread for.
+    var arrival: ThreadArrival? = nil
+}
+
+nonisolated enum ThreadArrival: Sendable, Equatable {
+    /// To answer: the composer, with the keyboard.
+    case writing
+    /// For something the agent linked to: asked about, as on its card.
+    case link(URL)
 }
 
 nonisolated extension ThreadScreenState {

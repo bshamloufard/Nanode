@@ -33,11 +33,12 @@ use tokio::task::JoinSet;
 use url::Url;
 use uuid::Uuid;
 
+use super::live::{self, Followers, LiveTimings};
 use super::queue::{Job, Limits, Next, Pushed, Queues};
 use super::{Pusher, kind_of, payload};
 use crate::config::ApnsConfig;
 use crate::core::Core;
-use crate::store::PushDevice;
+use crate::store::{PushDevice, StoreResult};
 
 /// A provider token is reused this long. Apple refuses one older than 60
 /// minutes and one renewed within 20.
@@ -79,6 +80,8 @@ pub struct ApnsSettings {
     pub retries: u32,
     /// The first wait before a retry; doubles each time.
     pub retry_backoff: Duration,
+    /// When Live Activities are told.
+    pub live: LiveTimings,
 }
 
 impl ApnsSettings {
@@ -99,6 +102,7 @@ impl ApnsSettings {
             request_timeout: Duration::from_secs(10),
             retries: 3,
             retry_backoff: Duration::from_secs(1),
+            live: LiveTimings::default(),
         }
     }
 }
@@ -125,22 +129,43 @@ struct ProviderToken {
     made: Instant,
 }
 
+/// One push to one device.
+pub(super) struct Push<'a> {
+    pub token: &'a Secret,
+    pub environment: &'a str,
+    pub topic: &'a str,
+    pub push_type: &'static str,
+    /// 10: at once. 5: as suits the device's battery.
+    pub priority: u8,
+    pub collapse_id: Option<String>,
+    /// How long Apple keeps it for a device that is offline.
+    pub store_for: Duration,
+    /// The payload.
+    pub body: &'a str,
+}
+
+/// What APNs says to a request.
+#[derive(Debug)]
+enum Answer {
+    Is(Outcome),
+    ExpiredProviderToken,
+}
+
 /// What an answer means for the sender.
 #[derive(Debug)]
-enum Outcome {
+pub(super) enum Outcome {
     Delivered,
     /// The token is of no use for this device row; with the moment APNs
     /// says it went bad, when it says.
     DeadToken(Option<DateTime<Utc>>),
-    ExpiredProviderToken,
     /// Worth another try: 429, 5xx, or no answer.
     Retry(String),
     /// Nothing to do but log it.
     Refused(u16, String),
 }
 
-struct Inner {
-    settings: ApnsSettings,
+pub(super) struct Inner {
+    pub(super) settings: ApnsSettings,
     key: EncodingKey,
     production: reqwest::Client,
     sandbox: reqwest::Client,
@@ -148,6 +173,8 @@ struct Inner {
     wake: tokio::sync::Notify,
     started: AtomicBool,
     token: Mutex<Option<ProviderToken>>,
+    /// The users with a Live Activity.
+    pub(super) live: Followers,
 }
 
 /// The APNs [`Pusher`].
@@ -200,6 +227,7 @@ impl ApnsSender {
             wake: tokio::sync::Notify::new(),
             started: AtomicBool::new(false),
             token: Mutex::new(None),
+            live: Followers::default(),
         };
         inner.sign().map_err(|_| SetupError::Sign)?;
         Ok(Self {
@@ -209,7 +237,16 @@ impl ApnsSender {
 }
 
 impl Pusher for ApnsSender {
+    fn started(&self, core: &Core) {
+        live::resume(self.inner.clone(), core.clone());
+    }
+
+    fn follow(&self, core: &Core, user_id: Uuid) {
+        live::follow(&self.inner, core, user_id);
+    }
+
     fn committed(&self, core: &Core, user_id: Uuid, events: &[Event]) {
+        self.inner.live.committed(core, user_id, events);
         let mut skip: Option<Vec<Uuid>> = None;
         let mut queued = false;
         for event in events {
@@ -310,6 +347,18 @@ struct Attempt {
     retries: u32,
 }
 
+/// The devices `job` goes to. One that shows a Live Activity is told there
+/// that a turn ended or the user is asked ([`live`]), and not twice.
+async fn devices_for(core: &Core, job: &Job) -> StoreResult<Vec<PushDevice>> {
+    let mut devices = core.store.push_devices(job.user_id).await?;
+    devices.retain(|d| !job.skip.contains(&d.device_id));
+    if job.kind.is_on_activity() {
+        let live = core.store.live_activities(job.user_id).await?;
+        devices.retain(|d| live.iter().all(|a| a.device_id != d.device_id));
+    }
+    Ok(devices)
+}
+
 impl Inner {
     fn queues(&self) -> MutexGuard<'_, Queues> {
         lock(&self.queues)
@@ -386,7 +435,7 @@ impl Inner {
         if !job.kind.wanted(&notify) {
             return;
         }
-        let devices = match core.store.push_devices(job.user_id).await {
+        let devices = match devices_for(core, &job).await {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!(error = %e, thread_id = %job.thread_id, "push dropped: devices unreadable");
@@ -396,7 +445,6 @@ impl Inner {
         let body = payload(job.thread_id, job.seq, job.kind).to_string();
         let mut pending: Vec<Attempt> = devices
             .into_iter()
-            .filter(|d| !job.skip.contains(&d.device_id))
             .filter(|d| {
                 let known = self.settings.topics.contains(&d.bundle_id);
                 if !known {
@@ -437,6 +485,16 @@ impl Inner {
         }
     }
 
+    /// Send `job` to one device, retries included.
+    pub(super) async fn send_to(&self, core: &Core, job: &Job, device: PushDevice) {
+        let body = payload(job.thread_id, job.seq, job.kind).to_string();
+        let mut retries = 0;
+        while let Some(wait) = self.send(core, job, &device, &body, retries).await {
+            tokio::time::sleep(wait).await;
+            retries += 1;
+        }
+    }
+
     /// One device: send, then act on the answer. Returns how long to wait
     /// before trying again, when it is worth trying again.
     async fn send(
@@ -447,55 +505,79 @@ impl Inner {
         body: &str,
         retries: u32,
     ) -> Option<Duration> {
+        let push = Push {
+            token: &device.apns_token,
+            environment: &device.environment,
+            topic: &device.bundle_id,
+            push_type: "alert",
+            priority: 10,
+            collapse_id: Some(format!("{}:{}", job.thread_id, job.kind.as_str())),
+            store_for: STORE_FOR,
+            body,
+        };
+        match self.post(&push).await {
+            Outcome::Delivered => {
+                tracing::debug!(thread_id = %job.thread_id, device_id = %device.device_id,
+                    kind = job.kind.as_str(), "push sent");
+                None
+            }
+            Outcome::DeadToken(since) => {
+                match core.store.drop_device_token(job.user_id, device, since).await {
+                    Ok(true) => tracing::info!(device_id = %device.device_id,
+                        "APNs says the device token is of no use; removed it"),
+                    Ok(false) => tracing::info!(device_id = %device.device_id,
+                        "APNs refused a device token the device has registered again since; kept it"),
+                    Err(e) => tracing::warn!(error = %e, device_id = %device.device_id,
+                        "could not remove a dead device token"),
+                }
+                None
+            }
+            Outcome::Retry(why) if retries < self.settings.retries => {
+                tracing::debug!(%why, device_id = %device.device_id, retry = retries + 1, "push will be retried");
+                Some(self.backoff(retries))
+            }
+            Outcome::Retry(why) => {
+                tracing::warn!(%why, thread_id = %job.thread_id, device_id = %device.device_id,
+                    "push dropped after retries");
+                None
+            }
+            Outcome::Refused(status, reason) => {
+                tracing::warn!(status, %reason, thread_id = %job.thread_id,
+                    device_id = %device.device_id, "push refused");
+                None
+            }
+        }
+    }
+
+    /// The wait before the retry that follows `retries` others.
+    pub(super) fn backoff(&self, retries: u32) -> Duration {
+        self.settings.retry_backoff * 2u32.saturating_pow(retries)
+    }
+
+    /// One request to APNs, or two: one that finds the provider token
+    /// expired is made again with a new one.
+    pub(super) async fn post(&self, push: &Push<'_>) -> Outcome {
         let mut renewed = false;
         loop {
-            let jwt = self.provider_token()?;
-            match self.post(job, device, &jwt, body).await {
-                Outcome::Delivered => {
-                    tracing::debug!(thread_id = %job.thread_id, device_id = %device.device_id,
-                        kind = job.kind.as_str(), "push sent");
-                    return None;
-                }
-                Outcome::DeadToken(since) => {
-                    match core.store.drop_device_token(job.user_id, device, since).await {
-                        Ok(true) => tracing::info!(device_id = %device.device_id,
-                            "APNs says the device token is of no use; removed it"),
-                        Ok(false) => tracing::info!(device_id = %device.device_id,
-                            "APNs refused a device token the device has registered again since; kept it"),
-                        Err(e) => tracing::warn!(error = %e, device_id = %device.device_id,
-                            "could not remove a dead device token"),
-                    }
-                    return None;
-                }
-                Outcome::ExpiredProviderToken if !renewed => {
+            let Some(jwt) = self.provider_token() else {
+                return Outcome::Refused(0, "no provider token".to_owned());
+            };
+            match self.request(push, &jwt).await {
+                Answer::Is(outcome) => return outcome,
+                Answer::ExpiredProviderToken if !renewed => {
                     tracing::info!("APNs provider token expired; renewing it");
                     self.renew(&jwt);
                     renewed = true;
                 }
-                Outcome::ExpiredProviderToken => {
-                    tracing::warn!(device_id = %device.device_id, "push dropped: a renewed provider token was refused too");
-                    return None;
-                }
-                Outcome::Retry(why) if retries < self.settings.retries => {
-                    tracing::debug!(%why, device_id = %device.device_id, retry = retries + 1, "push will be retried");
-                    return Some(self.settings.retry_backoff * 2u32.saturating_pow(retries));
-                }
-                Outcome::Retry(why) => {
-                    tracing::warn!(%why, thread_id = %job.thread_id, device_id = %device.device_id,
-                        "push dropped after retries");
-                    return None;
-                }
-                Outcome::Refused(status, reason) => {
-                    tracing::warn!(status, %reason, thread_id = %job.thread_id,
-                        device_id = %device.device_id, "push refused");
-                    return None;
+                Answer::ExpiredProviderToken => {
+                    return Outcome::Refused(403, "ExpiredProviderToken, of a renewed one".to_owned());
                 }
             }
         }
     }
 
-    async fn post(&self, job: &Job, device: &PushDevice, jwt: &str, body: &str) -> Outcome {
-        let (base, http) = if device.environment == "sandbox" {
+    async fn request(&self, push: &Push<'_>, jwt: &str) -> Answer {
+        let (base, http) = if push.environment == "sandbox" {
             (&self.settings.sandbox_base_url, &self.sandbox)
         } else {
             (&self.settings.base_url, &self.production)
@@ -503,33 +585,31 @@ impl Inner {
         let url = format!(
             "{}/3/device/{}",
             base.as_str().trim_end_matches('/'),
-            device.apns_token.expose()
+            push.token.expose()
         );
-        let expiration = Utc::now().timestamp() + i64::try_from(STORE_FOR.as_secs()).unwrap_or(0);
-        let sent = http
+        let expiration = Utc::now().timestamp() + i64::try_from(push.store_for.as_secs()).unwrap_or(0);
+        let mut request = http
             .post(url)
             .header("authorization", format!("bearer {jwt}"))
-            .header("apns-topic", &device.bundle_id)
-            .header("apns-push-type", "alert")
-            .header("apns-priority", "10")
+            .header("apns-topic", push.topic)
+            .header("apns-push-type", push.push_type)
+            .header("apns-priority", push.priority.to_string())
             .header("apns-expiration", expiration.to_string())
-            .header(
-                "apns-collapse-id",
-                format!("{}:{}", job.thread_id, job.kind.as_str()),
-            )
             .header("apns-id", Uuid::new_v4().to_string())
             .header("content-type", "application/json")
-            .body(body.to_owned())
-            .send()
-            .await;
+            .body(push.body.to_owned());
+        if let Some(id) = &push.collapse_id {
+            request = request.header("apns-collapse-id", id);
+        }
+        let sent = request.send().await;
         let response = match sent {
             Ok(r) => r,
             // The error names the URL, which holds the device token.
-            Err(e) => return Outcome::Retry(describe(&e)),
+            Err(e) => return Answer::Is(Outcome::Retry(describe(&e))),
         };
         let status = response.status().as_u16();
         if status == 200 {
-            return Outcome::Delivered;
+            return Answer::Is(Outcome::Delivered);
         }
         let answer: serde_json::Value = response.json().await.unwrap_or_default();
         let reason = answer
@@ -537,7 +617,7 @@ impl Inner {
             .and_then(|r| r.as_str())
             .unwrap_or_default()
             .to_owned();
-        outcome(
+        answer_of(
             status,
             &reason,
             answer.get("timestamp").and_then(serde_json::Value::as_i64),
@@ -556,8 +636,8 @@ fn describe(e: &reqwest::Error) -> String {
     }
 }
 
-fn outcome(status: u16, reason: &str, timestamp_ms: Option<i64>) -> Outcome {
-    match (status, reason) {
+fn answer_of(status: u16, reason: &str, timestamp_ms: Option<i64>) -> Answer {
+    Answer::Is(match (status, reason) {
         (200, _) => Outcome::Delivered,
         (410, _) => Outcome::DeadToken(timestamp_ms.and_then(DateTime::from_timestamp_millis)),
         // Apple: do not retry `BadDeviceToken` or `DeviceTokenNotForTopic`;
@@ -566,10 +646,10 @@ fn outcome(status: u16, reason: &str, timestamp_ms: Option<i64>) -> Outcome {
         // fall to `Refused`, which keeps the token, so a mistake in the
         // service's settings does not unregister every device.
         (400, "BadDeviceToken" | "Unregistered" | "DeviceTokenNotForTopic") => Outcome::DeadToken(None),
-        (403, "ExpiredProviderToken") => Outcome::ExpiredProviderToken,
+        (403, "ExpiredProviderToken") => return Answer::ExpiredProviderToken,
         (429 | 500..=599, _) => Outcome::Retry(format!("{status} {reason}")),
         _ => Outcome::Refused(status, reason.to_owned()),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -604,6 +684,7 @@ mod tests {
             request_timeout: Duration::from_secs(1),
             retries: 0,
             retry_backoff: Duration::from_millis(1),
+            live: LiveTimings::default(),
         }
     }
 
@@ -647,6 +728,10 @@ mod tests {
 
     #[test]
     fn answers_map_to_what_the_sender_does() {
+        let outcome = |status, reason, at| match answer_of(status, reason, at) {
+            Answer::Is(outcome) => outcome,
+            Answer::ExpiredProviderToken => panic!("{status} {reason}"),
+        };
         assert!(matches!(outcome(200, "", None), Outcome::Delivered));
         assert!(matches!(
             outcome(410, "Unregistered", Some(1_800_000_000_000)),
@@ -670,8 +755,8 @@ mod tests {
             );
         }
         assert!(matches!(
-            outcome(403, "ExpiredProviderToken", None),
-            Outcome::ExpiredProviderToken
+            answer_of(403, "ExpiredProviderToken", None),
+            Answer::ExpiredProviderToken
         ));
         assert!(matches!(outcome(429, "TooManyRequests", None), Outcome::Retry(_)));
         assert!(matches!(outcome(503, "Shutdown", None), Outcome::Retry(_)));

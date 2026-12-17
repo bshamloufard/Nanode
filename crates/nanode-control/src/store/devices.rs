@@ -129,14 +129,15 @@ impl Store {
         Ok(true)
     }
 
-    /// Forget a device of `user_id`. No effect when there is none.
+    /// Forget a device of `user_id` and the Live Activity it shows. No
+    /// effect when there is none.
     pub async fn delete_device(&self, user_id: Uuid, device_id: Uuid) -> StoreResult<()> {
         sqlx::query("DELETE FROM devices WHERE user_id = $1 AND device_id = $2")
             .bind(user_id)
             .bind(device_id)
             .execute(&self.pool)
             .await?;
-        Ok(())
+        self.delete_live_activity(user_id, device_id, None).await
     }
 
     /// The user's devices that have a token and are not disabled.
