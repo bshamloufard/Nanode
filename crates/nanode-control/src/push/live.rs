@@ -76,7 +76,7 @@ impl Default for LiveTimings {
             settle: Duration::from_millis(250),
             gap: Duration::from_secs(5),
             urgent_gap: Duration::from_secs(1),
-            beat: Duration::from_secs(10),
+            beat: Duration::from_secs(5),
             heartbeat: Duration::from_secs(4 * 60),
             keep_ended: Duration::from_secs(30 * 60),
             grace: Duration::from_secs(2 * 60),

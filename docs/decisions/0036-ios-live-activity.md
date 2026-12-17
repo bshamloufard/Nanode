@@ -46,7 +46,7 @@ plain words, and the blocks mark.
 5. **What the user waits for goes at once; the rest can wait.** A turn's
    start and end, a question and its answer: priority 10, a second apart at
    least. What the agent is at: priority 5, which iOS does not count, five
-   seconds apart. While an agent works the same news goes again every ten
+   seconds apart. While an agent works the same news goes again every five
    seconds, only so that the mark moves (below); while a turn waits, every
    four minutes, so that a card with no news for ten can say "Last heard
    from".
@@ -113,7 +113,13 @@ watches the mark move on a step that does not change.
 
 ## Left open
 
-- What a beat every ten seconds costs the phone's battery, and how late iOS
+- Whether an update closes the open island under a finger. Opened by a UI
+  test on iOS 27.3 it closed at the next update nearly every time, and a
+  hold that met an update did not open it; one with nothing but a word in
+  it did the same, so it is not our layout. Held by the owner it once
+  stayed open through two. If it does close, a beat every five seconds
+  makes Stop hard to reach.
+- What a beat every five seconds costs the phone's battery, and how late iOS
   delivers them at priority 5. Each is also four small queries for a user
   with an agent at work.
 - No push has reached a real phone: that needs this service deployed. With

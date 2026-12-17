@@ -27,8 +27,9 @@ final class LiveActivityTests: XCTestCase {
         sleep(1)
     }
 
-    /// Whether the open island says `words`. iOS closes it by itself after a
-    /// few seconds, and on a phone right after a tap: it is opened again.
+    /// Whether the open island says `words`. On a phone (iOS 27.3) an update
+    /// closes the island a test has opened, and a tap on Stop makes one: it
+    /// is opened again.
     private func islandSays(_ words: String) -> Bool {
         sleep(1)
         if !springboard.staticTexts["Fix the promo code total"].exists {
@@ -38,7 +39,8 @@ final class LiveActivityTests: XCTestCase {
     }
 
     func testStopAsksFirst() {
-        leave(newsEvery: 10)
+        // No news meanwhile: it could close the island under the test.
+        leave(newsEvery: 600)
         XCTAssertTrue(islandSays("Running the tests"))
         springboard.buttons["Stop"].tap()
         XCTAssertTrue(islandSays("Stop the agent?"))
@@ -49,12 +51,12 @@ final class LiveActivityTests: XCTestCase {
     /// iOS lets nothing move between two updates, so the same news sent
     /// again has to move the mark.
     func testTheMarkMovesWhileNothingChanges() {
-        leave(newsEvery: 10)
+        leave(newsEvery: 5)
         let mark = springboard.descendants(matching: .any)["Working"].firstMatch
         XCTAssertTrue(mark.waitForExistence(timeout: 3))
         var last = mark.screenshot().pngRepresentation
         for _ in 1...4 {
-            sleep(10)
+            sleep(6)
             let next = mark.screenshot().pngRepresentation
             XCTAssertNotEqual(next, last, "The mark stood still")
             last = next
