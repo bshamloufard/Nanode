@@ -164,6 +164,12 @@ asked. Each of these was a fault in a recording first
   words that change keeps a width of its own.
 - **A line that comes or goes** makes iOS fade the old words through the
   new. Each has its place even when empty.
+- **A place that gets smaller** cuts what leaves to its new size in the
+  first frame, at full strength: half a button, or "cic" of "Decide". So
+  each form has one size in every state: the card, both parts of the open
+  island, and the small one's right side.
+- **Another arrangement** (a row more, a title less) is swapped as a whole.
+  Left to iOS, its parts cross, or come one after another.
 - **What leaves by `.identity`** beside an `.animation` is faded all the
   same, slowly. Swap the two as one view.
 - **A running clock** fades into itself unless it is replaced outright.

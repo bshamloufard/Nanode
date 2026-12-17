@@ -147,6 +147,8 @@ struct LiveWords: View {
                 .lineLimit(bigLines)
                 .minimumScaleFactor(0.8)
                 .rolls(by: card.big)
+                // Where room is short, what is under it gets smaller first.
+                .layoutPriority(1)
             Group {
                 if let detail = card.detail { DetailLine(detail: detail) } else { Color.clear.frame(height: 0) }
             }

@@ -180,7 +180,8 @@ private struct SmallCard: View {
 // MARK: - The Dynamic Island
 
 // Each part is there in every state, if only as empty room: once one comes
-// or goes, iOS fades the whole island into the next.
+// or goes, iOS fades the whole island into the next. And each keeps its
+// size: iOS cuts what leaves to the next one's size at once.
 
 struct IslandLeading: View {
     var story: LiveStory?
@@ -195,7 +196,7 @@ struct IslandLeading: View {
         }
         .frame(width: LiveLayout.islandMark, height: LiveLayout.islandMark)
         .padding(.leading, LiveLayout.islandEdge + Spacing.xs)
-        .besideTheCamera(isEmpty: story?.card == nil || story.isShared)
+        .besideTheCamera()
     }
 }
 
@@ -215,16 +216,16 @@ struct IslandTrailing: View {
         .minimumScaleFactor(0.8)
         .frame(height: LiveLayout.islandMark)
         .padding(.trailing, LiveLayout.islandEdge + Spacing.xs)
-        .besideTheCamera(isEmpty: story?.card == nil || story.isShared)
+        .besideTheCamera()
         .dynamicTypeSize(...DynamicTypeSize.large)
     }
 }
 
 private extension View {
-    /// The band on the camera's two sides; as low as the camera when there
-    /// is nothing in it. iOS puts some 9 points more under it.
-    func besideTheCamera(isEmpty: Bool) -> some View {
-        padding(.top, LiveLayout.islandTop).frame(height: isEmpty ? 29 : 42, alignment: .top)
+    /// The band on the camera's two sides. The mark and the clock hang out
+    /// of it, and what is under them leaves them the room.
+    func besideTheCamera() -> some View {
+        padding(.top, LiveLayout.islandTop).frame(height: LiveLayout.islandBand, alignment: .top)
     }
 }
 
@@ -233,33 +234,43 @@ struct IslandBottom: View {
 
     var body: some View {
         Group {
-            if let card = story?.card?.within(lines: 2), story.isShared {
-                OneOfSeveral(card: card).padding(.bottom, LiveLayout.islandBottom)
-            } else if let card = story?.card?.within(lines: 2) {
-                let isShort = card.lines == 1
-                VStack(spacing: isShort ? Spacing.m : Spacing.s) {
-                    VStack(alignment: .leading, spacing: Spacing.xxs) {
-                        // What is asked goes before where it is asked.
-                        if isShort { TitleLine(card: card, showsClock: false) }
-                        LiveWords(card: card, room: 2, showsSmall: false).padding(.horizontal, Spacing.xs)
+            if let card = story?.card?.within(lines: 2) {
+                VStack(spacing: Spacing.s) {
+                    Group {
+                        if story.isShared { OneOfSeveral(card: card) } else { OneAlone(card: card) }
                     }
-                    LiveButtons(card: card)
+                    .frame(maxHeight: .infinity)
+                    LiveButtons(card: card).frame(height: LiveLayout.button)
                 }
-                .padding(.bottom, LiveLayout.islandBottom)
             } else if let story {
-                ThreadList(rows: story.rows, rowHeight: LiveLayout.islandRow)
-                    .padding(.horizontal, Spacing.xxs)
-                    .padding(.bottom, LiveLayout.islandBottom)
+                ThreadList(rows: story.rows, rowHeight: story.rows.count > 2 ? 34 : 44).padding(.horizontal, Spacing.xxs)
             } else {
-                Text("Open Nanode to see your agents")
-                    .type(.glance)
-                    .foregroundStyle(Palette.text)
-                    .padding(.bottom, LiveLayout.islandBottom)
+                Text("Open Nanode to see your agents").type(.glance).foregroundStyle(Palette.text)
             }
         }
-        .swaps(by: story.isShared ? "shared " + story.scene : story.scene)
+        // A thread stands elsewhere here once there are others.
+        .swaps(by: (story.isShared ? "shared " : "alone ") + story.scene)
         .padding(.horizontal, LiveLayout.islandEdge)
+        .padding(.bottom, LiveLayout.islandBottom)
+        .frame(height: LiveLayout.islandBody)
         .dynamicTypeSize(LiveLayout.textSizes)
+    }
+}
+
+/// The only thread, whose mark and time are beside the camera.
+private struct OneAlone: View {
+    var card: LiveCard
+
+    var body: some View {
+        // What is asked goes before where it is asked.
+        let isNamed = card.lines == 1
+        VStack(alignment: .leading, spacing: Spacing.xxs) {
+            if isNamed { TitleLine(card: card, showsClock: false) }
+            LiveWords(card: card, room: 2, showsSmall: false).padding(.horizontal, Spacing.xs)
+        }
+        // Or the name would stay behind in the words that take its place.
+        .swaps(by: isNamed ? "named" : "full")
+        .padding(.top, LiveLayout.islandTop + LiveLayout.islandMark - LiveLayout.islandBand - LiveLayout.islandGap)
     }
 }
 
@@ -269,20 +280,17 @@ private struct OneOfSeveral: View {
     var card: LiveCard
 
     var body: some View {
-        VStack(spacing: Spacing.s) {
-            HStack(spacing: Spacing.m) {
-                LiveMark(card: card, size: LiveLayout.islandMark)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(card.title)
-                        .type(.callout, weight: .regular)
-                        .foregroundStyle(Palette.textSecondary)
-                        .lineLimit(1)
-                    LiveWords(card: card, room: 2, showsSmall: false)
-                }
+        HStack(spacing: Spacing.m) {
+            LiveMark(card: card, size: LiveLayout.islandMark)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(card.title)
+                    .type(.callout, weight: .regular)
+                    .foregroundStyle(Palette.textSecondary)
+                    .lineLimit(1)
+                LiveWords(card: card, room: 2, showsSmall: false)
             }
-            .padding(.horizontal, Spacing.xxs)
-            LiveButtons(card: card)
         }
+        .padding(.horizontal, Spacing.xxs)
     }
 }
 
@@ -298,12 +306,22 @@ struct CompactTrailing: View {
     }
 
     var body: some View {
-        ZStack(alignment: .trailing) {
-            Group {
-                if let word { Text(word) } else if let card = story?.card { LiveClock(card: card) }
+        // One width in every state: the island would cut a word that leaves
+        // to the width of the next. With more, the phone's own signs beside
+        // it have to go.
+        Text("Decide")
+            .fixedSize()
+            .hidden()
+            .overlay(alignment: .trailing) {
+                ZStack(alignment: .trailing) {
+                    Group {
+                        if let word { Text(word) } else if let card = story?.card { LiveClock(card: card) }
+                    }
+                    .swaps(by: word ?? "time")
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
             }
-            .swaps(by: word ?? "time")
-        }
         .type(.callout, weight: .semibold)
         .foregroundStyle(Palette.text)
         .dynamicTypeSize(...DynamicTypeSize.large)
@@ -315,10 +333,11 @@ private extension LiveStory? {
     /// words, and the island's corners are empty.
     var isShared: Bool { (self?.count ?? 0) > 1 }
 
-    /// What the activity is taken up by: one thread, the list, or nothing
-    /// this phone can open.
+    /// What the activity is taken up by: one thread, a list, or nothing this
+    /// phone can open. A row more makes another list, as all the others move
+    /// for it.
     var scene: String {
         guard let self else { return "locked" }
-        return self.card?.id ?? "list"
+        return self.card?.id ?? "\(self.rows.count) rows"
     }
 }

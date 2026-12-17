@@ -65,7 +65,11 @@ nonisolated enum LiveLayout {
     static let islandTop: CGFloat = 20
     static let islandEdge: CGFloat = 20
     static let islandBottom: CGFloat = 19
-    static let islandRow: CGFloat = 34
+    /// As low as the camera. iOS puts some 9 points more under it.
+    static let islandBand: CGFloat = 29
+    static let islandGap: CGFloat = 9
+    /// All that is left under the band, in every state.
+    static let islandBody: CGFloat = 160 - islandBand - islandGap
     /// The text sizes the 160 points have room for.
     static let textSizes = ...DynamicTypeSize.xxLarge
 }

@@ -9,7 +9,8 @@ import UIKit
 /// (`-liveActivityEvery <seconds>`), so that each change can be watched. It
 /// waits for the app to be left, as that is when it is looked at:
 /// `run` a whole turn, `ends` the ways one ends, `threads` several at once,
-/// `long` the longest words there are. `-liveActivityThread <id>` and
+/// `long` the longest words there are, `shapes` each kind of card into each
+/// other kind. `-liveActivityThread <id>` and
 /// `-liveActivityApproval <id>` make the first of its threads, and what it
 /// asks, real ones, whose buttons do what they say.
 enum LiveActivityDemo {
@@ -32,7 +33,9 @@ enum LiveActivityDemo {
         func content(_ n: Int) throws -> ActivityContent<LiveAttributes.ContentState> {
             // A thread told of last is one nothing more is heard of.
             let news = LiveNews(n: Int64(n), at: .now(), threads: frames[n])
-            return ActivityContent(state: .init(sealed: try LiveSeal.seal(news)), staleDate: frames[n].first?.title == lost ? .now + every / 2 : nil)
+            // And no thread at all stands for news this phone cannot open.
+            let sealed = frames[n].isEmpty ? Data() : try LiveSeal.seal(news)
+            return ActivityContent(state: .init(sealed: sealed), staleDate: frames[n].first?.title == lost ? .now + every / 2 : nil)
         }
         let activity = try Activity.request(attributes: LiveAttributes(began: .now), content: content(0))
         let background = UIApplication.shared.beginBackgroundTask()
@@ -108,6 +111,17 @@ enum LiveActivityDemo {
             let finished = with(done(second, over(.completed))) { $0.said = "Checkout loads in 0.8 s" }
             return [[first], [first, second], [with(first) { $0.now = tests }, second, third], [ask, second, third],
                     [ask, finished, third], [first, third, finished], [with(first) { $0.now = nil }, third, finished]]
+        case "shapes":
+            let one = with(thread()) { $0.now = edit }
+            let two = [one, with(thread(1, "Speed up the checkout page")) { $0.now = tests }]
+            let third = with(thread(2, "Write the release notes")) { $0.now = edit }
+            let long = with(done(thread(), over(.completed))) { $0.said = "Every price on the checkout page now follows the customer’s currency." }
+            let asks = with(ask) { $0.ask?.details = ["command": "pnpm run deploy --env=staging --region=eu-central-1"] }
+            return [
+                [one], two, two + [third], two, [ask, two[1]], two, [asks, two[1], third], two + [third], [one],
+                [ask, two[1]], [one], [long], two, [long], [one], [ask], two, [], [one], [], two,
+                [with(done(thread(), over(.aborted, by: .user))) { $0.since = Timestamp(began.date - 7200) }], [with(one) { $0.since = Timestamp(began.date - 7200) }],
+            ]
         case "long":
             let title = "Make every price on the checkout page follow the customer’s own currency and tax rules"
             let asks = with(ask) {
