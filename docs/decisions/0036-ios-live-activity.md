@@ -97,10 +97,15 @@ Reply, Stop, Approve and Deny on real threads. The server's tests cover what
 is sent when; what it seals is opened by the Swift code in a test, and the
 longest, nastiest texts stay under 4,096 bytes.
 
+On an iPhone 18 Pro (iOS 27.3), with the debug build's sample threads: the
+island small and open, and the Lock Screen's card while locked, opened
+their news and changed as they do in the simulator.
+
 ## Left open
 
-- No push has reached a real phone, which needs the app group and the
-  widget's identifier in the Apple developer account. With it are unseen:
-  opening the news on a locked phone, Face ID on Approve, 120 Hz, StandBy
-  and its red night form, a Watch, a car.
+- No push has reached a real phone: that needs this service deployed. With
+  it are unseen: Face ID on Approve, 120 Hz, StandBy and its red night
+  form, a Watch, a car.
+- Whether a widget on a phone may read what the app leaves in the app
+  group's defaults, which is how a tap on Stop shows at once (`LiveHand`).
 - iOS ends an activity after eight hours. A longer turn goes on without one.
