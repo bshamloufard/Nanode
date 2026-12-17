@@ -99,13 +99,13 @@ longest, nastiest texts stay under 4,096 bytes.
 
 On an iPhone 18 Pro (iOS 27.3), with the debug build's sample threads: the
 island small and open, and the Lock Screen's card while locked, opened
-their news and changed as they do in the simulator.
+their news and changed as they do in the simulator. Stop asked, and then
+said it was stopping: the widget may read the app group's defaults there
+(`LiveHand`), though not the Keychain.
 
 ## Left open
 
 - No push has reached a real phone: that needs this service deployed. With
   it are unseen: Face ID on Approve, 120 Hz, StandBy and its red night
   form, a Watch, a car.
-- Whether a widget on a phone may read what the app leaves in the app
-  group's defaults, which is how a tap on Stop shows at once (`LiveHand`).
 - iOS ends an activity after eight hours. A longer turn goes on without one.
