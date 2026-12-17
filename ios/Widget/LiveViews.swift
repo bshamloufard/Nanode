@@ -189,18 +189,13 @@ struct IslandLeading: View {
         ZStack {
             Color.clear
             Group {
-                // The list has a mark in every row.
-                if story == nil || story?.card != nil {
-                    LiveMark(card: story?.card, size: LiveLayout.islandMark)
-                } else {
-                    Color.clear
-                }
+                if story.isShared { Color.clear } else { LiveMark(card: story?.card, size: LiveLayout.islandMark) }
             }
-            .swaps(by: story.scene == "list" ? "list" : "mark")
+            .swaps(by: story.isShared ? "empty" : "mark")
         }
         .frame(width: LiveLayout.islandMark, height: LiveLayout.islandMark)
         .padding(.leading, LiveLayout.islandEdge + Spacing.xs)
-        .besideTheCamera(isEmpty: story?.card == nil)
+        .besideTheCamera(isEmpty: story?.card == nil || story.isShared)
     }
 }
 
@@ -211,16 +206,16 @@ struct IslandTrailing: View {
         ZStack(alignment: .trailing) {
             Color.clear
             Group {
-                if let card = story?.card { LiveClock(card: card) } else { Color.clear }
+                if let card = story?.card, !story.isShared { LiveClock(card: card) } else { Color.clear }
             }
-            .swaps(by: story?.card == nil ? "empty" : "clock")
+            .swaps(by: story?.card == nil || story.isShared ? "empty" : "clock")
         }
         .type(.callout)
         .foregroundStyle(Palette.textSecondary)
         .minimumScaleFactor(0.8)
         .frame(height: LiveLayout.islandMark)
         .padding(.trailing, LiveLayout.islandEdge + Spacing.xs)
-        .besideTheCamera(isEmpty: story?.card == nil)
+        .besideTheCamera(isEmpty: story?.card == nil || story.isShared)
         .dynamicTypeSize(...DynamicTypeSize.large)
     }
 }
@@ -238,7 +233,9 @@ struct IslandBottom: View {
 
     var body: some View {
         Group {
-            if let card = story?.card?.within(lines: 2) {
+            if let card = story?.card?.within(lines: 2), story.isShared {
+                OneOfSeveral(card: card).padding(.bottom, LiveLayout.islandBottom)
+            } else if let card = story?.card?.within(lines: 2) {
                 let isShort = card.lines == 1
                 VStack(spacing: isShort ? Spacing.m : Spacing.s) {
                     VStack(alignment: .leading, spacing: Spacing.xxs) {
@@ -260,9 +257,32 @@ struct IslandBottom: View {
                     .padding(.bottom, LiveLayout.islandBottom)
             }
         }
-        .swaps(by: story.scene)
+        .swaps(by: story.isShared ? "shared " + story.scene : story.scene)
         .padding(.horizontal, LiveLayout.islandEdge)
         .dynamicTypeSize(LiveLayout.textSizes)
+    }
+}
+
+/// The thread that needs the user while others run, as on the Lock Screen:
+/// its name has to be there, and there is no room for one by the camera.
+private struct OneOfSeveral: View {
+    var card: LiveCard
+
+    var body: some View {
+        VStack(spacing: Spacing.s) {
+            HStack(spacing: Spacing.m) {
+                LiveMark(card: card, size: LiveLayout.islandMark)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(card.title)
+                        .type(.callout, weight: .regular)
+                        .foregroundStyle(Palette.textSecondary)
+                        .lineLimit(1)
+                    LiveWords(card: card, room: 2, showsSmall: false)
+                }
+            }
+            .padding(.horizontal, Spacing.xxs)
+            LiveButtons(card: card)
+        }
     }
 }
 
@@ -291,6 +311,10 @@ struct CompactTrailing: View {
 }
 
 private extension LiveStory? {
+    /// Whether there are several threads. Each then has its mark beside its
+    /// words, and the island's corners are empty.
+    var isShared: Bool { (self?.count ?? 0) > 1 }
+
     /// What the activity is taken up by: one thread, the list, or nothing
     /// this phone can open.
     var scene: String {

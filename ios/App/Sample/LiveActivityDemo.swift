@@ -110,20 +110,24 @@ enum LiveActivityDemo {
                     [ask, finished, third], [first, third, finished], [with(first) { $0.now = nil }, third, finished]]
         case "long":
             let title = "Make every price on the checkout page follow the customer’s own currency and tax rules"
+            let asks = with(ask) {
+                $0.title = title
+                $0.ask?.summary = "Put the new price breakdown on the staging server now?"
+                $0.ask?.details = ["command": "pnpm run deploy --env=staging --region=eu-central-1 --force"]
+            }
             let long: JSONValue = "/workspace/shop/src/components/checkout/CurrencyAwarePriceBreakdown.test.tsx"
+            let others = [with(thread(1, title)) { $0.now = call("edit", ["path": long], .files) }, with(thread(2, "Write the release notes")) { $0.now = edit }]
             return [
                 [with(thread(0, title)) { $0.last = passed; $0.now = call("edit", ["path": long], .files) }],
-                [with(ask) {
-                    $0.title = title
-                    $0.ask?.summary = "Put the new price breakdown on the staging server now?"
-                    $0.ask?.details = ["command": "pnpm run deploy --env=staging --region=eu-central-1 --force"]
-                }],
+                [asks],
                 [with(ask) { $0.title = title; $0.ask?.details = ["command": "pnpm run deploy --env=staging --region=eu-central-1"] }],
                 [with(done(with(thread(0, title)) { $0.last = passed }, over(.completed))) {
                     $0.said = "Every price on the checkout page now follows the customer’s currency."
                 }],
                 [done(thread(0, title), over(.failed, error: ErrorInfo(code: .modelError, message: "The model provider refused the request because the account has run out of credit")))],
-                [with(thread(0, title)) { $0.now = tests }, with(thread(1, title)) { $0.now = call("edit", ["path": long], .files) }, ask],
+                [with(thread(0, title)) { $0.now = tests }] + others,
+                [asks] + others,
+                [with(thread(0, title)) { $0.now = tests }] + others,
             ]
         default:
             return [
