@@ -339,7 +339,9 @@ monthly budget only.
 | `GET /v1/usage` | query `from?`, `to?` (RFC 3339 timestamps) | `{total: Usage, threads: [{thread_id, title, usage}]}` | Safe |
 | `GET /v1/models` | | `{models: [ModelInfo]}`: the models a thread may use, in the order a picker shows them. `ModelInfo` is `{id, name, provider, available, description?, efforts?, default_effort?, featured}`: `name` is for people (`Opus 5.5`), `provider` is `anthropic` or `openai`, `available` is whether this user can run it now: they have a plan or an API key of their own connected for that provider and not `needs_sign_in` (a `limited` plan counts: it comes back when it resets; the server has no model key of its own, Model accounts), `efforts` the values `effort` may take, least first (absent: the model takes none), and `featured` puts it in the picker's first list; the rest go under "More models". A model the server's catalog does not know is listed with its id as its name and nothing else. | Safe |
 | `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` (one of the apps the service is configured to push to; any other is 400 `invalid_request`. When the service sends no pushes, any bundle id of the right shape is stored: letters, digits, dots and dashes, at most 155 characters) | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. A user has at most 10 devices with a token: registering an eleventh is 400 `invalid_request`, while registering a `device_id` the user already has is always allowed. | Upsert; repeating has no further effect |
-| `DELETE /v1/devices/{device_id}` | | 204 | 204 whether or not the device exists |
+| `DELETE /v1/devices/{device_id}` | | 204. Its Live Activity is forgotten too. | 204 whether or not the device exists |
+| `PUT /v1/devices/{device_id}/activity` | `token` (hex), `key` (32 bytes in base64), `environment`, `bundle_id` (both as above), `started_at` | 204. The device shows a Live Activity, and its news goes to this token, sealed with this key (Live Activities). It replaces the one the device had, and a token belongs to one device. The device need not be registered for push. 400 `invalid_request` for anything malformed, for an eleventh device with one, and when the service sends no pushes: the activity would never hear anything, so the client takes it down. | Upsert |
+| `DELETE /v1/devices/{device_id}/activity` | | 204. The device shows none any more. | 204 whether or not it had one |
 | `GET /v1/secrets` | | `{secrets: [{name, updated_at}]}`; values are never returned | Safe |
 | `PUT /v1/secrets/{name}` | `value` (1 byte to 64 KiB, no NUL byte) | 204. `name` matches `[A-Z_][A-Z0-9_]{0,63}` and is not reserved; else 400 `invalid_request`. Reserved are names the machine sets itself and names that would change how the agent's own programs run or where their traffic goes: `PATH`, `HOME`, `USER`, `SHELL`, `TERM`, `ENV`, `BASH_ENV`, `PROMPT_COMMAND`, `PS0`, `PS1`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`, `GIT_ASKPASS`, `GIT_TERMINAL_PROMPT`, and any name starting `NANODE_`, `PI_`, `LD_` or `GIT_CONFIG_`. A user has at most 100 secrets, and their values together hold at most 256 KiB (400 `invalid_request` past either): the values travel in a process's environment, which the machine bounds. | Upsert |
 | `DELETE /v1/secrets/{name}` | | 204 | 204 whether or not it exists |
@@ -819,8 +821,62 @@ beyond that the user's oldest waiting push is dropped. Waiting pushes are
 held in memory only and are lost if the service restarts. The alert text
 is fixed per `kind` and never holds a thread's title, a message, a file
 name or a repository name: what a thread is about stays off the lock screen
-and out of Apple's hands. Pushes of one thread and `kind` replace each other on the device
+and out of Apple's hands (what a Live Activity shows is the exception, and sealed: below). Pushes of one thread and `kind` replace each other on the device
 (`apns-collapse-id`) and group by thread (`aps.thread-id`).
+
+A device with a Live Activity gets `turn_done` and `needs_input` through
+it, with the same fixed text, and not as a push of their own, unless the
+activity cannot be reached.
+
+## Live Activities
+
+A phone shows one activity for all the user's threads (decision
+[0036](../decisions/0036-ios-live-activity.md)). It puts it up, registers
+it (`PUT /v1/devices/{device_id}/activity`), and from then on the control
+plane writes everything it shows. Each update is an APNs push of type
+`liveactivity` to `<bundle_id>.push-type.liveactivity`, whose
+`content-state` is `{"sealed": <base64>}`: a `LiveNews` in JSON under
+AES-256-GCM with the registered key, as nonce (12 bytes), ciphertext and
+tag (16 bytes), with `nanode/live/v1` as associated data. Apple and
+whoever else carries it learn nothing of what it says. The device makes the
+key and keeps it in its keychain; the control plane stores it sealed. The
+whole push is under Apple's 4,096 bytes.
+
+`LiveNews` is all there is to show, never a change to what was:
+
+| Field | Holds |
+|---|---|
+| `n` | Counts the activity's updates |
+| `at` | When the control plane wrote it |
+| `threads` | At most three `LiveThread`: the one that needs the user, then running ones, then ended ones |
+| `more` | How many more there are |
+
+`LiveThread` is `{thread_id, title, phase, since, until?, last?, now?,
+task?, ask?, end?, said?, problem?, pull_request?, video?}`:
+
+| Field | Holds |
+|---|---|
+| `phase` | `starting` (its machine is being made or woken for an input), `working`, `waiting` (for a background task, whose title is `task`), `asking`, `ended` |
+| `since`, `until` | When the turn began, or the input came that starts it; when its clock stopped (it asks, or it ended) |
+| `last`, `now` | The main agent's last finished call of the turn, and the item open now: an `Item` as in `events.md` |
+| `ask` | The oldest approval that waits: the data of `approval.requested` |
+| `end` | The data of `turn.completed`, without `usage` |
+| `said` | The agent's last words in a turn that completed |
+| `problem` | Why the thread failed outside a turn |
+| `pull_request`, `video` | The turn's newest artifact of that kind |
+
+Long text is cut, and a cut string ends in `…[<n> bytes cut]`. A detail of `ask` that is
+not whole is cut so or null: a client must not offer to approve what it
+cannot show whole.
+
+A thread that ended stays for 30 minutes, or until the user has read to its
+end (`last_read_seq`). With nothing left to show the control plane ends the
+activity, and forgets it. What the user waits for (a turn's start and end, a
+question and its answer) goes at once, at priority 10; the rest at most
+every 5 seconds, at priority 5. While a turn runs the news is sent again
+every 4 minutes even if nothing changed. `stale-date` is 10 minutes after
+each: past it the client says when it last heard something. A token APNs
+reports as gone is forgotten.
 
 ## Codes
 

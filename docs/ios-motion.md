@@ -150,6 +150,28 @@ Each of these was a bug in the thread screen first.
   the whole wait in its step, and the animation is over before it was
   seen. Cap the step (1/30 s).
 
+## What a Live Activity does
+
+iOS draws and moves it, from pictures of two states, for two seconds at
+most and at a rate of its own choosing: nothing loops, and the app is not
+asked. Each of these was a fault in a recording first
+(`ios/Widget/LiveParts.swift`, decision
+[0036](decisions/0036-ios-live-activity.md)).
+
+- **A view is known again** only by an identity that is a string or a
+  number. Any other counts as new with every update.
+- **Text cut elsewhere is new text.** A title that shares its line with
+  words that change keeps a width of its own.
+- **A line that comes or goes** makes iOS fade the old words through the
+  new. Each has its place even when empty.
+- **What leaves by `.identity`** beside an `.animation` is faded all the
+  same, slowly. Swap the two as one view.
+- **A running clock** fades into itself unless it is replaced outright.
+- **The outermost view of an island's region** must stay the same; a change
+  right there fades the region whole.
+- **Reduce Motion** is the app's to heed: with `.animation(nil, …)` iOS
+  still fades. Only a view with no animation at all is replaced at once.
+
 ## Measuring
 
 On a phone, with an optimised build (an unoptimised one measures SwiftUI's
