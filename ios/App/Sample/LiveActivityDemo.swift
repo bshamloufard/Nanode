@@ -30,14 +30,15 @@ enum LiveActivityDemo {
     private static func play(_ frames: [[LiveThread]], every: Double) async throws {
         LiveHand.current = nil
         for old in Activity<LiveAttributes>.activities { await old.end(nil, dismissalPolicy: .immediate) }
+        let attributes = LiveAttributes(began: .now, key: LiveSeal.makeKey())
         func content(_ n: Int) throws -> ActivityContent<LiveAttributes.ContentState> {
             // A thread told of last is one nothing more is heard of.
             let news = LiveNews(n: Int64(n), at: .now(), threads: frames[n])
             // And no thread at all stands for news this phone cannot open.
-            let sealed = frames[n].isEmpty ? Data() : try LiveSeal.seal(news)
+            let sealed = frames[n].isEmpty ? Data() : try LiveSeal.seal(news, with: attributes.key)
             return ActivityContent(state: .init(sealed: sealed), staleDate: frames[n].first?.title == lost ? .now + every / 2 : nil)
         }
-        let activity = try Activity.request(attributes: LiveAttributes(began: .now), content: content(0))
+        let activity = try Activity.request(attributes: attributes, content: content(0))
         let background = UIApplication.shared.beginBackgroundTask()
         for await _ in NotificationCenter.default.notifications(named: UIApplication.willResignActiveNotification).map({ _ in () }) { break }
         for n in frames.indices.dropFirst() {

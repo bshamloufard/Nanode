@@ -24,10 +24,12 @@ plain words, and the blocks mark.
    about went into a push: "what a thread is about stays off the lock
    screen and out of Apple's hands". A Live Activity that kept to that
    would say "working" for an hour. Now:
-   - *Out of Apple's hands* still holds. The phone makes a key, gives it to
-     the control plane, and everything about a thread travels under
-     AES-256-GCM. Apple sees that something came, when, how long it is, and
-     an alert's fixed words. iOS opens nothing: the widget does.
+   - *Out of Apple's hands* still holds. The phone makes a key for each
+     activity, gives it to the control plane, and everything about a thread
+     travels under AES-256-GCM. Apple sees that something came, when, how
+     long it is, and an alert's fixed words. iOS opens nothing: the widget
+     does. The key is one of the activity's attributes, which the app sets
+     on the phone and no push carries, so it is gone with the activity.
    - *Off the Lock Screen* no longer holds for an activity. A title, a step,
      a question and its exact command are there to be read by whoever holds
      the phone, as a message's preview is. The user can turn Live
@@ -71,6 +73,11 @@ with Reduce Motion everything is replaced at once.
 - **The old rule, kept**: "Working", "Needs you", "Done". Private on the
   Lock Screen too, and not worth having there all day.
 - **Words in the clear.** Simpler, and Apple would carry every command.
+- **The key in the Keychain**, shared with the widget through the app group.
+  It was built so, and works in the simulator. On a phone iOS's sandbox
+  keeps a widget from the Keychain while it draws an activity (seen on iOS
+  27.3; https://developer.apple.com/forums/thread/857673), and the card
+  said only "Open Nanode to see your agents".
 - **A notification service extension to open the news.** iOS does not run
   one for an activity's updates.
 - **A frame of the video when it is done.** A widget may not use the

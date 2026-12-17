@@ -838,9 +838,10 @@ plane writes everything it shows. Each update is an APNs push of type
 `content-state` is `{"sealed": <base64>}`: a `LiveNews` in JSON under
 AES-256-GCM with the registered key, as nonce (12 bytes), ciphertext and
 tag (16 bytes), with `nanode/live/v1` as associated data. Apple and
-whoever else carries it learn nothing of what it says. The device makes the
-key and keeps it in its keychain; the control plane stores it sealed. The
-whole push is under Apple's 4,096 bytes.
+whoever else carries it learn nothing of what it says. The device makes a
+key for each activity and keeps it in the activity's attributes, which no
+push carries; the control plane stores it sealed. The whole push is under
+Apple's 4,096 bytes.
 
 `LiveNews` is all there is to show, never a change to what was:
 

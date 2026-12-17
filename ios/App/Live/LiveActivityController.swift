@@ -40,13 +40,12 @@ final class LiveActivityController {
     }
 
     /// Signed out: nothing of this account stays on the Lock Screen, and
-    /// nothing sent to it can be opened again.
+    /// the key to its news goes with it.
     func detach() {
         server = nil
         for task in watching.values { task.cancel() }
         watching = [:]
         LiveHand.current = nil
-        LiveSeal.forgetKey()
         for activity in Shown.activities { end(activity) }
     }
 
@@ -74,9 +73,10 @@ final class LiveActivityController {
 
     @discardableResult
     private func show(_ news: LiveNews) throws -> Shown {
-        let state = LiveAttributes.ContentState(sealed: try LiveSeal.seal(news))
+        let attributes = LiveAttributes(began: news.at.date, key: LiveSeal.makeKey())
+        let state = LiveAttributes.ContentState(sealed: try LiveSeal.seal(news, with: attributes.key))
         return try Shown.request(
-            attributes: LiveAttributes(began: news.at.date),
+            attributes: attributes,
             content: ActivityContent(state: state, staleDate: Date(timeIntervalSinceNow: Self.staleAfter)),
             pushType: .token)
     }
@@ -99,9 +99,9 @@ final class LiveActivityController {
     }
 
     private func register(_ token: Data, for activity: Shown) async {
-        guard let server, let key = try? LiveSeal.makeKey() else { return }
+        guard let server else { return }
         let body = RegisterLiveActivityRequest(
-            token: Secret(token.map { String(format: "%02x", $0) }.joined()), key: Secret(key.base64EncodedString()),
+            token: Secret(token.map { String(format: "%02x", $0) }.joined()), key: Secret(activity.attributes.key.base64EncodedString()),
             environment: server.environment, bundleID: Bundle.main.bundleIdentifier ?? "dev.nanode.app",
             startedAt: Timestamp(activity.attributes.began))
         do {
@@ -126,7 +126,7 @@ final class LiveActivityController {
         // Asked of iOS, as a button's tap also launches the app unseen.
         guard UIApplication.shared.applicationState == .active else { return }
         for activity in running {
-            guard let news = LiveSeal.open(activity.content.state.sealed),
+            guard let news = LiveSeal.open(activity.content.state.sealed, with: activity.attributes.key),
                   news.threads.allSatisfy({ $0.phase == .ended }) else { continue }
             end(activity)
         }

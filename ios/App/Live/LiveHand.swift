@@ -30,8 +30,7 @@ nonisolated extension LiveHand {
     }
 }
 
-/// What the app and its widget extension share: some defaults, and the
-/// Keychain items kept under the group's name.
+/// What the app and its widget extension share.
 nonisolated enum LiveGroup {
     static let id = "group.dev.nanode.app"
     static var defaults: UserDefaults? { UserDefaults(suiteName: id) }

@@ -5,6 +5,10 @@ import Foundation
 nonisolated struct LiveAttributes: ActivityAttributes {
     /// When the app put it up.
     var began: Date
+    /// What opens its news (`LiveSeal`). It is here because iOS keeps a
+    /// widget from the Keychain while it draws an activity. No push carries
+    /// it: they have the content alone.
+    var key: Data
 
     /// What Apple's servers carry. They can tell that there is news, and
     /// not what it is.

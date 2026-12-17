@@ -38,7 +38,7 @@ extension LiveStory {
     /// What the activity holds now, with what the user has just done to it;
     /// nil when this phone cannot open it.
     init?(_ context: ActivityViewContext<LiveAttributes>) {
-        guard let news = LiveSeal.open(context.state.sealed) else { return nil }
+        guard let news = LiveSeal.open(context.state.sealed, with: context.attributes.key) else { return nil }
         self.init(news, hand: LiveHand.current, lost: context.isStale)
     }
 }
