@@ -31,7 +31,7 @@ enum LiveActivityDemo {
             let news = LiveNews(n: Int64(n), at: .now(), threads: frames[n])
             return ActivityContent(state: .init(sealed: try LiveSeal.seal(news)), staleDate: frames[n].first?.title == lost ? .now + every / 2 : nil)
         }
-        let activity = try Activity.request(attributes: LiveAttributes(), content: content(0))
+        let activity = try Activity.request(attributes: LiveAttributes(began: .now), content: content(0))
         let background = UIApplication.shared.beginBackgroundTask()
         for await _ in NotificationCenter.default.notifications(named: UIApplication.willResignActiveNotification).map({ _ in () }) { break }
         for n in frames.indices.dropFirst() {

@@ -236,6 +236,7 @@ targets:
       - path: App/Model/MarkdownBlocks.swift
       # What the Live Activity shows, from what the control plane sends it.
       - path: App/Live/LiveCard.swift
+      - path: App/Live/LiveSeal.swift
       - path: App/Live/LiveHand.swift
       - path: App/Live/LiveLink.swift
       # The status mark's model (shapes, states and morphs) and its shader source.

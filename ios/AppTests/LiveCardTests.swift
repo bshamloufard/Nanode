@@ -108,6 +108,22 @@ struct LiveCardTests {
         #expect(card(asking(["command": "make deploy", "target": "production"])).buttons.last == .review)
     }
 
+    @Test(arguments: [
+        ["command": "make deploy…[90 bytes cut]"],
+        ["command": .null],
+        ["amount": 500],
+        ["command": "make deploy", "env": .null],
+    ] as [[String: JSONValue]])
+    func whatIsNotToldWholeIsNotApprovedHere(details: [String: JSONValue]) {
+        #expect(card(asking(details)).buttons == [.deny(approval: approval.rawValue), .review])
+    }
+
+    @Test func aPushWithMoreToItIsNotApprovedHere() {
+        let push = PushDefaultBranchDetails(repo: "acme/shop", ref: "refs/heads/main", oldSHA: String(repeating: "a", count: 40), newSHA: String(repeating: "b", count: 40))
+        #expect(card(asking(push.details)).buttons.last == .approve(approval: approval.rawValue))
+        #expect(card(asking(push.details.merging(["force": true]) { $1 })).buttons.last == .review)
+    }
+
     @Test func aLongResultTakesThePlaceOfTheLastStep() {
         let end = TurnCompleted(status: .completed, durationMs: 1), long = "Every price on the checkout page now follows the currency."
         let passed = call("bash", ["command": "pnpm test"], status: .ok)

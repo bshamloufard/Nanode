@@ -18,23 +18,27 @@ public struct RegisterLiveActivityRequest: Codable, Hashable, Sendable {
     public var environment: APNSEnvironment
     /// The app's bundle id.
     public var bundleID: String
+    /// When the device put the activity up.
+    public var startedAt: Timestamp
 
-    public init(token: Secret, key: Secret, environment: APNSEnvironment, bundleID: String) {
+    public init(token: Secret, key: Secret, environment: APNSEnvironment, bundleID: String, startedAt: Timestamp) {
         self.token = token
         self.key = key
         self.environment = environment
         self.bundleID = bundleID
+        self.startedAt = startedAt
     }
 
     enum CodingKeys: String, CodingKey {
         case token, key, environment
         case bundleID = "bundle_id"
+        case startedAt = "started_at"
     }
 }
 
 /// Everything the activity shows.
 public struct LiveNews: Codable, Hashable, Sendable {
-    /// Counts this device's updates.
+    /// Counts this activity's updates.
     public var n: Int64
     /// When the control plane wrote this.
     public var at: Timestamp
@@ -85,6 +89,8 @@ public struct LiveThread: Codable, Hashable, Sendable, Identifiable {
     public var now: Item?
     /// The title of the task a waiting turn waits for.
     public var task: String?
+    /// The oldest approval that waits for the user. A detail that is not
+    /// whole ends as a cut string does, or is null.
     public var ask: ApprovalRequested?
     public var end: TurnCompleted?
     /// The agent's last words in a turn that completed.

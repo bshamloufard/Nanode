@@ -29,7 +29,9 @@
 //!    moment set with [`FakeApns::expire_tokens_issued_before_now`], is 403
 //!    `ExpiredProviderToken`.
 //! 5. `apns-topic`: missing, 400 `MissingTopic`; not one of the configured
-//!    topics (when any are), 400 `TopicDisallowed`.
+//!    topics (when any are), 400 `TopicDisallowed`. A `liveactivity` push
+//!    goes to such a topic with `.push-type.liveactivity` after it, and no
+//!    other push does.
 //! 6. `apns-push-type`: missing or unknown, 400 `InvalidPushType` (Apple
 //!    documents the header as required for watchOS and recommended for
 //!    iOS; the fake requires it).
@@ -610,7 +612,12 @@ fn check(
         .topic
         .as_deref()
         .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "MissingTopic"))?;
-    if !s.cfg.topics.is_empty() && !s.cfg.topics.iter().any(|t| t == topic) {
+    let app = if push.push_type.as_deref() == Some("liveactivity") {
+        topic.strip_suffix(".push-type.liveactivity")
+    } else {
+        Some(topic)
+    };
+    if !s.cfg.topics.is_empty() && !s.cfg.topics.iter().any(|t| Some(t.as_str()) == app) {
         return Err(refuse(StatusCode::BAD_REQUEST, "TopicDisallowed"));
     }
     let push_type = push

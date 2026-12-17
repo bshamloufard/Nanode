@@ -230,6 +230,10 @@ async fn put_model_rows(app: &TestApp, user: Uuid) {
          VALUES (sha256(gen_random_uuid()::text::bytea), $1, decode(repeat('00', 12), 'hex'),
            decode(repeat('00', 17), 'hex'), 1, 'n', 'http://127.0.0.1:1/auth/callback', 'dynamic_agent_client',
            now() + interval '10 minutes')",
+        "INSERT INTO live_activities (user_id, device_id, token, key_nonce, key_ciphertext, key_version,
+           environment, bundle_id, started_at)
+         VALUES ($1, gen_random_uuid(), md5(random()::text), decode(repeat('00', 12), 'hex'),
+           decode(repeat('00', 17), 'hex'), 1, 'sandbox', 'com.example.app', now())",
     ] {
         sqlx::query(sql).bind(user).execute(&app.db.pool).await.unwrap();
     }
@@ -258,6 +262,7 @@ async fn rows_of(app: &TestApp, user: Uuid) -> Vec<(&'static str, i64)> {
         "user_settings",
         "user_secrets",
         "devices",
+        "live_activities",
         "github_links",
         "github_installations",
         "github_installation_repos",
@@ -367,6 +372,7 @@ async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_re
     for table in [
         "user_secrets",
         "devices",
+        "live_activities",
         "github_links",
         "user_settings",
         "model_accounts",
@@ -384,6 +390,7 @@ async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_re
     for table in [
         "user_secrets",
         "devices",
+        "live_activities",
         "github_links",
         "github_installations",
         "github_installation_repos",
@@ -1032,6 +1039,7 @@ async fn write_late_rows(app: &TestApp, user: Uuid) {
         "user_settings",
         "user_secrets",
         "devices",
+        "live_activities",
         "github_links",
         "github_installations",
         "github_installation_repos",

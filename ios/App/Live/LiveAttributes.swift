@@ -3,6 +3,9 @@ import Foundation
 
 /// The one Live Activity: every thread the user has running.
 nonisolated struct LiveAttributes: ActivityAttributes {
+    /// When the app put it up.
+    var began: Date
+
     /// What Apple's servers carry. They can tell that there is news, and
     /// not what it is.
     struct ContentState: Codable, Hashable, Sendable {

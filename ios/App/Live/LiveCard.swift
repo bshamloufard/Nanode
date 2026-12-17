@@ -234,12 +234,15 @@ nonisolated extension LiveCard {
         big = StepWords.said(ask.summary, limit: Self.headlineLimit)
         // The agent names the fields itself; the command is the one that counts.
         let first = ask.details.keys.sorted().lazy.compactMap { ask.details[$0]?.stringValue }.first
-        let exact = ask.pushDetails.map { "\($0.repo) → \($0.ref.branchName)" } ?? ask.details["command"]?.stringValue ?? first
+        let push = ask.pushDetails
+        let exact = push.map { "\($0.repo) → \($0.ref.branchName)" } ?? ask.details["command"]?.stringValue ?? first
         detail = exact.map { .code(StepWords.said($0, limit: Self.codeLimit)) }
         // The card has three lines in all for what is asked, and none for a
-        // second field.
+        // second field. Nor is one whole that the news holds only in part.
         let lines = Self.lines(ask.summary, of: Self.headlineLine) + Self.lines(exact ?? "", of: Self.codeLine)
-        let isWhole = lines <= 3 && (ask.pushDetails != nil || ask.details.count <= 1)
+        let shown = push?.details.count ?? (exact == nil ? 0 : 1)
+        let isCut = LineDiff.isCut(ask.summary) || LineDiff.isCut(exact ?? "")
+        let isWhole = lines <= 3 && shown == ask.details.count && !isCut
         clock = thread.until.map { .time(since: thread.since.date, stopped: $0.date) } ?? clock
         let approval = ask.approvalID.rawValue
         buttons = [.deny(approval: approval), isWhole ? .approve(approval: approval) : .review]

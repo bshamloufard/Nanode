@@ -76,7 +76,7 @@ final class LiveActivityController {
     private func show(_ news: LiveNews) throws -> Shown {
         let state = LiveAttributes.ContentState(sealed: try LiveSeal.seal(news))
         return try Shown.request(
-            attributes: LiveAttributes(),
+            attributes: LiveAttributes(began: news.at.date),
             content: ActivityContent(state: state, staleDate: Date(timeIntervalSinceNow: Self.staleAfter)),
             pushType: .token)
     }
@@ -102,7 +102,8 @@ final class LiveActivityController {
         guard let server, let key = try? LiveSeal.makeKey() else { return }
         let body = RegisterLiveActivityRequest(
             token: Secret(token.map { String(format: "%02x", $0) }.joined()), key: Secret(key.base64EncodedString()),
-            environment: server.environment, bundleID: Bundle.main.bundleIdentifier ?? "dev.nanode.app")
+            environment: server.environment, bundleID: Bundle.main.bundleIdentifier ?? "dev.nanode.app",
+            startedAt: Timestamp(activity.attributes.began))
         do {
             try await server.api.putLiveActivity(server.deviceID, body)
         } catch let error as APIError where (400..<500).contains(error.status) {
