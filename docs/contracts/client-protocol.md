@@ -874,10 +874,12 @@ A thread that ended stays for 30 minutes, or until the user has read to its
 end (`last_read_seq`). With nothing left to show the control plane ends the
 activity, and forgets it. What the user waits for (a turn's start and end, a
 question and its answer) goes at once, at priority 10; the rest at most
-every 5 seconds, at priority 5. While a turn runs the news is sent again
-every 4 minutes even if nothing changed. `stale-date` is 10 minutes after
-each: past it the client says when it last heard something. A token APNs
-reports as gone is forgotten.
+every 5 seconds, at priority 5. The news is sent again even if nothing
+changed: every 10 seconds while a thread is `starting` or `working`, so
+that the activity moves (decision 0036), and every 4 minutes while one is
+`waiting` or `asking`. `stale-date` is 10 minutes after each: past it the
+client says when it last heard something. A token APNs reports as gone is
+forgotten.
 
 ## Codes
 

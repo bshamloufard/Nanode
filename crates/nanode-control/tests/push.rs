@@ -1044,12 +1044,13 @@ async fn a_committed_video_sends_a_push() {
 /// The key of a test's phone. Not a secret: it opens only the fake's pushes.
 const LIVE_KEY: [u8; 32] = [7; 32];
 
-/// The next news comes soon, and a heartbeat never.
+/// The next news comes soon, and the same news again never.
 fn live_timings(s: &mut ApnsSettings) {
     s.live = LiveTimings {
         settle: Duration::from_millis(20),
         gap: Duration::from_millis(50),
         urgent_gap: Duration::from_millis(20),
+        beat: LiveTimings::default().heartbeat,
         ..LiveTimings::default()
     };
 }
@@ -1383,7 +1384,7 @@ async fn an_activity_hears_from_the_service_while_nothing_changes_and_after_a_re
     let db = need_db!();
     let w = World::start_tuned(db, |s| {
         live_timings(s);
-        s.live.heartbeat = Duration::from_millis(300);
+        s.live.beat = Duration::from_millis(300);
     })
     .await;
     let (_, token) = w.app.user().await;

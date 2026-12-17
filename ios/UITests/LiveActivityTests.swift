@@ -1,0 +1,55 @@
+import XCTest
+
+/// The Dynamic Island, with the debug build's sample thread. Worth running
+/// on a phone: the simulator lets a widget do what iOS does not
+/// (docs/decisions/0036).
+@MainActor
+final class LiveActivityTests: XCTestCase {
+    private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+
+    /// Goes to the Home Screen with a thread on one long step, whose same
+    /// news comes every `seconds`.
+    private func leave(newsEvery seconds: Int) {
+        continueAfterFailure = false
+        // A stopped app leaves its activity up.
+        addTeardownBlock { @MainActor in self.launch([]) }
+        launch(["-liveActivity", "steady", "-liveActivityEvery", "\(seconds)"])
+        XCUIDevice.shared.press(.home)
+        sleep(2)
+    }
+
+    private func launch(_ arguments: [String]) {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demoScene", "new"] + arguments
+        app.launch()
+        // An app may put an activity up only while it is on screen.
+        XCTAssertTrue(app.staticTexts["What should the agent work on?"].waitForExistence(timeout: 10))
+        sleep(1)
+    }
+
+    func testStopAsksFirst() {
+        leave(newsEvery: 10)
+        springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.035)).press(forDuration: 1.2)
+        // iOS closes the open island by itself after a few seconds.
+        XCTAssertTrue(springboard.staticTexts["Running the tests"].waitForExistence(timeout: 3))
+        springboard.buttons["Stop"].tap()
+        XCTAssertTrue(springboard.staticTexts["Stop the agent?"].waitForExistence(timeout: 3))
+        springboard.buttons["Keep going"].tap()
+        XCTAssertTrue(springboard.staticTexts["Running the tests"].waitForExistence(timeout: 3))
+    }
+
+    /// iOS lets nothing move between two updates, so the same news sent
+    /// again has to move the mark.
+    func testTheMarkMovesWhileNothingChanges() {
+        leave(newsEvery: 10)
+        let mark = springboard.descendants(matching: .any)["Working"].firstMatch
+        XCTAssertTrue(mark.waitForExistence(timeout: 3))
+        var last = mark.screenshot().pngRepresentation
+        for _ in 1...4 {
+            sleep(10)
+            let next = mark.screenshot().pngRepresentation
+            XCTAssertNotEqual(next, last, "The mark stood still")
+            last = next
+        }
+    }
+}

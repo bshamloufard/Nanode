@@ -8,11 +8,15 @@ import UIKit
 /// its states without a server, one news every few seconds
 /// (`-liveActivityEvery <seconds>`), so that each change can be watched. It
 /// waits for the app to be left, as that is when it is looked at:
-/// `run` a whole turn, `ends` the ways one ends, `threads` several at once,
+/// `run` a whole turn, `steady` one long step, whose news is the same each
+/// time, `ends` the ways a turn ends, `threads` several at once,
 /// `long` the longest words there are, `shapes` each kind of card into each
 /// other kind. `-liveActivityThread <id>` and
 /// `-liveActivityApproval <id>` make the first of its threads, and what it
-/// asks, real ones, whose buttons do what they say.
+/// asks, real ones, whose buttons do what they say. It comes down at the
+/// end of its scene, or when iOS gives the app no more time: one that
+/// nothing feeds looks broken. The sample app without `-liveActivity` takes
+/// down one left by an app that was stopped.
 enum LiveActivityDemo {
     private static func value(_ name: String) -> String? {
         let arguments = ProcessInfo.processInfo.arguments
@@ -20,7 +24,10 @@ enum LiveActivityDemo {
     }
 
     static func runIfRequested() {
-        guard let scene = value("-liveActivity") else { return }
+        guard let scene = value("-liveActivity") else {
+            if AppEnvironment.current == .demo { Task { await takeDown() } }
+            return
+        }
         let every = value("-liveActivityEvery").flatMap(Double.init) ?? 4
         Task {
             do { try await play(news(scene), every: every) } catch { print("Live Activity demo:", error) }
@@ -29,7 +36,7 @@ enum LiveActivityDemo {
 
     private static func play(_ frames: [[LiveThread]], every: Double) async throws {
         LiveHand.current = nil
-        for old in Activity<LiveAttributes>.activities { await old.end(nil, dismissalPolicy: .immediate) }
+        await takeDown()
         let attributes = LiveAttributes(began: .now, key: LiveSeal.makeKey())
         func content(_ n: Int) throws -> ActivityContent<LiveAttributes.ContentState> {
             // A thread told of last is one nothing more is heard of.
@@ -39,14 +46,24 @@ enum LiveActivityDemo {
             return ActivityContent(state: .init(sealed: sealed), staleDate: frames[n].first?.title == lost ? .now + every / 2 : nil)
         }
         let activity = try Activity.request(attributes: attributes, content: content(0))
-        let background = UIApplication.shared.beginBackgroundTask()
+        var background = UIBackgroundTaskIdentifier.invalid
+        func finish() async {
+            await takeDown()
+            UIApplication.shared.endBackgroundTask(background)
+        }
+        background = UIApplication.shared.beginBackgroundTask { Task { await finish() } }
         for await _ in NotificationCenter.default.notifications(named: UIApplication.willResignActiveNotification).map({ _ in () }) { break }
         for n in frames.indices.dropFirst() {
             try await Task.sleep(for: .seconds(every))
             await activity.update(try content(n))
         }
         try await Task.sleep(for: .seconds(every))
-        UIApplication.shared.endBackgroundTask(background)
+        await finish()
+    }
+
+    @concurrent
+    private static func takeDown() async {
+        for activity in Activity<LiveAttributes>.activities { await activity.end(nil, dismissalPolicy: .immediate) }
     }
 
     // MARK: The scenes
@@ -92,6 +109,8 @@ enum LiveActivityDemo {
             with(thread) { $0.phase = .ended; $0.end = end; $0.until = Timestamp(began.date + 305) }
         }
         switch scene {
+        case "steady":
+            return Array(repeating: [with(thread()) { $0.last = edited; $0.now = tests }], count: 30)
         case "ends":
             let last = with(thread()) { $0.last = passed }
             return [

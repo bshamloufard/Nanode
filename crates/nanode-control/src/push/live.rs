@@ -12,8 +12,10 @@
 //! What the user waits for (a turn's start and end, a question and its
 //! answer) goes at once at priority 10. The rest, what an agent is at, goes
 //! every few seconds at priority 5, which iOS does not count against the
-//! app. While an agent runs, the news is sent again every few minutes even
-//! when nothing changed: an activity that hears nothing for longer says so.
+//! app. While a turn runs, the news is sent again even when nothing changed:
+//! every few seconds while the agent works, as iOS moves an activity only
+//! when it is told something, else every few minutes. An activity that hears
+//! nothing for longer says so.
 //!
 //! The news is sealed with a key that only the phone and this service hold.
 
@@ -56,7 +58,10 @@ pub struct LiveTimings {
     /// The same before one the user waits for. A second at least: iOS
     /// orders updates by the second they were sent in.
     pub urgent_gap: Duration,
-    /// How often an activity hears something while an agent runs.
+    /// How often an activity hears something while an agent works: the
+    /// mark moves with each update, and never between two.
+    pub beat: Duration,
+    /// The same while a turn only waits, for the user or a task.
     pub heartbeat: Duration,
     /// How long a thread that ended stays on it.
     pub keep_ended: Duration,
@@ -71,9 +76,22 @@ impl Default for LiveTimings {
             settle: Duration::from_millis(250),
             gap: Duration::from_secs(5),
             urgent_gap: Duration::from_secs(1),
+            beat: Duration::from_secs(10),
             heartbeat: Duration::from_secs(4 * 60),
             keep_ended: Duration::from_secs(30 * 60),
             grace: Duration::from_secs(2 * 60),
+        }
+    }
+}
+
+impl LiveTimings {
+    /// How long an activity may go without hearing where this thread is;
+    /// `None` when the thread has ended.
+    fn silence(&self, thread: &LiveThread) -> Option<Duration> {
+        match thread.phase {
+            LivePhase::Starting | LivePhase::Working => Some(self.beat),
+            LivePhase::Ended => None,
+            _ => Some(self.heartbeat),
         }
     }
 }
@@ -413,11 +431,10 @@ impl Follower {
 
         let mut waits: Vec<Duration> = threads
             .iter()
-            .map(|t| match t.until {
-                Some(until) if t.phase == LivePhase::Ended => {
-                    (until + keep_ended - now).to_std().unwrap_or_default()
-                }
-                _ => timings.heartbeat,
+            .map(|t| match (timings.silence(t), t.until) {
+                (Some(silence), _) => silence,
+                (None, Some(until)) => (until + keep_ended - now).to_std().unwrap_or_default(),
+                (None, None) => timings.heartbeat,
             })
             .collect();
         if activities.iter().any(|a| !self.told.contains_key(&a.device_id)) {
@@ -450,11 +467,12 @@ impl Follower {
             }
             return Ok(None);
         }
-        let runs = threads.iter().any(|t| t.phase != LivePhase::Ended);
+        let silence = threads.iter().filter_map(|t| timings.silence(t)).min();
+        let runs = silence.is_some();
         let is_known = told.is_some_and(|told| {
             told.token.expose() == activity.token.expose()
                 && told.threads == threads
-                && !(runs && told.at.elapsed() >= timings.heartbeat)
+                && silence.is_none_or(|silence| told.at.elapsed() < silence)
         });
         if is_known && alert.is_none() {
             return Ok(None);

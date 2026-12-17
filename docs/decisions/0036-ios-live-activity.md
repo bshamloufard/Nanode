@@ -46,8 +46,10 @@ plain words, and the blocks mark.
 5. **What the user waits for goes at once; the rest can wait.** A turn's
    start and end, a question and its answer: priority 10, a second apart at
    least. What the agent is at: priority 5, which iOS does not count, five
-   seconds apart. While an agent works the same news goes again every four
-   minutes, so that a card with no news for ten can say "Last heard from".
+   seconds apart. While an agent works the same news goes again every ten
+   seconds, only so that the mark moves (below); while a turn waits, every
+   four minutes, so that a card with no news for ten can say "Last heard
+   from".
 6. **A phone is told once.** A device with an activity gets a turn's end and
    a question through it, with the same fixed alert, and no ordinary push
    beside it, unless the activity can't be reached.
@@ -61,7 +63,9 @@ plain words, and the blocks mark.
 
 iOS plays a Live Activity's changes, for two seconds at most, and nothing
 moves between two updates. So the mark does not loop: it goes to its next
-pose with each update. Nothing the app does can change that, nor the
+pose with each update. A step can take minutes, and on it the card looked
+dead ("the animations LITERALLY don't work"), so the server sends a beat
+though nothing is new. Nothing the app does can change that, nor the
 frame rate, which is iOS's. What the app does decide is what changes into
 what, and `LiveMotion` (`ios/Widget/LiveParts.swift`) has what iOS was
 measured to do. In short: words leave before the next come; no line's place
@@ -85,6 +89,9 @@ with Reduce Motion everything is replaced at once.
 - **Putting one up from the server** (push to start), for a turn that starts
   with the app closed. It needs a second token and a second kind of push;
   the next turn begun in the app has one anyway.
+- **A mark that loops by itself**, as a font whose glyphs are its poses and
+  a running timer set in it. Nothing Apple documents, one pose a second,
+  and any iOS may end it.
 - **A progress bar.** Nothing knows how far an agent is (0034).
 
 ## How it was checked
@@ -101,10 +108,14 @@ On an iPhone 18 Pro (iOS 27.3), with the debug build's sample threads: the
 island small and open, and the Lock Screen's card while locked, opened
 their news and changed as they do in the simulator. Stop asked, and then
 said it was stopping: the widget may read the app group's defaults there
-(`LiveHand`), though not the Keychain.
+(`LiveHand`), though not the Keychain. `LiveActivityTests` does that, and
+watches the mark move on a step that does not change.
 
 ## Left open
 
+- What a beat every ten seconds costs the phone's battery, and how late iOS
+  delivers them at priority 5. Each is also four small queries for a user
+  with an agent at work.
 - No push has reached a real phone: that needs this service deployed. With
   it are unseen: Face ID on Approve, 120 Hz, StandBy and its red night
   form, a Watch, a car.
