@@ -7,11 +7,16 @@ import Foundation
 /// replaces the activity's content whenever it has news, and a question
 /// must not vanish under the finger that is about to answer it. Each names
 /// what it is about, so it goes void by itself once the news has moved on.
+/// A turn goes by when it began, in milliseconds: iOS rounds a button's date
+/// to the second.
 nonisolated enum LiveHand: Codable, Hashable, Sendable {
-    /// Asked to stop this turn: is it sure?
-    case askedToStop(thread: String, turn: Date)
-    case stopping(thread: String, turn: Date)
+    /// Asked to stop this turn: is it sure? A question left alone is taken
+    /// back by the first news after `patience`.
+    case askedToStop(thread: String, turn: Int, at: Date)
+    case stopping(thread: String, turn: Int)
     case answered(approval: String, approved: Bool)
+
+    static let patience: TimeInterval = 30
 }
 
 nonisolated extension LiveHand {
@@ -25,7 +30,8 @@ nonisolated extension LiveHand {
     }
 }
 
-/// The group the app and its widget extension share.
+/// What the app and its widget extension share: some defaults, and the
+/// Keychain items kept under the group's name.
 nonisolated enum LiveGroup {
     static let id = "group.dev.nanode.app"
     static var defaults: UserDefaults? { UserDefaults(suiteName: id) }

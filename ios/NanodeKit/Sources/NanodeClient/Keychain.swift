@@ -28,19 +28,24 @@ public struct KeychainError: Error, Hashable, Sendable, CustomStringConvertible 
 /// synchronised, in the data-protection keychain.
 public struct SystemKeychain: KeychainStore {
     public let service: String
+    /// The app group whose members share the items; nil for this app's own.
+    public let accessGroup: String?
 
-    public init(service: String = "dev.nanode.app") {
+    public init(service: String = "dev.nanode.app", accessGroup: String? = nil) {
         self.service = service
+        self.accessGroup = accessGroup
     }
 
     private func base(_ account: String) -> [String: Any] {
-        [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
             kSecUseDataProtectionKeychain as String: true,
         ]
+        if let accessGroup { query[kSecAttrAccessGroup as String] = accessGroup }
+        return query
     }
 
     public func read(_ account: String) throws -> Data? {

@@ -27,6 +27,9 @@ struct ThreadView: View {
     @State private var presentedAgentID: String?
     /// The thought or the call whose sheet is up.
     @State private var presentedPartID: String?
+    /// The link the Live Activity opened the thread for.
+    @State private var askedLink: String?
+    @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The approval the sheet shows: the pending one, or (once decided) the
@@ -117,6 +120,15 @@ struct ThreadView: View {
         }
         .bottomSheet(isPresented: machineSheetUp, dismiss: dismissMachineSheet) {
             MachineSheet(power: state.power, pause: actions.pause, stopTurn: actions.abort)
+        }
+        .linkConfirmation($askedLink) { url in openURL(url) }
+        .onChange(of: state.arrival, initial: true) { _, arrival in
+            switch arrival {
+            case .writing: writing = true
+            case .link(let url): askedLink = url.absoluteString
+            case nil: return
+            }
+            actions.arrived()
         }
         // An approval that was already waiting does not spring up when the
         // thread opens; the status line and the card open it.

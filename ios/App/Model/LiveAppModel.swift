@@ -52,10 +52,12 @@ final class LiveAppModel: AppModel {
     @ObservationIgnored private let push = PushCoordinator.shared
     /// The thread's terminal (phase D).
     @ObservationIgnored private let terminals = TerminalController()
-    /// A thread a push's tap asked for before the session was running.
-    @ObservationIgnored private var pushThread: String?
-    /// A thread a push's tap asked for that the list did not hold yet.
-    @ObservationIgnored private var waitingPush: String?
+    /// What a push's tap or the Live Activity asked for before the session
+    /// was running.
+    @ObservationIgnored private var askedFor: LiveLink?
+    /// The same, for a thread the list did not hold yet.
+    @ObservationIgnored private var awaited: LiveLink?
+    @ObservationIgnored private let activity = LiveActivityController.shared
     /// The token last sent with `PUT /v1/devices/{id}` in this session.
     @ObservationIgnored private var registeredToken: String?
     /// What `GET /v1/models` lists: the new-thread page's and the thread
@@ -90,6 +92,8 @@ final class LiveAppModel: AppModel {
         var modelRequest = 0
         /// Its background tasks, as the engine holds them.
         var tasks: [BackgroundTask] = []
+        /// What the link that opened it is for, until the screen has done it.
+        var arrival: LiveLink.Place?
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -138,7 +142,7 @@ final class LiveAppModel: AppModel {
             guard let self, self.foreground else { return nil }
             return self.open?.id.rawValue
         }
-        push.onOpen = { [weak self] target in self?.openFromPush(target) }
+        push.onOpen = { [weak self] target in self?.open(LiveLink(threadID: target.threadID)) }
         Task { await self.bootstrap(server: server) }
     }
 
@@ -177,7 +181,11 @@ final class LiveAppModel: AppModel {
             changeModel: { [weak self] id, effort in self?.changeModel(id, effort: effort) },
             // A thread this one started, or the one that started it: as a
             // tap on its row in the thread list.
-            openThread: { [weak self] id in self?.select(id) }
+            openThread: { [weak self] id in self?.select(id) },
+            arrived: { [weak self] in
+                self?.open?.arrival = nil
+                self?.redrawThread()
+            }
         )
     }
 
@@ -248,9 +256,11 @@ final class LiveAppModel: AppModel {
         )
     }
 
-    /// An incoming `nanode://…` link. Only a GitHub link code for a linking
-    /// this app started is taken; anything else does nothing.
+    /// An incoming `nanode://…` link: a place the Live Activity opens, or a
+    /// GitHub link code for a linking this app started. Anything else does
+    /// nothing.
     func handleIncomingURL(_ url: URL) {
+        if let link = LiveLink(url) { return open(link) }
         guard signedIn != nil else { return }
         account.linker.incoming(url)
     }
@@ -277,6 +287,7 @@ final class LiveAppModel: AppModel {
         machine.setForeground(value)
         terminals.setForeground(value)
         taskWatcher.setForeground(value)
+        if value { activity.cameToForeground() }
         guard let engine = signedIn?.engine else { return }
         Task { await engine.setForeground(value) }
         if value { markRead() }
@@ -337,6 +348,7 @@ final class LiveAppModel: AppModel {
         account.attach(api: nano?.api, email: email, server: server.controlPlaneURL, version: Self.version)
 
         machine.attach(api: nano?.api)
+        if let nano { activity.attach(api: nano.api, deviceID: nano.deviceID, environment: Self.apnsEnvironment) }
         ArtifactOpener.sweepExpired()
         let engine = signedIn.engine
         terminals.attach(engine: engine)
@@ -354,8 +366,12 @@ final class LiveAppModel: AppModel {
         rebuildLists()
         // Back where the user was: the thread that was on screen when the
         // app last ran, once the list shows it is still theirs.
-        restoreThread = pushThread ?? defaults.string(forKey: Keys.lastThread)
-        pushThread = nil
+        restoreThread = defaults.string(forKey: Keys.lastThread)
+        if let link = askedFor {
+            askedFor = nil
+            restoreThread = nil
+            open(link)
+        }
         restoreLastThread()
         await engine.setForeground(foreground)
         await engine.start()
@@ -427,11 +443,12 @@ final class LiveAppModel: AppModel {
 
     private func tearDown(removingAccount: Bool = false) {
         machine.attach(api: nil)
+        activity.detach()
         terminals.attach(engine: nil)
         terminals.update(threadID: nil, terminals: nil, thread: nil)
         taskWatcher.attach(engine: nil)
         scheduleRedraw(at: nil)
-        waitingPush = nil
+        awaited = nil
         artifacts.close()
         thumbnails.forget()
         ArtifactOpener.wipeCache()
@@ -477,7 +494,7 @@ final class LiveAppModel: AppModel {
 
         case .threads(let list):
             threads = list
-            openWaitingPush()
+            openAwaited()
             restoreLastThread()
             rebuildLists()
             if open != nil { redrawThread() }
@@ -605,6 +622,7 @@ final class LiveAppModel: AppModel {
         }
         restoreThread = nil
         push.requestPermissionIfNeeded()
+        activity.began(id, title: text)
         let previous = open?.id
         open = OpenThread(id: id)
         sidebar.selectedID = id.rawValue
@@ -655,6 +673,7 @@ final class LiveAppModel: AppModel {
         let turnOpen = thread?.turnOpen ?? false
         let wire: MessageMode? = turnOpen ? (mode == .steer ? .steer : .queue) : nil
         push.requestPermissionIfNeeded()
+        activity.began(current.id, title: thread?.title ?? "")
         Task { _ = await engine.send(threadID: current.id, text: trimmed, mode: wire) }
     }
 
@@ -821,6 +840,7 @@ final class LiveAppModel: AppModel {
         var next = ThreadMapper.screen(inputs, now: now)
         let awake = threads.first { $0.id == current.id }?.state == .active
         next.entries = ThreadMapper.withChanges(next.entries, read: current.changes, mayAsk: awake && !next.turnOpen)
+        next.arrival = arrival(in: next)
         if thread != next { thread = next }
         machine.update(
             threadID: current.id, thread: threads.first { $0.id == current.id },
@@ -832,6 +852,22 @@ final class LiveAppModel: AppModel {
         taskWatcher.update(
             threadID: current.id, active: inputs.thread?.state == .active, running: !next.tasks.running.isEmpty,
             awaited: next.status?.taskID)
+    }
+
+    /// What the screen is to do for the link that opened it. An artifact is
+    /// opened as a tap on its card would, once the thread holds it.
+    private func arrival(in screen: ThreadScreenState) -> ThreadArrival? {
+        switch open?.arrival {
+        case .reply: return .writing
+        case .artifact(let id):
+            for case .artifact(let artifact) in screen.entries where artifact.id == id {
+                if let link = artifact.link { return .link(link) }
+                open?.arrival = nil
+                openArtifact(id)
+            }
+            return nil
+        case .thread, nil: return nil
+        }
     }
 
     // MARK: Artifacts
@@ -875,33 +911,40 @@ final class LiveAppModel: AppModel {
         #endif
     }
 
-    /// A tap on a push: open its thread (once the list shows it is still
-    /// the user's). The thread subscribes from the device's own position.
-    private func openFromPush(_ target: PushTarget) {
+    /// A tap on a push or on the Live Activity: open its thread (once the
+    /// list shows it is still the user's). The thread subscribes from the
+    /// device's own position.
+    private func open(_ link: LiveLink) {
         guard signedIn != nil else {
-            pushThread = target.threadID
+            askedFor = link
             return
         }
-        if threads.contains(where: { $0.id.rawValue == target.threadID }) {
-            select(target.threadID)
+        if threads.contains(where: { $0.id.rawValue == link.threadID }) {
+            arrive(link)
         } else {
             // Not in the list yet: wait for the next refresh (a few seconds)
             // before saying it is gone.
-            waitingPush = target.threadID
-            let id = target.threadID
+            awaited = link
             Task {
                 try? await Task.sleep(for: .seconds(8))
-                guard self.waitingPush == id else { return }
-                self.waitingPush = nil
+                guard self.awaited == link else { return }
+                self.awaited = nil
                 self.show("That thread is no longer here")
             }
         }
     }
 
-    private func openWaitingPush() {
-        guard let id = waitingPush, threads.contains(where: { $0.id.rawValue == id }) else { return }
-        waitingPush = nil
-        select(id)
+    private func openAwaited() {
+        guard let link = awaited, threads.contains(where: { $0.id.rawValue == link.threadID }) else { return }
+        awaited = nil
+        arrive(link)
+    }
+
+    private func arrive(_ link: LiveLink) {
+        select(link.threadID)
+        guard link.place != .thread else { return }
+        open?.arrival = link.place
+        redrawThread()
     }
 
     /// The `client_msg_id` the server will echo in `message.user` for this

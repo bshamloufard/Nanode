@@ -44,7 +44,7 @@ struct LiveCardTests {
         let card = card(LiveThread(id: thread, title: "", phase: .starting, since: began))
         #expect(card.title == "New thread")
         #expect(card.mark == .boot && card.big == "Starting its computer")
-        #expect(card.clock == .runs(since: began.date))
+        #expect(card.clock == .time(since: began.date))
         #expect(card.buttons == [.reply])
     }
 
@@ -56,7 +56,7 @@ struct LiveCardTests {
         #expect(card.big == "Editing promo.ts")
         #expect(card.mark == .write)
         #expect(card.beat == 7)
-        #expect(card.buttons == [.stop(turn: began.date), .reply])
+        #expect(card.buttons == [.stop(turn: Int(began.millisecondsSince1970)), .reply])
     }
 
     @Test func betweenCallsItThinks() {
@@ -82,7 +82,7 @@ struct LiveCardTests {
         #expect(card.mark == .ask && card.big == "Put it on staging?" && card.small == nil)
         #expect(card.detail == .code("pnpm run deploy --env=staging"))
         #expect(card.buttons == [.deny(approval: approval.rawValue), .approve(approval: approval.rawValue)])
-        #expect(card.clock == .stopped(since: began.date, at: later(188).date))
+        #expect(card.clock == .time(since: began.date, stopped: later(188).date))
         #expect(card.word == "Decide")
     }
 
@@ -95,6 +95,26 @@ struct LiveCardTests {
         #expect(card(asking(["command": "rm \u{202E}x"])).detail == .code("rm [U+202E]x"))
     }
 
+    @Test(arguments: ["echo " + String(repeating: "x", count: 80), "make clean\nrm -rf /"])
+    func whatDoesNotFitIsNotApprovedHere(command: String) {
+        #expect(card(asking(["command": .string(command)])).buttons == [.deny(approval: approval.rawValue), .review])
+    }
+
+    @Test func aLongQuestionOrASecondFieldIsNotApprovedHere() {
+        var long = asking(["command": .string("pnpm run deploy --env=staging --region=eu-central-1")])
+        #expect(card(long).buttons.last == .approve(approval: approval.rawValue))
+        long.ask?.summary = "Put the new price breakdown on the staging server now?"
+        #expect(card(long).buttons.last == .review)
+        #expect(card(asking(["command": "make deploy", "target": "production"])).buttons.last == .review)
+    }
+
+    @Test func aLongResultTakesThePlaceOfTheLastStep() {
+        let end = TurnCompleted(status: .completed, durationMs: 1), long = "Every price on the checkout page now follows the currency."
+        let passed = call("bash", ["command": "pnpm test"], status: .ok)
+        #expect(card(ended(end, said: long, last: passed)).small == nil)
+        #expect(card(ended(end, said: "Total is fixed.", last: passed)).small != nil)
+    }
+
     @Test func anAnswerShowsAtOnceAndOnlyForItsQuestion() {
         let said = card(asking(), hand: .answered(approval: approval.rawValue, approved: true))
         #expect(said.small == .did("You said yes") && said.mark == .think && said.buttons.isEmpty)
@@ -102,14 +122,16 @@ struct LiveCardTests {
     }
 
     @Test func stoppingAsksFirst() {
-        let turn = began.date, id = thread.rawValue
+        let turn = Int(began.millisecondsSince1970), id = thread.rawValue
         let last = call("bash", ["command": "pnpm test"], status: .ok)
-        let asked = card(working(last: last), hand: .askedToStop(thread: id, turn: turn))
+        let asked = card(working(last: last), hand: .askedToStop(thread: id, turn: turn, at: later(50).date))
         #expect(asked.big == "Stop the agent?" && asked.small == nil)
         #expect(asked.buttons == [.keepGoing, .reallyStop(turn: turn)])
         #expect(card(working(last: last), hand: .stopping(thread: id, turn: turn)).buttons.isEmpty)
+        // Left alone, it is taken back.
+        #expect(card(working(last: last), hand: .askedToStop(thread: id, turn: turn, at: began.date)).big == "Thinking")
         // About a turn that is over: void.
-        #expect(card(working(last: last), hand: .askedToStop(thread: id, turn: later(-60).date)).buttons.first == .stop(turn: turn))
+        #expect(card(working(last: last), hand: .askedToStop(thread: id, turn: Int(later(-60).millisecondsSince1970), at: later(50).date)).buttons.first == .stop(turn: turn))
     }
 
     @Test func doneSaysWhatCameOfIt() {

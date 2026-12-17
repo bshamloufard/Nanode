@@ -27,6 +27,33 @@ struct StatusMarkFaces: View {
     }
 }
 
+nonisolated extension StatusMarkState {
+    /// The pose for the `n`th thing that happened in this state: the frames
+    /// of its loop in which every block has come to a place, one after the
+    /// other, so that each update is one clean move of the blocks.
+    func beat(_ n: Int, loop: WorkLoop) -> MarkPose {
+        func turn(_ count: Int) -> Int { (n % count + count) % count }
+        let at: Double = switch self {
+        // A plate over the pile, and down on it.
+        case .boot: MarkStates.land * (turn(2) == 0 ? 0.34 : 0.53)
+        // Each layer half way round a quarter turn, then the whole cube.
+        case .think: MarkStates.settle + 0.26 + 0.64 * Double(turn(4))
+        // One line, two, three.
+        case .write: [0.72, 1.2, 1.8][turn(3)]
+        case .wait: MarkStates.sip * (Double(turn(MarkStates.sips)) + 0.9)
+        case .work:
+            switch loop {
+            case .round: MarkStates.beat * Double(turn(12))
+            case .tower: Double(turn(21) / 7) * MarkStates.trip + (Double(turn(7)) + 0.98) * MarkStates.move
+            case .press: MarkStates.rise + MarkStates.hit * Double(turn(4)) + 0.46
+            case .sort: Double(turn(6) / 3) * MarkStates.sortHalf + (Double(turn(3)) + 0.99) * MarkStates.swap
+            }
+        case .rest, .ask, .done, .fail, .stop, .offline: stillTime()
+        }
+        return pose(at: at, loop: loop)
+    }
+}
+
 /// A pose as flat faces on the page, in units of the mark's slot.
 nonisolated struct MarkDrawing {
     struct Face: Identifiable {

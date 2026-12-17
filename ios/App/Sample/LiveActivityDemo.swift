@@ -1,0 +1,140 @@
+#if DEBUG
+import ActivityKit
+import Foundation
+import NanodeProto
+import UIKit
+
+/// `-liveActivity <scene>` puts up the Live Activity and takes it through
+/// its states without a server, one news every few seconds
+/// (`-liveActivityEvery <seconds>`), so that each change can be watched. It
+/// waits for the app to be left, as that is when it is looked at:
+/// `run` a whole turn, `ends` the ways one ends, `threads` several at once,
+/// `long` the longest words there are.
+enum LiveActivityDemo {
+    static func runIfRequested() {
+        let arguments = ProcessInfo.processInfo.arguments
+        func value(_ name: String) -> String? {
+            arguments.firstIndex(of: name).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
+        }
+        guard let scene = value("-liveActivity") else { return }
+        let every = value("-liveActivityEvery").flatMap(Double.init) ?? 4
+        Task {
+            do { try await play(news(scene), every: every) } catch { print("Live Activity demo:", error) }
+        }
+    }
+
+    private static func play(_ frames: [[LiveThread]], every: Double) async throws {
+        LiveHand.current = nil
+        for old in Activity<LiveAttributes>.activities { await old.end(nil, dismissalPolicy: .immediate) }
+        func content(_ n: Int) throws -> ActivityContent<LiveAttributes.ContentState> {
+            // A thread told of last is one nothing more is heard of.
+            let news = LiveNews(n: Int64(n), at: .now(), threads: frames[n])
+            return ActivityContent(state: .init(sealed: try LiveSeal.seal(news)), staleDate: frames[n].first?.title == lost ? .now + every / 2 : nil)
+        }
+        let activity = try Activity.request(attributes: LiveAttributes(), content: content(0))
+        let background = UIApplication.shared.beginBackgroundTask()
+        for await _ in NotificationCenter.default.notifications(named: UIApplication.willResignActiveNotification).map({ _ in () }) { break }
+        for n in frames.indices.dropFirst() {
+            try await Task.sleep(for: .seconds(every))
+            await activity.update(try content(n))
+        }
+        try await Task.sleep(for: .seconds(every))
+        UIApplication.shared.endBackgroundTask(background)
+    }
+
+    // MARK: The scenes
+
+    private static let lost = "Nightly build"
+    private static let ids: [UUIDString] = [
+        "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e01", "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e02", "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e03",
+    ]
+
+    private static func news(_ scene: String) -> [[LiveThread]] {
+        let began = Timestamp(Date(timeIntervalSinceNow: -97))
+        func thread(_ i: Int = 0, _ title: String = "Fix the promo code total", _ phase: LivePhase = .working) -> LiveThread {
+            LiveThread(id: ids[i], title: title, phase: phase, since: began)
+        }
+        func with(_ thread: LiveThread, _ change: (inout LiveThread) -> Void) -> LiveThread {
+            var thread = thread
+            change(&thread)
+            return thread
+        }
+        func call(_ tool: String, _ input: [String: JSONValue], _ channel: ToolChannel = .shell, output: String? = nil, title: String = "") -> Item {
+            Item(id: tool + (input["command"]?.stringValue ?? ""), title: title, detail: .toolCall(ToolCall(
+                tool: tool, channel: channel, input: .object(input), status: output == nil ? .running : .ok,
+                output: output.map { ToolOutput(text: $0, truncated: false, totalBytes: Int64($0.utf8.count)) })))
+        }
+        func over(_ status: TurnStatus, by: AbortReason? = nil, error: ErrorInfo? = nil) -> TurnCompleted {
+            TurnCompleted(status: status, error: error, abortedBy: by, durationMs: 305_000)
+        }
+        let path: JSONValue = "/workspace/shop/src/promo.ts"
+        let read = call("read", ["path": path], .files), edit = call("edit", ["path": path], .files)
+        let tests = call("bash", ["command": "pnpm test"])
+        let passed = call("bash", ["command": "pnpm test"], output: "Tests  38 passed (38)\n")
+        let edited = call("edit", ["path": path], .files, output: "ok")
+        let readIt = call("read", ["path": path], .files, output: "ok")
+        let ask = with(thread(0, "Fix the promo code total", .asking)) {
+            $0.until = Timestamp(Date())
+            $0.ask = ApprovalRequested(
+                approvalID: "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e0a", kind: .deploy, summary: "Put it on staging?",
+                details: ["command": "pnpm run deploy --env=staging"])
+        }
+        func done(_ thread: LiveThread, _ end: TurnCompleted) -> LiveThread {
+            with(thread) { $0.phase = .ended; $0.end = end; $0.until = Timestamp(began.date + 305) }
+        }
+        switch scene {
+        case "ends":
+            let last = with(thread()) { $0.last = passed }
+            return [
+                [last],
+                [with(done(last, over(.completed))) { $0.said = "Total is fixed."; $0.pullRequest = ids[1]; $0.video = ids[2] }],
+                [last],
+                [done(last, over(.failed, error: ErrorInfo(code: .modelError, message: "The staging password was refused")))],
+                [last],
+                [done(last, over(.aborted, by: .user))],
+                [with(last) { $0.phase = .waiting; $0.task = "GitHub checks" }],
+                [with(thread(1, lost)) { $0.last = passed }],
+                [with(thread(1, lost)) { $0.last = passed }],
+            ]
+        case "threads":
+            let second = with(thread(1, "Speed up the checkout page")) { $0.now = tests }
+            let third = with(thread(2, "Write the release notes")) { $0.now = edit }
+            let first = with(thread()) { $0.now = edit }
+            let finished = with(done(second, over(.completed))) { $0.said = "Checkout loads in 0.8 s" }
+            return [[first], [first, second], [with(first) { $0.now = tests }, second, third], [ask, second, third],
+                    [ask, finished, third], [first, third, finished], [with(first) { $0.now = nil }, third, finished]]
+        case "long":
+            let title = "Make every price on the checkout page follow the customer’s own currency and tax rules"
+            let long: JSONValue = "/workspace/shop/src/components/checkout/CurrencyAwarePriceBreakdown.test.tsx"
+            return [
+                [with(thread(0, title)) { $0.last = passed; $0.now = call("edit", ["path": long], .files) }],
+                [with(ask) {
+                    $0.title = title
+                    $0.ask?.summary = "Put the new price breakdown on the staging server now?"
+                    $0.ask?.details = ["command": "pnpm run deploy --env=staging --region=eu-central-1 --force"]
+                }],
+                [with(ask) { $0.title = title; $0.ask?.details = ["command": "pnpm run deploy --env=staging --region=eu-central-1"] }],
+                [with(done(with(thread(0, title)) { $0.last = passed }, over(.completed))) {
+                    $0.said = "Every price on the checkout page now follows the customer’s currency."
+                }],
+                [done(thread(0, title), over(.failed, error: ErrorInfo(code: .modelError, message: "The model provider refused the request because the account has run out of credit")))],
+                [with(thread(0, title)) { $0.now = tests }, with(thread(1, title)) { $0.now = call("edit", ["path": long], .files) }, ask],
+            ]
+        default:
+            return [
+                [thread(0, "Fix the promo code total", .starting)],
+                [thread()],
+                [with(thread()) { $0.now = read }],
+                [with(thread()) { $0.last = readIt }],
+                [with(thread()) { $0.last = readIt; $0.now = edit }],
+                [with(thread()) { $0.last = edited; $0.now = tests }],
+                [with(thread()) { $0.last = passed }],
+                [ask],
+                [with(thread()) { $0.last = passed; $0.now = call("bash", ["command": "pnpm run deploy --env=staging"]) }],
+                [with(thread()) { $0.phase = .waiting; $0.task = "GitHub checks"; $0.last = passed }],
+                [with(done(with(thread()) { $0.last = passed }, over(.completed))) { $0.said = "Total is fixed."; $0.pullRequest = ids[1]; $0.video = ids[2] }],
+            ]
+        }
+    }
+}
+#endif

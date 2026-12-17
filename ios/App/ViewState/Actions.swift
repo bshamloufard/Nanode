@@ -31,6 +31,8 @@ struct ThreadActions {
     /// Open another thread from this one: a thread its agent started, or
     /// the thread that started it.
     var openThread: @MainActor (_ threadID: String) -> Void = { _ in }
+    /// The screen has done what its `arrival` asked.
+    var arrived: @MainActor () -> Void = {}
 
     static let none = ThreadActions(
         send: { _, _ in }, abort: {}, pause: { false }, decide: { _, _ in }, openArtifact: { _ in },

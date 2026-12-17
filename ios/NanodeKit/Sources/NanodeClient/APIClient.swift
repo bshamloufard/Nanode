@@ -265,6 +265,17 @@ public final class APIClient: Sendable {
         _ = try await call("DELETE", "/v1/devices/\(Self.segment(deviceID))")
     }
 
+    /// `PUT /v1/devices/{device_id}/activity`: the Live Activity this device
+    /// shows, from now on told what the agents do.
+    public func putLiveActivity(_ deviceID: String, _ body: RegisterLiveActivityRequest) async throws {
+        _ = try await call("PUT", "/v1/devices/\(Self.segment(deviceID))/activity", body: body)
+    }
+
+    /// `DELETE /v1/devices/{device_id}/activity`: it is gone.
+    public func deleteLiveActivity(_ deviceID: String) async throws {
+        _ = try await call("DELETE", "/v1/devices/\(Self.segment(deviceID))/activity")
+    }
+
     // MARK: - GitHub
 
     /// `GET /v1/github/repos`, kept in the account cache.

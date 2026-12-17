@@ -57,19 +57,46 @@ nonisolated struct LiveCard: Equatable, Sendable, Identifiable {
         case plain(String)
         /// Nothing has been heard since.
         case lastHeard(Date)
+
+        var id: String {
+            switch self {
+            case .did(let words): "did " + words
+            case .plain(let words): words
+            case .lastHeard(let date): "heard \(date.timeIntervalSince1970)"
+            }
+        }
     }
 
-    enum Detail: Equatable, Sendable {
+    enum Detail: Hashable, Sendable {
         case code(String)
         case words(String)
+
+        var text: String {
+            switch self {
+            case .code(let text), .words(let text): text
+            }
+        }
     }
 
     /// The corner opposite the title.
     enum Clock: Equatable, Sendable {
-        case runs(since: Date)
-        case stopped(since: Date, at: Date)
+        case time(since: Date, stopped: Date? = nil)
         case words(String)
         case none
+    }
+
+    /// How many lines its big words and what is under them take.
+    var lines: Int {
+        Self.lines(big, of: Self.headlineLine) + Self.lines(detail?.text ?? "", of: Self.codeLine)
+    }
+
+    /// The card for a place with room for no more than `room` lines: what is
+    /// cut there is not approved there either.
+    func within(lines room: Int) -> LiveCard {
+        guard lines > room else { return self }
+        var card = self
+        card.buttons = buttons.map { if case .approve = $0 { .review } else { $0 } }
+        return card
     }
 
     /// The compact island's word, where what is wanted matters more than
@@ -106,11 +133,14 @@ nonisolated struct LiveCard: Equatable, Sendable, Identifiable {
 /// What a button on the activity does. Those that act do so without opening
 /// the app (`LiveIntents`); the rest open it at the right place.
 nonisolated enum LiveButton: Hashable, Sendable {
-    case stop(turn: Date)
+    case stop(turn: Int)
     case keepGoing
-    case reallyStop(turn: Date)
+    case reallyStop(turn: Int)
     case deny(approval: String)
     case approve(approval: String)
+    /// In the place of Approve when what is asked does not fit here: nobody
+    /// is asked to approve what they cannot read.
+    case review
     case reply
     case open
     case artifact(String, LiveArtifact)
@@ -121,6 +151,7 @@ nonisolated enum LiveButton: Hashable, Sendable {
         case .keepGoing: "Keep going"
         case .deny: "Deny"
         case .approve: "Approve"
+        case .review: "Read it all"
         case .reply: "Reply"
         case .open: "Open thread"
         case .artifact(_, .pullRequest): "Pull request"
@@ -141,7 +172,7 @@ nonisolated extension LiveCard {
         title = name.isEmpty ? "New thread" : name
         beat = Int(truncatingIfNeeded: news.n)
         small = Self.lastStep(thread).map(Line.did)
-        clock = .runs(since: thread.since.date)
+        clock = .time(since: thread.since.date)
         mark = .think
         big = "Thinking"
         buttons = []
@@ -157,12 +188,12 @@ nonisolated extension LiveCard {
         } else if thread.phase == .asking, let ask = thread.ask {
             self.ask(ask, thread: thread, hand: hand)
         } else {
-            run(thread, hand: hand)
+            run(thread, news: news, hand: hand)
         }
     }
 
-    private mutating func run(_ thread: LiveThread, hand: LiveHand?) {
-        let turn = thread.since.date
+    private mutating func run(_ thread: LiveThread, news: LiveNews, hand: LiveHand?) {
+        let turn = Int(thread.since.millisecondsSince1970)
         switch thread.phase {
         case .starting:
             // Nothing to stop yet: a turn can only be aborted once it is open.
@@ -182,7 +213,7 @@ nonisolated extension LiveCard {
             }
         }
         switch hand {
-        case .askedToStop(id, turn):
+        case .askedToStop(id, turn, let at) where news.at.date.timeIntervalSince(at) < LiveHand.patience:
             small = nil
             big = "Stop the agent?"
             buttons = [.keepGoing, .reallyStop(turn: turn)]
@@ -200,26 +231,30 @@ nonisolated extension LiveCard {
         }
         mark = .ask
         small = nil
-        big = StepWords.said(ask.summary, limit: 80)
-        if let push = ask.pushDetails {
-            detail = .code("\(DisplayText.name(push.repo.cut(60))) → \(DisplayText.name(push.ref.branchName.cut(60)))")
-        } else {
-            // The agent names the fields itself; the command is the one that counts.
-            let fields = ask.details.keys.sorted().compactMap { ask.details[$0]?.stringValue }
-            detail = (ask.details["command"]?.stringValue ?? fields.first).map { .code(StepWords.said($0, limit: 120)) }
-        }
-        clock = thread.until.map { .stopped(since: thread.since.date, at: $0.date) } ?? clock
-        buttons = [.deny(approval: ask.approvalID.rawValue), .approve(approval: ask.approvalID.rawValue)]
+        big = StepWords.said(ask.summary, limit: Self.headlineLimit)
+        // The agent names the fields itself; the command is the one that counts.
+        let first = ask.details.keys.sorted().lazy.compactMap { ask.details[$0]?.stringValue }.first
+        let exact = ask.pushDetails.map { "\($0.repo) → \($0.ref.branchName)" } ?? ask.details["command"]?.stringValue ?? first
+        detail = exact.map { .code(StepWords.said($0, limit: Self.codeLimit)) }
+        // The card has three lines in all for what is asked, and none for a
+        // second field.
+        let lines = Self.lines(ask.summary, of: Self.headlineLine) + Self.lines(exact ?? "", of: Self.codeLine)
+        let isWhole = lines <= 3 && (ask.pushDetails != nil || ask.details.count <= 1)
+        clock = thread.until.map { .time(since: thread.since.date, stopped: $0.date) } ?? clock
+        let approval = ask.approvalID.rawValue
+        buttons = [.deny(approval: approval), isWhole ? .approve(approval: approval) : .review]
     }
 
     private mutating func end(_ thread: LiveThread) {
-        clock = thread.until.map { .stopped(since: thread.since.date, at: $0.date) } ?? .none
+        clock = thread.until.map { .time(since: thread.since.date, stopped: $0.date) } ?? .none
         buttons = [.open]
         switch thread.end?.status {
         case .some(.completed):
             mark = .done
             if case .did(let step) = small { small = .plain(step) }
             big = thread.said.flatMap(Self.headline) ?? "Done"
+            // What came of it goes before the step it ended with.
+            if big.count > Self.headlineLine { small = nil }
             if let until = thread.until {
                 clock = .words("Took " + Self.length(until.date.timeIntervalSince(thread.since.date)))
             }
@@ -238,6 +273,19 @@ nonisolated extension LiveCard {
             let why = thread.end.map { $0.status == .aborted ? $0.stopReason : $0.failure } ?? thread.problem
             detail = why.map { .words(StepWords.said($0, limit: 120)) }
         }
+    }
+
+    /// How much of the big type and of the code a line takes, and how much
+    /// of either is worth sending to the page: two lines.
+    static let headlineLine = 28, codeLine = 32
+    private static let headlineLimit = 64, codeLimit = 64
+
+    /// The lines `text` takes as it is shown; one of several lines of its
+    /// own is never whole here.
+    private static func lines(_ text: String, of length: Int) -> Int {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.contains(where: \.isNewline) { return .max / 2 }
+        return (StepWords.said(text, limit: text.count * 8).count + length - 1) / length
     }
 
     /// "Ran the tests · 241 passed".
@@ -260,7 +308,7 @@ nonisolated extension LiveCard {
         }
         let text = sentence.trimmingCharacters(in: .whitespaces)
         let plain = text.hasSuffix(".") || text.hasSuffix(":") ? String(text.dropLast()) : text
-        return plain.isEmpty ? nil : StepWords.said(plain, limit: 80)
+        return plain.isEmpty ? nil : StepWords.said(plain, limit: headlineLimit)
     }
 
     /// "40 sec", "5 min", "1 hr 5 min".
