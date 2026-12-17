@@ -27,15 +27,23 @@ final class LiveActivityTests: XCTestCase {
         sleep(1)
     }
 
+    /// Whether the open island says `words`. iOS closes it by itself after a
+    /// few seconds, and on a phone right after a tap: it is opened again.
+    private func islandSays(_ words: String) -> Bool {
+        sleep(1)
+        if !springboard.staticTexts["Fix the promo code total"].exists {
+            springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.035)).press(forDuration: 1.2)
+        }
+        return springboard.staticTexts[words].waitForExistence(timeout: 3)
+    }
+
     func testStopAsksFirst() {
         leave(newsEvery: 10)
-        springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.035)).press(forDuration: 1.2)
-        // iOS closes the open island by itself after a few seconds.
-        XCTAssertTrue(springboard.staticTexts["Running the tests"].waitForExistence(timeout: 3))
+        XCTAssertTrue(islandSays("Running the tests"))
         springboard.buttons["Stop"].tap()
-        XCTAssertTrue(springboard.staticTexts["Stop the agent?"].waitForExistence(timeout: 3))
+        XCTAssertTrue(islandSays("Stop the agent?"))
         springboard.buttons["Keep going"].tap()
-        XCTAssertTrue(springboard.staticTexts["Running the tests"].waitForExistence(timeout: 3))
+        XCTAssertTrue(islandSays("Running the tests"))
     }
 
     /// iOS lets nothing move between two updates, so the same news sent
