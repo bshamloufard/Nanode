@@ -60,8 +60,8 @@ pub struct LiveTimings {
     pub heartbeat: Duration,
     /// How long a thread that ended stays on it.
     pub keep_ended: Duration,
-    /// How long one is left alone that nothing is known for: its thread's
-    /// first message may still be on its way.
+    /// How long one that was told nothing yet is left up with nothing to
+    /// show: its thread's first message may still be on its way.
     pub grace: Duration,
 }
 
@@ -440,16 +440,17 @@ impl Follower {
     ) -> StoreResult<Option<Told>> {
         let now = Utc::now();
         let threads = news::arrange(threads, activity.started_at);
+        let told = self.told.get(&activity.device_id);
         if threads.is_empty() {
+            // The user has seen how it ended, or it is gone.
             let age = (now - activity.started_at).to_std().unwrap_or_default();
-            if age >= timings.grace {
+            if told.is_some() || age >= timings.grace {
                 self.post(activity, 5, &news::farewell(now)).await;
                 self.forget(activity).await?;
             }
             return Ok(None);
         }
         let runs = threads.iter().any(|t| t.phase != LivePhase::Ended);
-        let told = self.told.get(&activity.device_id);
         let is_known = told.is_some_and(|told| {
             told.token.expose() == activity.token.expose()
                 && told.threads == threads

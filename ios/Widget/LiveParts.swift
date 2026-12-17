@@ -31,12 +31,6 @@ extension View {
     func rolls(by what: String) -> some View {
         modifier(Change(what: what, how: .asymmetric(insertion: .push(from: .bottom), removal: AnyTransition(.blurReplace))))
     }
-
-    /// For words that share their place with a running clock: like it they
-    /// leave at once, so that neither is ever seen through the other.
-    func arrives(by what: String) -> some View {
-        modifier(Change(what: what, how: .asymmetric(insertion: AnyTransition(.blurReplace), removal: .identity)))
-    }
 }
 
 private struct Change: ViewModifier {
@@ -45,11 +39,18 @@ private struct Change: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
-        content
-            .id(what)
-            .transition(reduceMotion ? .opacity : how)
-            .animation(LiveMotion.words, value: what)
+        if reduceMotion {
+            content.replaced(by: what)
+        } else {
+            content.id(what).transition(how).animation(LiveMotion.words, value: what)
+        }
     }
+}
+
+private extension View {
+    /// Another at once, with nothing in between. Only a view with no
+    /// `.animation` of its own, not even nil, is left alone by iOS.
+    func replaced(by what: String) -> some View { id(what).transition(.identity) }
 }
 
 /// The status mark, one beat further with every update.
@@ -62,12 +63,17 @@ struct LiveMark: View {
     var body: some View {
         let state = card?.mark ?? .rest, beat = card?.beat ?? 0
         let loop = MarkOwner(id: card?.id ?? "").loop
-        let isStill = reduceMotion || isDimmed
-        StatusMarkFaces(pose: isStill ? state.still(loop: loop) : state.beat(beat, loop: loop), size: size)
-            .animation(isStill ? nil : LiveMotion.mark, value: Beat(state: state, count: beat, owner: card?.id))
-            .accessibilityHidden(false)
-            .accessibilityElement()
-            .accessibilityLabel(card?.markWords ?? "Nanode")
+        Group {
+            if reduceMotion {
+                StatusMarkFaces(pose: state.still(loop: loop), size: size).replaced(by: "\(state)")
+            } else {
+                StatusMarkFaces(pose: isDimmed ? state.still(loop: loop) : state.beat(beat, loop: loop), size: size)
+                    .animation(isDimmed ? nil : LiveMotion.mark, value: Beat(state: state, count: beat, owner: card?.id))
+            }
+        }
+        .accessibilityHidden(false)
+        .accessibilityElement()
+        .accessibilityLabel(card?.markWords ?? "Nanode")
     }
 
     private struct Beat: Equatable {
@@ -80,16 +86,17 @@ struct LiveClock: View {
     var card: LiveCard
 
     var body: some View {
-        switch card.clock {
-        case .time(let since, let stopped):
-            // Another each time it is drawn: one known again would fade
-            // into itself.
-            time(from: since, stopped: stopped).id(UUID().uuidString).transition(.identity)
-        case .words(let words):
-            Text(words).lineLimit(1).arrives(by: words)
-        case .none:
-            EmptyView()
+        ZStack(alignment: .trailing) {
+            switch card.clock {
+            case .time(let since, let stopped):
+                // Another each time it is drawn: one known again would fade
+                // into itself.
+                time(from: since, stopped: stopped).replaced(by: UUID().uuidString)
+            case .words(let words): Text(words).lineLimit(1)
+            case .none: EmptyView()
+            }
         }
+        .swaps(by: card.clock.isTime ? "time" : "words")
     }
 
     /// A running clock takes all the width it is offered, so it is laid
@@ -105,6 +112,12 @@ struct LiveClock: View {
             }
             .monospacedDigit()
             .lineLimit(1)
+    }
+}
+
+extension LiveCard.Clock {
+    var isTime: Bool {
+        if case .time = self { true } else { false }
     }
 }
 

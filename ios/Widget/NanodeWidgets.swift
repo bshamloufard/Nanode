@@ -54,6 +54,8 @@ nonisolated enum LiveLayout {
     static let cardMark: CGFloat = 54
     static let compactMark: CGFloat = 24
     static let smallMark: CGFloat = 34
+    /// The least the words of a row have beside its title: "Running the tests".
+    static let rowWords: CGFloat = 110
     static let button: CGFloat = 36
 
     // The open island is 160 points high at most as well, and iOS cuts all

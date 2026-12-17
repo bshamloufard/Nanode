@@ -1357,6 +1357,28 @@ async fn an_activity_with_nothing_to_show_is_taken_down() {
 }
 
 #[tokio::test]
+async fn an_activity_comes_down_once_the_user_has_seen_the_end() {
+    let db = need_db!();
+    let w = World::start_tuned(db, |s| {
+        live_timings(s);
+        s.live.settle = Duration::from_millis(300);
+    })
+    .await;
+    let (user, token) = w.app.user().await;
+    let thread = w.app.thread_with_repo(&token).await;
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    w.activity(&token, Uuid::new_v4(), &tok(9)).await;
+    w.news(|t| t.phase == LivePhase::Working).await;
+    // The thread is open in the app, which reads on as it comes.
+    let seq = d.event(turn_completed(2, turn)).await.unwrap();
+    w.app.core.store.mark_read(user, thread, seq).await.unwrap();
+    w.no_activity(user).await;
+    let last = w.apns.pushes().pop().unwrap();
+    assert_eq!(last.payload.unwrap()["aps"]["event"], "end");
+}
+
+#[tokio::test]
 async fn an_activity_hears_from_the_service_while_nothing_changes_and_after_a_restart() {
     let db = need_db!();
     let w = World::start_tuned(db, |s| {

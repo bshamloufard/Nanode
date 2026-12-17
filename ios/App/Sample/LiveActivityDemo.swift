@@ -9,13 +9,16 @@ import UIKit
 /// (`-liveActivityEvery <seconds>`), so that each change can be watched. It
 /// waits for the app to be left, as that is when it is looked at:
 /// `run` a whole turn, `ends` the ways one ends, `threads` several at once,
-/// `long` the longest words there are.
+/// `long` the longest words there are. `-liveActivityThread <id>` and
+/// `-liveActivityApproval <id>` make the first of its threads, and what it
+/// asks, real ones, whose buttons do what they say.
 enum LiveActivityDemo {
-    static func runIfRequested() {
+    private static func value(_ name: String) -> String? {
         let arguments = ProcessInfo.processInfo.arguments
-        func value(_ name: String) -> String? {
-            arguments.firstIndex(of: name).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
-        }
+        return arguments.firstIndex(of: name).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
+    }
+
+    static func runIfRequested() {
         guard let scene = value("-liveActivity") else { return }
         let every = value("-liveActivityEvery").flatMap(Double.init) ?? 4
         Task {
@@ -46,7 +49,8 @@ enum LiveActivityDemo {
 
     private static let lost = "Nightly build"
     private static let ids: [UUIDString] = [
-        "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e01", "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e02", "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e03",
+        value("-liveActivityThread").flatMap(UUIDString.init) ?? "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e01",
+        "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e02", "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e03",
     ]
 
     private static func news(_ scene: String) -> [[LiveThread]] {
@@ -76,7 +80,8 @@ enum LiveActivityDemo {
         let ask = with(thread(0, "Fix the promo code total", .asking)) {
             $0.until = Timestamp(Date())
             $0.ask = ApprovalRequested(
-                approvalID: "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e0a", kind: .deploy, summary: "Put it on staging?",
+                approvalID: value("-liveActivityApproval").flatMap(UUIDString.init) ?? "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e0a",
+                kind: .deploy, summary: "Put it on staging?",
                 details: ["command": "pnpm run deploy --env=staging"])
         }
         func done(_ thread: LiveThread, _ end: TurnCompleted) -> LiveThread {

@@ -160,7 +160,7 @@ impl Store {
         activity: &LiveActivity,
     ) -> StoreResult<Option<i64>> {
         Ok(sqlx::query_scalar(
-            "UPDATE live_activities SET updates = updates + 1
+            "UPDATE live_activities SET updates = updates + 1, updated_at = now()
              WHERE user_id = $1 AND device_id = $2 AND token = $3 RETURNING updates",
         )
         .bind(user_id)

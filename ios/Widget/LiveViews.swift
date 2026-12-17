@@ -79,16 +79,25 @@ private struct OneThread: View {
     }
 }
 
+/// The title keeps its width whatever stands beside it: cut elsewhere, it
+/// would blur out and in with each change there.
 private struct TitleLine: View {
     var card: LiveCard
     var showsClock = true
 
     var body: some View {
         HStack(spacing: Spacing.m) {
-            Text(card.title).type(.callout, weight: .regular).lineLimit(1)
-            Spacer(minLength: 0)
+            Text(card.title)
+                .type(.callout, weight: .regular)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
             if showsClock {
-                LiveClock(card: card).type(.callout).layoutPriority(1)
+                // As wide as the most it usually says.
+                Text("2 others working")
+                    .fixedSize()
+                    .hidden()
+                    .overlay(alignment: .trailing) { LiveClock(card: card).minimumScaleFactor(0.8) }
+                    .type(.callout)
             }
         }
         .foregroundStyle(Palette.textSecondary)
@@ -96,7 +105,9 @@ private struct TitleLine: View {
     }
 }
 
-/// Several threads: each with its mark and what it is at.
+/// Several threads: each with its mark and what it is at. The title takes
+/// what it needs, and the words have the rest, so that it stays as it is
+/// when they change.
 private struct ThreadList: View {
     var rows: [LiveCard]
     var rowHeight: CGFloat
@@ -105,17 +116,18 @@ private struct ThreadList: View {
         VStack(spacing: 0) {
             ForEach(rows) { row in
                 Link(destination: row.link) {
-                    HStack(spacing: Spacing.m) {
+                    HStack(spacing: Spacing.s) {
                         LiveMark(card: row, size: LiveLayout.compactMark)
                         Text(row.title)
                             .type(.button)
                             .foregroundStyle(Palette.text)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .layoutPriority(1)
                         Text(row.big)
                             .type(.callout, weight: .regular)
                             .foregroundStyle(Palette.textSecondary)
+                            .minimumScaleFactor(0.9)
                             .rolls(by: row.big)
-                            .layoutPriority(row.big.count > 24 ? 0 : 1)
+                            .frame(minWidth: LiveLayout.rowWords, maxWidth: .infinity, alignment: .trailing)
                     }
                     .lineLimit(1)
                     .frame(height: rowHeight)
@@ -176,10 +188,15 @@ struct IslandLeading: View {
     var body: some View {
         ZStack {
             Color.clear
-            // The list has a mark in every row.
-            if story == nil || story?.card != nil {
-                LiveMark(card: story?.card, size: LiveLayout.islandMark).arrives(by: "mark")
+            Group {
+                // The list has a mark in every row.
+                if story == nil || story?.card != nil {
+                    LiveMark(card: story?.card, size: LiveLayout.islandMark)
+                } else {
+                    Color.clear
+                }
             }
+            .swaps(by: story.scene == "list" ? "list" : "mark")
         }
         .frame(width: LiveLayout.islandMark, height: LiveLayout.islandMark)
         .padding(.leading, LiveLayout.islandEdge + Spacing.xs)
@@ -193,13 +210,14 @@ struct IslandTrailing: View {
     var body: some View {
         ZStack(alignment: .trailing) {
             Color.clear
-            if let card = story?.card {
-                LiveClock(card: card)
-                    .type(.callout)
-                    .foregroundStyle(Palette.textSecondary)
-                    .minimumScaleFactor(0.8)
+            Group {
+                if let card = story?.card { LiveClock(card: card) } else { Color.clear }
             }
+            .swaps(by: story?.card == nil ? "empty" : "clock")
         }
+        .type(.callout)
+        .foregroundStyle(Palette.textSecondary)
+        .minimumScaleFactor(0.8)
         .frame(height: LiveLayout.islandMark)
         .padding(.trailing, LiveLayout.islandEdge + Spacing.xs)
         .besideTheCamera(isEmpty: story?.card == nil)
@@ -252,17 +270,19 @@ struct IslandBottom: View {
 struct CompactTrailing: View {
     var story: LiveStory?
 
+    /// What is said in words; nil while it is the time.
+    private var word: String? {
+        guard let story else { return "" }
+        guard let card = story.card else { return "\(story.count)" }
+        return card.word ?? (card.clock.isTime ? nil : "")
+    }
+
     var body: some View {
-        Group {
-            if let story, story.card == nil {
-                Text("\(story.count)").arrives(by: "\(story.count)")
-            } else if let card = story?.card {
-                if let word = card.word {
-                    Text(word).arrives(by: word)
-                } else if card.clock.isTime {
-                    LiveClock(card: card)
-                }
+        ZStack(alignment: .trailing) {
+            Group {
+                if let word { Text(word) } else if let card = story?.card { LiveClock(card: card) }
             }
+            .swaps(by: word ?? "time")
         }
         .type(.callout, weight: .semibold)
         .foregroundStyle(Palette.text)
@@ -276,11 +296,5 @@ private extension LiveStory? {
     var scene: String {
         guard let self else { return "locked" }
         return self.card?.id ?? "list"
-    }
-}
-
-private extension LiveCard.Clock {
-    var isTime: Bool {
-        if case .time = self { true } else { false }
     }
 }
