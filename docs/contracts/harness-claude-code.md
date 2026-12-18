@@ -406,6 +406,15 @@ is started again with `--resume` after a backoff. An exit the daemon
 asked for (a credential switch, a model change) is not a death: the next
 process starts at once.
 
+Claude Code ends its session after a run that ended on an API error: it
+exits with status 1, stdin still open, right after its error `result`
+(2.1.352 against a fake API answering 400, 401, 403 and 404). So the end
+of such a run is a restart the daemon asks for: the turn fails with the
+API's error, the process is stopped on purpose and the next starts with
+`--resume`, and no input is given to the process that is going. Counted
+as deaths, three such errors in five minutes stopped the harness
+(`harness_unavailable`) with the error itself out of sight.
+
 ## Not yet verified against the real service
 
 Checked only against a fake Messages API with dummy tokens:

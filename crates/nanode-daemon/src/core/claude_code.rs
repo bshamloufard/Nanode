@@ -502,6 +502,7 @@ impl Core {
                 self.restart_claude(Some(why));
             }
             RunEnd::Finish(failure) => {
+                let ended_on_error = error.is_some();
                 if let Some(turn) = self.turn.as_mut() {
                     turn.last_error = error;
                     turn.failure = failure;
@@ -514,6 +515,13 @@ impl Core {
                     self.on_settled(aborted);
                 } else {
                     self.settle_claude_run();
+                }
+                // Claude Code ends its session after a run that ended on an
+                // API error: it exits (status 1) with stdin still open. The
+                // next run gets a new process, started on purpose, so that
+                // exit is no crash and no input is given to the dying one.
+                if ended_on_error {
+                    self.restart_claude(None);
                 }
             }
         }

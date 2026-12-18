@@ -202,7 +202,8 @@ async fn a_refused_plan_token_with_no_key_fails_the_turn() {
     let done = cp.wait_event("turn.completed", |_| true).await;
     assert_eq!(done.data["status"], "failed");
     assert_eq!(done.data["error"]["code"], "model_account_missing");
-    assert_eq!(starts(&claude).len(), 1, "no restart without a key");
+    let s = starts(&claude);
+    assert!(s.iter().all(|s| s["plan"] == true), "no start on a key: {s:?}");
 }
 
 #[tokio::test]
@@ -219,11 +220,49 @@ async fn without_a_key_the_turn_fails_naming_the_reset() {
         "{:?}",
         done.data
     );
-    let starts = fake_log(&claude)
-        .iter()
-        .filter(|e| e.get("start").is_some())
-        .count();
-    assert_eq!(starts, 1, "no restart without a key");
+    let s = starts(&claude);
+    assert!(s.iter().all(|s| s["plan"] == true), "no start on a key: {s:?}");
+}
+
+/// Claude Code exits (status 1) after a run that ended on an API error.
+/// The turn fails with that error, the exit is no crash, and the next
+/// input runs in a new process: three in a row do not stop the harness.
+#[tokio::test]
+async fn an_api_error_fails_the_turn_and_its_exit_is_no_crash() {
+    let (cp, _sb, _daemon, claude) = start(false).await;
+    for seq in 1..=3 {
+        cp.input(seq, MessageMode::Queue, "APIERROR please");
+        let done = cp.wait_nth("turn.completed", seq as usize - 1).await;
+        assert_eq!(done.data["status"], "failed", "{:?}", done.data);
+        assert_eq!(done.data["error"]["code"], "model_error", "{:?}", done.data);
+        assert!(
+            done.data["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("404 API Error: 404")),
+            "{:?}",
+            done.data
+        );
+    }
+    cp.input(4, MessageMode::Queue, "hello after");
+    let done = cp.wait_nth("turn.completed", 3).await;
+    assert_eq!(done.data["status"], "completed", "{:?}", done.data);
+    let notices: Vec<Value> = cp
+        .events()
+        .into_iter()
+        .filter(|e| e.event_type == "notice")
+        .map(|e| e.data)
+        .collect();
+    assert!(
+        !notices
+            .iter()
+            .any(|n| n["code"] == "harness_restarted" || n["code"] == "harness_unavailable"),
+        "{notices:?}"
+    );
+    // Each input went to a process that was alive: one start per input.
+    let log = fake_log(&claude);
+    let users = log.iter().filter(|e| e.get("user").is_some()).count();
+    assert_eq!(users, 4, "{log:?}");
+    assert!(starts(&claude).len() >= 4, "{log:?}");
 }
 
 fn starts(claude: &Path) -> Vec<Value> {
