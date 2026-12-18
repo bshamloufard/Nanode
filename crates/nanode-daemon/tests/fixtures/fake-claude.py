@@ -10,6 +10,7 @@ What a user message does depends on its text:
            every message on the plan meets it
   REFUSED  on the plan: Anthropic refuses the token (authentication_failed);
            on a key: an ordinary answer
+  APIERROR Anthropic answers 404 (a model it does not know)
   OVERAGE  on the plan: a rejected rate_limit_event, then an ordinary
            answer (the run goes on, on usage credits)
   CRASHKEY on the key: the first process on the key exits at once
@@ -18,6 +19,10 @@ What a user message does depends on its text:
            its --mcp-config, as Claude Code does (and once without the
            server's token, which must be refused)
   else     answers "echo: <text>", streamed
+
+After a run that ends on an API error (REFUSED, APIERROR) it exits with
+status 1, stdin still open, as Claude Code 2.1.352 did against a fake API
+answering 400, 401, 403 and 404.
 
 Every start and every message is appended to `log.jsonl` beside this
 script (the daemon gives `claude` its own environment, not the test's).
@@ -108,6 +113,12 @@ def result(is_error=False, text="", **extra):
     out(dict({"type": "result", "subtype": "success", "is_error": is_error, "result": text, "terminal_reason": "api_error" if is_error else "completed", "session_id": SESSION}, **extra))
 
 
+def api_error_exit():
+    """Claude Code ends its session after a run that ended on an API error."""
+    log({"exit": True, "status": 1})
+    sys.exit(1)
+
+
 def env_names():
     return sorted(k for k in os.environ if k.startswith(("CLAUDE", "ANTHROPIC")))
 
@@ -164,7 +175,12 @@ for line in lines:
         line = "Invalid API key · Please run /login"
         out({"type": "assistant", "message": {"id": str(uuid.uuid4()), "model": "<synthetic>", "role": "assistant", "content": [{"type": "text", "text": line}]}, "parent_tool_use_id": None, "error": "authentication_failed", "is_api_error_message": True, "api_error_status": 401})
         result(True, line, api_error_status=401)
-        continue
+        api_error_exit()
+    if "APIERROR" in text:
+        line = 'API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: claude-nonexistent"}}'
+        out({"type": "assistant", "message": {"id": str(uuid.uuid4()), "model": "<synthetic>", "role": "assistant", "content": [{"type": "text", "text": line}]}, "parent_tool_use_id": None, "error": "unknown", "is_api_error_message": True, "api_error_status": 404})
+        result(True, line, api_error_status=404)
+        api_error_exit()
     if "OVERAGE" in text and PLAN:
         out({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": int(time.time()) + 3600, "rateLimitType": "five_hour", "isUsingOverage": True}, "session_id": SESSION})
     if "MCP" in text:
