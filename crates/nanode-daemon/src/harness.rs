@@ -30,7 +30,8 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
     /// What the child reads on its own descriptors, `(descriptor,
     /// content)`: each is a pipe holding the content, its write end closed
-    /// before the child starts. A credential given so is in no
+    /// before the child starts, given to the agent user so that the child
+    /// may also open it by path (`/dev/fd/N`). A credential given so is in no
     /// environment, argument or file, and once read, in no descriptor
     /// either.
     pub fds: Vec<(i32, nanode_proto::Secret)>,
@@ -88,6 +89,9 @@ impl Process {
             let (read, mut write) = std::io::pipe()?;
             write.write_all(content.expose().as_bytes())?;
             drop(write);
+            // The child may open it by path (`/dev/fd/N`), which Linux
+            // allows only to the pipe's owner.
+            runner.give_fd(&read)?;
             mappings.push(FdMapping {
                 parent_fd: read.into(),
                 child_fd: *fd,
@@ -468,5 +472,61 @@ mod tests {
         );
         let _ = other.kill();
         let _ = other.wait();
+    }
+
+    /// A harness started as another user opens its descriptors by path, as
+    /// Claude Code opens `--mcp-config /dev/fd/4`. The pipes are root's
+    /// until given: without that, the child is refused (`EACCES`) and
+    /// exits.
+    #[tokio::test]
+    async fn a_switched_child_can_open_its_descriptors_by_path() {
+        let Ok(Some(nobody)) = nix::unistd::User::from_name("nobody") else {
+            eprintln!("SKIPPED a_switched_child_can_open_its_descriptors_by_path: no user nobody");
+            return;
+        };
+        if !crate::users::is_root() || !Path::new(crate::users::SETPRIV).is_file() {
+            eprintln!(
+                "SKIPPED a_switched_child_can_open_its_descriptors_by_path: needs root and {}",
+                crate::users::SETPRIV
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tmp");
+        std::fs::set_permissions(
+            dir.path(),
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        )
+        .expect("mode");
+        let runner = Runner::new(Some(crate::users::AgentUser {
+            name: "nobody".into(),
+            uid: nobody.uid.as_raw(),
+            gid: nobody.gid.as_raw(),
+            home: None,
+        }));
+        let launch = Launch {
+            program: "sh".into(),
+            args: vec!["-c".into(), "cat /dev/fd/3; echo; cat /dev/fd/4".into()],
+            cwd: dir.path().to_path_buf(),
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            fds: vec![
+                (3, nanode_proto::Secret::new(r#"{"fd":3}"#.to_owned())),
+                (4, nanode_proto::Secret::new(r#"{"fd":4}"#.to_owned())),
+            ],
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let _process = Process::spawn(&runner, &launch, 1, tx).expect("spawn");
+        let mut records = Vec::new();
+        let how = loop {
+            match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+                Ok(Some((_, Output::Record(r)))) => records.push(r),
+                Ok(Some((_, Output::Exited(how)))) => break how,
+                other => panic!("no exit: {other:?}"),
+            }
+        };
+        assert_eq!(how, "exit status: 0");
+        assert_eq!(
+            records,
+            vec![serde_json::json!({"fd": 3}), serde_json::json!({"fd": 4})]
+        );
     }
 }
