@@ -70,7 +70,13 @@ claude -p --output-format stream-json --input-format stream-json --verbose \
   - the credential (Credentials, below).
 - Descriptors 3 and 4 are pipes the daemon fills and closes before the
   start; `claude` reads them to the end. What they hold is in no
-  environment, argument or file.
+  environment, argument or file. The daemon gives both to the agent
+  user (`fchown`): `claude` reads descriptor 3 directly but opens
+  `--mcp-config /dev/fd/4` by path, and Linux lets only a pipe's owner
+  do that. A pipe left root's, as the root daemon makes it, stops
+  `claude` at start (*seen* in a real sandbox, 2026-12-17: `Invalid MCP
+  configuration … EACCES: permission denied, open '/dev/fd/4'`, exit 1,
+  three times, then `harness_unavailable`).
 - Settings: `--setting-sources=` (empty) reads no settings file, neither
   the repository's `.claude/settings*.json` nor
   `CLAUDE_CONFIG_DIR/settings.json`, which the agent can write. Read, they

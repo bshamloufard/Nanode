@@ -197,6 +197,24 @@ impl Runner {
         }
         Ok(())
     }
+
+    /// Gives an open file the daemon made for a child, such as a pipe, to
+    /// the agent user (nothing when children do not switch). A pipe the
+    /// root daemon makes is root's, readable by root alone: a child that
+    /// reads its descriptor directly is not stopped, but one that opens it
+    /// by path (`/dev/fd/N`, as Claude Code opens `--mcp-config`) is,
+    /// since Linux checks the pipe's own owner.
+    pub fn give_fd(&self, fd: impl std::os::fd::AsFd) -> anyhow::Result<()> {
+        if let Some(user) = &self.user {
+            nix::unistd::fchown(
+                fd,
+                Some(Uid::from_raw(user.uid)),
+                Some(nix::unistd::Gid::from_raw(user.gid)),
+            )
+            .map_err(|e| anyhow::anyhow!("giving a descriptor to {}: {e}", user.name))?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
