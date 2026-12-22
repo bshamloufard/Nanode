@@ -21,11 +21,11 @@ struct LiveActivityWidget: Widget {
                 DynamicIslandExpandedRegion(.trailing) { IslandTrailing(story: story) }
                 DynamicIslandExpandedRegion(.bottom) { IslandBottom(story: story) }
             } compactLeading: {
-                LiveMark(card: story?.first, size: LiveLayout.compactMark)
+                LiveMark(card: story?.first)
             } compactTrailing: {
                 CompactTrailing(story: story)
             } minimal: {
-                LiveMark(card: story?.first, size: LiveLayout.compactMark)
+                LiveMark(card: story?.first)
             }
             .contentMargins(.all, 0, for: .expanded)
             .widgetURL(story?.first?.link)
@@ -51,9 +51,7 @@ extension LiveCard {
 nonisolated enum LiveLayout {
     /// iOS cuts what is taller.
     static let card: CGFloat = 160
-    static let cardMark: CGFloat = 54
-    static let compactMark: CGFloat = 24
-    static let smallMark: CGFloat = 34
+    static let cardWords: CGFloat = 54
     /// The least the words of a row have beside its title: "Running the tests".
     static let rowWords: CGFloat = 110
     static let button: CGFloat = 36

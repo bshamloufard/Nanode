@@ -52,7 +52,7 @@ final class LiveActivityTests: XCTestCase {
     /// again has to move the mark.
     func testTheMarkMovesWhileNothingChanges() {
         leave(newsEvery: 5)
-        let mark = springboard.descendants(matching: .any)["Working"].firstMatch
+        let mark = springboard.descendants(matching: .any)["Testing"].firstMatch
         XCTAssertTrue(mark.waitForExistence(timeout: 3))
         var last = mark.screenshot().pngRepresentation
         for _ in 1...4 {

@@ -49,9 +49,10 @@ what lands, leaves and unfolds in a thread.
 5. **What loops forever runs in Core Animation.** A SwiftUI
    `phaseAnimator`/`keyframeAnimator` that repeats updates the view graph on
    the main thread every frame it is on screen, so a swipe shares the main
-   thread with a dot. The pulsing dot, the ringing dot and the thinking
-   shimmer are repeating `CAAnimation`s (`DesignSystem/Loops.swift`): set up
-   once, then no work per frame. A new looping indicator goes there too.
+   thread with a dot. The pulsing dot, the thinking shimmer and the status
+   mark are repeating `CAAnimation`s (`DesignSystem/Loops.swift`,
+   `StatusMarkView`): set up once, then no work per frame. A new looping
+   indicator goes there too. Nothing loops while a thread is at rest.
 
 6. **Ask for the full rate only while a panel moves.** Core Animation lowers
    the rate as an animation slows, so a settle used to finish at 60 Hz.
@@ -59,12 +60,13 @@ what lands, leaves and unfolds in a thread.
    `SidebarTransition` requests the display's maximum rate for its
    spring and fades. It stops the display link once those finish.
 
-7. **Small and slow things stay slow, at an exact rate.** The status
-   marks' clock asks for exactly 60 Hz (30 in Low Power Mode). Never ask
-   for a range such as 30–60: the display runs at one rate for everything
-   on it, and to suit both that range and a panel's 80–120 it fell to 40,
-   for the whole app, whenever one mark was moving. `CAFrameRateRange.full`
-   and `.exactly(_:)` in `FrameRate.swift` are the only rates to use.
+7. **Small and slow things stay slow, at an exact rate.** The status mark is
+   twelve drawings a second and twenty-four while it bends, so its
+   animations ask for exactly 24 Hz. Never ask for a range such as 30–60:
+   the display runs at one rate for everything on it, and to suit both that
+   range and a panel's 80–120 it fell to 40, for the whole app, whenever one
+   mark was moving. `CAFrameRateRange.full` and `.exactly(_:)` in
+   `FrameRate.swift` are the only rates to use.
    Timers that tick once a second use `TimelineView(.periodic(…, by: 1))`.
 
 8. **What streams costs only what it changes.** A reply grows up to twenty

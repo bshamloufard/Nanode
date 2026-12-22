@@ -1,6 +1,6 @@
 # 0030 Four Working loops: the mark plays the loop of whoever's work it shows, chosen by a stable hash of that agent's id
 
-Date: 2026-12-11. Status: provisional (the agent that built it).
+Date: 2026-12-11. Status: replaced by [0037](0037-ios-one-line.md).
 The status language's design page adds three loops to Working (tower,
 press, sort), beside the round that 0027 built. Its rules: the loop
 never carries meaning, only Working varies, a thread keeps its loop,

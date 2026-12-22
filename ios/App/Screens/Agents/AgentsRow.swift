@@ -20,12 +20,9 @@ struct AgentsRow: View {
     var body: some View {
         Blind {
             if state.working == 0 {
-                MomentRow(text: summary, isOpen: isOpen) { toggle(state.id) } mark: {
-                    StepMark(status: state.agents.allSatisfy { $0.status == .error } ? .error : .ok)
-                        .besideWords()
-                }
-                .accessibilityHint(isOpen ? "Hides them" : "Shows each of them")
-                .transition(.opacity)
+                MomentRow(text: summary, tone: allFailed ? .failed : nil, isOpen: isOpen) { toggle(state.id) }
+                    .accessibilityHint(isOpen ? "Hides them" : "Shows each of them")
+                    .transition(.opacity)
             }
             if state.working > 0 || isOpen {
                 ForEach(state.agents) { agent in
@@ -37,6 +34,8 @@ struct AgentsRow: View {
         .animation(Motion.rise(reduced: reduceMotion), value: state.agents.map(\.id))
         .animation(Motion.rise(reduced: reduceMotion), value: state.working == 0)
     }
+
+    private var allFailed: Bool { state.agents.allSatisfy { $0.status == .error } }
 
     /// "3 helpers finished, 1 failed".
     private var summary: String {
@@ -65,28 +64,23 @@ private struct AgentRow: View {
 
     var body: some View {
         Button(action: open) {
-            HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
-                StepMark(status: agent.status)
-                    .besideWords()
-                    .markOwner(agent.id)
-                VStack(alignment: .leading, spacing: Spacing.xs) {
-                    HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
-                        Text(agent.title)
-                            .type(.callout)
-                            .foregroundStyle(agent.status == .interrupted ? Palette.textSecondary : Palette.textStrong)
-                            .multilineTextAlignment(.leading)
-                            .lineLimit(2)
-                        Spacer(minLength: 0)
-                        clock
-                            .type(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(Palette.textTertiary)
-                    }
-                    latest
-                    if agent.status == .running, !agent.steps.isEmpty {
-                        CallTrail(calls: agent.steps.map(\.status))
-                            .padding(.top, Spacing.xxs)
-                    }
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
+                    Text(agent.title)
+                        .type(.callout)
+                        .foregroundStyle(agent.status == .interrupted ? Palette.textSecondary : Palette.textStrong)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                    clock
+                        .type(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(Palette.textTertiary)
+                }
+                latest
+                if agent.status == .running, !agent.steps.isEmpty {
+                    CallTrail(calls: agent.steps.map(\.status))
+                        .padding(.top, Spacing.xxs)
                 }
             }
             .padding(.vertical, TimelineLayout.hold)
@@ -112,7 +106,7 @@ private struct AgentRow: View {
         case .ok:
             if let time = agent.durationText { Text(time) }
         case .error:
-            Text("Failed")
+            Text("Failed").foregroundStyle(Tone.failed.color)
         case .interrupted:
             Text("Interrupted")
         }

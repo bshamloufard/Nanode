@@ -139,7 +139,7 @@ nonisolated struct ThreadStatusState: Sendable, Equatable {
     var tone: Tone
     /// What the thread is doing, drawn as a `StatusMark`.
     var mark: StatusMarkState
-    /// Helpers (subagents) running now, which ride on the working blocks.
+    /// Helpers (subagents) running now.
     var helpers: Int = 0
     /// "Working", "Running 2 helpers", "Needs your decision", "Starting…",
     /// "Waiting for a machine", "Done", "Failed", "Paused", "Shut down".
@@ -156,10 +156,19 @@ nonisolated struct ThreadStatusState: Sendable, Equatable {
 
     /// Something is happening that will end by itself: the thread is
     /// starting, thinking, working or waiting, not resting, asking or done.
-    var isUnderWay: Bool {
+    var isUnderWay: Bool { mark.isWork }
+
+    /// The same for the header: what kind of work it is.
+    var kind: String {
         switch mark {
-        case .boot, .think, .work, .write, .wait: true
-        case .rest, .ask, .done, .fail, .stop, .offline: false
+        case .think: "Thinking"
+        case .read: "Reading"
+        case .write: doing == .speaking ? "Writing" : "Making changes"
+        case .look: "Looking at the page"
+        case .test: "Testing"
+        case .work: "Running a script"
+        case .ship: "Shipping"
+        case .rest, .sleep, .boot, .help, .wait, .ask, .done, .fail, .stop, .offline: text
         }
     }
 }

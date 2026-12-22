@@ -66,12 +66,9 @@ private struct SlabEdge: View, Animatable {
         Canvas { context, _ in draw(in: context) }
     }
 
-    /// The logo's light (`MarkCamera.light`), in page axes. It is fixed to
-    /// the page, so a slab that turns is lit as it turns.
-    private static let light = SIMD3<Double>(
-        simd_dot(MarkCamera.light, MarkCamera.right),
-        simd_dot(MarkCamera.light, MarkCamera.down),
-        simd_dot(MarkCamera.light, MarkCamera.eye))
+    /// The logo's light, in page axes. It is fixed to the page, so a slab
+    /// that turns is lit as it turns.
+    private static let light = SIMD3<Double>(0.223, -0.646, 0.730)
 
     private func draw(in context: GraphicsContext) {
         guard pose.depth > 0.1, pose.size.width > 1, pose.size.height > 1 else { return }
@@ -142,17 +139,11 @@ private struct SlabEdge: View, Animatable {
         }
     }
 
-    private static let ramp = MarkPalette.ramp(of: .quiet)
-
-    /// The mark's shading (`StatusMarkShader`): how much light a face
-    /// takes, spread a little either way along it.
+    /// How much light a face takes, spread a little either way along it.
     private static func shade(lit: Double, near: Double) -> Color {
         let spread = min(lit, 0.25)
         let t = lit - spread + 2 * spread * pow(min(max(near, 0), 1), 1 / 1.7)
-        let lab: SIMD3<Double>
-        if t < 0.5 { lab = ramp[1] + (ramp[2] - ramp[1]) * (t / 0.5) }
-        else { lab = ramp[2] + (ramp[3] - ramp[2]) * min(1, (t - 0.5) / 0.5) }
-        return Color(lab: lab)
+        return Color(oklch: t < 0.5 ? 0.36 + 0.28 * t : 0.38 + 0.24 * min(1, t), 0, 0)
     }
 
     /// The app's rounded rectangle about its centre, as straight pieces,

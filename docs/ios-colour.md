@@ -140,20 +140,24 @@ Four signals, one colour each, and a fifth state with no hue.
 **Colour a mark, never a sentence.** A mark is the smallest thing that
 can carry the signal:
 
-- a dot (`StatusDot`, `RingingDot`): the connection, the machine;
-- the status mark (`StatusMark`): what a thread is doing, in its header
-  and in the thread list; a running step or helper, a decision, a turn's
-  end; shaded
-  ([exception 6](#4-the-exceptions));
+- a dot (`StatusDot`): the connection, the machine;
+- the status mark (`StatusMark`): what an agent is doing, as one line in
+  the signal's colour and two dots in `text`, in a thread's header, in the
+  thread list, on a sheet about it and on the Lock Screen;
 - a glyph (`StatusLabel`, `.flagged(_:)`): a warning on a line;
 - a sign: the `+14` and `−6` of a change, the `+` and `-` that open a
   diff's lines;
-- the sign of how a step, a task or a helper ended: the small cross
-  beside "3 failed".
+- the sign of how a step or a task ended badly: the small cross beside
+  "3 failed". What went well has no sign.
 
 The words beside it stay grey. A sentence in a hue is harder to read and
 says nothing the mark has not said. And a mark never stands alone: words
 beside it, or its VoiceOver label, say the same thing.
+
+The thread has no marks beside its rows
+([decision 0037](decisions/0037-ios-one-line.md)), so there, and only
+there, a short row that ended badly is itself in the failed colour, and a
+warning in the user's.
 
 Never:
 
@@ -172,8 +176,8 @@ more (its header, its step, its notice, its last line), each of them
 small. A block of colour on a screen means something is wrong.
 
 A change of state cross-fades the mark over 0.6 s (`Motion.tone`); the
-status mark instead morphs into its next shape over 0.8 s, and its
-colour moves with it. Nothing else animates a colour.
+status mark instead takes its next colour at once and bends into its next
+shape. Nothing else animates a colour.
 
 ## 4. The exceptions
 
@@ -199,21 +203,9 @@ judgement made on one screen.
    "You" tag filled with it (`PointerMark`, decision 0024). It lies over
    content the app does not colour and has to be found on any page, so
    the tag is a filled plate and not a grey word.
-6. **The status mark's faces.** The status mark (`StatusMark`,
-   decision 0027) is a few small blocks seen from above, and each face
-   is shaded from one fixed light along a ramp of one palette: in
-   shadow, deep, bright, pale (`StatusMarkPalette.swift`, OKLab). The
-   palettes are the four signals and two greys, so the hue still has its
-   reason: blue the agent working, amber the user's turn, green done,
-   red failed, grey resting, stopped, offline or waiting. Working plays
-   one of four loops (decision 0030), all in the same blue: the loop
-   is variety, never a sign of what the work is. The shading is
-   the form, not a sheen: without it the blocks read as a flat blot at
-   16 pt. The machine's block while it is off (`Slab`) is shaded the
-   same way, in the quiet grey; the two are the only shaded things in
-   the app. No glow, no outline,
-   nothing behind it, and it is drawn on nothing but its own clear
-   layer. The dots elsewhere stay flat.
+6. **The machine's block while it is off** (`Slab`) is shaded from one
+   fixed light, in the quiet grey: the form, not a sheen. It is the only
+   shaded thing in the app. No glow, no outline, nothing behind it.
 7. **A model provider's mark.** Beside a provider's name in Settings
    (Claude, OpenAI), its maker's own mark, as issued (`ProviderMark`):
    Claude's spark in Clay `#D97757`, the one colour Anthropic issues it
@@ -272,8 +264,8 @@ style (`scrollEdgeEffectStyle(.soft, for: .all)` at the root). A bar
 joins it by being placed with `safeAreaBar`, not `safeAreaInset`, and
 the effect is the material, not a colour: it takes no hue and no tint.
 
-The status mark's shaded faces are not a gradient in this sense: they
-are light on a solid, and listed on their own
+The shading of the machine's block is not a gradient in this sense: it is
+light on a solid, and listed on its own
 ([exception 6](#4-the-exceptions)).
 
 Nothing else is a gradient: no gradient fill, no gradient text, no radial

@@ -110,7 +110,7 @@ private struct TaskRow: View {
     @State private var stops = 0
 
     /// Where a row's text starts: past the mark.
-    static let textInset = Layout.cardPadding + StepMark.size + Spacing.m
+    static let textInset = Layout.cardPadding + TaskMark.size + Spacing.m
 
     private var frozen: Bool { reach == .asleep }
 

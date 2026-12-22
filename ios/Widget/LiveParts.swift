@@ -15,7 +15,7 @@ import WidgetKit
 /// - It fades a running clock into itself, unless it is replaced outright
 ///   (`LiveClock`).
 enum LiveMotion {
-    /// The blocks going to their next place.
+    /// The line going to its next drawing.
     static let mark: Animation = .timingCurve(0.45, 0, 0.1, 1, duration: 1.2)
     /// The words rolling up.
     static let words: Animation = .timingCurve(0.25, 0.9, 0.3, 1, duration: 0.8)
@@ -53,21 +53,20 @@ private extension View {
     func replaced(by what: String) -> some View { id(what).transition(.identity) }
 }
 
-/// The status mark, one beat further with every update.
+/// The line, one drawing further with every update.
 struct LiveMark: View {
     var card: LiveCard?
-    var size: CGFloat
+    var size = LineSize.row
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isLuminanceReduced) private var isDimmed
 
     var body: some View {
-        let state = card?.mark ?? .rest, beat = card?.beat ?? 0
-        let loop = MarkOwner(id: card?.id ?? "").loop
+        let state = card?.mark ?? .rest, beat = card?.beat ?? 0, still = state.act.drawing(state.act.still)
         Group {
             if reduceMotion {
-                StatusMarkFaces(pose: state.still(loop: loop), size: size).replaced(by: "\(state)")
+                StatusMarkStill(state: state, drawing: still, size: size).replaced(by: "\(state)")
             } else {
-                StatusMarkFaces(pose: isDimmed ? state.still(loop: loop) : state.beat(beat, loop: loop), size: size)
+                StatusMarkStill(state: state, drawing: isDimmed ? still : state.beat(beat), size: size)
                     .animation(isDimmed ? nil : LiveMotion.mark, value: Beat(state: state, count: beat, owner: card?.id))
             }
         }
@@ -177,10 +176,7 @@ private struct SmallLine: View {
     var body: some View {
         HStack(spacing: Spacing.xs) {
             switch line {
-            case .did(let words):
-                Image(systemName: "checkmark").icon(.micro)
-                Text(words)
-            case .plain(let words): Text(words)
+            case .did(let words): Text(words)
             case .lastHeard(let date):
                 Text("Last heard from \(Text(.currentDate, format: .reference(to: date, allowedFields: [.minute, .hour])))")
             }

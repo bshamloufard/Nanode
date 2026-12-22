@@ -40,9 +40,7 @@ struct SheetHeading: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.l) {
-            StatusMark(state: mark, size: 30)
-                .frame(width: 30, height: 30)
-                .accessibilityHidden(true)
+            StatusMark(state: mark, size: .header)
             VStack(alignment: .leading, spacing: Spacing.s) {
                 Text(title)
                     .type(.sheetTitle)

@@ -1,55 +1,9 @@
 import SwiftUI
 
-// The marks of work in progress: a step's state, a turn's stage, a process
-// that writes, the calls a helper has made. Each is small, each moves only
-// while that work goes on, and each stands still under Reduce Motion, where
-// the words beside it carry the meaning. (What a thread is doing is
-// `StatusMark`.)
-
-// MARK: - A step
-
-/// The mark of a helper or a task: the working blocks while it runs, then
-/// the sign of how it ended. The only colour in its row is a failure's.
-struct StepMark: View {
-    static let size: CGFloat = 18
-    let status: StepStatus
-
-    var body: some View {
-        // One mark at a time: the blocks leave before the end's mark lands.
-        ZStack {
-            switch status {
-            case .running:
-                StatusMark(state: .work, size: Self.size)
-                    .transition(.swap)
-            case .ok: Sign("checkmark").transition(.swap)
-            case .error: Sign("xmark", tone: .failed).transition(.swap)
-            case .interrupted: Sign("minus").transition(.swap)
-            }
-        }
-        .frame(width: Self.size, height: Self.size)
-        .transition(.opacity)
-        .accessibilityHidden(true)
-    }
-
-    /// A small bare glyph in a step's mark's place, with nothing behind it.
-    struct Sign: View {
-        let name: String
-        var tone = Tone.idle
-
-        init(_ name: String, tone: Tone = .idle) {
-            self.name = name
-            self.tone = tone
-        }
-
-        var body: some View {
-            Image(systemName: name)
-                .icon(.small, weight: .semibold)
-                .foregroundStyle(tone == .idle ? Palette.textTertiary : tone.color)
-                .frame(width: StepMark.size, height: StepMark.size)
-                .accessibilityHidden(true)
-        }
-    }
-}
+// The marks of work in progress: a process that writes, the calls a helper
+// has made. Each is small, each moves only while that work goes on, and each
+// stands still under Reduce Motion, where the words beside it carry the
+// meaning. (What a thread is doing is `StatusMark`.)
 
 // MARK: - A process writing
 

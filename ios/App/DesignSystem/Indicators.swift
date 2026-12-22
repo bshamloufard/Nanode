@@ -28,25 +28,6 @@ struct StatusDot: View {
     }
 }
 
-/// A dot in the user's colour with a ring that expands and fades (the
-/// prototype's tern-ring): the user is being asked for something.
-struct RingingDot: View {
-    var color: Color = Tone.user.color
-    var size: CGFloat = 8
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: size, height: size)
-            .background {
-                // Core Animation runs the ring (Loops.swift).
-                if !reduceMotion { Ring(color: color, growth: 28) }
-            }
-            .accessibilityHidden(true)
-    }
-}
-
 /// "Thinking": a highlight sweeps across dim text.
 ///
 /// The app's one gradient, and a mask: a band of the text grey, clear at
@@ -123,23 +104,16 @@ struct Spinner: View {
 /// The colour is the mark's alone. The words never take it: a sentence in
 /// a hue is harder to read and says nothing the mark has not said.
 struct StatusLabel: View {
-    enum Mark {
-        /// Asking for the user: a dot with an expanding ring.
-        case ringing
-        case dot
-        /// A turn's stage or end, in the status mark's blocks.
-        case status(StatusMarkState)
-    }
-
     let text: String
     let tone: Tone
-    var mark: Mark = .dot
+    /// What an agent is doing; without it there is a dot.
+    var mark: StatusMarkState?
     /// A quieter second half ("1m 58s · $0.34").
     var detail: String?
     /// The second half counts up from here instead ("0:42").
     var since: Date?
 
-    init(_ text: String, tone: Tone, mark: Mark = .dot, detail: String? = nil, since: Date? = nil) {
+    init(_ text: String, tone: Tone, mark: StatusMarkState? = nil, detail: String? = nil, since: Date? = nil) {
         self.text = text
         self.tone = tone
         self.mark = mark
@@ -149,13 +123,7 @@ struct StatusLabel: View {
 
     var body: some View {
         HStack(spacing: Spacing.s) {
-            switch mark {
-            case .ringing: RingingDot(color: tone.color)
-            case .dot: StatusDot(color: tone.color)
-            case .status(let state):
-                StatusMark(state: state, size: 16)
-                    .frame(width: 20, height: 16)
-            }
+            if let mark { StatusMark(state: mark) } else { StatusDot(color: tone.color) }
             Text(text)
                 .type(.label, weight: .semibold)
                 // Nothing happening is said more quietly.

@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 // The indicators that loop for as long as they are on screen (a pulsing
-// dot, a ringing dot, the thinking shimmer), run by Core Animation.
+// dot, the thinking shimmer), run by Core Animation.
 //
 // SwiftUI's repeating animations (`phaseAnimator`, `keyframeAnimator`)
 // update the view graph on the main thread every frame they are on screen:
@@ -115,63 +115,6 @@ final class PulsingDotView: LoopView {
         pulse.autoreverses = true
         pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         dot.add(Self.forever(pulse), forKey: "pulse")
-    }
-}
-
-// MARK: - A ringing dot's ring
-
-/// The ring of `RingingDot`: a disc of the dot's size that grows by
-/// `growth` points across and fades from .55, over 1.6 s, again and again.
-struct Ring: UIViewRepresentable {
-    var color: Color
-    var growth: CGFloat
-
-    func makeUIView(context: Context) -> RingView { RingView() }
-
-    func updateUIView(_ view: RingView, context: Context) {
-        view.set(color: UIColor(color), growth: growth)
-    }
-}
-
-final class RingView: LoopView {
-    private let ring = CALayer()
-    private var growth: CGFloat = 0
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        layer.addSublayer(ring)
-    }
-
-    func set(color: UIColor, growth: CGFloat) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        ring.backgroundColor = color.cgColor
-        CATransaction.commit()
-        if growth != self.growth {
-            self.growth = growth
-            restartLoop()
-        }
-    }
-
-    override var loopLayers: [CALayer] { [ring] }
-
-    override func startLoop() {
-        ring.frame = bounds
-        ring.cornerRadius = min(bounds.width, bounds.height) / 2
-        ring.opacity = 0
-        let scale = CABasicAnimation(keyPath: "transform.scale")
-        scale.fromValue = 1
-        scale.toValue = 1 + growth / max(1, bounds.width)
-        let opacity = CABasicAnimation(keyPath: "opacity")
-        opacity.fromValue = 0.55
-        opacity.toValue = 0
-        let ringing = CAAnimationGroup()
-        ringing.animations = [scale, opacity]
-        ringing.duration = 1.6
-        // A cubic keyframe between two values: a gentle ease in and out
-        // (slope ½ at both ends).
-        ringing.timingFunction = CAMediaTimingFunction(controlPoints: 1 / 3, 1 / 6, 2 / 3, 5 / 6)
-        ring.add(Self.forever(ringing), forKey: "ring")
     }
 }
 

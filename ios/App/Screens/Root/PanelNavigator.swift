@@ -451,7 +451,6 @@ private struct ThreadMachine: View, Equatable {
         ) { stage in
             MachineScreen(view: view, stage: stage, remote: remote, pageState: $pageState)
         }
-        .markOwner(threadID)
     }
 
     /// The phase with the page's own connection in it: there is a screen

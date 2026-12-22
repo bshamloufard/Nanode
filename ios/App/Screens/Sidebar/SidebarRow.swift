@@ -66,7 +66,7 @@ final class SidebarRow: UIButton {
             setNeedsLayout()
         }
         mark?.isPaused = !live
-        mark?.show(row.mark, helpers: 0, owner: MarkOwner(id: row.id), size: 20, frame: .live)
+        mark?.show(row.mark, owner: row.id)
     }
 
     func setLive(_ live: Bool) { mark?.isPaused = !live }
@@ -82,10 +82,10 @@ final class SidebarRow: UIButton {
         titleView.textColor = UIColor(style == .message ? Palette.textSecondary : Palette.text)
         icon.image = Self.icon(style)
         icon.sizeToFit()
-        icon.center = style.isLarge ? CGPoint(x: 30, y: 28) : CGPoint(x: 26, y: 24)
+        icon.center = style.isLarge ? CGPoint(x: 30, y: 28) : CGPoint(x: 29.5, y: 24)
         if style == .active, mark == nil {
-            let view = StatusMarkView()
-            view.frame = CGRect(x: 16, y: 14, width: 20, height: 20)
+            let view = StatusMarkView(size: .row)
+            view.frame.origin = CGPoint(x: 13, y: 13)
             addSubview(view)
             mark = view
         } else if style != .active {
@@ -171,7 +171,7 @@ private extension SidebarRow.Style {
     var textInset: CGFloat {
         switch self {
         case .home, .more: 60
-        case .pinned, .active: 44
+        case .pinned, .active: 54
         case .heading, .history, .message: 16
         }
     }

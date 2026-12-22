@@ -1,9 +1,11 @@
 import SwiftUI
 
 /// A task's mark. Running, it is the trace of what it wrote lately: a
-/// process is grey, and what moves is evidence. Ended, it is how it ended,
-/// in the marks a step uses; only a failure takes a hue.
+/// process is grey, and what moves is evidence. Ended badly, a sign says so;
+/// one that finished has its words alone.
 struct TaskMark: View {
+    static let size: CGFloat = 18
+
     let status: TaskStatus
     var activity: [Double] = []
     /// The machine is paused, and the task with it.
@@ -14,29 +16,44 @@ struct TaskMark: View {
             switch status {
             case .running:
                 if frozen {
-                    StepMark.Sign("pause.fill")
+                    Sign("pause.fill")
                         .transition(.swap)
                 } else {
                     ActivityTrace(samples: activity)
                         .transition(.swap)
                 }
             case .finished:
-                StepMark(status: .ok)
-                    .transition(.swap)
+                EmptyView()
             case .failed, .timedOut:
-                StepMark(status: .error)
+                Sign("xmark", tone: .failed)
                     .transition(.swap)
             case .stopped:
-                StepMark.Sign("stop.fill")
+                Sign("stop.fill")
                     .transition(.swap)
             case .lost:
-                StepMark(status: .interrupted)
+                Sign("minus")
                     .transition(.swap)
             }
         }
-        .frame(width: StepMark.size, height: StepMark.size)
+        .frame(width: Self.size, height: Self.size)
         .animation(Motion.tone, value: status)
         .accessibilityHidden(true)
+    }
+
+    private struct Sign: View {
+        let name: String
+        var tone = Tone.idle
+
+        init(_ name: String, tone: Tone = .idle) {
+            self.name = name
+            self.tone = tone
+        }
+
+        var body: some View {
+            Image(systemName: name)
+                .icon(.small, weight: .semibold)
+                .foregroundStyle(tone == .idle ? Palette.textTertiary : tone.color)
+        }
     }
 }
 

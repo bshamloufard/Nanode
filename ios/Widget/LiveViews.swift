@@ -65,10 +65,10 @@ private struct OneThread: View {
             TitleLine(card: card)
             Spacer(minLength: Spacing.xs)
             HStack(spacing: Spacing.l) {
-                LiveMark(card: card, size: LiveLayout.cardMark)
+                LiveMark(card: card, size: .header)
                 LiveWords(card: card)
             }
-            .frame(minHeight: LiveLayout.cardMark)
+            .frame(minHeight: LiveLayout.cardWords)
             Spacer(minLength: Spacing.s)
             // Their place stays, so that nothing moves as the display dims.
             LiveButtons(card: card)
@@ -117,7 +117,7 @@ private struct ThreadList: View {
             ForEach(rows) { row in
                 Link(destination: row.link) {
                     HStack(spacing: Spacing.s) {
-                        LiveMark(card: row, size: LiveLayout.compactMark)
+                        LiveMark(card: row)
                         Text(row.title)
                             .type(.button)
                             .foregroundStyle(Palette.text)
@@ -143,7 +143,7 @@ private struct ThreadList: View {
 private struct LockedCard: View {
     var body: some View {
         HStack(spacing: Spacing.l) {
-            LiveMark(card: nil, size: LiveLayout.cardMark)
+            LiveMark(card: nil, size: .header)
             Text("Open Nanode to see your agents").type(.glance).foregroundStyle(Palette.text)
             Spacer(minLength: 0)
         }
@@ -158,7 +158,7 @@ private struct SmallCard: View {
 
     var body: some View {
         HStack(spacing: Spacing.m) {
-            LiveMark(card: card, size: LiveLayout.smallMark)
+            LiveMark(card: card)
             VStack(alignment: .leading, spacing: Spacing.xxs) {
                 Text(card?.mark == .ask ? "Needs you" : card?.title ?? "Nanode")
                     .type(.subtitle)
@@ -190,11 +190,11 @@ struct IslandLeading: View {
         ZStack {
             Color.clear
             Group {
-                if story.isShared { Color.clear } else { LiveMark(card: story?.card, size: LiveLayout.islandMark) }
+                if story.isShared { Color.clear } else { LiveMark(card: story?.card) }
             }
             .swaps(by: story.isShared ? "empty" : "mark")
         }
-        .frame(width: LiveLayout.islandMark, height: LiveLayout.islandMark)
+        .frame(width: LineSize.row.box.width, height: LiveLayout.islandMark)
         .padding(.leading, LiveLayout.islandEdge + Spacing.xs)
         .besideTheCamera()
     }
@@ -281,7 +281,7 @@ private struct OneOfSeveral: View {
 
     var body: some View {
         HStack(spacing: Spacing.m) {
-            LiveMark(card: card, size: LiveLayout.islandMark)
+            LiveMark(card: card)
             VStack(alignment: .leading, spacing: 0) {
                 Text(card.title)
                     .type(.callout, weight: .regular)

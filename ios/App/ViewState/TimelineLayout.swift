@@ -24,7 +24,7 @@ nonisolated struct TimelineRowState: Identifiable, Sendable, Equatable {
 }
 
 nonisolated enum NowState: Sendable, Equatable {
-    /// `joined`: the work above goes on into it, and so does its line.
+    /// `joined`: the work above goes on into it.
     case doing(ThreadStatusState, joined: Bool)
     case ended(TurnEndState)
 }

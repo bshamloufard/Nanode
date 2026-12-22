@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// What the turn is doing this moment, and once it is over how it ended:
-/// the one row that stays from the turn's start to its end. Its mark never
-/// leaves, so thinking turns into working and working into a check.
+/// the one row that stays from the turn's start to its end. What kind of
+/// work it is, the line in the header says (`StatusMark`).
 ///
 /// On the left what is being done, in the words a step uses ("Running the
 /// tests"), on the right how long the turn has run. Under them the last
@@ -18,19 +18,15 @@ struct NowRow: View {
             Paced(value: Words(state), pace: Words.pace) { words in
                 VStack(alignment: .leading, spacing: Spacing.xs) {
                     HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
-                        mark
                         title(words)
                         Spacer(minLength: 0)
                         time
                     }
-                    detail(words).padding(.leading, RailLine.column + Spacing.m)
+                    detail(words)
                 }
             }
             .padding(.vertical, TimelineLayout.hold)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(alignment: .topLeading) {
-                if case .doing(_, joined: true) = state { RailLine(ends: true) }
-            }
         }
         .buttonStyle(.press(.row, dimsWhenDisabled: false))
         .disabled(target == nil)
@@ -45,20 +41,6 @@ struct NowRow: View {
             case .stopped, nil: nil
             }
         }
-    }
-
-    // MARK: The mark
-
-    private var mark: some View {
-        let (mark, helpers): (StatusMarkState, Int) = switch state {
-        case .doing(let status, _): (status.mark, status.helpers)
-        case .ended(let end): (end.outcome.mark, 0)
-        }
-        return RailNode(width: 26) {
-            StatusMark(state: mark, size: RailLine.column, helpers: helpers)
-                .frame(width: RailLine.column, height: RailLine.column)
-        }
-        .besideWords()
     }
 
     private var ending: TurnOutcome? {
@@ -205,7 +187,7 @@ struct NowRow: View {
 // MARK: - The same, from further back
 
 /// What is happening now, for a reader who is somewhere back in the story:
-/// the live row's mark and words, small, over the page's end, and a tap
+/// the live row's words, small, over the page's end, and a tap
 /// goes there. While nothing is under way it is only the way to the end.
 struct NowPill: View {
     let status: ThreadStatusState?
@@ -217,19 +199,15 @@ struct NowPill: View {
             Paced(value: now, pace: Now.pace) { now in
                 HStack(spacing: Spacing.s) {
                     if let now {
-                        HStack(spacing: Spacing.s) {
-                            StatusMark(state: now.mark, size: 14, helpers: now.helpers)
-                                .frame(width: 14, height: 14)
-                            ZStack(alignment: .leading) {
-                                Text(now.text)
-                                    .type(.label)
-                                    .foregroundStyle(Palette.text)
-                                    .lineLimit(1)
-                                    .id(now.text)
-                                    .transition(.words)
-                            }
-                            .clipped()
+                        ZStack(alignment: .leading) {
+                            Text(now.text)
+                                .type(.label)
+                                .foregroundStyle(Palette.text)
+                                .lineLimit(1)
+                                .id(now.text)
+                                .transition(.words)
                         }
+                        .clipped()
                         .transition(.words)
                     }
                     Image(systemName: "arrow.down")
@@ -255,14 +233,10 @@ struct NowPill: View {
     /// What it says while something is under way.
     private struct Now: Equatable {
         var text: String
-        var mark: StatusMarkState
-        var helpers: Int
         var isFiller = false
 
         init?(_ status: ThreadStatusState) {
             guard status.isUnderWay else { return nil }
-            mark = status.mark
-            helpers = status.helpers
             switch status.doing {
             case .part(let part): text = part.now
             case .speaking: text = "Writing"
@@ -285,7 +259,7 @@ struct NowPill: View {
 
 private extension ThreadStatusState {
     /// It says only that the turn goes on.
-    var isFiller: Bool { mark == .work && helpers == 0 && taskID == nil }
+    var isFiller: Bool { mark == .think }
 }
 
 private extension WorkPart {
@@ -324,14 +298,6 @@ private extension TurnOutcome {
         case .completed: "Done"
         case .stopped(let reason): reason
         case .failed: "Failed"
-        }
-    }
-
-    var mark: StatusMarkState {
-        switch self {
-        case .completed: .done
-        case .stopped: .stop
-        case .failed: .fail
         }
     }
 }

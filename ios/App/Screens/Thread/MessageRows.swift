@@ -222,33 +222,21 @@ struct AgentTextRow: View {
 
 // MARK: - Notes
 
-/// Something Nanode has to say. A warning or an error is told by its mark
-/// and by a brighter line, never by a box.
+/// Something Nanode has to say. A warning or an error is told by the colour
+/// of its words, never by a box.
 struct NoticeRow: View {
     let state: NoticeState
 
     var body: some View {
-        MomentRow(text: state.text, isLoud: state.level != .info, lines: 8) {
-            Image(systemName: icon)
-                .icon(.small, weight: .medium)
-                .foregroundStyle(color)
-        }
-        .accessibilityLabel("\(levelName): \(state.text)")
+        MomentRow(text: state.text, tone: tone, lines: 8)
+            .accessibilityLabel("\(levelName): \(state.text)")
     }
 
-    private var icon: String {
+    private var tone: Tone? {
         switch state.level {
-        case .info: "info.circle"
-        case .warning: "exclamationmark.triangle.fill"
-        case .error: "xmark.octagon.fill"
-        }
-    }
-
-    private var color: Color {
-        switch state.level {
-        case .info: Palette.textTertiary
-        case .warning: Tone.user.color
-        case .error: Tone.failed.color
+        case .info: nil
+        case .warning: .user
+        case .error: .failed
         }
     }
 

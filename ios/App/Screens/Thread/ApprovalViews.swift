@@ -17,13 +17,9 @@ struct ApprovalRow: View {
         if state.resolution == .pending {
             card.transition(.words)
         } else {
-            MomentRow(text: "\(state.resolution.words) · \(state.heading)", action: review) {
-                StatusMark(state: state.resolution.mark, size: 16)
-                    .frame(width: 16, height: 16)
-                    .besideWords()
-            }
-            .accessibilityHint("Shows what was asked")
-            .transition(.words)
+            MomentRow(text: "\(state.resolution.words) · \(state.heading)", action: review)
+                .accessibilityHint("Shows what was asked")
+                .transition(.words)
         }
     }
 
@@ -31,7 +27,9 @@ struct ApprovalRow: View {
         VStack(alignment: .leading, spacing: Spacing.l) {
             Button(action: review) {
                 VStack(alignment: .leading, spacing: Spacing.m) {
-                    StatusLabel(state.resolution.words, tone: .user, mark: .status(state.resolution.mark))
+                    Text(state.resolution.words)
+                        .type(.label, weight: .semibold)
+                        .foregroundStyle(Palette.text)
                     ApprovalTitle(state: state)
                     if !state.details.isEmpty { FactRows(facts: state.facts) }
                     TrustNote(state: state)
@@ -49,7 +47,7 @@ struct ApprovalRow: View {
             }
         }
         // A card like any other: that it waits for the user is said by its
-        // label's ringing mark and by its being the one with buttons.
+        // label and by its being the one with buttons.
         .card(padding: Layout.cardPadding)
     }
 }

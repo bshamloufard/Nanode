@@ -1,19 +1,14 @@
 import SwiftUI
 
 /// The floating header every full-screen place shares: a leading control,
-/// a centred title with an optional subtitle, and trailing controls, each
-/// on its own piece of glass. With no trailing controls the title still
-/// centres. A `status` in place of the subtitle makes the title a control.
+/// a centred title, and trailing controls, each on its own piece of glass.
+/// With no trailing controls the title still centres. With a `status` the
+/// middle is as wide as there is room, and says what is going on.
 struct ScreenHeader<Leading: View, Trailing: View>: View {
     var title: String?
-    var subtitle: String?
-    /// A state the subtitle reports ("Offline"): a dot in its colour goes
-    /// before the words, which stay grey.
-    var subtitleTone: Tone?
-    /// A plain line under the title that says more about its state and
-    /// opens nothing; wins over `subtitle`.
+    /// A plain line under the title that says more about it.
     var detail: String?
-    /// A state under the title that opens more about it; wins over both.
+    /// What the thread is doing: the line, and a few words under the title.
     var status: HeaderStatus?
     /// The page scrolls under the header, so the title needs glass of its
     /// own to be read. A place that stands still (the machine) has the
@@ -33,112 +28,93 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
         .padding(.bottom, Spacing.s)
     }
 
-    private var middle: some View {
-        ZStack {
-            if title != nil, overContent {
-                // One control whether or not it opens something, so the
-                // glass stays where it is when the connection goes.
-                Button { status?.action() } label: {
-                    titles.headerPill(interactive: status != nil)
-                }
-                .buttonStyle(.press())
-                .allowsHitTesting(status != nil)
-                .accessibilityHint(status?.hint ?? "")
-                .accessibilityRemoveTraits(status == nil ? .isButton : [])
-            } else {
-                titles
-            }
-        }
-        // It grows and shrinks around its middle.
-        .frame(maxWidth: .infinity)
-        .animation(Motion.refit, value: words)
-    }
-
-    /// What the glass fits itself to. Words that count down change in
-    /// place.
-    private var words: [String?] {
-        [title, status.map { $0.ticks ? nil : $0.text(.now) } ?? subtitle]
-    }
-
-    private var titles: some View {
-        VStack(spacing: Spacing.xxs) {
-            if let title {
-                ZStack {
-                    Text(title)
-                        .type(.rowTitle, weight: .semibold)
-                        .foregroundStyle(Palette.text)
-                        .lineLimit(1)
-                        .id(title)
-                        .transition(.fittedWords)
-                }
-            }
-            if let status {
-                HeaderStatusLine(status: status).transition(.fittedWords)
-            } else if let detail {
-                Text(detail).headerStatusType().minimumScaleFactor(0.7)
-            } else if let subtitle {
-                HStack(spacing: Spacing.xs + Spacing.xxs) {
-                    if let subtitleTone {
-                        StatusDot(color: subtitleTone.color, size: StatusDot.small)
+    @ViewBuilder private var middle: some View {
+        if let title, let status {
+            Button { status.action?() } label: {
+                HStack(spacing: Spacing.s) {
+                    StatusMark(state: status.mark, size: .header, helpers: status.helpers, owner: status.owner)
+                    VStack(alignment: .leading, spacing: 0) {
+                        titleText(title)
+                        HeaderWords(status: status)
                     }
-                    Text(subtitle).headerStatusType()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                // As high as a status, so the title stays where it is.
-                .frame(minHeight: HeaderStatusLine.markSize)
-                .id(subtitle)
-                .transition(.fittedWords)
+                .padding(.leading, Spacing.s)
+                .padding(.trailing, Spacing.l)
+                .padding(.vertical, Spacing.xs)
+                .frame(minHeight: Layout.tapTarget)
+                .navGlass(in: .capsule, interactive: status.action != nil)
             }
+            .buttonStyle(.press())
+            .allowsHitTesting(status.action != nil)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint(status.hint)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityRemoveTraits(status.action == nil ? .isButton : [])
+        } else {
+            VStack(spacing: Spacing.xxs) {
+                if let title { titleText(title) }
+                if let detail { Text(detail).headerStatusType().minimumScaleFactor(0.7) }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(title == nil ? [] : .isHeader)
+            .modifier(HeaderGlass(isShown: title != nil && overContent))
+            // It grows and shrinks around its middle.
+            .frame(maxWidth: .infinity)
+            .animation(Motion.refit, value: title)
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(title == nil ? [] : .isHeader)
+    }
+
+    private func titleText(_ title: String) -> some View {
+        ZStack(alignment: .leading) {
+            Text(title)
+                .type(.rowTitle, weight: .semibold)
+                .foregroundStyle(Palette.text)
+                .lineLimit(1)
+                .id(title)
+                .transition(.fittedWords)
+        }
     }
 }
 
-/// A header's subtitle as a control, like a title menu: a status mark, a
-/// few words, and a chevron that says a tap opens more.
+private struct HeaderGlass: ViewModifier {
+    let isShown: Bool
+
+    func body(content: Content) -> some View {
+        if isShown { content.headerPill(interactive: false) } else { content }
+    }
+}
+
+/// What a thread is doing, for its header.
 struct HeaderStatus {
     var mark: StatusMarkState
-    /// Helpers riding on the working blocks.
     var helpers = 0
+    /// The thread it is about.
+    var owner: String
     /// The words at a moment. Asked again every second while `ticks`.
     var text: (Date) -> String
     /// The words count down.
     var ticks = false
     /// What a tap opens, for VoiceOver.
-    var hint: String
-    var action: () -> Void
+    var hint = ""
+    var action: (() -> Void)?
 }
 
-private struct HeaderStatusLine: View {
+private struct HeaderWords: View {
     let status: HeaderStatus
 
-    /// The mark's size, and the slot it sits in: its drawing reaches past
-    /// its size (the timer and the signs are taller than the cube).
-    static let markSize: CGFloat = 16
-    static let markSlot: CGFloat = 20
-
     var body: some View {
-        HStack(spacing: Spacing.xs) {
-            StatusMark(state: status.mark, size: Self.markSize, helpers: status.helpers)
-                .frame(width: Self.markSlot, height: Self.markSize)
-            ZStack {
-                if status.ticks {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in line(context.date) }
-                        .transition(.fittedWords)
-                } else {
-                    line(.now)
-                        .id(status.text(.now))
-                        .transition(.fittedWords)
-                }
+        ZStack(alignment: .leading) {
+            if status.ticks {
+                TimelineView(.periodic(from: .now, by: 1)) { context in line(context.date) }
+                    .transition(.fittedWords)
+            } else {
+                line(.now)
+                    .id(status.text(.now))
+                    .transition(.fittedWords)
             }
-            // Of words that change again before that is over, what has no
-            // room would lie over the mark.
-            .clipped()
-            Image(systemName: "chevron.down")
-                .icon(.micro)
-                .foregroundStyle(Palette.textTertiary)
-                .accessibilityHidden(true)
         }
+        .animation(Motion.refit, value: status.ticks ? nil : status.text(.now))
     }
 
     private func line(_ now: Date) -> some View {
@@ -147,7 +123,7 @@ private struct HeaderStatusLine: View {
 }
 
 private extension Text {
-    /// The words of a header's status line, a control or not.
+    /// The words under a header's title.
     func headerStatusType() -> some View {
         type(.caption, weight: .medium)
             .monospacedDigit()
@@ -165,10 +141,8 @@ struct HeaderSpacer: View {
 
 extension ScreenHeader where Trailing == HeaderSpacer {
     init(
-        title: String? = nil, subtitle: String? = nil, subtitleTone: Tone? = nil, detail: String? = nil,
-        @ViewBuilder leading: () -> Leading
+        title: String? = nil, detail: String? = nil, @ViewBuilder leading: () -> Leading
     ) {
-        self.init(title: title, subtitle: subtitle, subtitleTone: subtitleTone, detail: detail,
-                  leading: leading, trailing: { HeaderSpacer() })
+        self.init(title: title, detail: detail, leading: leading, trailing: { HeaderSpacer() })
     }
 }

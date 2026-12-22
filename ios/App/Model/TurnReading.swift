@@ -4,14 +4,27 @@ import NanodeProto
 // the thread's screen (`ThreadMapper`) and the Live Activity (`LiveCard`).
 
 nonisolated extension Item {
-    /// The mark of an agent that is at this: reasoning is thinking, a call
-    /// on the files channel is writing (reading or editing a file), and
-    /// anything else is working.
+    /// The mark of an agent that is at this. A call is read as its words
+    /// are, so the two cannot disagree.
     var mark: StatusMarkState {
         switch detail {
-        case .reasoning: .think
-        case .toolCall(let call): call.channel == .files ? .write : .work
-        case .agentMessage, .unknown: .work
+        case .reasoning, .unknown: .think
+        case .agentMessage: .write
+        case .toolCall(let call): call.channel == .agent ? .help : StepWords(StepAction(call, title: title)).kind.mark
+        }
+    }
+}
+
+nonisolated extension StepKind {
+    var mark: StatusMarkState {
+        switch self {
+        case .read, .search, .web: .read
+        case .edit, .create: .write
+        case .screen: .look
+        case .check: .test
+        case .ship: .ship
+        case .command, .task: .work
+        case .note: .think
         }
     }
 }

@@ -47,7 +47,7 @@ struct WorkRow: View {
             // it the beats move along it like a belt: the newest comes out
             // of the live row, the oldest goes in under the sentence.
             Blind {
-                WorkRail(beats: shown, opened: opened, isBrief: !isOpen, continues: work.isLive, toggle: toggle, open: open)
+                WorkRail(beats: shown, opened: opened, isBrief: !isOpen, toggle: toggle, open: open)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -131,8 +131,6 @@ struct WorkRail: View {
     let opened: Set<String>
     /// One line a beat: the last few of a run that is still going.
     var isBrief = false
-    /// The line goes on to the row below: the agent is still at it.
-    var continues = false
     let toggle: (_ id: String) -> Void
     let open: (WorkBeat) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -155,7 +153,7 @@ struct WorkRail: View {
         ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
             BeatRow(
                 beat: row.beat, isMember: row.isMember, isOpen: opened.contains(row.beat.id), isBrief: isBrief,
-                starts: index == 0, ends: index == rows.count - 1 && !continues
+                starts: index == 0, ends: index == rows.count - 1
             ) {
                 if row.beat.members.isEmpty { open(row.beat) } else { toggle(row.beat.id) }
             }
@@ -329,10 +327,10 @@ struct RailNode<Content: View>: View {
 }
 
 /// The line down a stretch of work, behind its nodes: from the first one
-/// to the last, or on into the live row while there is one.
+/// to the last.
 struct RailLine: View {
-    /// The nodes' column, as wide as the live row's mark.
-    static let column: CGFloat = StepMark.size
+    /// The nodes' column.
+    static let column: CGFloat = 18
     /// Where a row's node stands, from the row's top.
     static let nodeY: CGFloat = TimelineLayout.hold + 9
 

@@ -152,9 +152,10 @@ targets:
       - path: App/DesignSystem/Palette.swift
       - path: App/DesignSystem/Tokens.swift
       - path: App/DesignSystem/Typography.swift
-      - path: App/DesignSystem/StatusMark/StatusMarkFaces.swift
-      - path: App/DesignSystem/StatusMark/StatusMarkModel.swift
-      - path: App/DesignSystem/StatusMark/StatusMarkPalette.swift
+      - path: App/DesignSystem/StatusMark/LineActs.swift
+      - path: App/DesignSystem/StatusMark/LineLook.swift
+      - path: App/DesignSystem/StatusMark/LineRig.swift
+      - path: App/DesignSystem/StatusMark/StatusMarkStill.swift
     entitlements:
       path: Widget/NanodeWidgets.entitlements
       properties:
@@ -183,7 +184,7 @@ targets:
   # show, the image check, what the header says about the machine, how a
   # model and its effort read, how the code reader colours a file. They
   # compile those files directly and feed SwiftTerm itself; the status
-  # mark's model against its prototype. Run:
+  # mark's line against its design. Run:
   #   xcodebuild test -project Nanode.xcodeproj -scheme NanodeAppTests \
   #     -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -skipPackagePluginValidation
   NanodeAppTests:
@@ -239,15 +240,15 @@ targets:
       - path: App/Live/LiveSeal.swift
       - path: App/Live/LiveHand.swift
       - path: App/Live/LiveLink.swift
-      # The status mark's model (shapes, states and morphs) and its shader source.
-      - path: App/DesignSystem/StatusMark/StatusMarkModel.swift
-      - path: App/DesignSystem/Palette.swift
-      - path: App/DesignSystem/StatusMark/StatusMarkPalette.swift
-      - path: App/DesignSystem/StatusMark/StatusMarkShader.swift
-      # Its view and renderer: which of a mark's layers is up.
-      - path: App/DesignSystem/FrameRate.swift
+      # The status mark: how the line bends, and what of it is up.
+      - path: App/DesignSystem/StatusMark/LineActs.swift
+      - path: App/DesignSystem/StatusMark/LineLook.swift
+      - path: App/DesignSystem/StatusMark/LineRig.swift
       - path: App/DesignSystem/StatusMark/StatusMark.swift
-      - path: App/DesignSystem/StatusMark/StatusMarkRenderer.swift
+      - path: App/DesignSystem/StatusMark/StatusMarkStill.swift
+      - path: App/DesignSystem/FrameRate.swift
+      - path: App/DesignSystem/Loops.swift
+      - path: App/DesignSystem/Palette.swift
     dependencies:
       - package: NanodeKit
         product: NanodeProto

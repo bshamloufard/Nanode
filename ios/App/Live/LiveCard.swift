@@ -52,16 +52,13 @@ nonisolated struct LiveCard: Equatable, Sendable, Identifiable {
     var buttons: [LiveButton]
 
     enum Line: Equatable, Hashable, Sendable {
-        /// Over and done: it has a check in front.
         case did(String)
-        case plain(String)
         /// Nothing has been heard since.
         case lastHeard(Date)
 
         var id: String {
             switch self {
-            case .did(let words): "did " + words
-            case .plain(let words): words
+            case .did(let words): words
             case .lastHeard(let date): "heard \(date.timeIntervalSince1970)"
             }
         }
@@ -108,18 +105,23 @@ nonisolated struct LiveCard: Equatable, Sendable, Identifiable {
         case .done: "Done"
         case .stop: "Stopped"
         case .offline: "Lost"
-        case .rest, .boot, .think, .work, .write, .wait: nil
+        default: nil
         }
     }
 
     /// What the mark says, for VoiceOver.
     var markWords: String {
         switch mark {
-        case .rest: "Idle"
+        case .rest, .sleep: "Idle"
         case .boot: "Starting"
         case .think: "Thinking"
-        case .work: "Working"
+        case .read: "Reading"
         case .write: "Writing"
+        case .look: "Looking at the page"
+        case .test: "Testing"
+        case .work: "Working"
+        case .help: "Running helpers"
+        case .ship: "Shipping"
         case .wait: "Waiting on something else"
         case .ask: "Needs you"
         case .done: "Done"
@@ -254,7 +256,6 @@ nonisolated extension LiveCard {
         switch thread.end?.status {
         case .some(.completed):
             mark = .done
-            if case .did(let step) = small { small = .plain(step) }
             big = thread.said.flatMap(Self.headline) ?? "Done"
             // What came of it goes before the step it ended with.
             if big.count > Self.headlineLine { small = nil }

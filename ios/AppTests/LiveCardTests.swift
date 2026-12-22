@@ -156,7 +156,7 @@ struct LiveCardTests {
             said: "**Total is fixed.** The discount was applied twice.\n\nMore.",
             last: call("bash", ["command": "pnpm test"], status: .ok, output: "Tests  38 passed (38)"), pull: other, video: approval))
         #expect(card.mark == .done && card.big == "Total is fixed")
-        #expect(card.small == .plain("Ran the tests · 38 passed"))
+        #expect(card.small == .did("Ran the tests · 38 passed"))
         #expect(card.clock == .words("Took 5 min"))
         #expect(card.buttons == [.artifact(other.rawValue, .pullRequest), .artifact(approval.rawValue, .video)])
     }

@@ -1,90 +1,78 @@
-import Metal
 import QuartzCore
 import Testing
 import UIKit
 
-/// A status mark has one picture up at a time: its still frame while
-/// nothing moves, its live layer while something does. The still frame a
-/// moving mark began from stays only until the live layer has drawn; left
-/// up, it shows through every frame after, as a second mark behind the
-/// first.
+/// The line moves only while something is going on that it can be seen to
+/// tell, and what is over stands still.
 @MainActor
 @Suite struct StatusMarkViewTests {
-    private func mark(_ state: StatusMarkState, in window: UIWindow? = nil) -> StatusMarkView {
-        let view = StatusMarkView()
-        view.frame = CGRect(x: 40, y: 40, width: 20, height: 20)
-        view.show(state, helpers: 0, owner: .nobody, size: 20, frame: .live)
-        window?.addSubview(view)
-        return view
-    }
-
-    /// A window with no scene: the test process has none.
-    private func window() -> UIWindow {
+    /// It has no scene, as the test process has none. One for all of them:
+    /// Core Animation still lays out a window that went with its test.
+    private static let window = {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
         window.isHidden = false
         return window
+    }()
+
+    private func mark(_ state: StatusMarkState) -> StatusMarkView {
+        let view = StatusMarkView(size: .row)
+        view.show(state, owner: "a")
+        Self.window.addSubview(view)
+        return view
     }
 
-    /// Hands the mark's live layer `count` frames, as the clock would.
-    private func draw(_ view: StatusMarkView, frames count: Int) throws {
-        let renderer = try #require(StatusMarkRenderer.shared)
-        let now = CACurrentMediaTime()
-        for i in 0..<count {
-            let commands = try #require(renderer.makeCommandBuffer())
-            view.encodeFrame(at: now + Double(i) / 60, into: commands)
-            commands.commit()
-        }
+    private func films(_ view: StatusMarkView) -> [String: CAAnimation] {
+        let line = view.layer.sublayers![0]
+        return Dictionary(uniqueKeysWithValues: (line.animationKeys() ?? []).map { ($0, line.animation(forKey: $0)!) })
     }
 
-    @Test func aMarkAtRestShowsItsStillFrameAlone() {
-        let view = mark(.rest, in: window())
-        #expect(view.showsStill)
-        #expect(!view.isLive)
+    @Test(arguments: [StatusMarkState.rest, .sleep]) func atRestNothingRuns(_ state: StatusMarkState) {
+        #expect(films(mark(state)).isEmpty)
     }
 
-    @Test func aMarkThatStartsMovingTakesItsStillFrameDown() throws {
-        guard !UIAccessibility.isReduceMotionEnabled else { return }
-        let view = mark(.rest, in: window())
-        view.show(.work, helpers: 0, owner: .nobody, size: 20, frame: .live)
-        // Until the live layer has drawn, the still frame covers for it.
-        #expect(view.isLive)
-        #expect(view.showsStill)
-        try draw(view, frames: 1)
-        #expect(view.showsStill)
-        try draw(view, frames: 1)
-        #expect(view.isLive)
-        #expect(!view.showsStill)
+    @Test func workGoesOnUntilItIsOver() throws {
+        try #require(!UIAccessibility.isReduceMotionEnabled)
+        let film = try #require(films(mark(.work))["act"])
+        #expect(film.repeatCount == .infinity)
     }
 
-    @Test func aMarkThatAppearsMovingNeverShowsAStillFrame() throws {
-        guard !UIAccessibility.isReduceMotionEnabled else { return }
+    @Test func anEndSeenIsPlayedOnceAndLeavesItsLastDrawing() throws {
+        try #require(!UIAccessibility.isReduceMotionEnabled)
         let view = mark(.work)
-        #expect(!view.showsStill)
-        #expect(!view.isLive)
-        window().addSubview(view)
-        #expect(view.isLive)
-        #expect(!view.showsStill)
+        view.show(.done, owner: "a")
+        // The way home, and the ring closing.
+        #expect(Set(films(view).keys) == ["home", "act"])
+        #expect(films(view).values.allSatisfy { $0.repeatCount == 0 && $0.isRemovedOnCompletion })
+        let act = StatusMarkState.done.act
+        #expect((view.layer.sublayers![0] as! CAShapeLayer).path == LineSize.row.line(act.drawing(act.length)))
     }
 
-    @Test func aMarkThatLeavesItsWindowMovingShowsNothing() throws {
-        guard !UIAccessibility.isReduceMotionEnabled else { return }
-        let view = mark(.think, in: window())
-        try draw(view, frames: 2)
+    @Test func anEndNobodySawIsNotToldAgain() {
+        #expect(films(mark(.done)).isEmpty)
+        let hidden = mark(.work)
+        hidden.isPaused = true
+        hidden.show(.fail, owner: "a")
+        hidden.isPaused = false
+        #expect(films(hidden).isEmpty)
+    }
+
+    @Test func theLineNeverBendsFromOneThreadsIntoAnothers() throws {
+        try #require(!UIAccessibility.isReduceMotionEnabled)
+        let view = mark(.work)
+        view.show(.read, owner: "b")
+        #expect(Set(films(view).keys) == ["act"])
+        view.show(.write, owner: "b")
+        #expect(films(view)["home"] != nil)
+    }
+
+    @Test func outOfSightItStops() throws {
+        try #require(!UIAccessibility.isReduceMotionEnabled)
+        let view = mark(.think)
+        view.isPaused = true
+        #expect(films(view).isEmpty)
+        view.isPaused = false
+        #expect(!films(view).isEmpty)
         view.removeFromSuperview()
-        #expect(!view.showsStill)
-        #expect(!view.isLive)
-    }
-
-    @Test func aMarkThatStopsShowsItsStillFrameAlone() throws {
-        guard !UIAccessibility.isReduceMotionEnabled else { return }
-        let view = mark(.work, in: window())
-        try draw(view, frames: 2)
-        view.show(.done, helpers: 0, owner: .nobody, size: 20, frame: .live)
-        // The morph into the check is live; the clock settles it when it ends.
-        #expect(view.isLive)
-        #expect(!view.showsStill)
-        view.settle()
-        #expect(view.showsStill)
-        #expect(!view.isLive)
+        #expect(films(view).isEmpty)
     }
 }

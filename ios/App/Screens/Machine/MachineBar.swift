@@ -10,8 +10,7 @@ struct MachineWords: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.xs) {
             HStack(spacing: Spacing.s + Spacing.xxs) {
-                StatusMark(state: story.mark, size: 20)
-                    .frame(width: 24, height: 24)
+                StatusMark(state: story.mark)
                 ZStack(alignment: .leading) {
                     Text(story.title)
                         .type(.sheetTitle)

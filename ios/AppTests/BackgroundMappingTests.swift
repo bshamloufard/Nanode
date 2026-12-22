@@ -195,7 +195,7 @@ struct WaitingStatusTests {
         let inputs = log.inputs(tasks: [testSuite])
         let screen = ThreadMapper.screen(inputs, now: log.now.addingTimeInterval(0.5))
         #expect(screen.status?.text == "Working")
-        #expect(screen.status?.mark == .work)
+        #expect(screen.status?.mark == .think)
         #expect(screen.status?.taskID == nil)
         // The model redraws when the second has passed.
         #expect(ThreadMapper.nextChange(inputs, now: log.now.addingTimeInterval(0.5)) == log.now.addingTimeInterval(1))
@@ -250,7 +250,7 @@ struct WaitingStatusTests {
         #expect(screen.status?.doing == .speaking)
     }
 
-    @Test func theMarkSaysWhatTheOpenItemIsAndCountsRunningSubagents() throws {
+    @Test func theMarkSaysWhatTheOpenItemIsAndCountsHelpers() throws {
         func status(_ log: ThreadLogBuilder) -> ThreadStatusState? {
             ThreadMapper.screen(log.inputs(tasks: [testSuite]), now: log.now.addingTimeInterval(5)).status
         }
@@ -260,19 +260,18 @@ struct WaitingStatusTests {
         // The header's words hold still; the page says what it is at.
         #expect(status(log)?.text == "Working")
 
-        var edit = ThreadLogBuilder.Call.shell("e1", "edit")
-        edit.channel = .files
-        try log.begin(edit)
+        try log.begin(.shell("c1", "ls"))
+        #expect(status(log)?.mark == .read)
+        try log.begin(.edit("e1", "limiter.ts", from: "a", to: "b"))
         #expect(status(log)?.mark == .write)
+        try log.begin(.shell("c2", "npm test"))
+        #expect(status(log)?.mark == .test)
 
         for i in 1...4 { try log.begin(.subagent("a\(i)", title: "Helper \(i)", prompt: "p")) }
         // A subagent's own call is its helper's work, not the thread's.
         try log.begin(.shell("s1", "ls", agent: "a1"))
-        #expect(status(log)?.mark == .write)
-        #expect(status(log)?.helpers == 3)
-
-        try log.begin(.shell("c1", "ls"))
-        #expect(status(log)?.mark == .work)
+        #expect(status(log)?.mark == .help)
+        #expect(status(log)?.helpers == 4)
     }
 
     @Test func aPendingApprovalComesFirst() throws {
@@ -578,7 +577,7 @@ struct StartedThreadTests {
         let me = Log.thread(title: "Upgrade the date library", parent: Self.parentID, activeAt: Log.start.addingTimeInterval(5))
         let screen = ThreadMapper.screen(Log().inputs(thread: me, threads: [me, parent]), now: Log.start)
         #expect(screen.origin == ThreadOriginState(
-            threadID: Self.parentID.rawValue, title: "Fix flaky login test", mark: .rest))
+            threadID: Self.parentID.rawValue, title: "Fix flaky login test"))
         let rows = ThreadMapper.rows([parent, me], needsDecision: [], now: Log.start)
         #expect(rows.map(\.id) == [Log.threadID.rawValue, Self.parentID.rawValue])
         #expect(rows.map(\.origin) == ["Fix flaky login test", nil])
@@ -591,22 +590,6 @@ struct StartedThreadTests {
             #expect(ThreadMapper.screen(Log().inputs(thread: me, threads: list), now: Log.start).origin == nil)
             #expect(ThreadMapper.rows(list, needsDecision: [], now: Log.start).first?.origin == nil)
         }
-    }
-
-    @Test func theOriginTakesTheParentsMarkAsTheListShowsIt() {
-        let parent = Log.thread(Self.parentID, title: "Fix flaky login test", state: .active)
-        let me = Log.thread(title: "Upgrade", parent: Self.parentID)
-        let screen = ThreadMapper.screen(
-            Log().inputs(thread: me, threads: [me, parent]).with(needsDecision: [Self.parentID.rawValue]), now: Log.start)
-        #expect(screen.origin?.mark == .ask)
-    }
-}
-
-private extension ThreadInputs {
-    func with(needsDecision: Set<String>) -> ThreadInputs {
-        var copy = self
-        copy.needsDecision = needsDecision
-        return copy
     }
 }
 
@@ -639,7 +622,7 @@ struct NoBackgroundWorkTests {
         ]
         #expect(open.entries == expected)
         #expect(open.status == ThreadStatusState(
-            tone: .agent, mark: .work, text: "Working", since: log.turnStartedAt.map { Timestamp($0).date }))
+            tone: .agent, mark: .think, text: "Working", since: log.turnStartedAt.map { Timestamp($0).date }))
         #expect(open.tasks == .none)
         #expect(open.origin == nil)
         #expect(ThreadMapper.nextChange(log.inputs(), now: log.now.addingTimeInterval(30)) == nil)
@@ -651,7 +634,7 @@ struct NoBackgroundWorkTests {
             .agentText(AgentTextState(id: "m2", text: "Fixed.", streaming: false)),
             .turnEnd(TurnEndState(id: "13", outcome: .completed, detail: "1s")),
         ])
-        #expect(done.status == ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil))
+        #expect(done.status == ThreadStatusState(tone: .done, mark: .done, text: "Done in 1s", since: nil))
         #expect(done.tasks == .none)
     }
 }

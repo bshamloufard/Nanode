@@ -46,8 +46,6 @@ struct AgentSheet: View {
                 }
             }
         }
-        // The helper's own work, steps and all.
-        .markOwner(agent.id)
         .confirmsLinks()
         .appSheet()
     }
@@ -69,7 +67,7 @@ struct AgentSheet: View {
     }
 
     /// One label for every state, so its mark is one mark: when the helper
-    /// ends, the working blocks turn into the end's sign.
+    /// ends, the line goes on into the end.
     private var status: some View {
         let (words, tone, mark): (String, Tone, StatusMarkState) = switch agent.status {
         case .running: ("Working", .agent, .work)
@@ -78,7 +76,7 @@ struct AgentSheet: View {
         case .interrupted: ("Interrupted", .idle, .stop)
         }
         let running = agent.status == .running
-        return StatusLabel(words, tone: tone, mark: .status(mark),
+        return StatusLabel(words, tone: tone, mark: mark,
                            detail: running ? nil : agent.durationText,
                            since: running ? agent.startedAt : nil)
     }

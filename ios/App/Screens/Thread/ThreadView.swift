@@ -80,7 +80,7 @@ struct ThreadView: View {
         .safeAreaBar(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 ThreadHeader(
-                    title: state.title, connection: state.connection, status: state.status, power: state.power,
+                    threadID: state.id, title: state.title, connection: state.connection, status: state.status, power: state.power,
                     pendingApprovalID: state.pendingApproval?.id,
                     openSidebar: openSidebar, openScreen: openMachine, openPower: presentMachineSheet,
                     openWorkspace: { workspaceMode = $0 }, openTasks: { tasksRoute = $0 },
@@ -190,9 +190,6 @@ struct ThreadView: View {
             tasks.watch(state.id, !none)
         }
         .onDisappear { tasks.watch(state.id, false) }
-        // Every mark on the screen and in its sheets is this thread's work,
-        // but for a helper's (its row and sheet) and the parent's chip.
-        .markOwner(state.id)
     }
 
     private func openTerminal(_ id: String) {
@@ -234,9 +231,10 @@ struct ThreadView: View {
 // each is a view of its own, equal while what it shows is. Their closures
 // are stable in effect, as the timeline's handlers are.
 
-/// What the thread is doing, under the title; the connection's state while
-/// it is not live, as that makes it stale.
+/// What the thread is doing, beside the title and under it; the connection's
+/// state while it is not live, as that makes it stale.
 private struct ThreadHeader: View, Equatable {
+    let threadID: String
     let title: String
     let connection: ConnectionState
     let status: ThreadStatusState?
@@ -253,53 +251,68 @@ private struct ThreadHeader: View, Equatable {
     /// What the turn is doing changes with every word of output; the
     /// header says only what sort of thing it is.
     nonisolated static func == (a: ThreadHeader, b: ThreadHeader) -> Bool {
-        a.title == b.title && a.connection == b.connection && a.power == b.power
-            && a.pendingApprovalID == b.pendingApprovalID
-            && a.status?.mark == b.status?.mark && a.status?.helpers == b.status?.helpers
-            && a.status?.text == b.status?.text && a.status?.taskID == b.status?.taskID
+        a.threadID == b.threadID && a.title == b.title && a.now == b.now && a.power == b.power
+            && a.pendingApprovalID == b.pendingApprovalID && a.status?.taskID == b.status?.taskID
     }
 
     var body: some View {
-        ScreenHeader(
-            title: title, subtitle: connectionText,
-            subtitleTone: connection == .offline ? .failed : nil,
-            status: connection == .live ? line : nil
-        ) {
-            IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
-        } trailing: {
-            MachineMenu(
-                openScreen: openScreen, open: openWorkspace,
-                openTasks: { openTasks(.list) }, openPower: openPower, openTerminal: openTerminal)
+        Paced(value: now, pace: Now.pace) { now in
+            ScreenHeader(title: title, status: status(now)) {
+                IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
+            } trailing: {
+                MachineMenu(
+                    openScreen: openScreen, open: openWorkspace,
+                    openTasks: { openTasks(.list) }, openPower: openPower, openTerminal: openTerminal)
+            }
         }
     }
 
-    private var connectionText: String? {
+    /// The line and its words.
+    nonisolated private struct Now: Equatable {
+        var threadID: String
+        var mark: StatusMarkState
+        var helpers = 0
+        /// Nil while the machine's own say it, which may count down.
+        var words: String?
+
+        /// Steps come and go in a blink. A kind of work is told once it has
+        /// lasted a little, and then stays long enough to be read; a
+        /// question and an end are told at once.
+        @MainActor static func pace(_ shown: Now, _ next: Now) -> Pace {
+            guard shown.threadID == next.threadID, shown.mark.isWork, next.mark.isWork else { return .atOnce }
+            return Pace(stay: .seconds(2), settle: .milliseconds(500))
+        }
+    }
+
+    nonisolated private var now: Now {
         switch connection {
-        case .live: nil
-        case .connecting: "Connecting…"
-        case .offline: "Offline"
+        case .offline: Now(threadID: threadID, mark: .offline, words: "Offline")
+        case .connecting: Now(threadID: threadID, mark: .boot, words: "Connecting…")
+        case .live:
+            if let status {
+                Now(threadID: threadID, mark: status.mark, helpers: status.helpers, words: status.kind)
+            } else {
+                Now(threadID: threadID, mark: power.mark)
+            }
         }
     }
 
-    /// What the thread is doing, else whether its machine is on. A tap
-    /// opens more about it: the decision waiting, the task waited for, or
-    /// the machine.
-    private var line: HeaderStatus {
+    /// A tap opens more about it: the decision waiting, the task waited for,
+    /// or the machine.
+    private func status(_ now: Now) -> HeaderStatus {
         var line = HeaderStatus(
-            mark: power.mark, text: power.headline(now:), ticks: power.counts,
-            hint: "Shows whether the machine is running and what it costs", action: openPower)
-        if let status {
-            line.mark = status.mark
-            line.helpers = status.helpers
-            line.text = { _ in status.text }
-            line.ticks = false
-        }
+            mark: now.mark, helpers: now.helpers, owner: threadID,
+            text: { now.words ?? power.headline(now: $0) }, ticks: now.words == nil && power.counts)
+        guard connection == .live else { return line }
         if let id = pendingApprovalID {
             line.hint = "Opens the decision"
             line.action = { openDecision(id) }
         } else if let taskID = status?.taskID {
             line.hint = "Shows the task's output"
             line.action = { openTasks(.output(taskID: taskID)) }
+        } else {
+            line.hint = "Shows whether the machine is running and what it costs"
+            line.action = openPower
         }
         return line
     }

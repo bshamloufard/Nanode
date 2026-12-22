@@ -56,7 +56,7 @@ nonisolated struct MachineStory: Equatable {
             self = Self(mark: .boot, title: "Waiting for a machine", detail: "It starts by itself when one is free.", next: .wait)
         case .asleep:
             let gone = power.phase == .shutDown || power.phase == .shuttingDown
-            self = Self(mark: .rest, title: gone ? "The machine is shut down" : "The machine is asleep",
+            self = Self(mark: .sleep, title: gone ? "The machine is shut down" : "The machine is asleep",
                         detail: gone ? "Your work is saved and comes back with it." : "Your work is as you left it.", next: .start)
         case .unavailable:
             self = Self(mark: .offline, title: "No screen right now", detail: "The machine has none to show at the moment.", next: canRetry ? .retry : .wait)

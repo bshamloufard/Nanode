@@ -1,6 +1,6 @@
 # 0027 The iOS status mark: the approved shaded blocks, drawn with Metal, one clock, still frames cached
 
-Date: 2026-12-10. Status: provisional (the agent that built it).
+Date: 2026-12-10. Status: replaced by [0037](0037-ios-one-line.md).
 The owner approved the third pass of the status language: a few small
 blocks, seen from above and shaded, that take a shape for each state and
 morph from one to the next. This is what was built of it, and how.

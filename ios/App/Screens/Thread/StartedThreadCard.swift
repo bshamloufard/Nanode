@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// A thread this thread's agent started, at the moment it did: its mark,
-/// its title and how it is doing now, as the thread list tells it, because
+/// A thread this thread's agent started, at the moment it did: its title
+/// and how it is doing now, as the thread list tells it, because
 /// that is what it is, a thread of its own that carries on whether or not
 /// this one does. A tap goes to it.
 struct StartedThreadCard: View {
@@ -26,18 +26,13 @@ struct StartedThreadCard: View {
             .accessibilityAddTraits(.isButton)
         } else {
             // Gone from the list since: the moment stays, and leads nowhere.
-            MomentRow(text: "Started the thread “\(state.title)”, \(state.archived ? "archived" : "deleted") since") {
-                Image(systemName: "arrow.turn.down.right")
-                    .icon(.small, weight: .medium)
-                    .foregroundStyle(Palette.textTertiary)
-            }
+            MomentRow(text: "Started the thread “\(state.title)”, \(state.archived ? "archived" : "deleted") since")
         }
     }
 }
 
 /// Where a thread came from: the chip under the header of a thread another
-/// thread's agent started. It shows the parent's state as it is now, and a
-/// tap goes back to it.
+/// thread's agent started. A tap goes back to it.
 struct OriginChip: View {
     let origin: ThreadOriginState
     let open: (_ threadID: String) -> Void
@@ -49,9 +44,6 @@ struct OriginChip: View {
                     .icon(.micro)
                     .foregroundStyle(Palette.textTertiary)
                     .accessibilityHidden(true)
-                StatusMark(state: origin.mark, size: 12)
-                    .frame(width: 12, height: 12)
-                    .markOwner(origin.threadID)
                 Text(origin.title)
                     .type(.caption, weight: .medium)
                     .foregroundStyle(Palette.textStrong)

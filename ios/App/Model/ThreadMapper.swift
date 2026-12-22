@@ -667,7 +667,7 @@ nonisolated enum ThreadMapper {
     ) -> ThreadOriginState? {
         guard let thread, let parent = parentRow(of: thread, listed: listed, needsDecision: needsDecision, now: now)
         else { return nil }
-        return ThreadOriginState(threadID: parent.id, title: parent.title, mark: parent.mark)
+        return ThreadOriginState(threadID: parent.id, title: parent.title)
     }
 
     /// One row of the thread list, or nil for a thread that is not shown.
@@ -680,7 +680,9 @@ nonisolated enum ThreadMapper {
         let subtitle: String
         let running: Bool
         switch phase {
-        case .starting, .waitingForMachine, .working, .running, .pausing: running = true
+        // One with a time to pause at has nothing left to do.
+        case .running: running = thread.pausesAt == nil
+        case .starting, .waitingForMachine, .working, .pausing: running = true
         case .paused, .shuttingDown, .shutDown, .failed, .refused: running = false
         }
         if phase == .failed {
@@ -797,7 +799,7 @@ nonisolated enum ThreadMapper {
         }
         switch power.phase {
         case .failed:
-            return ThreadStatusState(tone: .failed, mark: .fail, text: "Failed · send a message to retry", since: nil)
+            return ThreadStatusState(tone: .failed, mark: .fail, text: "Failed · reply to retry", since: nil)
         case .refused:
             return ThreadStatusState(tone: .failed, mark: .fail, text: power.word, since: nil)
         case .starting, .waitingForMachine:
@@ -806,7 +808,7 @@ nonisolated enum ThreadMapper {
             // A message sent to a sleeping thread is on its way: say that,
             // until the thread starts for it.
             if hasQueued { break }
-            return ThreadStatusState(tone: .idle, mark: .rest, text: power.word, since: nil)
+            return ThreadStatusState(tone: .idle, mark: .sleep, text: power.word, since: nil)
         case .working, .running, .pausing:
             break
         }
@@ -816,8 +818,8 @@ nonisolated enum ThreadMapper {
         guard let end = timeline.lastTurnEnd else { return nil }
         switch end.outcome {
         case .done:
-            let cost = end.completed.usage.map { " · " + money($0.modelCostUSDMicros) } ?? ""
-            return ThreadStatusState(tone: .done, mark: .done, text: "Done\(cost)", since: nil)
+            let time = end.completed.durationMs > 0 ? " in " + durationText(end.completed.durationMs) : ""
+            return ThreadStatusState(tone: .done, mark: .done, text: "Done\(time)", since: nil)
         case .stopped:
             return ThreadStatusState(tone: .idle, mark: .stop, text: "Stopped", since: nil)
         case .failed:
@@ -828,15 +830,13 @@ nonisolated enum ThreadMapper {
     }
 
     /// What an open turn is doing, as its open items say. The main agent's
-    /// latest open item decides the mark: reasoning is thinking, a call on
-    /// the files channel is writing (reading or editing a file), anything
-    /// else is working. Subagents still running are its helpers, at most
-    /// three of them drawn.
+    /// latest open item decides the mark, and with none open the model is
+    /// about to go on: it thinks. Subagents still running are its helpers.
     ///
     /// The words stay: steps come and go several times a second, and which
     /// one it is at is told where the steps are, in the timeline's live row.
     static func activity(_ timeline: ThreadTimeline) -> (mark: StatusMarkState, helpers: Int, text: String) {
-        var mark = StatusMarkState.work, helpers = 0
+        var mark = StatusMarkState.think, helpers = 0
         for open in timeline.openItems {
             guard case .item(let item)? = timeline.itemEntry(id: open.itemID)?.kind else { continue }
             switch item.item.detail {
@@ -845,8 +845,8 @@ nonisolated enum ThreadMapper {
             case .toolCall, .reasoning, .agentMessage, .unknown: mark = item.item.mark
             }
         }
-        let text = helpers == 0 ? "Working" : helpers == 1 ? "Running a helper" : "Running \(helpers) helpers"
-        return (mark, min(3, helpers), text)
+        guard helpers > 0 else { return (mark, 0, "Working") }
+        return (.help, helpers, helpers == 1 ? "Running a helper" : "Running \(helpers) helpers")
     }
 
     private static func step(

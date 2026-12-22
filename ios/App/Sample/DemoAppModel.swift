@@ -10,7 +10,7 @@ import Observation
 /// machine-control | machine-elsewhere | artifact-video | artifact-image | artifact-text |
 /// artifact-diff | artifact-pdf | artifact-file | settings | github | secrets |
 /// delete-account | files | diff | terminal | idle | working | paused |
-/// shutdown | machine-asleep | task-output | tasks-list | agent-sheet |
+/// shutdown | offline-thread | machine-asleep | task-output | tasks-list | agent-sheet |
 /// <thread id>`. Background work's threads are in `SampleBackground`. `machine-asleep` opens a
 /// paused machine's panel, whose screen and terminal start it on a tap;
 /// `machine-elsewhere` one whose control another device took.
@@ -67,6 +67,9 @@ final class DemoAppModel: AppModel {
         case "notallowed": session = .notAllowed(email: SampleData.account, server: SampleData.server)
         case "new": break
         case "offline": newThread.connection = .offline
+        case "offline-thread":
+            threads["node22"]?.connection = .offline
+            select("node22")
         case "run": startDemo(text: Self.request, repo: SampleData.repos[0])
         case "decision": startDemo(text: Self.request, repo: SampleData.repos[0], hurried: true)
         case "done", "idle":

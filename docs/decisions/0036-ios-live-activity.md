@@ -12,7 +12,8 @@ The owner, on what it is for:
 
 The first version drew the machine's screen in dots. "random dot bs", they
 said, "i have no idea what half of this represent". So there is no picture:
-plain words, and the blocks mark.
+plain words, and the blocks mark (since
+[0037](0037-ios-one-line.md): the line).
 
 ## What was decided
 

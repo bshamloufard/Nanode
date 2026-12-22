@@ -56,8 +56,9 @@ This is what a thread looks like since, and why. How it is coloured is
    fold into the sentence above. When the agent speaks or the turn ends,
    they fold too. So the page does not grow with the work.
 
-4. **One live row, from a turn's first moment to its last.** The status
-   mark, what is being done, the turn's clock, and the last line the work
+4. **One live row, from a turn's first moment to its last.** (Its mark
+   went, and the header names the kind of work:
+   [0037](0037-ios-one-line.md).) The status mark, what is being done, the turn's clock, and the last line the work
    itself said. It turns into how the turn ended. While the reader is
    somewhere back in the thread, its mark and words stand in a small pill
    over the composer, and a tap goes there. The header says only

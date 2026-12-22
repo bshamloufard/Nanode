@@ -71,7 +71,8 @@ nonisolated struct MachinePowerState: Sendable, Equatable {
         switch phase {
         case .starting, .waitingForMachine: .boot
         case .working: .work
-        case .running, .pausing, .paused, .shuttingDown, .shutDown: .rest
+        case .running, .pausing: .rest
+        case .paused, .shuttingDown, .shutDown: .sleep
         case .failed, .refused: .fail
         }
     }
