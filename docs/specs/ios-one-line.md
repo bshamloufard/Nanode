@@ -1,0 +1,84 @@
+# Spec: the app says it in blur, one line and words
+
+The new look of the iOS app, built in five parts. The design (pictures,
+films and a prototype) is the owner's and is not in this repository; what
+has to outlast it is written here and in decision 0037.
+
+## What must hold
+
+1. **Blur means "not now".** What you turn to is sharp, the rest is soft.
+2. **One line and two dots say what the agent is doing.** It is always the
+   same line: it bends from one status into the next. Done, it closes into
+   a ring and stands still.
+3. **The thread is words.** No icons, no drawings. A sentence opens to its
+   steps, a finished run folds into one sentence, a pinch does either for
+   the whole thread. A question stands on the page.
+4. **The header says what is going on**, and opens into what the run read,
+   changed, checked, asked and shipped.
+5. **The machine's side is history's twin**: its rows part where the agent
+   works, and the glass clears there.
+
+Not wanted: 3D, a check mark for success, a framed window on the machine's
+side, a side that is mostly empty, anything that moves once work is over.
+The sidebar, the thread's type and spacing, the bubbles, the composer and
+the colours stay.
+
+Every rule in [`ios-handoff.md`](../ios-handoff.md), section 8, stays, and
+so does rule 7 of decision 0036. Approve takes no tap until its word has
+stood for half a second and the whole question has been on the screen.
+
+## Tried first, on an iPhone 18 Pro (iOS 27.3, optimised)
+
+| | Frames | Median | p95 | Worst | Over 17 ms |
+| --- | --- | --- | --- | --- | --- |
+| The machine's rows parting, turned round halfway | 1,683 | 8.3 | 8.3 | 16.7 | 0 |
+| A pinch over 60 runs (722 rows), six times | 1,202 | 8.3 | 8.3 | 21.2 | 1 |
+| The same before each row was uncovered only as far as it is open | six pinches | 8.3 | 8.3 | 25.0 | 2 |
+
+- **Rows**: one full-screen variable blur, whose mask is one pixel wide and
+  is drawn again each frame.
+- **Pinch**: the plain lazy list, with every row's height worked out from
+  the pinch and the scroll put right by what the rows above gained. The row
+  between the fingers stays within 4 pt and ends within 0.2 pt. Making the
+  rows still takes the main thread up to 30 ms at a few moments, so part 2
+  gets them ready before the pinch starts.
+- Did not work: a layer with only the runs nearby (it stalled for
+  100–170 ms as it came up), and SwiftUI holding a row by its id (it lost
+  it by up to 350 pt).
+
+## The parts
+
+1. **The line**, wherever the app shows a status, the Lock Screen too.
+2. **The thread and its questions.**
+3. **The header** and its panel.
+4. **The machine.**
+5. **The start page, sheets, menus and changes.** Settings and sign-in wait.
+
+A part is done when it looks and moves like the design, no frame is longer
+than 17 ms on a phone, nothing runs while a thread is at rest, and its tests
+pass. What a part replaces goes in the same commit.
+
+## Part 1: the line
+
+- **The rig** is a chain of 168 joints. A pose is the direction at each, the
+  chain's length and its middle. Twelve drawings a second, twenty-four
+  while it bends. `AppTests/line.json` has the design's own points for every
+  drawing, and the port is tested against them.
+- **Core Animation plays it.** An act is worked out once, as paths every
+  mark shares. The app does nothing per frame, and a mark that is over is
+  one still path. This replaces the Metal renderer and its clock.
+- **What stands still**: nothing going on, asleep, done, failed, stopped.
+  The last three play once, and only if they were seen to happen. With
+  Reduce Motion every status is one still drawing.
+- **Which act**: from what a step is (`StepWords.kind`), so the line and the
+  words cannot disagree. History knows only that a thread needs you, failed,
+  starts, works or rests, and shows no more than that.
+- **Sizes**: 33 × 22 in rows, 48 × 32 in the header and on sheets. Nothing
+  smaller. Where there was a mark of 12 to 16 points the words say it.
+- **The header** has the line to the left of the title, and names the kind
+  of work under it. A new kind shows once it has lasted half a second and
+  stays for two. A question, a failure and the end show at once.
+- **The thread loses its status marks now**, because the old ones are gone.
+  The symbols beside opened steps go in part 2.
+- **Lock Screen**: iOS plays one change per update and nothing in between,
+  so there the line goes from drawing to drawing.
