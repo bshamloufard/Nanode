@@ -82,3 +82,40 @@ pass. What a part replaces goes in the same commit.
   The symbols beside opened steps go in part 2.
 - **Lock Screen**: iOS plays one change per update and nothing in between,
   so there the line goes from drawing to drawing.
+
+## Part 2: the thread and its questions
+
+- **Words only.** The symbols and points beside opened steps, the cross in a
+  sentence, the arrow at a push, the ticks under a helper and the symbol by a
+  question's note go. What failed is in red words. Opened steps stand 20
+  points in, beside one plain line.
+- **Three lengths.** *Summary*: what the user said, each run in one sentence,
+  its last words and how it ended. *Story*: every stretch of work in a
+  sentence, which is how a thread rests. *Steps*: every sentence open.
+  A pinch takes the whole thread one length further. A tap on "Done" folds
+  its own run, a tap on the run's sentence opens it, a tap on a sentence
+  opens its steps, and a tap on a step opens the thing itself under it.
+- **What a summary leaves out it does not hide.** Cards, helpers, notices and
+  what failed beside the work stay at every length. A run whose beginning is
+  not loaded has no summary, as it would look complete.
+- **One place knows how far everything is open** (`Folding`). Row heights
+  follow from it, so a pinch and a tap can be stopped and turned round. The
+  row that was touched stays where it is: the scroll is put right, before
+  each frame, by what the rows above it gain.
+- **A question stands on the page**, without a box, and the rest goes soft.
+  Deny and Approve take the composer's place. This replaces the card and the
+  decision sheet.
+
+What stays safe:
+
+- Approve and Deny answer the one question on the screen, by its id. They are
+  there only while it is, and only once all of it has been.
+- Neither takes a tap until its word has stood for half a second: Approve
+  stands where Stop was.
+- "Reply instead" brings the composer back, and Stop with it. A draft stays.
+- A push that Nanode holds back is never put as the agent's words.
+
+Tested: which rows each length has, the run's sentence, how far things are
+open through a pinch that turns round, when a question can be answered.
+Watched: long and empty threads, a failure, offline, the smallest and largest
+iPhone, large text, Reduce Motion, VoiceOver.
