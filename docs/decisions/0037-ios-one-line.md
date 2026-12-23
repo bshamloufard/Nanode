@@ -81,6 +81,33 @@ a message, and starting a thread from the middle of one.
 Known and small: under the answers VoiceOver still finds the composer's
 field. Using it does what "Reply instead" does.
 
+## 3. The header
+
+- **It grows instead of opening something.** One value (`GrowingGlass.open`)
+  has the glass, its words, the line in it and the two buttons beside it,
+  so a tap half-way turns all of it round. The thread behind goes soft with
+  the sidebar's own blur. The composer stays sharp: Stop is there.
+- **It counts the last run, from its steps** (`RunTally`), read as the
+  thread reads them. It never says more than is known: "at least 3 files"
+  while the run's beginning is not loaded, no time and no cost while there
+  is no connection, and nothing at all for what the run has none of.
+- **One sort of work in focus** is the thread at its middle length with a
+  few sentences kept open (`Folding.go(to:keeping:)`), so a pinch or
+  another length takes it from there like any other.
+- **Answers are never under it.** With the panel open, or anything but the
+  question in focus, Deny and Approve are gone and Stop is there. They come
+  back as they came at first, with their half second.
+- **What is happening now stands under the lazy stack, not in it.** The
+  focus moves the page by itself, and in the stack that row could end up
+  just past what SwiftUI keeps laid out: it was measured, dropped, guessed
+  at and measured again, for good, as soon as VoiceOver or a test read the
+  page. *Tried first:* going there in small steps, which only made it
+  rarer.
+
+What moved: the header used to open the machine's power sheet, which is in
+the machine's menu, and the task it waits for, which now opens from the
+panel's words. With a question out of sight a tap still goes there.
+
 ## How it was checked
 
 The line:
@@ -107,3 +134,19 @@ The thread:
   longest 25 ms, nearly all in the first three frames of a pinch, when the
   rows it will show are made. The row between the fingers stayed within
   0.3 of a point. Small changes came after; it was not measured again.
+
+The header:
+
+- `RunTallyTests` for what it counts, `FoldingTests` for the focus and for a
+  length turned round on its way; `ThreadFoldingTests` opens it, keeps one
+  sort of work in focus, and finds nothing to approve with under it.
+- Watched beside the design frame by frame, opening, closing and turned
+  round half-way; with a failure, a question, a sleeping machine and no
+  connection, on the smallest and largest iPhone, with the largest text and
+  with Reduce Motion.
+- Counting a run of 400 steps takes 27 ms once and 0.2 ms after that.
+- On an iPhone 18 Pro (iOS 27.3, optimised), moved by a script while its
+  screen ran at 60 Hz: 32 moves without a late frame on the way. The frame
+  that answers the tap takes 20 to 45 ms, before anything moves. At 120 Hz
+  only the first three moves were measured: 6 of 350 frames took longer
+  than 17 ms.

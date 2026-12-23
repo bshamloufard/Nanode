@@ -455,14 +455,16 @@ nonisolated final class WorkReader {
 
     func story(of work: WorkState) -> WorkStory {
         if let last, last.work == work { return last.story }
-        let story = WorkStory(work, isRun: isRun) { step in
-            if let known = words[step.id] { return known }
-            let read = StepWords(step)
-            if step.status != .running { words[step.id] = read }
-            return read
-        }
+        let story = WorkStory(work, isRun: isRun, words: words(of:))
         last = (work, story)
         return story
+    }
+
+    func words(of step: StepState) -> StepWords {
+        if let known = words[step.id] { return known }
+        let read = StepWords(step)
+        if step.status != .running { words[step.id] = read }
+        return read
     }
 }
 

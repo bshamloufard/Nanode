@@ -15,7 +15,7 @@ struct ThreadView: View {
     @Binding var sheetUp: Bool
 
     @State private var page = ThreadPage()
-    /// The machine sheet, opened from the header's status line.
+    /// The machine sheet, opened from the machine's menu.
     @State private var machineSheetUp = false
     @State private var workspaceMode: WorkspaceMode?
     @State private var terminalUp = false
@@ -64,14 +64,13 @@ struct ThreadView: View {
             )
         )
         .confirmsLinks()
+        .overlay { HeaderMist(page: page) }
         .safeAreaBar(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 ThreadHeader(
-                    threadID: state.id, title: state.title, connection: state.connection, status: state.status, power: state.power,
-                    pendingApprovalID: state.pendingApproval?.id,
-                    openSidebar: openSidebar, openScreen: openMachine, openPower: presentMachineSheet,
-                    openWorkspace: { workspaceMode = $0 }, openTasks: { tasksRoute = $0 },
-                    openTerminal: { terminalUp = true }, openDecision: { page.follows = true }
+                    page: page, openSidebar: openSidebar, openScreen: openMachine, openPower: presentMachineSheet,
+                    openWorkspace: { workspaceMode = $0 }, openTasks: { tasksRoute = .list },
+                    openTerminal: { terminalUp = true }
                 )
                 .equatable()
                 if let origin = state.origin {
@@ -87,6 +86,13 @@ struct ThreadView: View {
                 tasks: state.tasks, turnOpen: state.turnOpen, model: state.model, page: page,
                 openTask: { tasksRoute = .output(taskID: $0) },
                 send: actions.send, stop: actions.abort, changeModel: actions.changeModel, decide: actions.decide
+            )
+            .equatable()
+        }
+        .overlay {
+            HeaderPanel(
+                state: state, page: page, isOpen: page.isTold,
+                openTask: { tasksRoute = .output(taskID: $0) }, loadOlder: actions.loadOlder
             )
             .equatable()
         }
@@ -180,98 +186,9 @@ struct ThreadView: View {
     }
 }
 
-// The header and the composer stay as they are while the timeline streams:
-// each is a view of its own, equal while what it shows is. Their closures
-// are stable in effect, as the timeline's handlers are.
-
-/// What the thread is doing, beside the title and under it; the connection's
-/// state while it is not live, as that makes it stale.
-private struct ThreadHeader: View, Equatable {
-    let threadID: String
-    let title: String
-    let connection: ConnectionState
-    let status: ThreadStatusState?
-    let power: MachinePowerState
-    let pendingApprovalID: String?
-    let openSidebar: () -> Void
-    let openScreen: () -> Void
-    let openPower: () -> Void
-    let openWorkspace: (WorkspaceMode) -> Void
-    let openTasks: (TasksRoute) -> Void
-    let openTerminal: () -> Void
-    let openDecision: () -> Void
-
-    /// What the turn is doing changes with every word of output; the
-    /// header says only what sort of thing it is.
-    nonisolated static func == (a: ThreadHeader, b: ThreadHeader) -> Bool {
-        a.threadID == b.threadID && a.title == b.title && a.now == b.now && a.power == b.power
-            && a.pendingApprovalID == b.pendingApprovalID && a.status?.taskID == b.status?.taskID
-    }
-
-    var body: some View {
-        Paced(value: now, pace: Now.pace) { now in
-            ScreenHeader(title: title, status: status(now)) {
-                IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
-            } trailing: {
-                MachineMenu(
-                    openScreen: openScreen, open: openWorkspace,
-                    openTasks: { openTasks(.list) }, openPower: openPower, openTerminal: openTerminal)
-            }
-        }
-    }
-
-    /// The line and its words.
-    nonisolated private struct Now: Equatable {
-        var threadID: String
-        var mark: StatusMarkState
-        var helpers = 0
-        /// Nil while the machine's own say it, which may count down.
-        var words: String?
-
-        /// Steps come and go in a blink. A kind of work is told once it has
-        /// lasted a little, and then stays long enough to be read; a
-        /// question and an end are told at once.
-        @MainActor static func pace(_ shown: Now, _ next: Now) -> Pace {
-            guard shown.threadID == next.threadID, shown.mark.isWork, next.mark.isWork else { return .atOnce }
-            return Pace(stay: .seconds(2), settle: .milliseconds(500))
-        }
-    }
-
-    nonisolated private var now: Now {
-        switch connection {
-        case .offline: Now(threadID: threadID, mark: .offline, words: "Offline")
-        case .connecting: Now(threadID: threadID, mark: .boot, words: "Connecting…")
-        case .live:
-            if let status {
-                Now(threadID: threadID, mark: status.mark, helpers: status.helpers, words: status.kind)
-            } else {
-                Now(threadID: threadID, mark: power.mark)
-            }
-        }
-    }
-
-    /// A tap opens more about it: the decision waiting, the task waited for,
-    /// or the machine.
-    private func status(_ now: Now) -> HeaderStatus {
-        var line = HeaderStatus(
-            mark: now.mark, helpers: now.helpers, owner: threadID,
-            text: { now.words ?? power.headline(now: $0) }, ticks: now.words == nil && power.counts)
-        guard connection == .live else { return line }
-        if pendingApprovalID != nil {
-            line.hint = "Goes to the question"
-            line.action = openDecision
-        } else if let taskID = status?.taskID {
-            line.hint = "Shows the task's output"
-            line.action = { openTasks(.output(taskID: taskID)) }
-        } else {
-            line.hint = "Shows whether the machine is running and what it costs"
-            line.action = openPower
-        }
-        return line
-    }
-}
-
-/// The running tasks over the composer.
+/// The running tasks over the composer. It stays as it is while the
+/// timeline streams, equal while what it shows is. Its closures are stable
+/// in effect, as the timeline's handlers are.
 private struct ThreadBottomBar: View, Equatable {
     let tasks: TasksState
     let turnOpen: Bool
@@ -310,31 +227,5 @@ private struct ThreadBottomBar: View, Equatable {
     private var answers: Answers? {
         guard page.canAnswer, let id = page.asked else { return nil }
         return Answers(approvalID: id) { decide(id, $0) }
-    }
-}
-
-/// The header's machine button: what is on the thread's machine. Its
-/// screen, its files, its changes, the tasks running on it, whether it is
-/// on and what that costs, and, last, a terminal in it.
-private struct MachineMenu: View {
-    let openScreen: () -> Void
-    let open: (WorkspaceMode) -> Void
-    let openTasks: () -> Void
-    let openPower: () -> Void
-    let openTerminal: () -> Void
-
-    var body: some View {
-        Menu {
-            Button("Screen", systemImage: "display", action: openScreen)
-            Button("Files", systemImage: "folder") { open(.files) }
-            Button("Changes", systemImage: "plusminus") { open(.changes) }
-            Button("Tasks", systemImage: "square.stack.3d.up", action: openTasks)
-            Divider()
-            Button("Power and cost", systemImage: "power", action: openPower)
-            Button("Terminal", systemImage: "terminal", action: openTerminal)
-        } label: {
-            Glyph("display").iconControl(.glass)
-        }
-        .accessibilityLabel("Machine")
     }
 }

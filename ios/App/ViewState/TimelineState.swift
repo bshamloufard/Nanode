@@ -203,6 +203,7 @@ nonisolated struct TurnEndState: Identifiable, Sendable, Equatable {
     var outcome: TurnOutcome
     /// "2m 4s · $0.38": how long it took and what it cost.
     var detail: String?
+    var cost: String? = nil
 }
 
 nonisolated enum TurnOutcome: Sendable, Hashable {

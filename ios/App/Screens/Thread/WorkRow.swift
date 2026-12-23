@@ -34,6 +34,7 @@ struct WorkSentence: View {
 
     @State private var reader = WorkReader()
     @State private var earlierReader = WorkReader()
+    @Environment(\.onlySort) private var only
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -47,6 +48,8 @@ struct WorkSentence: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        // Its steps tell which of them it is about.
+        .off(only != nil && story.only == nil)
     }
 
     /// Nil where there is nothing more to see.
@@ -185,6 +188,7 @@ struct WorkRail: View {
     /// More follows below: the line does not end here.
     var goesOn = false
     let open: (WorkBeat) -> Void
+    @Environment(\.onlySort) private var only
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -203,6 +207,7 @@ struct WorkRail: View {
                     .padding(.top, TimelineLayout.hold)
                     .padding(.bottom, goesOn ? 0 : TimelineLayout.hold)
                     .padding(.leading, 1)
+                    .off(only != nil, blur: 0)
                     .accessibilityHidden(true)
             }
         }
@@ -227,6 +232,7 @@ private struct BeatRows: View {
     let folding: Folding
     let isBrief: Bool
     let open: (WorkBeat) -> Void
+    @Environment(\.onlySort) private var only
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -246,6 +252,7 @@ private struct BeatRows: View {
                 }
             }
         }
+        .off(only != nil && WorkSort(beat.kind) != only, blur: 3.1)
     }
 
     /// Nil where there is nothing more to see. One that started a task

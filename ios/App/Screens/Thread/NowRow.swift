@@ -59,7 +59,7 @@ struct NowRow: View {
     // MARK: The words
 
     /// What the row says.
-    private struct Words: Equatable {
+    struct Words: Equatable {
         /// Empty while the agent writes: the page says that by itself.
         var text = ""
         var line: StatusLine?

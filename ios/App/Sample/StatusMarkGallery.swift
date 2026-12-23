@@ -3,7 +3,8 @@ import SwiftUI
 
 /// Every status in a header and in a row, for judging the line beside its
 /// design. Debug builds only: `-statusMarks` shows all of them at once,
-/// `-statusMarks turns` one header going from status to status.
+/// `-statusMarks turns` one going from status to status, as the header and
+/// its panel have it.
 struct StatusMarkGallery: View {
     /// What the launch arguments ask for, if anything.
     static var requested: String? {
@@ -41,13 +42,10 @@ struct StatusMarkGallery: View {
         TimelineView(.periodic(from: .now, by: 3)) { context in
             let run: [StatusMarkState] = [.sleep, .boot, .think, .read, .write, .test, .ask, .ship, .done, .rest, .work, .fail]
             let state = run[Int(context.date.timeIntervalSinceReferenceDate / 3) % run.count]
-            ScreenHeader(
-                title: "Dark mode for receipts",
-                status: HeaderStatus(mark: state, owner: "", text: { _ in state.rawValue })
-            ) {
-                HeaderSpacer()
-            } trailing: {
-                HeaderSpacer()
+            VStack(spacing: Spacing.xl) {
+                StatusMark(state: state, size: .header)
+                StatusMark(state: state, size: .panel)
+                HeaderWords { _ in state.rawValue }
             }
         }
     }

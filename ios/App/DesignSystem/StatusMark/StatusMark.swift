@@ -11,6 +11,8 @@ import UIKit
 struct StatusMark: UIViewRepresentable {
     var state: StatusMarkState
     var size = LineSize.row
+    /// How wide it stands, for one that grows (`LineSize.panel`).
+    var width: CGFloat?
     var helpers = 0
     /// Whose status it is. The line never bends from one thread's into
     /// another's.
@@ -20,9 +22,12 @@ struct StatusMark: UIViewRepresentable {
 
     func updateUIView(_ view: StatusMarkView, context: Context) {
         view.show(state, helpers: helpers, owner: owner)
+        if let width { view.width = width }
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: StatusMarkView, context: Context) -> CGSize? { size.box }
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: StatusMarkView, context: Context) -> CGSize? {
+        width.map { CGSize(width: $0, height: $0 * size.box.height / size.box.width) } ?? size.box
+    }
 }
 
 final class StatusMarkView: UIView {
@@ -36,6 +41,22 @@ final class StatusMarkView: UIView {
         didSet { if isPaused != oldValue { play() } }
     }
 
+    /// The film stays the same and is drawn smaller, with a line as thick as
+    /// that size has it: the dots are as wide as the thinnest needs them,
+    /// and a rim makes up the rest.
+    var width: CGFloat {
+        didSet {
+            guard width != oldValue else { return }
+            let scale = width / size.box.width, stroke = LineSize.stroke(at: width) / scale
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for part in [line, dots] { part.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale)) }
+            line.lineWidth = stroke
+            dots.lineWidth = LineSize.dot * (stroke - size.stroke)
+            CATransaction.commit()
+        }
+    }
+
     /// When the first drawing of the status is due, and what the line goes
     /// home from until then.
     private var start: CFTimeInterval = 0
@@ -45,6 +66,7 @@ final class StatusMarkView: UIView {
 
     init(size: LineSize) {
         self.size = size
+        width = size.box.width
         super.init(frame: CGRect(origin: .zero, size: size.box))
         isUserInteractionEnabled = false
         accessibilityElementsHidden = true
@@ -55,6 +77,8 @@ final class StatusMarkView: UIView {
         line.lineCap = .round
         line.lineJoin = .round
         dots.fillColor = UIColor(Palette.text).cgColor
+        dots.strokeColor = dots.fillColor
+        dots.lineWidth = 0
         for part in [line, dots] {
             part.contentsScale = UITraitCollection.current.displayScale
             layer.addSublayer(part)

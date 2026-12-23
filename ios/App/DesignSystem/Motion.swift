@@ -81,6 +81,9 @@ enum Motion {
     /// Something going out of focus, or coming into it.
     static let focus = Spring(duration: 2 * .pi / 10, bounce: 0)
 
+    /// The header growing into its panel.
+    static let grow = Spring(duration: 2 * .pi / 13, bounce: 0)
+
     /// The composer making way for a question's answers.
     static let answers = Spring(duration: 2 * .pi / 11, bounce: 0)
 
@@ -200,16 +203,26 @@ struct Soft: ViewModifier {
     var amount: CGFloat
     /// How much of it still shows then.
     var opacity: Double
+    var blur: CGFloat = 4.3
 
     func body(content: Content) -> some View {
         content
-            .blur(radius: 4.3 * amount)
+            .blur(radius: blur * amount)
             .opacity(1 - amount * (1 - opacity))
     }
 }
 
 extension View {
-    func soft(_ amount: CGFloat, opacity: Double = 0) -> some View { modifier(Soft(amount: amount, opacity: opacity)) }
+    func soft(_ amount: CGFloat, opacity: Double = 0, blur: CGFloat = 4.3) -> some View {
+        modifier(Soft(amount: amount, opacity: opacity, blur: blur))
+    }
+
+    /// Not what the reader turned to: soft, and as a rule it takes no taps.
+    func off(_ isOff: Bool, blur: CGFloat = 4.3, takesTaps: Bool = false) -> some View {
+        soft(isOff ? 1 : 0, opacity: 0.38, blur: blur)
+            .animation(.spring(Motion.focus), value: isOff)
+            .allowsHitTesting(!isOff || takesTaps)
+    }
 
     func riseOnAppear(delay: Double = 0) -> some View { modifier(RiseOnAppear(delay: delay)) }
 }

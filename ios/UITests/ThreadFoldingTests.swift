@@ -99,11 +99,36 @@ final class ThreadFoldingTests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6)).press(
             forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)))
         XCTAssertTrue(approve.waitForExistence(timeout: 5))
+        // Under the open panel there is Stop, and nothing to approve with.
+        let header = button(app, startsWith: "Retry the Safari")
+        header.tap()
+        XCTAssertTrue(gone(approve))
+        XCTAssertTrue(app.buttons["Stop"].waitForExistence(timeout: 3))
+        header.tap()
+        XCTAssertTrue(approve.waitForExistence(timeout: 5))
         // Until its word has stood for half a second a tap does nothing.
         let ready = Date.now.addingTimeInterval(2)
         while Date.now < ready { RunLoop.current.run(until: .now + 0.1) }
         approve.tap()
         XCTAssertTrue(button(app, startsWith: "Approved").waitForExistence(timeout: 5))
         XCTAssertFalse(approve.exists)
+    }
+
+    func testTheHeaderTellsTheRunAndKeepsOneSortOfItInFocus() {
+        let app = launch("done")
+        // With all of it there, what it changed is far up the page.
+        XCTAssertTrue(button(app, startsWith: "2 files changed").waitForExistence(timeout: 25))
+        let header = button(app, startsWith: "Retry the Safari")
+        header.tap()
+        let changed = button(app, startsWith: "Changed, 2 files")
+        XCTAssertTrue(changed.waitForExistence(timeout: 3))
+        changed.tap()
+        XCTAssertTrue(gone(changed))
+        XCTAssertTrue(button(app, startsWith: "Edited useCart.ts, ").waitForExistence(timeout: 3))
+        XCTAssertTrue(app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS %@", "Showing what it changed")).firstMatch.exists)
+        header.tap()
+        app.buttons["Summary"].tap()
+        XCTAssertTrue(app.buttons["Summary"].isSelected)
     }
 }

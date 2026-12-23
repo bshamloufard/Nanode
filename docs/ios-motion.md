@@ -148,6 +148,12 @@ Each of these was a bug in the thread screen first.
   ever and the app hangs. Rows that come and go by the dozen instead move
   the page for a frame. So a row that can be folded keeps its place in the
   stack, with all its parts in it, and only its height changes.
+- **The last row of a lazy stack** is laid out for VoiceOver wherever the page
+  is. When it stands just past what the stack keeps, SwiftUI measures it,
+  drops it and guesses its place again, and the app hangs. What is always
+  last goes under the stack, in a plain one around both.
+- **A representable's `animatableData`** is not asked for: its value jumps to
+  the end. Give it to an `Animatable` view that holds the representable.
 - **A scroll view moved between two frames** is drawn there before its rows
   are laid out for it. Move it once a frame, from the display link, along
   with the heights.

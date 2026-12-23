@@ -10,9 +10,15 @@ final class ThreadPage {
     /// It keeps to its end while the thread grows.
     var follows = true
     /// The user is writing a message: the composer is open on the keyboard.
-    var writing = false
+    var writing = false {
+        didSet { if writing { isTold = false } }
+    }
     /// Two fingers are on it.
     fileprivate(set) var isPinched = false
+    /// The header has grown into its panel, over the page.
+    var isTold = false {
+        didSet { if isTold { writing = false } }
+    }
 
     // MARK: The question
 
@@ -30,7 +36,9 @@ final class ThreadPage {
     @ObservationIgnored private var place: (id: String, top: CGFloat, bottom: CGFloat, height: CGFloat)?
 
     /// The question is on the page, and all of it has been.
-    var isAsking: Bool { asked != nil && view.isOnPage && view.isRead && !writing }
+    var isAsking: Bool {
+        asked != nil && view.isOnPage && view.isRead && !writing && !isTold && (only == nil || only?.sort == .asked)
+    }
     /// It has had a moment to come into focus.
     private var hasCome = false
     /// Deny and Approve stand where the composer was.
@@ -61,8 +69,86 @@ final class ThreadPage {
         if next != view { view = next }
     }
 
+    // MARK: One sort of work
+
+    /// All that is in focus, of the last run: its rows, first to last.
+    struct Only: Equatable {
+        let sort: WorkSort
+        let rows: [String]
+    }
+    private(set) var only: Only?
+
+    func isOff(_ row: String) -> Bool { only.map { !$0.rows.contains(row) } ?? false }
+
+    /// Keeps one sort of the last run's work in focus, open to its steps,
+    /// and goes to the first of it.
+    func keepOnly(_ sort: WorkSort, still: Bool) {
+        guard let next = only(sort), let first = next.rows.first else { return }
+        only = next
+        follows = false
+        hold.reach(first, among: rows.map(\.id)) { [self] in
+            hold.keep(first)
+            hold.show(
+                height: Part.Kind.allCases.reduce(0) { $0 + (heights[Part(row: first, kind: $1)] ?? 0) },
+                margin: Self.margin, still: still)
+            folding.go(to: 1, keeping: stretches(of: next), still: still)
+        }
+    }
+
+    /// Everything is in focus again.
+    func showAll(still: Bool) {
+        guard let first = only?.rows.first else { return }
+        only = nil
+        hold.keep(hold.last.flatMap { $0 as? String } ?? first)
+        folding.go(to: 1, still: still)
+    }
+
+    func goToEnd(still: Bool) {
+        showAll(still: still)
+        follows = true
+    }
+
+    /// Takes the thread to one of its three lengths.
+    func show(_ length: Int, still: Bool) {
+        only = nil
+        hold.keep(hold.last.flatMap { $0 as? String } ?? "")
+        folding.go(to: length, still: still)
+    }
+
+    private static let margin: CGFloat = 18
+
+    private func only(_ sort: WorkSort) -> Only? {
+        let rows = ThreadRun(lastOf: entries, hasOlder: false).rows(holding: sort, words: reader.words(of:)).map(\.id)
+        return rows.isEmpty ? nil : Only(sort: sort, rows: rows)
+    }
+
+    /// One that is a single step has nothing more to say open.
+    private func stretches(of only: Only) -> Set<Folding.Thing> {
+        Set(only.rows.compactMap { id in
+            guard case .entry(.work(let work))? = byID[id]?.content, WorkStory(work).only == nil else { return nil }
+            return .stretch(work.id)
+        })
+    }
+
+    /// What is new belongs to it too, and a new run ends it.
+    private func lookAgain() {
+        guard let only else { return }
+        let next = self.only(only.sort)
+        guard next != only else { return }
+        guard let next, next.rows.first == only.rows.first else { return showAll(still: true) }
+        self.only = next
+        hold.keep(hold.last.flatMap { $0 as? String } ?? "")
+        folding.go(to: 1, keeping: stretches(of: next))
+    }
+
     // MARK: Its rows
 
+    /// Has read the steps of the runs that were looked at up here.
+    @ObservationIgnored let reader = WorkReader()
+    /// What the rows are made of.
+    @ObservationIgnored var entries: [TimelineEntry] = [] {
+        didSet { lookAgain() }
+    }
     @ObservationIgnored let hold = ScrollHold()
     @ObservationIgnored var rows: [TimelineRowState] = [] {
         didSet { byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { $1 }) }
@@ -121,6 +207,7 @@ extension ThreadPage: FoldingPage {
     func keep(near y: CGFloat) {
         fingers = y
         isPinched = true
+        only = nil
         hold.keep(near: y, among: rows.lazy.filter { !$0.folds }.map(\.id))
     }
 
@@ -128,6 +215,8 @@ extension ThreadPage: FoldingPage {
         if let fingers { hold.move(by: y - fingers) }
         fingers = y
     }
+
+    func step(_ seconds: CGFloat) -> Bool { hold.step(seconds) }
 
     /// What the rows gain is told from how tall they stand on the page: a
     /// change can come before the one before it is laid out.

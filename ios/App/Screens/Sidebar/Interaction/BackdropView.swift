@@ -1,7 +1,8 @@
 import UIKit
 
-/// The thread going out of focus behind the list: most at the left, under
-/// the titles, and least at the right, where it keeps its shapes and glow.
+/// The thread going out of focus behind something: behind the list most at
+/// the left, under the titles, and least at the right, where it keeps its
+/// shapes and glow; behind the header's panel the same all over.
 ///
 /// Core Animation draws all of it, from the live thread. The app changes
 /// three values a frame (a radius, a tint and a scale) and never draws the
@@ -11,6 +12,9 @@ import UIKit
 /// The blur is Core Animation's variable blur, which is not public API
 /// (`CAFilter`). Where it is missing, the system's blur fades in instead.
 final class BackdropView: UIView {
+    enum Look { case leading, even }
+
+    private let look: Look
     private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
     private let veil = CALayer()
     /// The layer that holds the filter: the effect view's backdrop.
@@ -22,22 +26,23 @@ final class BackdropView: UIView {
         didSet { if progress != oldValue { apply() } }
     }
 
-    override init(frame: CGRect) {
+    init(_ look: Look = .leading) {
+        self.look = look
         let filter = Self.makeFilter()
         isVariable = filter != nil
-        super.init(frame: frame)
+        super.init(frame: .zero)
         isUserInteractionEnabled = false
         isHidden = true
         blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(blur)
         if let filter {
             filter.setValue(true, forKey: "inputNormalizeEdges")
-            filter.setValue(Self.slope, forKey: "inputMaskImage")
+            filter.setValue(look == .even ? Self.level : Self.slope, forKey: "inputMaskImage")
             backdrop?.filters = [filter]
             // The system blur's own tint and grain.
             for view in blur.subviews.dropFirst() { view.alpha = 0 }
         }
-        veil.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        veil.actions = ["contents": NSNull(), "backgroundColor": NSNull(), "bounds": NSNull(), "position": NSNull()]
         layer.addSublayer(veil)
     }
 
@@ -60,15 +65,20 @@ final class BackdropView: UIView {
         guard !isHidden else { return }
         if isVariable {
             // The layer holds its own copy of the filter: change that one.
-            backdrop?.setValue(progress * bounds.width * Self.softness, forKeyPath: "filters.variableBlur.inputRadius")
+            backdrop?.setValue(progress * (look == .even ? Self.evenRadius : bounds.width * Self.softness), forKeyPath: "filters.variableBlur.inputRadius")
         } else {
             blur.alpha = progress
         }
-        veil.contents = Veil.image(progress)
+        if look == .even {
+            veil.backgroundColor = UIColor(white: 12 / 255, alpha: 0.44 * progress).cgColor
+        } else {
+            veil.contents = Veil.image(progress)
+        }
     }
 
     /// The blur's radius at the left edge, as a share of the width.
     private static let softness: CGFloat = 50 / 664
+    private static let evenRadius: CGFloat = 14
 
     private static func makeFilter() -> NSObject? {
         let make = NSSelectorFromString("filterWithType:")
@@ -78,6 +88,7 @@ final class BackdropView: UIView {
 
     /// How the radius falls across the width, as opacity: to about a quarter at the right.
     private static let slope = Strip.image { x in (0, 1 - 0.73 * x) }
+    private static let level = Strip.image { _ in (0, 1) }
 }
 
 /// A very dark translucent material over the blurred thread: it lifts the

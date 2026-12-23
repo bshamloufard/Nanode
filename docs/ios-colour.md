@@ -134,7 +134,7 @@ Four signals, one colour each, and a fifth state with no hue.
   all clear Lc 45 on `raised`, the floor for a small glyph.
 - The hues are private to `Palette.swift`. A screen cannot write `blue`.
   It writes `Tone.agent.color`, or better, passes a `Tone` to a component
-  (`StatusLabel`, `HeaderStatus`, `.flagged(_:)`). A colour therefore
+  (`StatusLabel`, `StatusMark`, `.flagged(_:)`). A colour therefore
   always has a reason, and the reason is in the code.
 
 **Colour a mark, never a sentence.** A mark is the smallest thing that
@@ -289,7 +289,8 @@ text to read, so every sheet is solid `background`, the system's.
 - It takes no hue and no ring. What a bar reports is said by the mark and
   the words inside it.
 - **Words over a page stand on glass.** A thread's title is a pill of it,
-  beside its two buttons. Where nothing passes under a header (the
+  beside its two buttons, and grows into the panel that says what the run
+  has come to. Where nothing passes under a header (the
   machine panel), its title needs none.
 - Text and marks on glass follow the same ladder as everywhere else.
 

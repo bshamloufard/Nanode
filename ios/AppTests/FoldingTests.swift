@@ -83,6 +83,38 @@ struct FoldingTests {
         #expect(folding.isOpen(part))
     }
 
+    @Test func aLengthCanKeepSomethingOpenThatItDoesNotHave() {
+        let folding = Folding(), other = Folding.Thing.stretch("other")
+        folding.toggle(other, at: "row", still: true)
+        folding.go(to: 1, keeping: [stretch], still: true)
+        folding.tick(1 / 60)
+        #expect(folding.isOpen(stretch) && folding.share(stretch) == 1)
+        #expect(folding.share(other) == 0)
+        // From the summary the run opens, and what is kept with it.
+        folding.go(to: 0, still: true)
+        folding.tick(1 / 60)
+        #expect(folding.share(run) == 0 && folding.share(stretch) == 0)
+        folding.go(to: 1, keeping: [stretch], still: true)
+        folding.tick(1 / 60)
+        #expect(folding.share(run) == 1 && folding.share(stretch) == 1)
+        folding.go(to: 1, still: true)
+        folding.tick(1 / 60)
+        #expect(folding.share(stretch) == 0)
+    }
+
+    @Test func aLengthTurnsRoundOnItsWay() {
+        let folding = Folding()
+        folding.go(to: 2)
+        for _ in 0..<12 { folding.tick(1 / 60) }
+        let way = folding.position
+        #expect(way > 1 && way < 2)
+        folding.go(to: 1)
+        folding.tick(1 / 60)
+        #expect(abs(folding.position - way) < 0.1)
+        for _ in 0..<120 { folding.tick(1 / 60) }
+        #expect(folding.position == 1 && folding.share(stretch) == 0)
+    }
+
     @Test func aSpringArrivesWithoutPassingItsGoal() {
         var spring = Damped(0, goal: 1, pace: 9)
         var last: CGFloat = 0

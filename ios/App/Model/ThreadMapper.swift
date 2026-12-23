@@ -1011,15 +1011,16 @@ nonisolated enum ThreadMapper {
     private static func turnEnd(_ end: TurnCompleted, id: String) -> TurnEndState {
         var bits: [String] = []
         if end.durationMs > 0 { bits.append(durationText(end.durationMs)) }
-        if let usage = end.usage, usage.modelCostUSDMicros > 0 { bits.append(money(usage.modelCostUSDMicros)) }
+        let cost = end.usage.flatMap { $0.modelCostUSDMicros > 0 ? money($0.modelCostUSDMicros) : nil }
+        if let cost { bits.append(cost) }
         let detail = bits.isEmpty ? nil : bits.joined(separator: " · ")
         if end.status == .completed {
-            return TurnEndState(id: id, outcome: .completed, detail: detail)
+            return TurnEndState(id: id, outcome: .completed, detail: detail, cost: cost)
         }
         if end.status == .aborted {
-            return TurnEndState(id: id, outcome: .stopped(reason: end.stopReason), detail: detail)
+            return TurnEndState(id: id, outcome: .stopped(reason: end.stopReason), detail: detail, cost: cost)
         }
-        return TurnEndState(id: id, outcome: .failed(message: end.failure), detail: detail)
+        return TurnEndState(id: id, outcome: .failed(message: end.failure), detail: detail, cost: cost)
     }
 
     /// The states worth a line in the conversation; the rest only move the

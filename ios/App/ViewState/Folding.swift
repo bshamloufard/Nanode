@@ -37,6 +37,9 @@ final class Folding {
     private(set) var isReady = false
     /// What the reader opened or folded against the length.
     private var opened: [Thing: Bool] = [:]
+    /// What stands open once the thread is at the length it goes to, though
+    /// that does not have it.
+    private var kept: Set<Thing> = []
     /// What of it is on its way, and how far it is.
     private var moving: [Thing: CGFloat] = [:]
     /// The length as it is drawn.
@@ -59,26 +62,36 @@ final class Folding {
 
     func isOpen(_ thing: Thing) -> Bool {
         let rests = thing.share(at: CGFloat(length)) == 1
-        return length == base ? opened[thing] ?? rests : rests
+        return length == base ? opened[thing] ?? rests : rests || kept.contains(thing)
     }
 
     func share(_ thing: Thing) -> CGFloat {
         if let share = moving[thing] { return share }
-        guard let open = opened[thing] else { return thing.share(at: drawn) }
+        let open = opened[thing], isKept = kept.contains(thing)
+        if open == nil, !isKept { return thing.share(at: drawn) }
         // By hand it stands where the length does not have it, and goes
         // from there to where the next length does.
-        let by = drawn - CGFloat(base), way = abs(by)
-        if case .part = thing { return open ? 1 : 0 }
-        if way >= 1 { return thing.share(at: drawn) }
-        return (open ? 1 : 0) * (1 - way) + thing.share(at: CGFloat(base) + (by < 0 ? -1 : 1)) * way
+        let by = drawn - CGFloat(base), way = min(1, abs(by))
+        if case .part = thing { return open == true ? 1 : 0 }
+        let from = open.map { $0 ? 1 : 0 } ?? thing.share(at: CGFloat(base))
+        let to = isKept ? 1 : thing.share(at: way < 1 ? CGFloat(base) + (by < 0 ? -1 : 1) : drawn)
+        return from * (1 - way) + to * way
     }
+
+    /// The length as it is drawn, 0 to 2.
+    var position: CGFloat { min(2, max(0, drawn)) }
 
     // MARK: A tap
 
     /// Opens or folds one thing. `row` stays where it is on the page.
     func toggle(_ thing: Thing, at row: String, still: Bool = false) {
-        let share = share(thing), open = !isOpen(thing)
         page?.keep(row)
+        turn(thing, still: still)
+        run()
+    }
+
+    private func turn(_ thing: Thing, still: Bool) {
+        let share = share(thing), open = !isOpen(thing)
         moving[thing] = share
         opened[thing] = open
         let goal: CGFloat = open ? 1 : 0
@@ -86,6 +99,27 @@ final class Folding {
         if still { spring = Damped(goal, goal: goal, pace: thing.pace) }
         spring.goal = goal
         springs[thing] = spring
+    }
+
+    // MARK: A length
+
+    /// Takes the thread to a length, with what was opened by hand put back
+    /// and only `kept` open against it.
+    func go(to length: Int, keeping kept: Set<Thing> = [], still: Bool = false) {
+        let goal = CGFloat(length)
+        self.length = length
+        self.kept = length == base ? [] : kept
+        if drawn != goal || spring != nil {
+            var spring = spring ?? Damped(drawn, pace: 9)
+            if still { spring = Damped(goal, goal: goal, pace: 9) }
+            spring.goal = goal
+            self.spring = spring
+        }
+        if length == base {
+            for thing in kept.union(opened.keys) where !thing.isPart {
+                if isOpen(thing) != (kept.contains(thing) || thing.share(at: goal) == 1) { turn(thing, still: still) }
+            }
+        }
         run()
     }
 
@@ -154,7 +188,7 @@ final class Folding {
             return
         }
         // The page is let go once the last of it is laid out.
-        let isDone = spring == nil && springs.isEmpty && pinch == nil
+        let isDone = page?.step(seconds) ?? true && spring == nil && springs.isEmpty && pinch == nil
         if let pinch { page?.move(to: pinch.y) }
         change {
             if let pinch { drawn = pinch.length }
@@ -178,7 +212,9 @@ final class Folding {
         drawn = CGFloat(length)
         guard length != base else { return }
         base = length
-        opened = opened.filter { if case .part = $0.key { true } else { false } }
+        opened = opened.filter(\.key.isPart)
+        for thing in kept { opened[thing] = true }
+        kept = []
     }
 
     private func stop() {
@@ -222,6 +258,10 @@ private nonisolated extension Folding.Thing {
     var pace: CGFloat {
         if case .run = self { 9 } else { 11 }
     }
+
+    var isPart: Bool {
+        if case .part = self { true } else { false }
+    }
 }
 
 /// What a page does for a ``Folding``.
@@ -232,6 +272,8 @@ protocol FoldingPage: AnyObject {
     func keep(_ row: String)
     func keep(near y: CGFloat)
     func move(to y: CGFloat)
+    /// Takes the row it keeps to where that is to be; true once it is there.
+    func step(_ seconds: CGFloat) -> Bool
     /// Makes a change and has the page follow it.
     func follow(_ change: () -> Void)
     func letGo()
@@ -264,7 +306,7 @@ nonisolated struct Damped: Sendable, Equatable {
 
 /// The display's frames, at its full rate, for as long as this is held.
 @MainActor
-private final class Frames {
+final class Frames {
     private var link: CADisplayLink?
     private var last: CFTimeInterval = 0
     private let step: (_ seconds: CGFloat) -> Void

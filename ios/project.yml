@@ -234,6 +234,7 @@ targets:
       - path: App/Model/LineDiff.swift
       - path: App/Model/DiffParser.swift
       - path: App/Model/WorkStory.swift
+      - path: App/Model/RunTally.swift
       - path: App/Model/StepEvidence.swift
       - path: App/Model/TurnReading.swift
       - path: App/Model/MarkdownBlocks.swift

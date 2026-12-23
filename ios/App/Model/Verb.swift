@@ -82,4 +82,6 @@ nonisolated struct Verb: Sendable, Hashable {
 nonisolated extension String {
     /// The first letter raised, the rest as it is ("edited a.ts" → "Edited a.ts").
     var sentenceStart: String { prefix(1).uppercased() + dropFirst() }
+    /// The other way round ("Exit 1" → "exit 1").
+    var sentenceMiddle: String { prefix(1).lowercased() + dropFirst() }
 }

@@ -57,21 +57,36 @@ struct TimelineList: View, Equatable {
             let ids = rows.map(\.id)
             // The earlier ones are asked for before the reader is at the first.
             let early = hasOlder ? ids.prefix(8).last : nil
-            LazyVStack(alignment: .leading, spacing: 0) {
-                if loads || keepsLoader {
-                    olderLoader(isBusy: isLoadingOlder || waits)
+            // What is happening now stands under the lazy stack. VoiceOver
+            // always wants the last row of one, and a stack that has to guess
+            // where that is can go on moving it for good: the app hangs.
+            let lazy = rows.last?.isNow == true ? rows.count - 1 : rows.count
+            VStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if loads || keepsLoader {
+                        olderLoader(isBusy: isLoadingOlder || waits)
+                    }
+                    ForEach(rows[..<lazy]) { row in
+                        FoldingRow(row: row, page: page, handlers: handlers)
+                            .scrollRow(row.id)
+                            // One that was the last has long been there.
+                            .transition(row.isNow ? .identity : .rise)
+                            .onAppear { if row.id == early { loadOlder() } }
+                    }
                 }
-                ForEach(rows) { row in
+                ForEach(rows[lazy...]) { row in
                     FoldingRow(row: row, page: page, handlers: handlers)
-                    .scrollRow(row.id)
-                    .transition(.rise)
-                    .onAppear { if row.id == early { loadOlder() } }
+                        .scrollRow(row.id)
+                        .transition(.asymmetric(insertion: .rise, removal: .identity))
                 }
                 ScrollEnd(height: Spacing.xl)
             }
             .animation(Motion.rise(reduced: reduceMotion), value: ids)
             .animation(Motion.rise(reduced: reduceMotion), value: rows.workParts)
-            .onChange(of: rows, initial: true) { page.rows = rows }
+            .onChange(of: rows, initial: true) {
+                page.rows = rows
+                page.entries = Array(entries)
+            }
         }
         .onChange(of: loads && !entries.isEmpty, initial: true) { _, now in
             if now { keepsLoader = true }
@@ -82,14 +97,20 @@ struct TimelineList: View, Equatable {
         // Two fingers fold the page, and do not scroll it as well.
         .scrollDisabled(page.isPinched)
         .gesture(PagePinch(page: page, still: reduceMotion))
+        // What is out of focus takes no taps: they come here.
+        .gesture(TapGesture().onEnded { page.showAll(still: reduceMotion) }, isEnabled: page.only != nil)
+        .accessibilityAction(.escape) { page.showAll(still: reduceMotion) }
         .overlay(alignment: .bottom) {
-            if !page.follows {
-                IconButton("arrow.down", label: "Go to the end", surface: .smokedGlass) { page.follows = true }
-                    .padding(.bottom, Spacing.xs)
-                    .transition(.opacity.combined(with: .offset(y: Spacing.s)))
+            ZStack {
+                if !page.follows {
+                    IconButton("arrow.down", label: "Go to the end", surface: .smokedGlass) { page.goToEnd(still: reduceMotion) }
+                        .padding(.bottom, Spacing.xs)
+                        .transition(.opacity.combined(with: .offset(y: Spacing.s)))
+                }
             }
+            // Of the arrow alone, and not of the page it stands over.
+            .animation(Motion.pop(reduced: reduceMotion), value: page.follows)
         }
-        .animation(Motion.pop(reduced: reduceMotion), value: page.follows)
     }
 
     /// There is, or may be, more above the rows.
@@ -132,8 +153,8 @@ private struct FoldingRow: View {
                 part(.steps) { WorkSteps(work: work, folding: page.folding, open: open) }
             }
         }
-        .soft(page.isHushed && !row.asks ? 1 : 0, opacity: 0.38)
-        .animation(.spring(Motion.focus), value: page.isHushed)
+        .environment(\.onlySort, page.only?.sort)
+        .off(page.isOff(row.id) || page.isHushed && !row.asks, takesTaps: !page.isOff(row.id))
     }
 
     @ViewBuilder
@@ -165,6 +186,10 @@ private struct FoldingRow: View {
 }
 
 private extension TimelineRowState {
+    var isNow: Bool {
+        if case .now = content { true } else { false }
+    }
+
     /// The edges at which its card goes on.
     var joins: Edge.Set {
         var edges: Edge.Set = []
