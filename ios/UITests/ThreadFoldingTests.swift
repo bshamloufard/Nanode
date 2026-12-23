@@ -122,6 +122,12 @@ final class ThreadFoldingTests: XCTestCase {
         header.tap()
         let changed = button(app, startsWith: "Changed, 2 files")
         XCTAssertTrue(changed.waitForExistence(timeout: 3))
+        // A tap beside the panel closes it, and reaches nothing behind it.
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.76)).tap()
+        XCTAssertTrue(gone(changed))
+        XCTAssertTrue(button(app, startsWith: "2 files changed").exists)
+        header.tap()
+        XCTAssertTrue(changed.waitForExistence(timeout: 3))
         changed.tap()
         XCTAssertTrue(gone(changed))
         XCTAssertTrue(button(app, startsWith: "Edited useCart.ts, ").waitForExistence(timeout: 3))

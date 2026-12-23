@@ -188,7 +188,8 @@ struct HeaderMist: View {
         Mist(open: page.isTold ? 1 : 0)
             .ignoresSafeArea()
             .animation(reduceMotion ? nil : .spring(Motion.grow), value: page.isTold)
-            .onTapGesture { page.isTold = false }
+            // The blur lets touches through, to a thread nobody can read.
+            .overlay { Color.clear.contentShape(.rect).onTapGesture { page.isTold = false } }
             .allowsHitTesting(page.isTold)
             .accessibilityHidden(true)
     }
