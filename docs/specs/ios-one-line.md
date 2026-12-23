@@ -252,5 +252,5 @@ only while a linking of this app goes on; values typed into the secure field,
 sent once and cleared, and the field kept from the password manager.
 
 Tested: the way in and back, a sheet held while it sends, the page after a
-refused save. Watched: every page and state of the demo, on the smallest and
-the largest phone, in large text, with Reduce Motion, before and after.
+refused save. Watched: every page of the demo, before and after; on the
+smallest and the largest phone, in large text and with Reduce Motion.

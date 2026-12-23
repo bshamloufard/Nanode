@@ -275,8 +275,14 @@ Settings and signing in:
   leaves and one that asks for news, a key held while it is sent, refused and
   then taken, signing out and in; on the smallest and the largest current
   iPhone.
-- Every page watched, on the smallest phone and in the largest text; the string
-  frame by frame.
+- Every page watched, four of them also on the smallest phone and four in very
+  large text; the string frame by frame, and with Reduce Motion, where it does
+  not swing. The demo has no failed load of usage or secrets, so those were
+  not seen.
+- On an iPhone 18 Pro (iOS 27.3, optimised, 120 Hz), in, out and every page
+  twice, by a script: 25 of 2,127 frames took longer than 17 ms. The longest
+  was 85 ms, the first time settings opened; after that 25 ms. The string was
+  not measured, as a script cannot pull it.
 
 At rest a thread wakes the app one to five times a second and takes about 1%
 of a core (simulator). It was not measured cleanly on a phone.
