@@ -119,3 +119,32 @@ Tested: which rows each length has, the run's sentence, how far things are
 open through a pinch that turns round, when a question can be answered.
 Watched: long and empty threads, a failure, offline, the smallest and largest
 iPhone, large text, Reduce Motion, VoiceOver.
+
+## Part 3: the header
+
+- **One piece of glass** that grows from the header into a panel, over the
+  thread, which goes soft under the sidebar's own blur. The line in it is
+  the same line, four times as wide. Glass, words and line follow one
+  value, so a tap half-way turns it round.
+- **It says what the thread's last row says**, how long that has been going
+  on, and at the end what it cost. With nothing under way it says whether
+  the machine is on.
+- **Read, Changed, Checked, Asked, Shipped** count the last run only, from
+  its own steps. While its beginning is not loaded they say "at least", and
+  the panel asks for the rest. A run of nothing but commands has no row for
+  them. What it has none of cannot be tapped.
+- **A tap on one keeps only that in focus**: the panel closes, the sentences
+  that hold such steps open, the page goes to the first, and the header says
+  "Showing what it changed". A tap on anything soft, a pinch or a length
+  brings the rest back.
+- **Summary, Story, Steps** are the lengths a pinch has.
+- **What the header opened until now stays in reach**: with a question out of
+  sight a tap still goes there; the task it waits for opens from the panel's
+  words; power and cost are in the machine's menu.
+
+What stays safe: while the panel is open, or anything but the question is in
+focus, Deny and Approve are not there. They come back as they first came,
+with their half second.
+
+Tested: the counts, a run cut at its start, focus through a change of length,
+answers under the panel. Watched as in part 2.
