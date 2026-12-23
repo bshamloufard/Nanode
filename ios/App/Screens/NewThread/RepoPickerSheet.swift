@@ -1,16 +1,20 @@
 import SwiftUI
 
-/// The repository picker once there are more than a handful: a searchable
-/// list, grouped by owner.
+/// Where the agent works: a repository, or none. More than a handful are
+/// searched, and grouped by their owner.
 struct RepoPickerSheet: View {
-    /// Up to this many, the picker is a menu.
-    static let menuLimit = 6
+    private static let handful = 6
 
     let repos: [RepoChoice]
     let selectedID: String?
     let choose: (String?) -> Void
+
     @State private var query = ""
-    @Environment(\.dismiss) private var dismiss
+    @State private var isChosen = false
+    @Namespace private var checks
+    @Environment(\.leave) private var leave
+
+    private var isLong: Bool { repos.count > Self.handful }
 
     private var shown: [RepoChoice] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
@@ -25,62 +29,46 @@ struct RepoPickerSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                if query.isEmpty {
-                    row(title: "No repository", subtitle: "The agent starts in an empty workspace", id: nil)
+        ChoicePage(title: "Where should it work?", isSearched: isLong) {
+            if isLong { search }
+            ForEach(owners, id: \.self) { owner in
+                if owners.count > 1 || isLong {
+                    SectionLabel(owner)
+                        .padding(.horizontal, Layout.edge)
+                        .padding(.top, Spacing.m)
                 }
-                ForEach(owners, id: \.self) { owner in
-                    Section(owner) {
-                        ForEach(shown.filter { $0.owner == owner }) { repo in
-                            row(title: repo.name, subtitle: repo.defaultBranch, id: repo.id)
-                        }
-                    }
-                }
+                ForEach(shown.filter { $0.owner == owner }) { row($0.name, id: $0.id) }
             }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background(Palette.background)
-            .overlay {
-                if shown.isEmpty && !query.isEmpty {
-                    ContentUnavailableView.search(text: query)
-                }
-            }
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search repositories")
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .navigationTitle("Repository")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .close) { dismiss() }
-                }
+            if query.isEmpty {
+                row("No repository", id: nil)
+            } else if shown.isEmpty {
+                Text("No repository is called that")
+                    .type(.headline)
+                    .foregroundStyle(Palette.textSecondary)
+                    .padding(.horizontal, Layout.edge)
+                    .frame(minHeight: 48)
             }
         }
-        .appSheet()
+        .allowsHitTesting(!isChosen)
     }
 
-    private func row(title: String, subtitle: String, id: String?) -> some View {
-        Button {
-            choose(id)
-        } label: {
-            HStack {
-                VStack(alignment: .leading, spacing: Spacing.xxs) {
-                    Text(title)
-                        .type(id == nil ? .rowTitle : .mono, weight: .medium)
-                        .foregroundStyle(Palette.text)
-                    Text(subtitle)
-                        .type(id == nil ? .caption : .monoTiny)
-                        .foregroundStyle(Palette.textTertiary)
-                }
-                Spacer()
-                if id == selectedID {
-                    Glyph("checkmark", size: .small)
-                }
-            }
-            .contentShape(.rect)
+    private var search: some View {
+        TextField("Search repositories", text: $query)
+            .type(.headline)
+            .foregroundStyle(Palette.text)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .submitLabel(.search)
+            .padding(.horizontal, Layout.edge)
+            .frame(minHeight: 48)
+    }
+
+    /// The check goes over to it first, and then the page. What is chosen
+    /// stays chosen: the page takes no tap on its way out.
+    private func row(_ name: String, id: String?) -> some View {
+        ChoiceRow(name: name, value: id, chosen: selectedID, checks: checks) { id in
+            isChosen = true
+            withAnimation(ChoiceMotion.check, completionCriteria: .logicallyComplete) { choose(id) } completion: { leave() }
         }
-        .listRowBackground(Palette.card)
-        .accessibilityAddTraits(id == selectedID ? .isSelected : [])
     }
 }

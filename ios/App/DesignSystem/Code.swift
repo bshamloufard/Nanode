@@ -296,7 +296,8 @@ nonisolated struct CodeDocument: Sendable {
 
 /// A document, full page: scrolls down, and sideways when `wraps` is off.
 /// Its text can be selected and copied; the line numbers cannot. A file
-/// with nothing in it says so.
+/// with nothing in it says so. Of a diff's files the one being read is in
+/// focus.
 struct CodeReader: View {
     let document: CodeDocument
     var wraps: Bool
@@ -369,11 +370,14 @@ private final class CodeReaderView: UIView, UITextViewDelegate {
     private let page = UIScrollView()
     let text = CodeTextView()
     private let gutter = CodeGutterView()
+    private let glass = FocusGlass()
     private var document: CodeDocument?
     private var wraps = true
     /// The line it opens at, held on to until the reader scrolls: the page
     /// gets its size and its bars after its text.
     private var opensAt: Int?
+    /// The lines a diff's files start at, in order.
+    private var files: [Int] = []
     /// Room under the text, for that line to be at the top however little
     /// follows it.
     private var room: CGFloat = 0
@@ -395,8 +399,6 @@ private final class CodeReaderView: UIView, UITextViewDelegate {
         isAtEnd = startsAtEnd
         metrics = CodeMetrics(look, traits: UITraitCollection.current)
         super.init(frame: .zero)
-        backgroundColor = look == .page ? UIColor(Palette.background) : .clear
-        text.backgroundColor = backgroundColor
         text.showsVerticalScrollIndicator = look == .page
         page.showsVerticalScrollIndicator = false
         page.indicatorStyle = .white
@@ -406,11 +408,12 @@ private final class CodeReaderView: UIView, UITextViewDelegate {
         text.contentInsetAdjustmentBehavior = .never
         text.delegate = self
         gutter.isUserInteractionEnabled = false
-        gutter.backgroundColor = backgroundColor
+        gutter.backgroundColor = .clear
         gutter.metrics = metrics
         page.addSubview(text)
         addSubview(page)
         addSubview(gutter)
+        addSubview(glass)
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: CodeReaderView, _) in
             view.metrics = CodeMetrics(view.look, traits: view.traitCollection)
             view.gutter.metrics = view.metrics
@@ -433,6 +436,7 @@ private final class CodeReaderView: UIView, UITextViewDelegate {
         self.document = document
         self.wraps = wraps
         gutter.isHidden = !document.numbered
+        files = document.fileStarts.values.sorted()
         text.textContainerInset = metrics.inset(document)
         if changed { text.show(document, metrics: metrics) }
         page.contentOffset.x = 0
@@ -465,6 +469,8 @@ private final class CodeReaderView: UIView, UITextViewDelegate {
         if let start { text.scroll(toCharacter: start, margin: text.textContainerInset.top) }
         placeIndicator()
         placeGutter()
+        glass.frame = bounds
+        placeFocus()
         tellHeight()
     }
 
@@ -495,7 +501,26 @@ private final class CodeReaderView: UIView, UITextViewDelegate {
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        if scrollView === text { placeGutter() } else { placeIndicator() }
+        if scrollView === text {
+            placeGutter()
+            placeFocus()
+        } else {
+            placeIndicator()
+            // The numbers have no ground of their own for the code to pass under.
+            gutter.alpha = 1 - page.contentOffset.x.ramp(0, 24)
+        }
+    }
+
+    /// The file that is read has the focus: the one it was opened at, until
+    /// it is scrolled.
+    private func placeFocus() {
+        glass.isHidden = true
+        guard files.count > 1, let document else { return }
+        let insets = text.contentInset, height = bounds.height - insets.top - safeAreaInsets.bottom
+        let most = text.contentSize.height + insets.top + insets.bottom - bounds.height
+        guard let reading = FileFocus.reading(at: text.contentOffset.y + insets.top, of: most, height: height) else { return }
+        glass.isHidden = false
+        glass.turn(to: insets.top + (opensAt == nil ? reading : text.textContainerInset.top), of: text.tops(ofLines: files, in: document))
     }
 
     /// The text view's scroll bar, at the right edge of what is on screen
@@ -531,7 +556,7 @@ private final class CodeTextView: UITextView {
         isEditable = false
         isSelectable = true
         dataDetectorTypes = []
-        backgroundColor = UIColor(Palette.background)
+        backgroundColor = .clear
         indicatorStyle = .white
         alwaysBounceVertical = true
         tintColor = UIColor(Palette.text)
@@ -629,6 +654,19 @@ private final class CodeTextView: UITextView {
         let point = CGPoint(x: 0, y: max(0, contentOffset.y + adjustedContentInset.top - textContainerInset.top))
         let glyph = rows.glyphIndex(for: point, in: textContainer)
         return rows.characterIndexForGlyph(at: glyph)
+    }
+
+    /// Where lines start in the view, and at the end where the text ends.
+    /// What is off the screen may not be laid out yet, and is only said to
+    /// be over it or under it.
+    func tops(ofLines lines: [Int], in document: CodeDocument) -> [CGFloat] {
+        let visible = CGRect(x: 0, y: contentOffset.y - textContainerInset.top, width: textContainer.size.width, height: bounds.height)
+        let shown = rows.characterRange(forGlyphRange: rows.glyphRange(forBoundingRect: visible, in: textContainer), actualGlyphRange: nil)
+        return lines.map { line in
+            let start = document.lineStarts[line]
+            guard shown.contains(start) else { return start < shown.location ? -.infinity : .infinity }
+            return lineTop(ofCharacter: start) - contentOffset.y
+        } + [contentSize.height - contentOffset.y]
     }
 
     /// Brings a character's line to the top, `margin` under the bar.

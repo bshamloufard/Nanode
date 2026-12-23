@@ -232,8 +232,8 @@ private struct TimelineRow: View, Equatable {
                    openPart: handlers.openPart, openTask: handlers.openTask)
         case .entry(let entry):
             switch entry {
-            case .userMessage(let s): UserBubble(state: s, isOpen: isOpen(s.id)) { toggle(s.id) }
-            case .trigger(let s): TriggerRow(state: s, isOpen: isOpen, toggle: toggle)
+            case .userMessage(let s): UserBubble(state: s, isOpen: isOpen(s.id), open: { toggle(s.id) }, hold: { page.held = $0 })
+            case .trigger(let s): TriggerRow(state: s, isOpen: isOpen, toggle: toggle, hold: { page.held = $0 })
             case .agentText(let s): AgentTextRow(state: s)
             case .work(let s): WorkSentence(work: s, folding: folding, openTask: handlers.openTask)
             case .approval(let s):

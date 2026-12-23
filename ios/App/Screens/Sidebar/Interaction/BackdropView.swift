@@ -1,18 +1,24 @@
+import SwiftUI
 import UIKit
 
 /// The thread going out of focus behind something: behind the list most at
 /// the left, under the titles, and least at the right, where it keeps its
-/// shapes and glow; behind the header's panel the same all over.
+/// shapes and glow; behind a panel or a page of words the same all over;
+/// behind something to choose from, more towards the bottom.
 ///
 /// Core Animation draws all of it, from the live thread. The app changes
 /// three values a frame (a radius, a tint and a scale) and never draws the
 /// thread itself, so opening and closing cost the same however long the
 /// thread is, and a thread that streams or is replaced is never stale.
 final class BackdropView: UIView {
-    enum Look { case leading, even }
+    enum Look { case leading, even, rising }
 
     private let look: Look
     private let blur = VariableBlur()
+    /// Words stand on this one, and a white page in a picture behind them
+    /// would swallow them: nothing gets brighter than this, and what is
+    /// darker is left as it is.
+    private let dimmer = CALayer()
     private let veil = CALayer()
 
     /// 0 is the thread in focus, 1 the list at rest over it.
@@ -27,8 +33,20 @@ final class BackdropView: UIView {
         isHidden = true
         blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(blur)
-        blur.softness = look == .even ? Self.level : Self.slope
-        veil.actions = ["contents": NSNull(), "backgroundColor": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        blur.softness = switch look {
+        case .leading: Self.slope
+        case .even: Self.level
+        case .rising: Self.rise
+        }
+        if look == .rising { veil.contents = Self.shade }
+        if look != .leading {
+            dimmer.backgroundColor = UIColor(white: 0.2, alpha: 1).cgColor
+            dimmer.compositingFilter = "darkenBlendMode"
+            layer.addSublayer(dimmer)
+        }
+        for layer in [dimmer, veil] {
+            layer.actions = ["contents": NSNull(), "backgroundColor": NSNull(), "bounds": NSNull(), "position": NSNull(), "opacity": NSNull()]
+        }
         layer.addSublayer(veil)
     }
 
@@ -36,6 +54,7 @@ final class BackdropView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        dimmer.frame = bounds
         veil.frame = bounds
         apply()
     }
@@ -43,21 +62,55 @@ final class BackdropView: UIView {
     private func apply() {
         isHidden = progress <= 0
         guard !isHidden else { return }
-        blur.radius = progress * (look == .even ? Self.evenRadius : bounds.width * Self.softness)
-        if look == .even {
-            veil.backgroundColor = UIColor(white: 12 / 255, alpha: 0.44 * progress).cgColor
-        } else {
+        dimmer.opacity = Float(progress)
+        switch look {
+        case .leading:
+            blur.radius = progress * bounds.width * Self.softness
             veil.contents = Veil.image(progress)
+        case .even:
+            blur.radius = progress * 8
+            veil.backgroundColor = UIColor(white: Self.grey, alpha: 0.44 * progress).cgColor
+        case .rising:
+            blur.radius = progress * 11
+            veil.opacity = Float(progress)
         }
     }
 
     /// The blur's radius at the left edge, as a share of the width.
     private static let softness: CGFloat = 50 / 664
-    private static let evenRadius: CGFloat = 14
+    private static let grey: CGFloat = 12 / 255
 
     /// How the radius falls across the width, as opacity: to about a quarter at the right.
     private static let slope = Strip.image { x in (0, 1 - 0.73 * x) }
     private static let level = Strip.image { _ in (0, 1) }
+    /// A third of it at the top, all of it in the lowest part.
+    private static let rise = Strip.image(isUpright: true) { y in (0, 0.35 + 0.65 * low(y)) }
+    private static let shade = Strip.image(isUpright: true) { y in
+        let cover = 0.3 + 0.32 * low(y)
+        return (grey * cover, cover)
+    }
+    private static func low(_ y: CGFloat) -> CGFloat { min(1, max(0, (y - 0.22) / 0.58)) }
+}
+
+/// The same for SwiftUI, which may animate how far it has come.
+struct Mist: View, Animatable {
+    var open: CGFloat
+    var look = BackdropView.Look.even
+
+    var animatableData: CGFloat {
+        get { open }
+        set { open = newValue }
+    }
+
+    var body: some View { Layer(open: open, look: look) }
+
+    private struct Layer: UIViewRepresentable {
+        let open: CGFloat
+        let look: BackdropView.Look
+
+        func makeUIView(context: Context) -> BackdropView { BackdropView(look) }
+        func updateUIView(_ view: BackdropView, context: Context) { view.progress = min(1, max(0, open)) }
+    }
 }
 
 /// A very dark translucent material over the blurred thread: it lifts the

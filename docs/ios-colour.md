@@ -272,8 +272,12 @@ eased, hiding or revealing content.
 Liquid Glass is the navigation layer and nothing else: header controls,
 floating bars, the toast (`navGlass`, `floatingBar`,
 `iconControl(.glass)`). Content never sits on it for effect, and glass
-never sits on glass: a control inside a bar is a `fill`. Sheets hold
-text to read, so every sheet is solid `background`, the system's.
+never sits on glass: a control inside a bar is a `fill`.
+
+A sheet over a thread or the start page is words on that page, out of focus
+(`glassSheet`): the blur, a grey over it, and under both a cap on how bright
+the page can be, so that text keeps its contrast over a white picture. The
+sheets of settings are still solid `background`, the system's.
 
 - **Glass is clear**: the system's own, with no tint. All of it was smoked
   with a card's grey for a day, and the owner asked for the clear one

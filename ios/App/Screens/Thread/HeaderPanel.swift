@@ -189,25 +189,6 @@ struct HeaderMist: View {
     }
 }
 
-/// Out of focus, as the sidebar has it.
-private struct Mist: View, Animatable {
-    var open: CGFloat
-
-    var animatableData: CGFloat {
-        get { open }
-        set { open = newValue }
-    }
-
-    var body: some View { Backdrop(open: open) }
-}
-
-private struct Backdrop: UIViewRepresentable {
-    let open: CGFloat
-
-    func makeUIView(context: Context) -> BackdropView { BackdropView(.even) }
-    func updateUIView(_ view: BackdropView, context: Context) { view.progress = min(1, max(0, open)) }
-}
-
 // MARK: - Closed
 
 /// What the header says: the line, and the words under the title.

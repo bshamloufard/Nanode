@@ -20,6 +20,9 @@ final class ThreadPage {
         didSet { if isTold { writing = false } }
     }
 
+    /// The message a finger rests on, over the soft page.
+    var held: HeldMessage?
+
     // MARK: The question
 
     /// The one that waits for the user.

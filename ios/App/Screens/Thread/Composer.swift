@@ -56,7 +56,7 @@ struct Composer: View {
             commitModel()
             writing = true
         }
-        .sheet(isPresented: $pickingModel) {
+        .glassSheet(isPresented: $pickingModel, look: .rising) {
             ModelSheet(models: model?.models ?? [], modelID: $pickedModelID, effort: $pickedEffort)
         }
     }

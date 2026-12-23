@@ -14,40 +14,52 @@ struct AgentSheet: View {
     /// The steps unfolded, and the one whose page is open.
     @State private var folding = Folding()
     @State private var presentedPartID: String?
+    /// Where its page was left for a step.
+    @State private var place = ScrollPosition()
     @State private var reader = WorkReader()
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: Spacing.xl) {
-                    heading
-                    if let prompt = agent.prompt, !prompt.isEmpty { task(prompt) }
-                    steps
-                    result
-                    Text("A helper's steps and its last message are kept. What it said to itself along the way is not.")
-                        .cardCaption()
-                }
-                .pageContent()
-            }
-            .background(Palette.background)
-            .navigationDestination(isPresented: Binding(
-                get: { presentedPartID != nil }, set: { if !$0 { presentedPartID = nil } })
-            ) {
-                StepPage(
-                    work: work, partID: Binding(get: { presentedPartID ?? "" }, set: { presentedPartID = $0 }),
-                    openTerminal: openTerminal, openTask: openTask)
-            }
-            .navigationTitle("Helper")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .close) { dismiss() }
+            // Both are words on the same page, so one gives way to the
+            // other. A push would draw them through each other.
+            ZStack {
+                if let presentedPartID {
+                    StepPage(
+                        work: work, partID: Binding(get: { presentedPartID }, set: { self.presentedPartID = $0 }),
+                        openTerminal: openTerminal, openTask: openTask)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Back to the helper", systemImage: "chevron.left") { self.presentedPartID = nil }
+                        }
+                    }
+                    .transition(.words)
+                } else {
+                    page.transition(.words)
                 }
             }
+            .animation(Motion.swapIn, value: presentedPartID == nil)
+            .leaves()
         }
         .confirmsLinks()
-        .appSheet()
+    }
+
+    private var page: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Spacing.xl) {
+                heading
+                if let prompt = agent.prompt, !prompt.isEmpty { task(prompt) }
+                steps
+                result
+                Text("A helper's steps and its last message are kept. What it said to itself along the way is not.")
+                    .type(.subtitle)
+                    .foregroundStyle(Palette.textTertiary)
+            }
+            .padding(.horizontal, Layout.edge)
+            .padding(.bottom, Spacing.xxl)
+        }
+        .scrollPosition($place)
+        .navigationTitle("Helper")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private var heading: some View {
@@ -62,7 +74,6 @@ struct AgentSheet: View {
                 .foregroundStyle(Palette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, Layout.cardPadding)
         .animation(Motion.tone, value: agent.status)
     }
 
@@ -95,7 +106,6 @@ struct AgentSheet: View {
                 withAnimation(Motion.disclose) { taskOpen.toggle() }
             }
             .accessibilityHint(taskOpen ? "Hides what it was asked" : "Shows what it was asked")
-            .padding(.horizontal, Layout.cardPadding)
             Blind {
                 if taskOpen {
                     Text(DisplayText.text(prompt))
@@ -104,7 +114,6 @@ struct AgentSheet: View {
                         .foregroundStyle(Palette.textStrong)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .panel()
                         .transition(.opacity)
                 }
             }
@@ -120,13 +129,14 @@ struct AgentSheet: View {
     private var steps: some View {
         if agent.steps.isEmpty {
             if agent.status == .running {
-                Text("No steps yet").cardCaption()
+                Text("No steps yet")
+                    .type(.subtitle)
+                    .foregroundStyle(Palette.textTertiary)
             }
         } else {
             WorkRail(
                 beats: reader.story(of: work).beats, folding: folding,
                 open: { presentedPartID = $0.parts.last?.id })
-            .padding(.horizontal, Layout.cardPadding)
         }
     }
 
@@ -135,7 +145,6 @@ struct AgentSheet: View {
         if let text = agent.result?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
             VStack(alignment: .leading, spacing: Spacing.s) {
                 SectionLabel(agent.status == .error ? "Why it failed" : "Result")
-                    .padding(.horizontal, Layout.cardPadding)
                 Group {
                     if agent.status == .error {
                         Text(DisplayText.text(text))
@@ -148,7 +157,6 @@ struct AgentSheet: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .card(padding: Layout.cardPadding)
             }
             .transition(.opacity)
         }

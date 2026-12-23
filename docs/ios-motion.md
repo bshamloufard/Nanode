@@ -42,7 +42,9 @@ what lands, leaves and unfolds in a thread.
 
    The glass over the machine's work (`MachineGlass`) is the same filter:
    what changes per frame is its mask, a column one point wide that says
-   how soft each height is.
+   how soft each height is. So is the glass over a diff (`FocusGlass`). Its
+   radius is about twice as soft as the same number in a browser's
+   `blur()`: halve a design's.
 
 4. **Give Core Animation the outline.** A `.shadow` on a view makes the GPU
    draw that view off screen, every frame it moves, to find its edge. Draw
@@ -129,6 +131,11 @@ in `DesignSystem/Motion.swift`.
     from them, each a damped value that can be turned round on its way.
     With Reduce Motion they are where they belong at once
     ([decision 0037](decisions/0037-ios-one-line.md)).
+
+17. **A sheet is the page going soft, then words.** `glassSheet`, not
+    `.sheet`: the page behind stays where it is, and its words come once it
+    is out of focus. It is pulled down to leave (`VerticalPan`), which the
+    scroll views on it give way to only at their top.
 
 ## What SwiftUI does not tell
 

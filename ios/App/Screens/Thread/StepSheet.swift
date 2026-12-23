@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// A step, opened from the thread: half the screen, so the story it is
-/// from stays in sight, and all of it with a pull.
+/// A step, opened from the thread.
 struct StepSheet: View {
     /// The stretch of work it is in, as the thread has it now.
     let work: WorkState
@@ -9,22 +8,12 @@ struct StepSheet: View {
     @Binding var partID: String
     let openTerminal: (String) -> Void
     let openTask: (String) -> Void
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            StepPage(work: work, partID: $partID, openTerminal: openTerminal, openTask: openTask)
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button(role: .close) { dismiss() }
-                    }
-                }
+            StepPage(work: work, partID: $partID, openTerminal: openTerminal, openTask: openTask).leaves()
         }
         .confirmsLinks()
-        .appTextSizes()
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .presentationBackground(Palette.background)
     }
 }
 
@@ -56,7 +45,6 @@ struct StepPage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Palette.background)
         .safeAreaBar(edge: .bottom, spacing: 0) {
             if beats.count > 1 {
                 pager(beats, at: place)

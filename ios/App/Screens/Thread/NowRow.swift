@@ -36,6 +36,7 @@ struct NowRow: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spoken)
         .accessibilityHint(hint)
+        .accessibilityAddTraits(hint.isEmpty ? [] : .isButton)
         .sensoryFeedback(trigger: ending) { old, new in
             guard old == nil else { return nil }
             return switch new {

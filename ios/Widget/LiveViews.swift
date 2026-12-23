@@ -62,13 +62,14 @@ private struct OneThread: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            TitleLine(card: card)
-            Spacer(minLength: Spacing.xs)
-            HStack(spacing: Spacing.l) {
-                LiveMark(card: card, size: .header)
-                LiveWords(card: card)
+            HStack(spacing: Spacing.s) {
+                LiveMark(card: card)
+                TitleLine(card: card)
             }
-            .frame(minHeight: LiveLayout.cardWords)
+            Spacer(minLength: Spacing.xs)
+            LiveWords(card: card)
+                .padding(.horizontal, Spacing.xs)
+                .frame(minHeight: LiveLayout.cardWords)
             Spacer(minLength: Spacing.s)
             // Their place stays, so that nothing moves as the display dims.
             LiveButtons(card: card)

@@ -306,7 +306,7 @@ final class DemoAppModel: AppModel {
         let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
         let list = order.compactMap { byID[$0] }
         if sidebar.rows != list { sidebar.rows = list }
-        let recent = Array(list.filter { $0.id != sidebar.selectedID }.prefix(3))
+        let recent = Array(list.filter { $0.id != sidebar.selectedID }.prefix(5))
         if newThread.recent != recent { newThread.recent = recent }
     }
 

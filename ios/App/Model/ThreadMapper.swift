@@ -680,7 +680,7 @@ nonisolated enum ThreadMapper {
         }
         if phase == .failed {
             group = .needsYou; mark = .fail
-            subtitle = "Failed · send a message to retry"
+            subtitle = "Failed · reply to retry"
         } else if needsDecision {
             group = .needsYou; mark = .ask
             subtitle = "Needs your decision · \(ago)"

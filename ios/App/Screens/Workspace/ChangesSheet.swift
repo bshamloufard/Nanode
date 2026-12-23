@@ -13,14 +13,12 @@ struct ChangesSheet: View {
     let changes: TurnChanges
     @AppStorage(CodeReader.wrapsKey) private var wraps = true
     @State private var copies = 0
-    @Environment(\.dismiss) private var dismiss
 
     private var repos: [RepoDiffState] { changes.card.repos }
 
     var body: some View {
         NavigationStack {
             DiffReader(repos: repos, path: changes.path)
-                .background(Palette.background)
                 .navigationTitle("Changes")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -30,13 +28,10 @@ struct ChangesSheet: View {
                             copies += 1
                         }
                     }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button(role: .close) { dismiss() }
-                    }
                 }
+                .leaves()
                 .sensoryFeedback(.success, trigger: copies)
         }
-        .appSheet()
     }
 }
 

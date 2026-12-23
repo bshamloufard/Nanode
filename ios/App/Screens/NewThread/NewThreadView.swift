@@ -16,15 +16,20 @@ struct NewThreadView: View {
     @State private var modelID: String?
     /// Picked in the model sheet; nil runs the model's default.
     @State private var effort: String?
-    @State private var pickingModel = false
+    /// What is being chosen, over the page.
+    @State private var choosing: Choosing?
     @State private var editingBranch = false
     @State private var branchDraft = ""
-    @State private var pickingRepo = false
     /// The user is writing the task: the composer is open on the keyboard.
     @State private var writing = false
     /// What is wrong with the connection, once it is worth a word.
     @State private var trouble: String?
     @Environment(PanelMotion.self) private var motion
+
+    private enum Choosing: Identifiable {
+        case repo, model
+        var id: Self { self }
+    }
 
     private var repo: RepoChoice? {
         guard let repoID else { return nil }
@@ -61,10 +66,24 @@ struct NewThreadView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityHidden(writing)
         }
-        .scrollDismissesKeyboard(.interactively)
         .scrollIndicators(.hidden)
-        .safeAreaBar(edge: .top, spacing: 0) { header }
+        .safeAreaBar(edge: .top, spacing: 0) { header.accessibilityHidden(writing) }
+        // While the task is written it is all there is.
+        .overlay {
+            Mist(open: writing ? 1 : 0)
+                .contentShape(.rect)
+                .ignoresSafeArea()
+                .onTapGesture { writing = false }
+                .gesture(DragGesture().onChanged { if $0.translation.height > 0 { writing = false } })
+                .allowsHitTesting(writing)
+                .accessibilityElement()
+                .accessibilityLabel("Stop writing")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityHidden(!writing)
+                .animation(GlassMotion.haze, value: writing)
+        }
         .safeAreaBar(edge: .bottom, spacing: 0) {
             composer
                 .floatingBarInset(onKeyboard: writing)
@@ -77,20 +96,22 @@ struct NewThreadView: View {
         .onChange(of: state.repos) { _, _ in chooseDefaultRepo() }
         // The branch and model are picked while writing the task: once
         // their alert or sheet closes, the user is writing again.
-        .onChange(of: pickingModel || editingBranch) { _, picking in
+        .onChange(of: choosing == .model || editingBranch) { _, picking in
             if !picking { writing = true }
         }
-        .sheet(isPresented: $pickingRepo) {
-            RepoPickerSheet(repos: state.repos, selectedID: repoID) { id in
-                repoID = id
-                repoChosen = true
-                branch = nil
-                pickingRepo = false
+        .glassSheet($choosing, look: .rising) { choosing in
+            switch choosing {
+            case .repo:
+                RepoPickerSheet(repos: state.repos, selectedID: repoID) { id in
+                    guard id != repoID else { return }
+                    repoID = id
+                    repoChosen = true
+                    branch = nil
+                }
+            case .model:
+                ModelSheet(
+                    models: state.models, modelID: Binding(get: { model?.id }, set: { modelID = $0 }), effort: $effort)
             }
-        }
-        .sheet(isPresented: $pickingModel) {
-            ModelSheet(models: state.models, modelID: Binding(get: { model?.id }, set: { modelID = $0 }),
-                       effort: $effort)
         }
         .alert("Base branch", isPresented: $editingBranch) {
             TextField("main", text: $branchDraft)
@@ -156,25 +177,10 @@ struct NewThreadView: View {
                 .frame(minHeight: Layout.tapTarget)
             }
             .buttonStyle(.press())
-        } else if state.repos.count > RepoPickerSheet.menuLimit {
-            Button { pickingRepo = true } label: { repoLabel }
+        } else {
+            Button { choosing = .repo } label: { repoLabel }
                 .buttonStyle(.press())
                 .accessibilityLabel("Repository: \(repo?.fullName ?? "none")")
-        } else {
-            Menu {
-                Picker("Repository", selection: Binding(
-                    get: { repoID },
-                    set: { repoID = $0; repoChosen = true; branch = nil }
-                )) {
-                    Text("No repository").tag(String?.none)
-                    ForEach(state.repos) { r in
-                        Text(r.fullName).tag(Optional(r.id))
-                    }
-                }
-            } label: {
-                repoLabel
-            }
-            .accessibilityLabel("Repository: \(repo?.fullName ?? "none")")
         }
     }
 
@@ -195,30 +201,18 @@ struct NewThreadView: View {
     // MARK: Recent
 
     private var recentSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.xxs) {
-            SectionLabel("Recent threads")
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Recent threads")
+                .type(.headline, weight: .medium)
+                .foregroundStyle(Palette.text)
+                .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, Layout.rowPadding)
-                .padding(.bottom, Spacing.s)
-            ForEach(Array(state.recent.prefix(3).enumerated()), id: \.element.id) { index, row in
-                Button {
-                    selectThread(row.id)
-                } label: {
-                    VStack(alignment: .leading, spacing: Spacing.xxs) {
-                        Text(row.title)
-                            .type(.rowTitle)
-                            .foregroundStyle(Palette.text)
-                            .lineLimit(2)
-                        Text(row.subtitle)
-                            .type(.subtitle)
-                            .foregroundStyle(Palette.textSecondary)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, Layout.rowPadding)
-                    .padding(.vertical, Spacing.m)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.row())
-                .riseOnAppear(delay: 0.05 + Double(index) * 0.07)
+                .frame(minHeight: 48)
+            ForEach(Array(state.recent.enumerated()), id: \.element.id) { index, row in
+                Button { selectThread(row.id) } label: { RecentRow(row: row) }
+                    .buttonStyle(.row())
+                    .accessibilityLabel(row.accessibilityText)
+                    .riseOnAppear(delay: 0.05 + Double(index) * 0.07)
             }
         }
     }
@@ -242,7 +236,7 @@ struct NewThreadView: View {
             if let model {
                 ModelChip(model: model, effort: effort) {
                     writing = false
-                    pickingModel = true
+                    choosing = .model
                 }
             }
         }
@@ -251,5 +245,23 @@ struct NewThreadView: View {
     private func send(_ text: String) {
         create(repo, repo == nil ? nil : effectiveBranch, model?.id, model?.requestEffort(effort), text)
         writing = false
+    }
+}
+
+/// A thread as history writes it: its title, after the line while there is
+/// something to say.
+private struct RecentRow: View {
+    let row: ThreadRowState
+
+    var body: some View {
+        HStack(spacing: Spacing.m) {
+            if row.mark != .rest { StatusMark(state: row.mark, owner: row.id) }
+            Text(row.title)
+                .type(.headline)
+                .foregroundStyle(Palette.text)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, Layout.rowPadding)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
     }
 }

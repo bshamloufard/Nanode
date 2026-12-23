@@ -12,31 +12,11 @@ struct ThreadView: View {
     let openMachine: (_ row: MachineRow?, _ whole: Bool) -> Void
 
     @State private var page = ThreadPage()
-    /// What a turn had changed, opened from its card.
-    @State private var changes: TurnChanges?
-    /// The task whose output is up.
-    @State private var presentedTask: PresentedTask?
-    /// The subagent whose sheet is up.
-    @State private var presentedAgentID: String?
-    /// The thought or the call whose sheet is up.
-    @State private var presentedPartID: String?
+    /// What is up over the thread.
+    @State private var sheet: ThreadSheet?
     /// The link the Live Activity opened the thread for.
     @State private var askedLink: String?
     @Environment(\.openURL) private var openURL
-
-    /// The subagent the sheet shows, as the timeline has it now.
-    private var presentedAgent: AgentState? {
-        guard let id = presentedAgentID else { return nil }
-        for entry in state.entries.reversed() {
-            if case .agents(let fanOut) = entry, let agent = fanOut.agents.first(where: { $0.id == id }) { return agent }
-        }
-        return nil
-    }
-
-    /// The work the step sheet pages through, as the timeline has it now.
-    private var presentedWork: WorkState? {
-        presentedPartID.flatMap(state.work(telling:))
-    }
 
     var body: some View {
         TimelineList(
@@ -50,10 +30,10 @@ struct ThreadView: View {
                 openArtifact: actions.openArtifact,
                 loadOlder: actions.loadOlder,
                 loadChanges: actions.loadChanges,
-                openChanges: { changes = TurnChanges(card: $0, path: $1) },
-                openPart: { presentedPartID = $0 },
-                openTask: { presentedTask = PresentedTask(id: $0) },
-                openAgent: { presentedAgentID = $0 },
+                openChanges: { sheet = .changes(TurnChanges(card: $0, path: $1)) },
+                openPart: { sheet = .step($0) },
+                openTask: { sheet = .task($0) },
+                openAgent: { sheet = .agent($0) },
                 openThread: actions.openThread
             )
         )
@@ -74,7 +54,7 @@ struct ThreadView: View {
         .safeAreaBar(edge: .bottom, spacing: 0) {
             ThreadBottomBar(
                 tasks: state.tasks, turnOpen: state.turnOpen, model: state.model, page: page,
-                openTask: { presentedTask = PresentedTask(id: $0) },
+                openTask: { sheet = .task($0) },
                 send: actions.send, stop: actions.abort, changeModel: actions.changeModel, decide: actions.decide
             )
             .equatable()
@@ -82,9 +62,12 @@ struct ThreadView: View {
         .overlay {
             HeaderPanel(
                 state: state, page: page, isOpen: page.isTold,
-                openTask: { presentedTask = PresentedTask(id: $0) }, loadOlder: actions.loadOlder
+                openTask: { sheet = .task($0) }, loadOlder: actions.loadOlder
             )
             .equatable()
+        }
+        .overlay {
+            if let held = page.held { HeldMessageView(held: held) { page.held = nil } }
         }
         .linkConfirmation($askedLink) { url in openURL(url) }
         .onChange(of: state.arrival, initial: true) { _, arrival in
@@ -97,45 +80,13 @@ struct ThreadView: View {
         }
         .onAppear {
             actions.markRead()
-            if let taskID = DemoLaunch.takeTask() { presentedTask = PresentedTask(id: taskID) }
-            if let agentID = DemoLaunch.takeAgentSheet() { presentedAgentID = agentID }
+            if let taskID = DemoLaunch.takeTask() { sheet = .task(taskID) }
+            if let agentID = DemoLaunch.takeAgentSheet() { sheet = .agent(agentID) }
         }
         .onChange(of: state.entries.count) { _, _ in actions.markRead() }
         .onChange(of: state.pendingApproval?.id, initial: true) { _, id in page.asked = id }
         .task(id: page.isAsking) { await page.waitForQuestion() }
-        .sheet(item: $changes) { ChangesSheet(changes: $0) }
-        .sheet(item: $presentedTask) { task in
-            TaskSheet(threadID: state.id, taskID: task.id, tasks: state.tasks, actions: tasks)
-        }
-        .sheet(isPresented: Binding(get: { presentedAgent != nil }, set: { if !$0 { presentedAgentID = nil } })) {
-            if let agent = presentedAgent {
-                AgentSheet(
-                    agent: agent,
-                    openTerminal: { id in
-                        presentedAgentID = nil
-                        openTerminal(id)
-                    },
-                    openTask: { id in
-                        presentedAgentID = nil
-                        presentedTask = PresentedTask(id: id)
-                    })
-            }
-        }
-        .sheet(isPresented: Binding(get: { presentedWork != nil }, set: { if !$0 { presentedPartID = nil } })) {
-            if let work = presentedWork {
-                StepSheet(
-                    work: work,
-                    partID: Binding(get: { presentedPartID ?? "" }, set: { presentedPartID = $0 }),
-                    openTerminal: { id in
-                        presentedPartID = nil
-                        openTerminal(id)
-                    },
-                    openTask: { id in
-                        presentedPartID = nil
-                        presentedTask = PresentedTask(id: id)
-                    })
-            }
-        }
+        .glassSheet($sheet) { page(of: $0) }
         // The model samples a thread's running tasks only while they are
         // on screen, which is while this thread is and something runs.
         .onChange(of: state.tasks.running.isEmpty, initial: true) { _, none in
@@ -144,14 +95,51 @@ struct ThreadView: View {
         .onDisappear { tasks.watch(state.id, false) }
     }
 
+    /// A sheet's page, as the timeline has what it shows now.
+    @ViewBuilder
+    private func page(of sheet: ThreadSheet) -> some View {
+        switch sheet {
+        case .changes(let changes): ChangesSheet(changes: changes)
+        case .task(let id): TaskSheet(threadID: state.id, taskID: id, tasks: state.tasks, actions: tasks)
+        case .agent(let id):
+            if let agent = state.agent(id) {
+                AgentSheet(agent: agent, openTerminal: openTerminal, openTask: { self.sheet = .task($0) })
+            }
+        case .step(let part):
+            if let work = state.work(telling: part) {
+                StepSheet(
+                    work: work, partID: Binding(get: { part }, set: { self.sheet = .step($0) }),
+                    openTerminal: openTerminal, openTask: { self.sheet = .task($0) })
+            }
+        }
+    }
+
     private func openTerminal(_ id: String) {
+        sheet = nil
         actions.openTerminal(id)
         openMachine(.terminal, true)
     }
 }
 
-private struct PresentedTask: Identifiable {
-    let id: String
+/// What opens over a thread.
+private enum ThreadSheet: Identifiable {
+    /// What a turn had changed, opened from its card.
+    case changes(TurnChanges)
+    /// A task's output.
+    case task(String)
+    /// A helper's steps.
+    case agent(String)
+    /// A thought or a call. Its pages turn, and it stays one sheet.
+    case step(String)
+
+    var id: String {
+        switch self {
+        case .changes(let changes): "changes \(changes.id)"
+        case .task(let id): "task \(id)"
+        case .agent(let id): "agent \(id)"
+        case .step: "step"
+        }
+    }
 }
 
 /// The running tasks over the composer. It stays as it is while the

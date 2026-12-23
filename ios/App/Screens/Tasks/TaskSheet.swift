@@ -9,19 +9,12 @@ struct TaskSheet: View {
     /// The thread's tasks as they stand now: the sheet follows them.
     let tasks: TasksState
     let actions: TaskActions
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             TaskOutputView(threadID: threadID, taskID: taskID, task: tasks.task(taskID), reach: tasks.reach, actions: actions)
-                .background(Palette.background)
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button(role: .close) { dismiss() }
-                    }
-                }
+                .leaves()
         }
-        .appSheet()
     }
 }
 

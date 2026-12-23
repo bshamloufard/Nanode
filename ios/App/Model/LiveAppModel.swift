@@ -976,7 +976,7 @@ final class LiveAppModel: AppModel {
         }
         let form = NewThreadState(
             repos: choices, models: models,
-            defaultModelID: account.me?.settings.defaultModel, recent: Array(rows.prefix(3)),
+            defaultModelID: account.me?.settings.defaultModel, recent: Array(rows.prefix(5)),
             connection: connection, githubLinked: repos?.githubLogin != nil, isLoadingRepos: account.loadingRepos)
         if newThread != form { newThread = form }
     }

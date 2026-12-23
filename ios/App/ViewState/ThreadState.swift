@@ -40,6 +40,13 @@ nonisolated enum ThreadArrival: Sendable, Equatable {
 }
 
 nonisolated extension ThreadScreenState {
+    func agent(_ id: String) -> AgentState? {
+        for case .agents(let fanOut) in entries.reversed() {
+            if let agent = fanOut.agents.first(where: { $0.id == id }) { return agent }
+        }
+        return nil
+    }
+
     /// The stretch of work a thought or a call is in, with the one that is
     /// still going on at its end: what the step sheet pages through.
     func work(telling partID: String) -> WorkState? {

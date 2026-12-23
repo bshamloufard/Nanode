@@ -209,8 +209,8 @@ Motion and VoiceOver.
   menu with up to six repositories goes: one way to choose, however many.
 - **A held message** stays where it is while the page goes soft, with Copy
   under it.
-- **A turn's changes** show the file being read in focus; those above and below
-  wait, soft.
+- **A turn's changes** show what is being read in focus, a file or a few small
+  ones; those above and below wait, soft.
 - **On the Lock Screen** the line stands before the title, and what goes on is
   under both.
 

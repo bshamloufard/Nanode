@@ -141,6 +141,41 @@ is not told; how far a check has counted. New lines come in by a fade, not
 out of a blur. The terminal's own page goes back by "Done", because its
 keys have the bar's place.
 
+## 5. The start page, sheets, menus and changes
+
+- **A sheet is words on the page behind it** (`glassSheet`). The page goes
+  soft where it stands, then the words come. Pulled down, the page comes
+  back into focus under the finger. It is a full-screen cover shown without
+  the system's animation, so focus, VoiceOver and the way back are iOS's.
+- **The blur is half the design's number.** Core Animation's filter is about
+  twice as soft as a browser's `blur()` with the same radius: 8 here is what
+  the design draws as 14.
+- **What is behind is never brighter than a fifth.** A white screenshot
+  under the words made code unreadable. A layer that only darkens caps it
+  and leaves dark parts as they are; a deeper grey would have made every
+  sheet duller for the sake of a few.
+- **A diff has its focus on what is being read**: the file at the reading
+  line, with small ones after it up to half a page (`FileFocus`). *Tried
+  first:* one file at a time, as drawn. Real changes are often a line in
+  each of many files, and all but two lines of the page were soft. The
+  reading line goes from the top of the page to its end as the diff is
+  scrolled, so no file is left out. A diff that fits the page is all in
+  focus.
+- **One way to choose**, for the repository, the model and its effort
+  (`ChoicePage`): rows low on the page, and the room above them is the way
+  out. A list long enough to be searched starts at the top, as the field
+  otherwise moved under the typing. "More models" is there only if there
+  are more.
+- **A held message is copied whole.** Selecting a part of one's own message
+  went, as holding it now does this.
+- **The Lock Screen's words stand under the line and the title** and have
+  the card's whole width. Its buttons and their steps are
+  [0036](0036-ios-live-activity.md)'s, unchanged.
+
+What was left out: "Edit and resend" and "New thread from here" under a held
+message; how many tests have passed; the string that is pulled to refresh,
+since only settings refresh by a pull.
+
 ## How it was checked
 
 The line:
@@ -179,10 +214,10 @@ The header:
   with Reduce Motion.
 - Counting a run of 400 steps takes 27 ms once and 0.2 ms after that.
 - On an iPhone 18 Pro (iOS 27.3, optimised), moved by a script while its
-  screen ran at 60 Hz: 32 moves without a late frame on the way. The frame
-  that answers the tap takes 20 to 45 ms, before anything moves. At 120 Hz
-  only the first three moves were measured: 6 of 350 frames took longer
-  than 17 ms.
+  screen ran at 60 Hz: 32 moves without a late frame on the way.
+- The same at 120 Hz, opening, closing, turning round, every sort of work
+  and every length: 13 of 3,301 frames took longer than 17 ms, the longest
+  40 ms. Six of them were the first frames after a tap.
 
 The machine:
 
@@ -196,4 +231,24 @@ The machine:
   offline, paused, waiting for an answer and held elsewhere. On the smallest
   and the largest iPhone, with the largest text and with Reduce Motion.
 - The demo's sample screen stood in for a real one. It was not run against a
-  real machine, and not measured on a phone.
+  real machine.
+- On an iPhone 18 Pro (iOS 27.3, optimised, 120 Hz), moved by a script while
+  the demo's run went on: in and out, every row, a pull turned round, the
+  whole page. 28 of 2,438 frames took longer than 17 ms, the longest 35 ms.
+
+Sheets, choosing and changes:
+
+- `FileFocusTests` for which files are in focus; `GlassSheetTests` chooses,
+  pulls a sheet too short and then far enough, pages on, scrolls a diff back
+  before it leaves, and copies, on the smallest and the largest current
+  iPhone, and with the largest text and Reduce Motion on the smallest.
+- Watched frame by frame: a sheet opening, leaving and turned round
+  half-way; a message held; 61 changed files; 45 repositories and a search
+  that finds none; the Lock Screen through a run and with the longest words.
+- On an iPhone 18 Pro (iOS 27.3, optimised, 120 Hz): 13 of 2,208 frames took
+  longer than 17 ms while sheets came and went and a diff of 61 files was
+  scrolled. Opening a step takes one frame of 50 to 90 ms before anything
+  moves. An empty page there took 35 ms, which is iOS putting one up.
+
+At rest a thread wakes the app one to five times a second and takes about 1%
+of a core (simulator). It was not measured cleanly on a phone.

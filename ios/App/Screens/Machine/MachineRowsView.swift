@@ -16,7 +16,7 @@ struct MachineRowsView: View {
                 MachineRowLabel(row: row, value: values[row], motion: motion)
                     .contentShape(.rect)
                     .onTapGesture { tapped(row) }
-                    .gesture(RowPan(changed: { motion.pull(row, by: $0) }, ended: { motion.release(by: $0, speed: $1) }))
+                    .gesture(VerticalPan(changed: { motion.pull(row, by: $0) }, ended: { motion.release(by: $0, speed: $1) }))
                     .modifier(HeldMenu(menu: menu(row)))
                     .modifier(RowPlace(row: row, motion: motion))
                     .accessibilityElement(children: .combine)

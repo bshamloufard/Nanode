@@ -410,7 +410,7 @@ struct MachineSheets: ViewModifier {
     func body(content: Content) -> some View {
         content
             .environment(\.openWork, $route)
-            .sheet(item: $route) { route in
+            .glassSheet($route) { route in
                 switch route {
                 case .helper(let id):
                     if let helper = thread.work.helpers.first(where: { $0.id == id }) {

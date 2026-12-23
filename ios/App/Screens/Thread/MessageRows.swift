@@ -12,28 +12,52 @@ private struct AskBubble<Above: View, Below: View>: View {
     var isDropped = false
     let isOpen: Bool
     let open: () -> Void
+    let hold: (HeldMessage) -> Void
     @ViewBuilder var above: Above
     @ViewBuilder var below: Below
 
+    @State private var size = CGSize.zero
+
     var body: some View {
+        let words = MessageBubble.Words(text: text, isUsers: isUsers, isDropped: isDropped, isOpen: isOpen)
         VStack(alignment: .trailing, spacing: Spacing.s - Spacing.xxs) {
             above
-            FoldedText(text: text, isDropped: isDropped, isOpen: isOpen, open: open)
-                .padding(.horizontal, Layout.cardPadding)
-                .padding(.vertical, Spacing.m)
-                // A card's corners, with the tail corner tucked in.
-                .background(
-                    isUsers ? Palette.raised : Palette.card,
-                    in: UnevenRoundedRectangle(
-                        topLeadingRadius: Radius.card, bottomLeadingRadius: Radius.card,
-                        bottomTrailingRadius: Spacing.s, topTrailingRadius: Radius.card,
-                        style: .continuous
-                    )
-                )
+            MessageBubble(words: words, open: open)
+                .onGeometryChange(for: CGSize.self, of: \.size) { size = $0 }
+                .gesture(RestingFinger { hold(HeldMessage(bubble: words, frame: CGRect(origin: $0, size: size))) })
+                .accessibilityAction(named: "Copy") { UIPasteboard.general.string = text }
             below
         }
         .padding(.leading, 56)
         .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+}
+
+/// The bubble itself, on the page and held.
+struct MessageBubble: View {
+    struct Words: Equatable {
+        let text: String
+        let isUsers: Bool
+        let isDropped: Bool
+        let isOpen: Bool
+    }
+
+    let words: Words
+    var open: () -> Void = {}
+
+    var body: some View {
+        FoldedText(text: words.text, isDropped: words.isDropped, isOpen: words.isOpen, open: open)
+            .padding(.horizontal, Layout.cardPadding)
+            .padding(.vertical, Spacing.m)
+            // A card's corners, with the tail corner tucked in.
+            .background(
+                words.isUsers ? Palette.raised : Palette.card,
+                in: UnevenRoundedRectangle(
+                    topLeadingRadius: Radius.card, bottomLeadingRadius: Radius.card,
+                    bottomTrailingRadius: Spacing.s, topTrailingRadius: Radius.card,
+                    style: .continuous
+                )
+            )
     }
 }
 
@@ -58,7 +82,6 @@ private struct FoldedText: View {
                 .foregroundStyle(isDropped ? Palette.textSecondary : Palette.text)
                 .strikethrough(isDropped, color: Palette.textFaint)
                 .folded(to: mayFold ? Self.lines : nil, isOpen: isOpen) { hidesMore = $0 }
-                .textSelection(.enabled)
             if hidesMore, !isOpen {
                 Button("Show more", action: open)
                     .type(.label)
@@ -77,9 +100,10 @@ struct UserBubble: View {
     let state: UserMessageState
     let isOpen: Bool
     let open: () -> Void
+    let hold: (HeldMessage) -> Void
 
     var body: some View {
-        AskBubble(text: state.text, isDropped: state.fate.isDropped, isOpen: isOpen, open: open) {
+        AskBubble(text: state.text, isDropped: state.fate.isDropped, isOpen: isOpen, open: open, hold: hold) {
             if state.isSteer, state.fate == .waiting {
                 BubbleNote("Steer")
                     .accessibilityLabel("Sent as a steer")
@@ -98,6 +122,7 @@ struct TriggerRow: View {
     /// What the reader has opened: the words, the prompt.
     let isOpen: (_ id: String) -> Bool
     let toggle: (_ id: String) -> Void
+    let hold: (HeldMessage) -> Void
     @Environment(\.openURL) private var openURL
 
     private var promptID: String { "\(state.id).prompt" }
@@ -106,7 +131,7 @@ struct TriggerRow: View {
         let promptOpen = isOpen(promptID)
         AskBubble(
             text: state.summary, isUsers: false, isDropped: state.fate.isDropped,
-            isOpen: isOpen(state.id), open: { toggle(state.id) }
+            isOpen: isOpen(state.id), open: { toggle(state.id) }, hold: hold
         ) {
             BubbleNote(state.source)
         } below: {
