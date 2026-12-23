@@ -148,3 +148,47 @@ with their half second.
 
 Tested: the counts, a run cut at its start, focus through a change of length,
 answers under the panel. Watched as in part 2.
+
+## Part 4: the machine
+
+- **The other side of the thread.** One motion takes the reader to history on
+  the left and to the machine on the right, with the same distances, fades and
+  spring. A gesture goes one stop. The block, its page and its slide go.
+- **Six rows on glass, the work behind them**: Screen, Files, Changes,
+  Terminal, Tasks, Power and cost. One is always open: there the rows part and
+  the glass is clear. The rows go with the finger, push the ones in their way,
+  and pulled on, the open one takes the whole page. All of it follows a few
+  numbers (`MachineRows`), so any of it can be turned round half-way.
+- **It follows the agent** from row to row and stays with each for 1.6 s at
+  least. A row the reader opened stays, until they open the agent's again.
+- **What is behind a row comes from the log**, so it is there at once, with the
+  machine asleep or away: the file read last, the edits of the run, what ran
+  and what it printed, helpers and tasks, the cost. Only the screen, the folder
+  and the whole diff are asked of the machine, and the diff only once the row
+  is made larger. A row the run has nothing for keeps what the last run had.
+- **The sheets for files, changes so far, power and the terminal go**: they are
+  in their rows. A turn's own changes, a task's output and a helper stay sheets,
+  because the thread opens them too.
+- **A tap on the header's button goes to the machine, holding it opens the
+  menu**, whose entries each open their row.
+- **The screen** rests at the top of the page, near enough to read. A tap goes
+  nearer, another back. The white button or turning the phone fills the phone
+  with it. While it is off, the last picture stands there out of focus, kept in
+  memory only.
+- **The words** are `MachineStory`'s, with new ones for an agent that works
+  without the screen, thinks, writes or waits for an answer.
+
+What stays safe, each as it was: the warning before the first "Take control" of
+a visit, in its own words, and only its button asks the backend; "Continue
+here" always warns; in control is what the backend says; hands off when this
+side, the thread or the app is left; while the user drives, a swipe does not
+leave; the web view takes no touches; looking starts nothing, and the live view
+is asked for once the side has settled; the terminal's sentences whenever it is
+open, its questions before a long paste and a link; nothing of the machine in
+the app switcher.
+
+Tested: both sides of the motion, how the rows part, push and grow, which row
+follows the agent, what each says and holds, the story's new words, a pull in
+the UI tests. Watched: beside the strips, in every state, with the keyboard,
+turned, on the smallest and the largest phone, in large text, with Reduce
+Motion and VoiceOver.
