@@ -192,3 +192,38 @@ follows the agent, what each says and holds, the story's new words, a pull in
 the UI tests. Watched: beside the strips, in every state, with the keyboard,
 turned, on the smallest and the largest phone, in large text, with Reduce
 Motion and VoiceOver.
+
+## Part 5: the start page, sheets, menus and changes
+
+- **The start page's recent threads are history's rows**: a title, and the line
+  beside it while the thread has something to say. The second line goes. While
+  the user writes a task, everything but the composer is soft.
+- **A sheet is words on the page behind it.** The page goes soft where it
+  stands (.36 s), then the words come (after .2 s, in .26 s, rising by 26). They
+  go the same way, sooner. No panel slides up. It is pulled down to leave, as a
+  sheet is, and the page comes back into focus under the finger. One view does
+  this for a step, a helper, a task's output and a turn's changes, and for what
+  is chosen from.
+- **Choosing** (where it works, the model, its effort) is a title and history's
+  rows at the bottom of the page. The check goes from one row to the other. The
+  menu with up to six repositories goes: one way to choose, however many.
+- **A held message** stays where it is while the page goes soft, with Copy
+  under it.
+- **A turn's changes** show the file being read in focus; those above and below
+  wait, soft.
+- **On the Lock Screen** the line stands before the title, and what goes on is
+  under both.
+
+Left as they are: the system's menus, alerts and confirmations; a file, picture
+or recording, full screen; settings and sign-in. Left out: "Edit and resend",
+"New thread from here" and the tests' count, as the app has nothing behind them,
+and the string that is pulled to refresh, as only settings refresh by a pull.
+
+What stays safe, each as it was: the question before a link is opened, control
+characters shown and not obeyed, Approve and Stop on the Lock Screen with the
+steps they have now ([0036](../decisions/0036-ios-live-activity.md)).
+
+Tested: which file is in focus as a diff is scrolled; opening, pulling and
+leaving in the UI tests. Watched: beside the strips, over long and short pages,
+with the keyboard, on the smallest and the largest phone, in large text, with
+Reduce Motion and VoiceOver.
