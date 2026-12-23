@@ -9,7 +9,9 @@ what the agent is doing; the thread is words; the header is the one place
 that says what is going on; the machine's side is history's twin.
 
 Replaces [0027](0027-ios-status-mark.md) and
-[0030](0030-ios-working-loops.md), and changes parts of
+[0030](0030-ios-working-loops.md), and
+[0035](0035-ios-machine-is-a-block.md) but for its safety list, and changes
+parts of
 [0034](0034-ios-thread-as-a-story.md) (1, 4 and 6) and
 [0036](0036-ios-live-activity.md) (its mark).
 
@@ -108,6 +110,37 @@ What moved: the header used to open the machine's power sheet, which is in
 the machine's menu, and the task it waits for, which now opens from the
 panel's words. With a question out of sight a tap still goes there.
 
+## 4. The machine
+
+- **It is the thread's other side.** One motion (`SidebarTransition`) takes
+  the reader to history on the left and to the machine on the right, so
+  both have one distance, one fade and one spring. The block, its page, its
+  menu's sheets and their code are gone.
+- **Every place follows from a few damped numbers** (`MachineRows`): which
+  row is open and how far, how much of the page it has, whether the screen
+  is turned or in the user's hands. A row pulled, dropped, tapped or turned
+  round on its way is the same sum with other numbers.
+- **The glass is one live blur with a mask** (`MachineGlass`), as in the
+  sidebar, over pages that never move with the rows. So nothing is drawn
+  again while rows part.
+- **It follows the agent** and stays with a row for 1.6 s at least. A row
+  the user opened stays until they open the agent's own again.
+- **What the log knows needs no machine**: the file read last, the edits,
+  what ran and what it printed, helpers, tasks, the cost. They are there
+  with the machine asleep or away. Only its screen, its folder, its
+  terminal and the whole diff are asked of it, and looking starts nothing.
+- **The safety list of 0035 stands**, word for word, and one rule is new:
+  the warning's own "Take control" takes no tap for half a second, as it
+  can come up right under the button that asked for it.
+- **What softens above a line that is being written shrinks with the gap.**
+  The design's lengths took half of it on the smallest phone.
+
+What was left out: the glow of a bright page on the glass round it (the
+blur shows its light already); the agent's own pointer, whose place the app
+is not told; how far a check has counted. New lines come in by a fade, not
+out of a blur. The terminal's own page goes back by "Done", because its
+keys have the bar's place.
+
 ## How it was checked
 
 The line:
@@ -150,3 +183,17 @@ The header:
   that answers the tap takes 20 to 45 ms, before anything moves. At 120 Hz
   only the first three moves were measured: 6 of 350 frames took longer
   than 17 ms.
+
+The machine:
+
+- `MachineRowsTests` for how rows part, push, grow and turn round,
+  `MachineWorkTests` for what a run has for each row, `MachineStoryTests`
+  for the words; `SidebarGestureTests` pulls a row open and on to the whole
+  page, and finds that control is taken only by the warning's own button and
+  that no swipe leaves while the user drives.
+- Watched beside the design: both ways in, parting, the whole page, waking,
+  the screen near, turned, driven and typed to; and, in every state, asleep,
+  offline, paused, waiting for an answer and held elsewhere. On the smallest
+  and the largest iPhone, with the largest text and with Reduce Motion.
+- The demo's sample screen stood in for a real one. It was not run against a
+  real machine, and not measured on a phone.

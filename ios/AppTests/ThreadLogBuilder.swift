@@ -170,7 +170,7 @@ extension ThreadLogBuilder {
     ) -> ThreadInputs {
         ThreadInputs(
             threadID: Self.threadID.rawValue, thread: thread, timeline: timeline, streaming: streaming, pending: [],
-            desktop: nil, connection: connection, isLoadingOlder: false, hasOlder: false,
+            connection: connection, isLoadingOlder: false, hasOlder: false,
             tasks: tasks, taskSamples: samples, threads: threads ?? thread.map { [$0] } ?? [])
     }
 }

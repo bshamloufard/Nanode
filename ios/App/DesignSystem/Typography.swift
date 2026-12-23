@@ -5,6 +5,8 @@ import SwiftUI
 /// layout keeps its proportions at the default sizes and grows sensibly.
 enum TypeStyle {
     case display        // 30 bold, the new-thread headline
+    case sum            // 52 semibold, what a thread has cost
+    case place          // 24 medium, what the machine's side says of it
     case sheetTitle     // 22 bold
     case glance         // 20 semibold, the one line a Live Activity is read for
     case headline       // 17 regular, composer input; semibold for a card's or an empty state's title
@@ -22,6 +24,8 @@ enum TypeStyle {
     var size: CGFloat {
         switch self {
         case .display: 30
+        case .sum: 52
+        case .place: 24
         case .sheetTitle: 22
         case .glance: 20
         case .headline: 17
@@ -38,8 +42,8 @@ enum TypeStyle {
     var weight: Font.Weight {
         switch self {
         case .display, .sheetTitle: .bold
-        case .button, .glance: .semibold
-        case .rowTitle, .callout, .label: .medium
+        case .button, .glance, .sum: .semibold
+        case .place, .rowTitle, .callout, .label: .medium
         default: .regular
         }
     }
@@ -53,8 +57,8 @@ enum TypeStyle {
 
     var relativeTo: Font.TextStyle {
         switch self {
-        case .display: .largeTitle
-        case .sheetTitle: .title2
+        case .display, .sum: .largeTitle
+        case .place, .sheetTitle: .title2
         case .glance: .title3
         case .headline: .body
         case .body: .body
@@ -69,7 +73,7 @@ enum TypeStyle {
     var tracking: CGFloat {
         switch self {
         case .display: -0.6
-        case .sheetTitle: -0.33
+        case .place, .sheetTitle: -0.33
         case .glance: -0.45
         default: 0
         }

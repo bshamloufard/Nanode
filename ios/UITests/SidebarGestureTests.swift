@@ -2,10 +2,10 @@ import XCTest
 
 @MainActor
 final class SidebarGestureTests: XCTestCase {
-    private func launch() -> XCUIApplication {
+    private func launch(scene: String = "node22") -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-demoScene", "node22"]
+        app.launchArguments = ["-demoScene", scene]
         app.launch()
         XCTAssertTrue(app.buttons["Threads"].waitForExistence(timeout: 6))
         return app
@@ -173,5 +173,57 @@ final class SidebarGestureTests: XCTestCase {
         app.swipeRight()
         XCTAssertTrue(app.buttons["Threads"].waitForExistence(timeout: 4))
         XCTAssertFalse(app.buttons["New thread"].exists)
+    }
+
+    func testAPulledRowOpensAndGoesOnToTheWholePage() {
+        let app = launch(scene: "done")
+        app.swipeLeft()
+        let files = row("Files", in: app), power = row("Power and cost", in: app)
+        XCTAssertTrue(files.waitForExistence(timeout: 4))
+        // As far as the gap is high, and then on.
+        pull(power, by: -0.38 * app.frame.height)
+        XCTAssertTrue(power.isSelected)
+        XCTAssertTrue(files.isHittable)
+        pull(power, by: -500)
+        XCTAssertFalse(files.isHittable)
+        power.tap()
+        XCTAssertTrue(files.waitForExistence(timeout: 2) && files.isHittable)
+    }
+
+    func testControlIsTakenOnlyAfterItsWarningAndASwipeNeverLeavesIt() {
+        let app = launch(scene: "working")
+        app.swipeLeft()
+        let take = app.buttons["Take control"]
+        XCTAssertTrue(take.waitForExistence(timeout: 4))
+        take.tap()
+        XCTAssertTrue(app.staticTexts["The agent still sees this machine"].waitForExistence(timeout: 2))
+        XCTAssertFalse(app.buttons["Hand back"].exists)
+        app.buttons["Not now"].tap()
+        XCTAssertTrue(row("Files", in: app).waitForExistence(timeout: 2))
+        take.tap()
+        XCTAssertTrue(app.buttons["Not now"].waitForExistence(timeout: 2))
+        XCTAssertTrue(wait(until: { take.tap(); return app.buttons["Hand back"].waitForExistence(timeout: 2) }))
+        app.swipeRight()
+        XCTAssertTrue(app.buttons["Hand back"].isHittable)
+        app.buttons["Hand back"].tap()
+        XCTAssertTrue(row("Files", in: app).waitForExistence(timeout: 4))
+        app.swipeRight()
+        XCTAssertTrue(app.buttons["Threads"].waitForExistence(timeout: 4))
+    }
+
+    private func row(_ name: String, in app: XCUIApplication) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
+    }
+
+    private func pull(_ row: XCUIElement, by distance: CGFloat) {
+        let from = row.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5))
+        from.press(forDuration: 0.02, thenDragTo: from.withOffset(CGVector(dx: 0, dy: distance)),
+                   withVelocity: .fast, thenHoldForDuration: 0.2)
+    }
+
+    private func wait(until isDone: () -> Bool) -> Bool {
+        let deadline = Date.now.addingTimeInterval(6)
+        while Date.now < deadline { if isDone() { return true } }
+        return false
     }
 }

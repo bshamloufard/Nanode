@@ -5,11 +5,7 @@ import SwiftUI
 struct ThreadHeader: View, Equatable {
     let page: ThreadPage
     let openSidebar: () -> Void
-    let openScreen: () -> Void
-    let openPower: () -> Void
-    let openWorkspace: (WorkspaceMode) -> Void
-    let openTasks: () -> Void
-    let openTerminal: () -> Void
+    let openMachine: (MachineRow?) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// `page` is watched by itself, and the closures are stable in effect.
@@ -19,9 +15,7 @@ struct ThreadHeader: View, Equatable {
         HStack(spacing: Spacing.s) {
             IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
             HeaderCap.room.frame(maxWidth: .infinity)
-            MachineMenu(
-                openScreen: openScreen, open: openWorkspace,
-                openTasks: openTasks, openPower: openPower, openTerminal: openTerminal)
+            MachineMenu(open: openMachine)
         }
         .headerInsets()
         .modifier(GivesWay(open: page.isTold ? 1 : 0))
@@ -486,27 +480,20 @@ extension EnvironmentValues {
     @Entry var onlySort: WorkSort?
 }
 
-/// The header's machine button: what is on the thread's machine. Its
-/// screen, its files, its changes, the tasks running on it, whether it is
-/// on and what that costs, and, last, a terminal in it.
+/// The header's machine button. A tap opens the machine's side where the
+/// agent is; held, it offers the rows there.
 private struct MachineMenu: View {
-    let openScreen: () -> Void
-    let open: (WorkspaceMode) -> Void
-    let openTasks: () -> Void
-    let openPower: () -> Void
-    let openTerminal: () -> Void
+    let open: (MachineRow?) -> Void
 
     var body: some View {
         Menu {
-            Button("Screen", systemImage: "display", action: openScreen)
-            Button("Files", systemImage: "folder") { open(.files) }
-            Button("Changes", systemImage: "plusminus") { open(.changes) }
-            Button("Tasks", systemImage: "square.stack.3d.up", action: openTasks)
-            Divider()
-            Button("Power and cost", systemImage: "power", action: openPower)
-            Button("Terminal", systemImage: "terminal", action: openTerminal)
+            ForEach(MachineRow.allCases) { row in
+                Button(row.name, systemImage: row.symbol) { open(row) }
+            }
         } label: {
             Glyph("display").iconControl(.glass)
+        } primaryAction: {
+            open(nil)
         }
         .accessibilityLabel("Machine")
     }

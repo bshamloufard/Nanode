@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// A laptop's trackpad, while the user drives: a card under the screen.
+/// A laptop's trackpad, while the user drives: a paler patch of the glass.
 struct Trackpad: View {
     /// What each touch does, while nothing has been done yet this visit.
     var showsLegend: Bool
@@ -20,7 +20,7 @@ struct Trackpad: View {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            Palette.card
+            Color.white.opacity(0.045)
                 .contentShape(.rect)
                 .overlay {
                     if showsLegend { legend.transition(.opacity) }
@@ -37,7 +37,7 @@ struct Trackpad: View {
                 .buttonStyle(.press())
                 .padding([.leading, .bottom], Spacing.m)
         }
-        .clipShape(.rounded(Radius.card))
+        .clipShape(.rounded(34))
     }
 
     private var legend: some View {

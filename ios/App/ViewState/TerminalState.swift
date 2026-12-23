@@ -21,9 +21,6 @@ nonisolated struct TerminalPanelState: Sendable, Equatable {
         selectedID: agentID, phase: .idle, notice: nil)
 
     var isAgent: Bool { selectedID == Self.agentID }
-    var selectedTitle: String {
-        terminals.first { $0.id == selectedID }?.title ?? (isAgent ? "Agent's terminal" : "Terminal")
-    }
 }
 
 nonisolated struct TerminalTabState: Identifiable, Sendable, Equatable {

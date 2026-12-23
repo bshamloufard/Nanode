@@ -68,15 +68,12 @@ nonisolated struct MachineViewState: Sendable, Equatable {
     var controlPending: Bool
     /// The connection is lost: the last state is shown, dimmed.
     var offline: Bool
-    /// The newest tool line, for the terminal area.
-    var lastToolLine: String?
     /// This visit asked for control, after its warning.
     var takenHere = false
     /// A hand-back has not been confirmed yet.
     var handBackPending = false
 
-    static let idle = MachineViewState(phase: .idle, control: .none, controlPending: false, offline: false,
-                                       lastToolLine: nil)
+    static let idle = MachineViewState(phase: .idle, control: .none, controlPending: false, offline: false)
 
     /// The backend says the user holds control, but not because this visit
     /// asked (an earlier run, or another device).

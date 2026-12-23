@@ -27,7 +27,7 @@ struct CameraStage<Content: View>: View {
     /// How long the zoom rests before the content is laid out again: longer
     /// than a camera move's animation, so the real size never lands while
     /// the transform is still moving.
-    private static var settleDelay: Duration { .seconds(Motion.turnDuration + 0.2) }
+    private static var settleDelay: Duration { .seconds(0.95) }
 
     var body: some View {
         let layout = layoutZoom ?? camera.zoom

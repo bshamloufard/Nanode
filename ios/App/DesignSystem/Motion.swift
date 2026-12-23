@@ -22,11 +22,6 @@ enum Motion {
         return .timingCurve(navCurve.x1, navCurve.y1, navCurve.x2, navCurve.y2, duration: d)
     }
 
-    /// The initial slope of the navigation curve (dy/dx at t = 0). A settle
-    /// that should start at the finger's speed lasts
-    /// `slope * distance / speed`.
-    static let navInitialSlope: Double = navCurve.y1 / navCurve.x1
-
     /// Things that arrive for the user: sheet, toast, control bar.
     static func arrive(reduced: Bool = false) -> Animation {
         reduced ? .easeOut(duration: reducedDuration) : .spring(duration: 0.6, bounce: 0.22)
@@ -36,14 +31,6 @@ enum Motion {
     static func pop(reduced: Bool = false) -> Animation {
         reduced ? .easeOut(duration: reducedDuration) : .spring(duration: 0.5, bounce: 0.3)
     }
-
-    /// The machine getting up, lying down, or going to the top or level:
-    /// something solid, with a weight. It goes a little past and comes to
-    /// rest. With Reduce Motion nothing moves: it is simply there.
-    static func turn(reduced: Bool = false) -> Animation? {
-        reduced ? nil : .spring(duration: turnDuration, bounce: 0.14)
-    }
-    static let turnDuration: Double = 0.75
 
     /// The release of a press.
     static let pressRelease: Animation = .spring(duration: 0.3, bounce: 0.5)

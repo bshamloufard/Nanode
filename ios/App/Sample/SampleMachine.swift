@@ -9,13 +9,25 @@ enum DemoLaunch {
         return arguments[i + 1]
     }
 
-    /// `-demoScene machine` and `-demoScene machine-control` open the
-    /// machine panel at launch.
-    static var opensMachine: Bool {
+    /// The machine's side opens at launch, for `-demoScene machine…` where
+    /// the agent is, for `files | diff | terminal | tasks-list` and
+    /// `-demoSheet machine` at that row.
+    static var machine: (row: MachineRow?, isWhole: Bool)? {
         #if DEBUG
-        scene?.hasPrefix("machine") == true
+        let arguments = ProcessInfo.processInfo.arguments
+        if let i = arguments.firstIndex(of: "-demoSheet"), arguments.indices.contains(i + 1), arguments[i + 1] == "machine" {
+            return (.power, false)
+        }
+        return switch scene {
+        case "files": (.files, false)
+        case "diff": (.changes, true)
+        case "terminal": (.terminal, true)
+        case "tasks-list": (.tasks, false)
+        case let name? where name.hasPrefix("machine") && name != "machines": (nil, false)
+        default: nil
+        }
         #else
-        false
+        return nil
         #endif
     }
 
@@ -53,39 +65,18 @@ enum DemoLaunch {
         #endif
     }
 
-    /// `-demoScene files | diff` open the thread's workspace at launch, once.
-    @MainActor static func takeWorkspaceMode() -> WorkspaceMode? {
+    /// `-demoScene task-output` opens a task's output at launch, once.
+    @MainActor static func takeTask() -> String? {
         #if DEBUG
-        guard !workspaceTaken else { return nil }
-        workspaceTaken = true
-        switch scene {
-        case "files": return .files
-        case "diff": return .changes
-        default: return nil
-        }
+        guard !taskTaken else { return nil }
+        taskTaken = true
+        return scene == "task-output" ? SampleBackground.e2eTaskID : nil
         #else
         return nil
         #endif
     }
 
-    @MainActor private static var workspaceTaken = false
-
-    /// `-demoScene task-output | tasks-list` open the Tasks sheet at launch, once.
-    @MainActor static func takeTasksRoute() -> TasksRoute? {
-        #if DEBUG
-        guard !tasksTaken else { return nil }
-        tasksTaken = true
-        switch scene {
-        case "task-output": return .output(taskID: SampleBackground.e2eTaskID)
-        case "tasks-list": return .list
-        default: return nil
-        }
-        #else
-        return nil
-        #endif
-    }
-
-    @MainActor private static var tasksTaken = false
+    @MainActor private static var taskTaken = false
 
     /// `-demoScene agent-sheet` opens a subagent's sheet at launch, once.
     @MainActor static func takeAgentSheet() -> String? {
@@ -99,35 +90,6 @@ enum DemoLaunch {
     }
 
     @MainActor private static var agentTaken = false
-
-    /// `-demoScene terminal` opens the terminal sheet at launch, once.
-    @MainActor static func takeTerminal() -> Bool {
-        #if DEBUG
-        guard !terminalTaken else { return false }
-        terminalTaken = true
-        return scene == "terminal"
-        #else
-        return false
-        #endif
-    }
-
-    @MainActor private static var terminalTaken = false
-
-    /// `-demoSheet machine` opens the thread's machine sheet at launch,
-    /// once, over whichever scene.
-    @MainActor static func takeMachineSheet() -> Bool {
-        #if DEBUG
-        guard !machineSheetTaken else { return false }
-        machineSheetTaken = true
-        let arguments = ProcessInfo.processInfo.arguments
-        guard let i = arguments.firstIndex(of: "-demoSheet"), arguments.indices.contains(i + 1) else { return false }
-        return arguments[i + 1] == "machine"
-        #else
-        return false
-        #endif
-    }
-
-    @MainActor private static var machineSheetTaken = false
 }
 
 /// The demo's stand-in for the live view: a drawn desktop with a browser

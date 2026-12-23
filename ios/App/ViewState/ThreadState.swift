@@ -6,8 +6,6 @@ nonisolated struct ThreadScreenState: Identifiable, Sendable, Equatable {
     var title: String
     /// Whose turn the thread is at, taken as a whole.
     var tone: Tone
-    /// The thread's machine: the header's machine button and the machine panel.
-    var machine: MachineState
     /// Whether the machine is on and what it costs: the line under the
     /// title, and the machine sheet it opens.
     var power: MachinePowerState
@@ -73,62 +71,6 @@ nonisolated struct ThreadModelState: Sendable, Equatable {
     var current: ModelChoice
     /// Nil runs `current` at its default.
     var effort: String?
-}
-
-/// The machine a thread owns.
-nonisolated struct MachineState: Sendable, Equatable {
-    /// "webkit-runner", or the thread's title when the machine has no name.
-    var title: String
-    /// Monospaced: what the machine is ("Ubuntu 24.04 · 4 vCPU · 1280×800").
-    var subtitle: String
-    var status: MachineStatus
-    /// One line under the status: what is happening on the machine, if known.
-    var detail: String?
-
-    /// The header dot's colour.
-    var tone: Tone {
-        switch status {
-        case .agentDriving, .starting, .waitingForMachine: .agent
-        case .userInControl: .user
-        case .paused, .shutDown: .idle
-        case .failed: .failed
-        }
-    }
-
-    /// The header dot pulses while something is happening.
-    var pulsing: Bool {
-        switch status {
-        case .agentDriving, .starting, .waitingForMachine, .userInControl: true
-        case .paused, .shutDown, .failed: false
-        }
-    }
-
-    var statusText: String {
-        switch status {
-        case .agentDriving: "Agent is driving"
-        case .userInControl: "You're in control"
-        case .starting: "Starting…"
-        case .waitingForMachine: "Waiting for a machine"
-        case .paused: "Paused"
-        case .shutDown: "Shut down"
-        case .failed: "Failed"
-        }
-    }
-}
-
-nonisolated enum MachineStatus: Sendable, Hashable {
-    case agentDriving
-    case userInControl
-    case starting
-    case waitingForMachine
-    /// Stopped, its disk kept.
-    case paused
-    /// Removed; the work is saved for the next message.
-    case shutDown
-    case failed
-
-    /// Not running: a message starts it again.
-    var isOff: Bool { self == .paused || self == .shutDown }
 }
 
 /// What the thread is doing. The header says it in a line under the

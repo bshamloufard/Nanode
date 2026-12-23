@@ -187,7 +187,7 @@ judgement made on one screen.
 
 1. *None.* This was an edge in the colour of whoever controls the
    machine: first a ring round its screen, then the side of its block.
-   Both are gone ([decision 0035](decisions/0035-ios-machine-is-a-block.md)),
+   Both are gone ([decision 0037](decisions/0037-ios-one-line.md)),
    and no edge in the app has a hue.
 2. **A diff's rows.** A run of added or removed lines sits on a solid
    dark tint: `rowAdded`, oklch(0.23 0.035 152), `#0F2215`; `rowRemoved`,
@@ -203,9 +203,7 @@ judgement made on one screen.
    "You" tag filled with it (`PointerMark`, decision 0024). It lies over
    content the app does not colour and has to be found on any page, so
    the tag is a filled plate and not a grey word.
-6. **The machine's block while it is off** (`Slab`) is shaded from one
-   fixed light, in the quiet grey: the form, not a sheen. It is the only
-   shaded thing in the app. No glow, no outline, nothing behind it.
+6. *None.* This was the shading of the machine's block, which is gone.
 7. **A model provider's mark.** Beside a provider's name in Settings
    (Claude, OpenAI), its maker's own mark, as issued (`ProviderMark`):
    Claude's spark in Clay `#D97757`, the one colour Anthropic issues it
@@ -264,10 +262,6 @@ style (`scrollEdgeEffectStyle(.soft, for: .all)` at the root). A bar
 joins it by being placed with `safeAreaBar`, not `safeAreaInset`, and
 the effect is the material, not a colour: it takes no hue and no tint.
 
-The shading of the machine's block is not a gradient in this sense: it is
-light on a solid, and listed on its own
-([exception 6](#4-the-exceptions)).
-
 Nothing else is a gradient: no gradient fill, no gradient text, no radial
 light behind a thing, no mesh, no sheen across a card. A second would
 have to pass the same test as the shimmer: one colour going to clear,
@@ -290,8 +284,8 @@ text to read, so every sheet is solid `background`, the system's.
   the words inside it.
 - **Words over a page stand on glass.** A thread's title is a pill of it,
   beside its two buttons, and grows into the panel that says what the run
-  has come to. Where nothing passes under a header (the
-  machine panel), its title needs none.
+  has come to. On the machine's side and in history the
+  whole page is the glass, and the words stand on what is blurred under it.
 - Text and marks on glass follow the same ladder as everywhere else.
 
 ## 8. Controls
@@ -428,7 +422,7 @@ For the record, and so the old habits are recognised if they come back.
 |---|---|
 | `AmbientGlow`: three blurred ellipses (240 to 320 pt wide, blur 60 to 80) in a pair of hues per state, drifting on 15 to 23 s loops behind sign-in, "not allowed" and every thread. | Deleted. The place is `background`. |
 | Washes: a state's hue at 12% (24% pressed) under panels, buttons and chips, and the hue at 45% as their outline; a tinted button kind for "attention" and "destructive". | Deleted. Surfaces and buttons are grey; the state is a mark. |
-| A coloured ring on the glass status pill and the machine's bars; a radial hue behind the machine's screen, with a coloured ring and shadow. | Glass with no hue. The screen has a hairline; the words under it say whose it is. |
+| A coloured ring on the glass status pill and the machine's bars; a radial hue behind the machine's screen, with a coloured ring and shadow. | Glass with no hue. The words over it say whose it is. |
 | A title with nothing behind it. | The title on the same clear glass as its buttons ([decision 0034](decisions/0034-ios-thread-as-a-story.md)). |
 | Text: one grey (`#F2F2F2`) at 80, 60, 45 and 30%, which measured Lc 71, 45, 28 and 14 on the panel and changed with whatever was behind it. | Five solid greys at Lc 97, 76, 61, 46 and 31. |
 | Coloured sentences: errors in red, warnings in amber, "N failed" in red, state words in the state's hue. | Grey words beside a coloured mark. |

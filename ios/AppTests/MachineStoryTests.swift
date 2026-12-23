@@ -6,24 +6,33 @@ struct MachineStoryTests {
     private let working = MachinePowerState(phase: .working, turnOpen: true)
 
     private func story(
-        _ shown: LiveViewPhase, power: MachinePowerState? = nil, canRetry: Bool = true, detail: String? = nil,
+        _ shown: LiveViewPhase, power: MachinePowerState? = nil, canRetry: Bool = true, doing: MachineWork.Doing? = nil,
         _ change: (inout MachineViewState) -> Void = { _ in }
     ) -> MachineStory {
         var view = MachineViewState.idle
         view.phase = shown
         change(&view)
-        return MachineStory(power: power ?? working, view: view, shown: shown, canRetry: canRetry, detail: detail)
+        return MachineStory(power: power ?? working, view: view, shown: shown, canRetry: canRetry, doing: doing)
     }
 
-    @Test func theAgentDrivesOnlyWhileItWorks() {
-        let busy = story(.sample, detail: "pnpm test")
-        #expect(busy.mark == .work && busy.next == .takeControl)
-        #expect(busy.detail == "pnpm test" && busy.detailIsCode)
+    @Test func theAgentDrivesOnlyWhatIsOnTheScreen() {
+        let driving = story(.sample, doing: .driving("Opening localhost:3000"))
+        #expect(driving.title == "The agent is driving" && driving.detail == "Opening localhost:3000")
+        let testing = story(.sample, doing: .step("Running the tests"))
+        #expect(testing.title == "The agent is working" && testing.detail == "Running the tests")
+        #expect(driving.next == .takeControl && testing.next == .takeControl)
+    }
 
+    @Test func atRestItSaysWhenItPauses() {
         let pauses = Date(timeIntervalSince1970: 60)
-        let idle = story(.sample, power: MachinePowerState(phase: .running, pausesAt: pauses), detail: "pnpm test")
-        #expect(idle.mark == .rest && idle.pausesAt == pauses)
-        #expect(idle.detail != "pnpm test")
+        #expect(story(.sample, power: MachinePowerState(phase: .running, pausesAt: pauses)).pausesAt == pauses)
+        #expect(story(.sample, power: MachinePowerState(phase: .running, turnOpen: true, pausesAt: pauses)).pausesAt == nil)
+    }
+
+    @Test func whatTheAgentDoesIsKnownBeforeItsScreen() {
+        let opening = story(.loading, doing: .step("Running the tests"))
+        #expect(opening.title == "The agent is working" && opening.detail == "Opening the screen")
+        #expect(opening.next == .wait)
     }
 
     @Test func offItOffersToStart() {
@@ -39,7 +48,7 @@ struct MachineStoryTests {
 
     @Test func controlHeldElsewhereIsTakenOverHere() {
         let other = story(.sample) { $0.control = .user; $0.takenHere = false }
-        #expect(other.mark == .ask && other.next == .continueHere)
+        #expect(other.title == "Driven from elsewhere" && other.next == .continueHere)
     }
 
     @Test func retryIsOfferedOnlyWhereItHelps() {
@@ -49,6 +58,6 @@ struct MachineStoryTests {
 
     @Test func withoutAConnectionThereIsNothingToAsk() {
         let offline = story(.sample) { $0.offline = true }
-        #expect(offline.next == .wait && offline.mark == .offline)
+        #expect(offline.next == .wait && offline.title == "No connection")
     }
 }

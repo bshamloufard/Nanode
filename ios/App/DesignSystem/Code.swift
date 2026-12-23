@@ -21,10 +21,10 @@ nonisolated enum CodeTone: Sendable, Hashable {
     case removed
     /// Where a diff's next lines are: "Line 40".
     case hunk
-    /// A file's name over what changed in it.
+    /// A file's name over what changed in it, or over the file.
     case header
-    /// What goes with the name: the file's folder, and that it is new.
-    case note
+    /// A command, and what it printed.
+    case command, output
 }
 
 extension CodeTone {
@@ -40,16 +40,16 @@ extension CodeTone {
     /// Its line starts with a diff's sign, or the blank in its place.
     nonisolated var isSigned: Bool {
         switch self {
-        case .context, .added, .removed: true
-        case .plain, .hunk, .header, .note: false
+        case .context, .added, .removed, .command: true
+        case .plain, .hunk, .header, .output: false
         }
     }
 
     var foreground: Color {
         switch self {
         case .plain, .context, .added, .removed: Palette.textStrong
-        case .header: Palette.text
-        case .hunk, .note: Palette.textTertiary
+        case .header, .command: Palette.text
+        case .hunk, .output: Palette.textTertiary
         }
     }
 
@@ -58,18 +58,49 @@ extension CodeTone {
         switch self {
         case .added: Tone.done.color
         case .removed: Tone.failed.color
-        case .plain, .context, .hunk, .header, .note: nil
+        case .command: Palette.textFaint
+        case .plain, .context, .hunk, .header, .output: nil
         }
     }
 
     var background: Color? {
         switch self {
-        case .plain, .context, .header, .note: nil
+        case .plain, .context, .header, .command, .output: nil
         case .added: Palette.rowAdded
         case .removed: Palette.rowRemoved
         case .hunk: Palette.card
         }
     }
+}
+
+/// A file's name over its code: the name, then more quietly its folder and
+/// what became of it. What changed in it stands at the other side.
+nonisolated struct CodeHeading: Sendable, Equatable {
+    var name: String
+    var about: String
+    var added = 0
+    var removed = 0
+
+    init(path: String, notes: [String] = [], added: Int = 0, removed: Int = 0) {
+        name = StepWords.name(path)
+        about = ([StepWords.folder(of: path)] + notes).filter { !$0.isEmpty }.joined(separator: " · ")
+        (self.added, self.removed) = (added, removed)
+    }
+
+    var text: String { about.isEmpty ? name : "\(name) \(about)" }
+}
+
+/// A command and the lines it printed.
+nonisolated struct CodeRun: Sendable, Equatable {
+    var command: String
+    var output: String
+}
+
+/// A stretch of text in one of the terminal's sixteen colours.
+nonisolated struct CodeInk: Sendable, Equatable {
+    var location: Int
+    var length: Int
+    var color: Int
 }
 
 // MARK: - The document
@@ -89,10 +120,16 @@ nonisolated struct CodeDocument: Sendable {
     /// Each line's indentation in UTF-16 units: where its code starts.
     let indentLengths: [Int]
     let spans: [SyntaxSpan]
+    /// What a command printed in colour, as the terminal's sixteen.
+    let inks: [CodeInk]
+    /// What is said of a file beside its name, by the line of its name.
+    let headings: [Int: CodeHeading]
     /// Number the lines (a file), or not (a diff, which says where it is).
     let numbered: Bool
     /// The first line's number: more than one for a part of a file.
     let firstLine: Int
+    /// The first line with a number: a file's name over it has none.
+    var firstNumbered: Int { headings[0] == nil ? 0 : 1 }
     /// Where each of a diff's files starts, by its path.
     let fileStarts: [String: Int]
     /// The longest line, in columns: how far an unwrapped page scrolls.
@@ -102,11 +139,13 @@ nonisolated struct CodeDocument: Sendable {
 
     var lineCount: Int { lineStarts.count }
     /// What the gutter makes room for.
-    var lastLine: Int { firstLine + lineCount - 1 }
+    var lastLine: Int { firstLine + lineCount - 1 - firstNumbered }
 
     /// A file of any size, made ready off the main thread.
-    static func file(_ text: String, language: CodeLanguage?) async -> CodeDocument {
-        await Task.detached(priority: .userInitiated) { CodeDocument(file: text, language: language) }.value
+    static func file(_ text: String, language: CodeLanguage?, firstLine: Int = 1, under path: String? = nil) async -> CodeDocument {
+        await Task.detached(priority: .userInitiated) {
+            CodeDocument(file: text, language: language, firstLine: firstLine, under: path)
+        }.value
     }
 
     /// A diff of any size, made ready off the main thread.
@@ -114,45 +153,85 @@ nonisolated struct CodeDocument: Sendable {
         await Task.detached(priority: .userInitiated) { CodeDocument(diff) }.value
     }
 
+    /// What ran, made ready off the main thread.
+    static func commands(_ runs: [CodeRun]) async -> CodeDocument {
+        await Task.detached(priority: .userInitiated) { CodeDocument(runs) }.value
+    }
+
     /// A file, or the part of it that starts at `firstLine`: its lines
-    /// numbered and coloured as `language` reads.
-    init(file text: String, language: CodeLanguage?, firstLine: Int = 1) {
+    /// numbered and coloured as `language` reads, under its name if `path`
+    /// is given.
+    init(file text: String, language: CodeLanguage?, firstLine: Int = 1, under path: String? = nil) {
         // A final newline ends the last line; it does not start another.
         let body = text.hasSuffix("\n") ? String(text.dropLast()) : text
-        let lines = body.split(separator: "\n", omittingEmptySubsequences: false).map { DisplayText.line($0) }
+        var lines = body.split(separator: "\n", omittingEmptySubsequences: false).map { DisplayText.line($0) }
         let shown = lines.joined(separator: "\n")
-        self.init(lines: lines, text: shown, tones: [],
-                  spans: language?.spans(in: shown) ?? [], numbered: true, firstLine: firstLine)
+        var spans = language?.spans(in: shown) ?? []
+        var tones: [CodeTone] = [], headings: [Int: CodeHeading] = [:]
+        if let path {
+            let heading = CodeHeading(path: path)
+            for i in spans.indices { spans[i].location += heading.text.utf16.count + 1 }
+            lines.insert(heading.text, at: 0)
+            (tones, headings) = ([.header], [0: heading])
+        }
+        self.init(lines: lines, tones: tones, spans: spans, headings: headings, numbered: true, firstLine: firstLine)
     }
 
     /// A diff: each file under its name, then what changed in it.
     init(_ diff: DiffState) {
         var lines: [(text: String, tone: CodeTone)] = diff.preface.map { ($0, .plain) }
+        var headings: [Int: CodeHeading] = [:]
         var fileStarts: [String: Int] = [:]
         for file in diff.files {
             if !lines.isEmpty { lines.append(("", .plain)) }
-            let path = file.change.path
-            fileStarts[path] = lines.count
-            lines.append((StepWords.name(path), .header))
-            let about = ([StepWords.folder(of: path)] + file.notes).filter { !$0.isEmpty }
-            if !about.isEmpty { lines.append((about.joined(separator: " · "), .note)) }
+            let heading = CodeHeading(path: file.change.path, notes: file.notes, added: file.change.added, removed: file.change.removed)
+            fileStarts[file.change.path] = lines.count
+            headings[lines.count] = heading
+            lines.append((heading.text, .header))
             lines += file.lines.map { ($0.text, CodeTone($0.kind)) }
         }
-        self.init(lines, fileStarts: fileStarts)
+        self.init(lines, headings: headings, fileStarts: fileStarts)
+    }
+
+    /// Commands and what each printed, one after the other.
+    init(_ runs: [CodeRun]) {
+        var lines: [(text: String, tone: CodeTone)] = []
+        var inks: [CodeInk] = []
+        var offset = 0
+        func add(_ text: String, _ tone: CodeTone) {
+            lines.append((text, tone))
+            offset += DisplayText.line(text).utf16.count + 1
+        }
+        for run in runs {
+            for (index, line) in run.command.split(separator: "\n").enumerated() {
+                add((index == 0 ? "$" : " ") + line, .command)
+            }
+            for line in TaskLog.lines(of: run.output) {
+                var place = offset
+                for piece in line.runs {
+                    let length = piece.text.utf16.count
+                    if let color = piece.color, color > 0 { inks.append(CodeInk(location: place, length: length, color: color)) }
+                    place += length
+                }
+                add(line.text, .output)
+            }
+        }
+        self.init(lines, inks: inks)
     }
 
     /// Lines that each read as a tone.
-    init(_ lines: [(text: String, tone: CodeTone)], fileStarts: [String: Int] = [:]) {
-        let shown = lines.map { DisplayText.line($0.text) }
+    init(
+        _ lines: [(text: String, tone: CodeTone)], inks: [CodeInk] = [], headings: [Int: CodeHeading] = [:],
+        fileStarts: [String: Int] = [:]
+    ) {
         let tones = lines.map(\.tone)
-        self.init(lines: shown, text: shown.joined(separator: "\n"),
-                  tones: tones.allSatisfy { $0 == .plain } ? [] : tones, spans: [], numbered: false,
-                  fileStarts: fileStarts)
+        self.init(lines: lines.map { DisplayText.line($0.text) }, tones: tones.allSatisfy { $0 == .plain } ? [] : tones,
+                  inks: inks, headings: headings, fileStarts: fileStarts)
     }
 
     private init(
-        lines: [String], text: String, tones: [CodeTone], spans: [SyntaxSpan], numbered: Bool, firstLine: Int = 1,
-        fileStarts: [String: Int] = [:]
+        lines: [String], tones: [CodeTone], spans: [SyntaxSpan] = [], inks: [CodeInk] = [],
+        headings: [Int: CodeHeading] = [:], numbered: Bool = false, firstLine: Int = 1, fileStarts: [String: Int] = [:]
     ) {
         var starts: [Int] = []
         var indents: [Int] = []
@@ -183,12 +262,14 @@ nonisolated struct CodeDocument: Sendable {
             indentLengths.append(indentLength)
             widest = max(widest, columns)
         }
-        self.text = text
+        text = lines.joined(separator: "\n")
         lineStarts = starts.isEmpty ? [0] : starts
         self.tones = tones
         self.indents = indents.isEmpty ? [0] : indents
         self.indentLengths = indentLengths.isEmpty ? [0] : indentLengths
         self.spans = spans
+        self.inks = inks
+        self.headings = headings
         self.numbered = numbered
         self.firstLine = firstLine
         self.fileStarts = fileStarts
@@ -226,21 +307,54 @@ struct CodeReader: View {
         if document.text.isEmpty {
             EmptyState(mark: .symbol("doc"), title: "Empty file")
         } else {
-            CodeScroll(document: document, wraps: wraps, path: path)
+            CodeScroll(document: document, wraps: wraps, path: path, look: .page, room: 0, startsAtEnd: false)
         }
     }
 }
+
+/// The same behind one of the machine's rows, on the ground there and in
+/// line with the row. `hidden`: how much of its lower end cannot be seen
+/// just now; it can be scrolled past that.
+struct CodeBehind: View {
+    let document: CodeDocument
+    let wraps: Bool
+    let hidden: CGFloat
+    /// Its end is what counts: it opens there and stays there.
+    var startsAtEnd = false
+    /// It is being written: a caret stands at its end.
+    var isLive = false
+    /// How tall it is, while its end is in sight; 0 while the user reads
+    /// further up.
+    var grew: (CGFloat) -> Void = { _ in }
+
+    /// Where its lines start, under the row's name.
+    static let textX: CGFloat = 66
+
+    var body: some View {
+        CodeScroll(document: document, wraps: wraps, path: nil, look: .behind, room: hidden, startsAtEnd: startsAtEnd, isLive: isLive, grew: grew)
+    }
+}
+
+/// Where the code stands: on a page of its own, or behind a machine's row.
+private enum CodeLook { case page, behind }
 
 private struct CodeScroll: UIViewRepresentable {
     let document: CodeDocument
     let wraps: Bool
     let path: String?
+    let look: CodeLook
+    let room: CGFloat
+    let startsAtEnd: Bool
+    var isLive = false
+    var grew: (CGFloat) -> Void = { _ in }
 
     func makeUIView(context: Context) -> CodeReaderView {
-        CodeReaderView()
+        CodeReaderView(look, startsAtEnd: startsAtEnd)
     }
 
     func updateUIView(_ view: CodeReaderView, context: Context) {
+        view.outOfSight = room
+        (view.text.isLive, view.grew) = (isLive, grew)
         view.show(document, wraps: wraps, at: path.flatMap { document.fileStarts[$0] })
     }
 }
@@ -251,9 +365,9 @@ private struct CodeScroll: UIViewRepresentable {
 /// A text view lays its text out to its own width (UIKit keeps its text
 /// container as wide as the view), so an unwrapped document is a text view
 /// as wide as its widest line, and the sideways scrolling is the page's.
-final class CodeReaderView: UIView, UITextViewDelegate {
+private final class CodeReaderView: UIView, UITextViewDelegate {
     private let page = UIScrollView()
-    private let text = CodeTextView()
+    let text = CodeTextView()
     private let gutter = CodeGutterView()
     private var document: CodeDocument?
     private var wraps = true
@@ -263,11 +377,27 @@ final class CodeReaderView: UIView, UITextViewDelegate {
     /// Room under the text, for that line to be at the top however little
     /// follows it.
     private var room: CGFloat = 0
-    private var metrics = CodeMetrics(traits: UITraitCollection.current)
+    private let look: CodeLook
+    private var metrics: CodeMetrics
+    /// It stays at its end, until the reader scrolls away from there.
+    private var isAtEnd: Bool { didSet { if isAtEnd != oldValue { tellHeight() } } }
+    var grew: (CGFloat) -> Void = { _ in }
+    private var toldHeight: CGFloat = 0
+    private let startsAtEnd: Bool
+    /// How much of the lower end cannot be seen.
+    var outOfSight: CGFloat = 0 {
+        didSet { if outOfSight != oldValue { placeText() } }
+    }
 
-    init() {
+    init(_ look: CodeLook, startsAtEnd: Bool) {
+        self.look = look
+        self.startsAtEnd = startsAtEnd
+        isAtEnd = startsAtEnd
+        metrics = CodeMetrics(look, traits: UITraitCollection.current)
         super.init(frame: .zero)
-        backgroundColor = UIColor(Palette.background)
+        backgroundColor = look == .page ? UIColor(Palette.background) : .clear
+        text.backgroundColor = backgroundColor
+        text.showsVerticalScrollIndicator = look == .page
         page.showsVerticalScrollIndicator = false
         page.indicatorStyle = .white
         page.scrollsToTop = false
@@ -282,7 +412,7 @@ final class CodeReaderView: UIView, UITextViewDelegate {
         addSubview(page)
         addSubview(gutter)
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: CodeReaderView, _) in
-            view.metrics = CodeMetrics(traits: view.traitCollection)
+            view.metrics = CodeMetrics(view.look, traits: view.traitCollection)
             view.gutter.metrics = view.metrics
             if let document = view.document {
                 view.document = nil
@@ -303,9 +433,7 @@ final class CodeReaderView: UIView, UITextViewDelegate {
         self.document = document
         self.wraps = wraps
         gutter.isHidden = !document.numbered
-        text.textContainerInset = UIEdgeInsets(
-            top: Spacing.m, left: document.numbered ? metrics.gutterWidth(lastLine: document.lastLine) : Layout.pageMargin,
-            bottom: Spacing.xl, right: Layout.pageMargin)
+        text.textContainerInset = metrics.inset(document)
         if changed { text.show(document, metrics: metrics) }
         page.contentOffset.x = 0
         setNeedsLayout()
@@ -332,16 +460,38 @@ final class CodeReaderView: UIView, UITextViewDelegate {
         if let start {
             room = max(0, bounds.height - safeAreaInsets.top - safeAreaInsets.bottom - text.height(fromCharacter: start))
         }
-        let inset = UIEdgeInsets(top: safeAreaInsets.top, left: 0, bottom: safeAreaInsets.bottom + room, right: 0)
-        if text.contentInset != inset { text.contentInset = inset }
+        placeText()
         page.horizontalScrollIndicatorInsets = UIEdgeInsets(top: 0, left: 0, bottom: safeAreaInsets.bottom, right: 0)
         if let start { text.scroll(toCharacter: start, margin: text.textContainerInset.top) }
         placeIndicator()
         placeGutter()
+        tellHeight()
+    }
+
+    /// Not during the update that laid it out.
+    private func tellHeight() {
+        let height = isAtEnd ? text.contentSize.height : 0
+        guard startsAtEnd, height != toldHeight else { return }
+        toldHeight = height
+        Task { grew(height) }
+    }
+
+    /// Room for the bars, and for what cannot be seen of it.
+    private func placeText() {
+        let inset = UIEdgeInsets(top: safeAreaInsets.top, left: 0, bottom: safeAreaInsets.bottom + room + outOfSight, right: 0)
+        if text.contentInset != inset { text.contentInset = inset }
+        if isAtEnd { text.scrollToEnd() }
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         opensAt = nil
+        isAtEnd = false
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { isAtEnd = startsAtEnd && text.isAtEnd }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate: Bool) {
+        if !willDecelerate { scrollViewDidEndDecelerating(scrollView) }
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -394,14 +544,65 @@ private final class CodeTextView: UITextView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ document: CodeDocument, metrics: CodeMetrics) {
-        rows.document = document
-        attributedText = metrics.attributed(document)
-    }
+    var isLive = false { didSet { if isLive != oldValue { placeCaret() } } }
+    private let caret = UIView()
+    /// Over the newest lines until they are there.
+    private let cover = UIView()
 
     override func layoutSubviews() {
         super.layoutSubviews()
         rows.pageWidth = bounds.width
+        placeCaret()
+    }
+
+    private func placeCaret() {
+        caret.isHidden = !isLive || textStorage.length == 0
+        guard !caret.isHidden else { return }
+        caret.backgroundColor = UIColor(Tone.agent.color)
+        if caret.superview == nil { addSubview(caret) }
+        let end = lastLine
+        caret.frame = CGRect(x: end.maxX + 2, y: end.midY - 7.5, width: 2, height: 15)
+    }
+
+    /// Where the last line's text is.
+    private var lastLine: CGRect {
+        let glyph = rows.glyphIndexForCharacter(at: max(0, textStorage.length - 1))
+        let line = rows.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let used = rows.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+        return CGRect(x: used.minX, y: line.minY, width: used.width, height: line.height)
+            .offsetBy(dx: textContainerInset.left, dy: textContainerInset.top)
+    }
+
+    /// New lines come out of the ground they stand on.
+    private func uncover(from top: CGFloat) {
+        cover.layer.removeAllAnimations()
+        rows.ensureLayout(for: textContainer)
+        cover.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(0, lastLine.maxY - top))
+        cover.backgroundColor = UIColor(BehindRow.ground)
+        cover.alpha = 1
+        addSubview(cover)
+        UIView.animate(withDuration: 0.42, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
+            self.cover.alpha = 0
+        }
+    }
+
+    var isAtEnd: Bool { contentSize.height + contentInset.bottom - bounds.height - contentOffset.y < 4 }
+
+    /// Its last line at the end of what can be seen, or its first at the
+    /// top while all of it can be.
+    func scrollToEnd() {
+        rows.ensureLayout(for: textContainer)
+        layoutIfNeeded()
+        contentOffset.y = max(-contentInset.top, contentSize.height + contentInset.bottom - bounds.height)
+    }
+
+    func show(_ document: CodeDocument, metrics: CodeMetrics) {
+        let top = isLive && document.text.hasPrefix(textStorage.string) && textStorage.length > 0 ? lastLine.maxY : nil
+        rows.document = document
+        rows.right = metrics.right
+        rows.counts = document.headings.compactMapValues(metrics.counts)
+        attributedText = metrics.attributed(document)
+        if let top { uncover(from: top) }
     }
 
     /// Each line that starts on screen: its number and its top, measured
@@ -416,7 +617,8 @@ private final class CodeTextView: UITextView {
         rows.enumerateLineFragments(forGlyphRange: glyphs) { rect, _, _, range, _ in
             let character = self.rows.characterIndexForGlyph(at: range.location)
             guard character == 0 || string.character(at: character - 1) == 0x0A else { return }
-            out.append((document.line(at: character) + document.firstLine, rect.minY + origin.y - self.contentOffset.y))
+            let line = document.line(at: character) - document.firstNumbered
+            if line >= 0 { out.append((line + document.firstLine, rect.minY + origin.y - self.contentOffset.y)) }
         }
         return out
     }
@@ -458,10 +660,26 @@ private nonisolated final class CodeLayoutManager: NSLayoutManager, NSLayoutMana
     nonisolated(unsafe) var tints: [CodeTone: CGColor] = [:]
     /// How wide a row is drawn: the page, or the screen when it is wider.
     nonisolated(unsafe) var pageWidth: CGFloat = 0
+    /// What changed in a file, by its name's line, and how far that ends
+    /// from the page's right edge.
+    nonisolated(unsafe) var counts: [Int: NSAttributedString] = [:]
+    nonisolated(unsafe) var right: CGFloat = 0
+
+    /// What changed in a file, at the far end of its name's line.
+    override func drawGlyphs(forGlyphRange glyphsToShow: NSRange, at origin: CGPoint) {
+        super.drawGlyphs(forGlyphRange: glyphsToShow, at: origin)
+        guard let document, !counts.isEmpty else { return }
+        enumerateLineFragments(forGlyphRange: glyphsToShow) { rect, _, _, range, _ in
+            let character = self.characterIndexForGlyph(at: range.location), line = document.line(at: character)
+            guard document.lineStarts[line] == character, let counts = self.counts[line] else { return }
+            let size = counts.size()
+            counts.draw(at: CGPoint(x: self.pageWidth - self.right - size.width, y: origin.y + rect.maxY - CodeMetrics.headingLift - size.height))
+        }
+    }
 
     override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: CGPoint) {
         super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
-        guard let document, !document.tones.isEmpty,
+        guard let document, document.tones.contains(where: { self.tints[$0] != nil }),
               let context = UIGraphicsGetCurrentContext() else { return }
         let width = pageWidth
         enumerateLineFragments(forGlyphRange: glyphsToShow) { rect, _, _, range, _ in
@@ -499,45 +717,106 @@ private final class CodeGutterView: UIView {
     override func draw(_ rect: CGRect) {
         guard let metrics else { return }
         let attributes = metrics.numberAttributes
-        let right = bounds.width - metrics.gutterGap
         for (number, top) in lines where top < bounds.height && top > -metrics.lineHeight {
             let text = "\(number)" as NSString
             let size = text.size(withAttributes: attributes)
-            text.draw(at: CGPoint(x: right - size.width, y: top + metrics.baselineLift), withAttributes: attributes)
+            text.draw(at: CGPoint(x: metrics.numberX(width: size.width, in: bounds.width), y: top + metrics.baselineLift), withAttributes: attributes)
         }
     }
 }
 
-/// The reader's type: 13 pt monospaced, scaled with Dynamic Type, on a
-/// line 1.45 times its height, as long code reads best.
+/// The reader's type, scaled with Dynamic Type, on a line about one and a
+/// half times its height, as long code reads best. Behind a row the code
+/// starts where the row's name does, and a number or a sign stands in the
+/// middle under its symbol.
 private struct CodeMetrics {
+    let look: CodeLook
     let font: UIFont
     let lineHeight: CGFloat
     /// One column.
     let advance: CGFloat
     /// How far a line's glyphs sit above the bottom of the taller line.
     let baselineLift: CGFloat
-    let gutterGap: CGFloat = Spacing.m
+    private let scale: UIFontMetrics
+    private let traits: UITraitCollection
     /// The widest an unwrapped page gets; a longer line (a minified file)
     /// wraps there, so the page stays small enough to draw.
     static let widestPage: CGFloat = 4096
 
-    init(traits: UITraitCollection) {
-        let base = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
-        font = UIFontMetrics(forTextStyle: .footnote).scaledFont(for: base, compatibleWith: traits)
-        lineHeight = (font.lineHeight * 1.45).rounded()
+    init(_ look: CodeLook, traits: UITraitCollection) {
+        self.look = look
+        self.traits = traits
+        scale = UIFontMetrics(forTextStyle: .footnote)
+        let base = UIFont.monospacedSystemFont(ofSize: look == .page ? 13 : 12, weight: .regular)
+        font = scale.scaledFont(for: base, compatibleWith: traits)
+        lineHeight = look == .page ? (font.lineHeight * 1.45).rounded() : (21 * font.pointSize / 12).rounded()
         advance = ("0" as NSString).size(withAttributes: [.font: font]).width
         baselineLift = ((lineHeight - font.lineHeight) / 2).rounded()
     }
 
+    var right: CGFloat { look == .page ? Layout.pageMargin : 24 }
+    /// Where a sign stands, and how far the code is from there.
+    private var signX: CGFloat { look == .page ? Layout.pageMargin : 39 - advance / 2 }
+    private var signGap: CGFloat { look == .page ? 2 * advance : Self.codeX - signX }
+    static let codeX = CodeBehind.textX
+
+    func inset(_ document: CodeDocument) -> UIEdgeInsets {
+        let left = document.numbered ? gutterWidth(lastLine: document.lastLine) : signX
+        return UIEdgeInsets(top: look == .page ? Spacing.m : 2, left: left, bottom: Spacing.xl, right: right)
+    }
+
     /// The page margin, the widest number, and the gap before the code.
     func gutterWidth(lastLine: Int) -> CGFloat {
+        if look == .behind { return Self.codeX }
         let digits = max(2, String(lastLine).count)
-        return Layout.pageMargin + CGFloat(digits) * advance + gutterGap
+        return Layout.pageMargin + CGFloat(digits) * advance + Spacing.m
+    }
+
+    /// Where a number starts: at the right of the gutter, or in the middle
+    /// under the row's symbol.
+    func numberX(width: CGFloat, in gutter: CGFloat) -> CGFloat {
+        look == .page ? gutter - Spacing.m - width : max(Spacing.xs, 39 - width / 2)
     }
 
     var numberAttributes: [NSAttributedString.Key: Any] {
-        [.font: font, .foregroundColor: UIColor(Palette.textFaint)]
+        [.font: look == .page ? font : font.withSize(font.pointSize - 1), .foregroundColor: UIColor(Palette.textFaint)]
+    }
+
+    // MARK: A file's name
+
+    private func plain(_ size: CGFloat, _ weight: UIFont.Weight) -> UIFont {
+        scale.scaledFont(for: .systemFont(ofSize: size, weight: weight), compatibleWith: traits)
+    }
+    private var nameFont: UIFont { plain(look == .page ? 15 : 14, look == .page ? .semibold : .medium) }
+    /// The room under the name, inside its line.
+    nonisolated static let headingLift: CGFloat = 8
+
+    func counts(_ heading: CodeHeading) -> NSAttributedString? {
+        guard heading.added + heading.removed > 0 else { return nil }
+        func count(_ text: String, _ color: Color) -> NSAttributedString {
+            NSAttributedString(string: text, attributes: [.font: plain(13, .regular), .foregroundColor: UIColor(color)])
+        }
+        let out = NSMutableAttributedString(attributedString: count("+\(heading.added) ", Tone.done.color))
+        out.append(count("−\(heading.removed)", Tone.failed.color))
+        return out
+    }
+
+    /// The name's line is higher, and clear of the numbers and the signs.
+    private func addHeading(_ heading: CodeHeading, at location: Int, numbered: Bool, to out: NSMutableAttributedString) {
+        let line = NSRange(location: location, length: heading.text.utf16.count)
+        let style = NSMutableParagraphStyle()
+        (style.minimumLineHeight, style.maximumLineHeight) = (nameFont.lineHeight + 14, nameFont.lineHeight + 14)
+        let indent = numbered || look == .page ? 0 : signGap
+        (style.firstLineHeadIndent, style.headIndent) = (indent, indent)
+        // Its end is for the counts.
+        style.tailIndent = -84
+        style.lineBreakMode = .byTruncatingTail
+        out.addAttributes([
+            .font: plain(12, .regular), .foregroundColor: UIColor(Palette.textTertiary), .paragraphStyle: style,
+            .baselineOffset: Self.headingLift,
+        ], range: line)
+        out.addAttributes([.font: nameFont, .foregroundColor: UIColor(Palette.text)],
+                          range: NSRange(location: location, length: heading.name.utf16.count))
     }
 
     func attributed(_ document: CodeDocument) -> NSAttributedString {
@@ -550,24 +829,32 @@ private struct CodeMetrics {
         // Each run of lines with one indentation shares a paragraph style:
         // a wrapped line continues two columns in from its own code.
         var styles: [Int: NSParagraphStyle] = [:]
-        func style(_ indent: Int) -> NSParagraphStyle {
-            if let s = styles[indent] { return s }
+        // A diff's lines and a command's all make room for a sign.
+        let isSigned = !document.numbered && !document.tones.isEmpty
+        // What a command printed has none, and starts in line with it.
+        let isPrinted = document.tones.contains(.output)
+        func style(_ indent: Int, printed: Bool) -> NSParagraphStyle {
+            let key = printed ? -1 - indent : indent
+            if let s = styles[key] { return s }
             let s = NSMutableParagraphStyle()
             s.minimumLineHeight = lineHeight
             s.maximumLineHeight = lineHeight
-            s.headIndent = CGFloat(indent + 2) * advance
+            s.headIndent = CGFloat(indent + 2) * advance + (isSigned ? signGap - 2 * advance : 0)
+            if printed { s.firstLineHeadIndent = signGap }
             s.defaultTabInterval = 4 * advance
             s.tabStops = []
-            styles[indent] = s
+            styles[key] = s
             return s
         }
         var runStart = 0
         for line in 0..<document.lineCount {
             let isLast = line == document.lineCount - 1
-            if !isLast && document.indents[line + 1] == document.indents[runStart] { continue }
+            let printed = isPrinted && document.tone(ofLine: runStart) == .output
+            if !isLast, document.indents[line + 1] == document.indents[runStart],
+               !isPrinted || (document.tone(ofLine: line + 1) == .output) == printed { continue }
             let from = document.lineStarts[runStart]
             let to = isLast ? length : document.lineStarts[line + 1]
-            out.addAttribute(.paragraphStyle, value: style(document.indents[runStart]), range: NSRange(location: from, length: to - from))
+            out.addAttribute(.paragraphStyle, value: style(document.indents[runStart], printed: printed), range: NSRange(location: from, length: to - from))
             runStart = line + 1
         }
         for span in document.spans where span.location + span.length <= length {
@@ -575,20 +862,24 @@ private struct CodeMetrics {
                              range: NSRange(location: span.location, length: span.length))
         }
         if !document.tones.isEmpty {
-            let semibold = UIFontMetrics(forTextStyle: .footnote).scaledFont(
-                for: UIFont.monospacedSystemFont(ofSize: 13, weight: .semibold))
             for (line, tone) in document.tones.enumerated() where tone != .plain {
                 let from = document.lineStarts[line]
                 let to = line + 1 < document.lineCount ? document.lineStarts[line + 1] - 1 : length
                 guard to > from else { continue }
                 out.addAttribute(.foregroundColor, value: UIColor(tone.foreground), range: NSRange(location: from, length: to - from))
-                if tone == .header { out.addAttribute(.font, value: semibold, range: NSRange(location: from, length: to - from)) }
                 let first = NSRange(location: from, length: 1)
                 // Its second column is drawn, not written: what is copied
                 // is what git wrote.
-                if tone.isSigned { out.addAttribute(.kern, value: advance, range: first) }
+                if tone.isSigned { out.addAttribute(.kern, value: signGap - advance, range: first) }
                 if let sign = tone.sign { out.addAttribute(.foregroundColor, value: UIColor(sign), range: first) }
             }
+        }
+        for ink in document.inks where ink.location + ink.length <= length && TerminalPalette.ansi.indices.contains(ink.color) {
+            out.addAttribute(.foregroundColor, value: UIColor(TerminalPalette.ansi[ink.color]),
+                             range: NSRange(location: ink.location, length: ink.length))
+        }
+        for (line, heading) in document.headings {
+            addHeading(heading, at: document.lineStarts[line], numbered: document.numbered, to: out)
         }
         return out
     }

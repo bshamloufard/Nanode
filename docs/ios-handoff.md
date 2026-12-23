@@ -880,11 +880,11 @@ and then fails, telling the agent the user is using the terminal. The
 app's words: "A program left running here blocks the agent's next
 command."
 
-*In the app* (decision 0035). The terminal is a sheet, opened by the last
-line of the thread's machine menu or by a command's "Open in terminal":
-the sentences above, the terminal, and a fixed key row (esc, tab, ctrl,
-the arrows, `|` `/` `~` `-`, paste). It attaches only while the sheet is
-up.
+*In the app* (decision 0037). On the machine's side the Terminal row shows
+what the agent ran, from the log. Made larger with the machine on, or
+opened by a command's "Open in terminal", it is the terminal: the
+sentences above, the terminal, and a fixed key row (esc, tab, ctrl, the
+arrows, `|` `/` `~` `-`, paste). It attaches only while it has the page.
 
 **Opening.**
 
@@ -1032,10 +1032,13 @@ decides to: view-only until `desktop.state` says the user holds control,
 then pointer positions, buttons, wheel steps and keys.
 
 - **One screen.** It is the same live page whether the user watches,
-  controls or types (decision 0035). Under it: what is happening and Take control; or a
-  trackpad and a key row; or the key row and the keyboard.
+  controls or types (decision 0037). It stands behind the machine's first
+  row and is asked for once that side has settled; until it is there, its
+  last picture stands in, out of focus and kept in memory only. In control
+  there is a trackpad and a key row under it, or the key row and the
+  keyboard.
 - **A camera.** The 1280 × 800 desktop is seen at a zoom the user
-  chooses: the whole desktop when watching opens, nearer after a tap
+  chooses: near enough to read when watching opens, nearer after a tap
   and when control is taken. Pinch and drag move it, and in control it
   follows the pointer.
 - **The pointer.** A slide on the trackpad moves it, a tap clicks, two
@@ -1049,7 +1052,7 @@ then pointer positions, buttons, wheel steps and keys.
   next key.
 - **The header says who is driving** (`desktop.state`, never what was
   last asked for), and Hand back is there while the user's input reaches
-  the screen. Losing control, leaving the panel or the app going
+  the screen. Losing control, leaving the machine's side or the app going
   inactive drops the keyboard, releases a held button and stops any text
   still being sent.
 - Run through the app against a real machine on the local stack

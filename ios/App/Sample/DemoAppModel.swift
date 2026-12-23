@@ -94,7 +94,6 @@ final class DemoAppModel: AppModel {
             demoControl = (.user, false)
         case "machine-asleep":
             select("ratelimit")
-            demoMachineAsleep = true
             terminal.phase = .asleep
         case let name where name.hasPrefix("artifact-"):
             select("ratelimit")
@@ -106,15 +105,22 @@ final class DemoAppModel: AppModel {
         startBackgroundDemo()
         self.demoServer = demoServer
         // Drawn before the panel is first shown, as the live app's is.
-        machineView.phase = demoMachineAsleep ? .asleep : .sample
+        machineView.phase = demoPhase
+        machineView.offline = isOffline
     }
 
     private static let request = "Retry the Safari checkout flake"
     @ObservationIgnored private var demoServer: ServerConfig = .empty
     /// Who holds control when the panel first opens, and whether it was taken on this device.
     @ObservationIgnored private var demoControl: (holder: ControlState, here: Bool) = (.agent, false)
-    /// `-demoScene machine-asleep`: the machine waits for the user's tap.
-    @ObservationIgnored private var demoMachineAsleep = false
+    private var demoPhase: LiveViewPhase {
+        switch thread?.power.phase {
+        case .starting: .starting
+        case .waitingForMachine: .waitingForMachine
+        default: thread?.power.isOn == false ? .asleep : .sample
+        }
+    }
+    private var isOffline: Bool { thread?.connection == .offline }
 
     // MARK: The machine panel (a drawn sample screen; no network)
 
@@ -124,9 +130,8 @@ final class DemoAppModel: AppModel {
                 guard let self else { return }
                 if visible {
                     self.machineView = MachineViewState(
-                        phase: self.demoMachineAsleep ? .asleep : .sample, control: self.demoControl.holder, controlPending: false,
-                        offline: false, lastToolLine: self.thread?.machine.detail,
-                        takenHere: self.demoControl.here)
+                        phase: self.demoPhase, control: self.demoControl.holder, controlPending: false,
+                        offline: self.isOffline, takenHere: self.demoControl.here)
                     self.demoControl = (.agent, false)
                 } else {
                     // What it says stays: only control goes back.
@@ -144,13 +149,12 @@ final class DemoAppModel: AppModel {
 
     /// The asleep machine's tap: waking for a moment, then the sample screen.
     func demoWake() {
-        guard demoMachineAsleep else { return }
-        demoMachineAsleep = false
-        machineView.phase = .starting
+        guard machineView.phase == .asleep, let id = thread?.id else { return }
+        change(id) { $0.state = .waking }
         terminal.phase = .opening(wakes: true)
         Task {
             try? await Task.sleep(for: .seconds(2))
-            if machineView.phase == .starting { machineView.phase = .sample }
+            change(id) { $0.state = .active }
             terminal.phase = .live
             replayTerminal()
         }
@@ -215,7 +219,6 @@ final class DemoAppModel: AppModel {
             decide: { [weak self] id, approve in self?.decide(id, approve: approve) },
             openArtifact: { [weak self] id in self?.openArtifact(id) },
             loadOlder: { [weak self] in self?.loadOlder() },
-            openMachine: {},
             markRead: { [weak self] in
                 guard let self, let id = self.thread?.id, self.threads[id]?.unread == true else { return }
                 self.change(id) { $0.unread = false }
@@ -266,7 +269,10 @@ final class DemoAppModel: AppModel {
             pauseWhenIdle(id, at: deadline)
         }
         threads[id] = t
-        if thread?.id == id { thread = screen(t) }
+        if thread?.id == id {
+            thread = screen(t)
+            if machineView.phase != demoPhase { machineView.phase = demoPhase }
+        }
         showRows()
     }
 

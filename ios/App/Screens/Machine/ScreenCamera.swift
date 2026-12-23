@@ -13,6 +13,8 @@ nonisolated struct ScreenCamera: Equatable, Sendable {
     static let desktop = CGSize(width: 1280, height: 800)
     /// Nearer than one point per pixel shows nothing more.
     static let maxZoom: CGFloat = 1
+    /// The pixels in sight across the frame at Rest.
+    private static let restWidth: CGFloat = 822
     /// The zoom of Close, before it is held between Fill and `maxZoom`.
     private static let closeZoom: CGFloat = 0.75
 
@@ -23,12 +25,15 @@ nonisolated struct ScreenCamera: Equatable, Sendable {
     /// The desktop pixel at the frame's centre.
     private(set) var centre: CGPoint
 
-    /// At Fill, centred on the desktop's centre.
+    /// The middle of the desktop's top edge: where a page begins.
+    static let top = CGPoint(x: desktop.width / 2, y: 0)
+
+    /// At Rest, on the desktop's top.
     init(viewport: CGSize = .zero) {
         self.viewport = viewport
         zoom = Self.maxZoom
-        centre = CGPoint(x: Self.desktop.width / 2, y: Self.desktop.height / 2)
-        zoom = zoom(of: .fill)
+        centre = Self.top
+        zoom = zoom(of: .rest)
         clamp()
     }
 
@@ -39,6 +44,8 @@ nonisolated struct ScreenCamera: Equatable, Sendable {
         case fit
         /// The whole height, panned sideways.
         case fill
+        /// Two thirds of the width, near enough to follow what happens.
+        case rest
         /// Near enough to read and hit things.
         case close
     }
@@ -54,13 +61,14 @@ nonisolated struct ScreenCamera: Equatable, Sendable {
         return switch stop {
         case .fit: fit
         case .fill: min(max(x, y), upper)
+        case .rest: min(max(viewport.width / Self.restWidth, max(x, y)), upper)
         case .close: min(max(Self.closeZoom, max(x, y)), upper)
         }
     }
 
     /// The stop the camera sits on, if any.
     private var currentStop: Stop? {
-        [Stop.fill, .fit, .close].first { abs(zoom - zoom(of: $0)) <= zoom(of: $0) * 0.001 }
+        [Stop.rest, .fill, .fit, .close].first { abs(zoom - zoom(of: $0)) <= zoom(of: $0) * 0.001 }
     }
 
     // MARK: Moves

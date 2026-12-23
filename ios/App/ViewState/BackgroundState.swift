@@ -95,19 +95,6 @@ nonisolated struct TaskMomentState: Identifiable, Sendable, Equatable {
     var durationText: String?
 }
 
-/// What the Tasks sheet opens on.
-nonisolated enum TasksRoute: Sendable, Hashable, Identifiable {
-    case list
-    case output(taskID: String)
-
-    var id: String {
-        switch self {
-        case .list: "list"
-        case .output(let taskID): "output:\(taskID)"
-        }
-    }
-}
-
 /// One read of a task's log.
 nonisolated struct TaskOutputPage: Sendable, Equatable {
     var text: String

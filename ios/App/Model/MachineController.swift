@@ -79,22 +79,18 @@ final class MachineController {
     /// The open thread changed, or something about it did. A different
     /// thread first leaves the old one.
     func update(threadID: UUIDString?, thread: NanodeThread?, desktop: DesktopInfo?,
-                connection: ConnectionState, lastToolLine: String?)
+                connection: ConnectionState)
     {
         if threadID != self.threadID {
             _ = leave()
             self.threadID = threadID
             visible = false
             wakeAsked = false
-            state.lastToolLine = nil
         }
         let wasActive = self.thread?.state == .active
         self.thread = thread
         var next = state
         next.offline = connection == .offline
-        // The newest tool line stays while the user drives (the thread's
-        // detail is only given while the agent does).
-        if let lastToolLine { next.lastToolLine = lastToolLine }
         next.control = Self.control(desktop)
         // A request is settled when the backend says what was asked.
         if next.controlPending, askedForUser == (next.control == .user) { next.controlPending = false }

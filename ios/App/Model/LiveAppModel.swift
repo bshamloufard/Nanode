@@ -174,7 +174,6 @@ final class LiveAppModel: AppModel {
             decide: { [weak self] approvalID, approve in self?.decide(approvalID, approve: approve) },
             openArtifact: { [weak self] id in self?.openArtifact(id) },
             loadOlder: { [weak self] in self?.loadOlder() },
-            openMachine: {},
             markRead: { [weak self] in self?.markRead() },
             loadChanges: { [weak self] id in self?.loadChanges(after: id) },
             openTerminal: { [weak self] id in self?.terminals.select(id) },
@@ -792,7 +791,7 @@ final class LiveAppModel: AppModel {
     private func redrawThread() {
         guard let current = open else {
             thread = nil
-            machine.update(threadID: nil, thread: nil, desktop: nil, connection: connection, lastToolLine: nil)
+            machine.update(threadID: nil, thread: nil, desktop: nil, connection: connection)
             terminals.update(threadID: nil, terminals: nil, thread: nil)
             taskWatcher.update(threadID: nil, active: false, running: false, awaited: nil)
             scheduleRedraw(at: nil)
@@ -822,7 +821,6 @@ final class LiveAppModel: AppModel {
             timeline: current.timeline,
             streaming: current.streaming,
             pending: pending,
-            desktop: current.desktop,
             connection: connection,
             isLoadingOlder: current.isLoadingOlder,
             hasOlder: current.hasOlder,
@@ -846,7 +844,7 @@ final class LiveAppModel: AppModel {
             threadID: current.id, thread: threads.first { $0.id == current.id },
             desktop: current.desktop.map { DesktopInfo(running: $0.running, control: $0.control) }
                 ?? current.timeline.desktop.map { DesktopInfo(running: $0.running, control: $0.control) },
-            connection: connection, lastToolLine: next.machine.detail)
+            connection: connection)
         scheduleRedraw(at: ThreadMapper.nextChange(inputs, now: now))
         // Last: stopping the watcher redraws again, without its samples.
         taskWatcher.update(

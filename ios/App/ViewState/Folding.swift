@@ -295,6 +295,18 @@ nonisolated struct Damped: Sendable, Equatable {
 
     var isAtRest: Bool { value == goal && speed == 0 }
 
+    /// There at once, and staying.
+    mutating func jump(to value: CGFloat) {
+        (self.value, goal, speed) = (value, value, 0)
+    }
+
+    /// On its way from where it is, with the speed it has or is given.
+    mutating func go(to goal: CGFloat, speed: CGFloat? = nil, still: Bool = false) {
+        if still { return jump(to: goal) }
+        self.goal = goal
+        if let speed { self.speed = speed }
+    }
+
     mutating func step(_ seconds: CGFloat) {
         let left = value - goal, pull = speed + pace * left
         let decay = exp(-pace * seconds)

@@ -1,62 +1,39 @@
 import SwiftUI
 import UIKit
 
-/// A terminal in the thread's machine: for the rare time a word to the
-/// agent will not do. It is the last thing in the machine menu, and where a
-/// command's "Open in terminal" leads.
-///
-/// Who sees what is typed is said over it, every time (handoff 8, item 7).
-struct TerminalSheet: View {
-    let state: TerminalPanelState
+/// A terminal in the thread's machine. Read where it is drawn, so nothing
+/// else is drawn again for it.
+struct TerminalAccess {
+    let state: () -> TerminalPanelState
     let actions: TerminalActions
     let pipe: TerminalPipe
+    let hands: TerminalHands
+}
 
-    @State private var hands = TerminalHands()
-    @Environment(\.dismiss) private var dismiss
+/// The terminal itself, for the rare time a word to the agent will not do:
+/// behind its row, once that has the whole page. A command's "Open in
+/// terminal" leads here too.
+///
+/// Who sees what is typed is said over it, every time (handoff 8, item 7).
+struct TerminalScreen: View {
+    let terminal: TerminalAccess
     @Environment(\.scenePhase) private var scenePhase
 
+    private var state: TerminalPanelState { terminal.state() }
+    private var actions: TerminalActions { terminal.actions }
+    private var pipe: TerminalPipe { terminal.pipe }
+    private var hands: TerminalHands { terminal.hands }
+
     var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: Spacing.m) {
-                sentences
-                emulator
-            }
-            .padding(.horizontal, Layout.pageMargin)
-            .safeAreaBar(edge: .bottom, spacing: Spacing.s) { bar.floatingBarInset() }
-            .background(TerminalPalette.background)
-            .navigationTitle(state.selectedTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarTitleMenu { terminals }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .close) { dismiss() }
-                }
-            }
+        VStack(alignment: .leading, spacing: Spacing.m) {
+            sentences
+            emulator
         }
+        .padding(.top, Spacing.m)
+        .padding(.horizontal, Layout.pageMargin)
         .terminalQuestions(hands, pipe: pipe)
-        // What is typed here is nobody's to see in the app switcher.
-        .overlay {
-            if scenePhase != .active { Palette.background.ignoresSafeArea() }
-        }
         .onChange(of: scenePhase == .active, initial: true) { _, active in actions.visible(active) }
         .onDisappear { actions.visible(false) }
-        .appSheet()
-    }
-
-    @ViewBuilder private var terminals: some View {
-        ForEach(state.terminals) { tab in
-            Button {
-                actions.select(tab.id)
-            } label: {
-                if tab.id == state.selectedID {
-                    Label(tab.title, systemImage: "checkmark")
-                } else {
-                    Text(tab.title)
-                }
-            }
-        }
-        Divider()
-        Button("New terminal", systemImage: "plus") { actions.newTerminal() }
     }
 
     private var sentences: some View {
@@ -106,26 +83,52 @@ struct TerminalSheet: View {
         case .live, .idle: nil
         }
     }
+}
 
-    /// Its keys, or the way back to having a terminal.
-    @ViewBuilder private var bar: some View {
-        switch state.phase {
-        case .asleep:
-            MachineBar(title: "Start the machine", symbol: "power", action: actions.wake)
-        case .stopped(_, retry: true):
-            MachineBar(title: "Open again", symbol: "arrow.clockwise", action: actions.retry)
-        default:
-            TerminalKeys(pipe: pipe, hands: hands)
-                .padding(.horizontal, Layout.barInset + Spacing.xxs)
-                .floatingBar()
-                .disabled(state.phase != .live)
+/// The terminals there are, and a new one.
+struct TerminalChoices: View {
+    let terminal: TerminalAccess
+
+    var body: some View {
+        let state = terminal.state()
+        ForEach(state.terminals) { tab in
+            Button {
+                terminal.actions.select(tab.id)
+            } label: {
+                if tab.id == state.selectedID {
+                    Label(tab.title, systemImage: "checkmark")
+                } else {
+                    Text(tab.title)
+                }
+            }
         }
+        Divider()
+        Button("New terminal", systemImage: "plus") { terminal.actions.newTerminal() }
     }
 }
 
-/// What the sheet's parts share while it is used.
+/// Its keys, or the way back to having a terminal.
+struct TerminalFoot: View {
+    let terminal: TerminalAccess
+
+    var body: some View {
+        switch terminal.state().phase {
+        case .asleep: again("Start the machine", action: terminal.actions.wake)
+        case .stopped(_, retry: true): again("Open again", action: terminal.actions.retry)
+        default:
+            TerminalKeys(pipe: terminal.pipe, hands: terminal.hands)
+                .disabled(terminal.state().phase != .live)
+        }
+    }
+
+    private func again(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action).buttonStyle(.action(.primary, size: .large))
+    }
+}
+
+/// What the terminal's parts share while it is used.
 @Observable
-private final class TerminalHands {
+final class TerminalHands {
     var pendingLink: String?
     var pendingPaste: String?
     var ctrlLatched = false

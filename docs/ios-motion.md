@@ -2,7 +2,7 @@
 
 The iPhone's ProMotion display refreshes up to 120 times a second, so a
 frame has 8.3 ms. What moves under a finger (the panels: the thread list,
-the main panel, the machine) has to make every one of them. These are the
+the thread, the machine's side) has to make every one of them. These are the
 rules that keep it there, and how to check. After them come the rules for
 what lands, leaves and unfolds in a thread.
 
@@ -13,15 +13,16 @@ what lands, leaves and unfolds in a thread.
    more than 60 Hz for its display links and its own animations.
 
 2. **A value that changes every frame is read only by what it moves.**
-   `PanelMotion` exposes the machine position to `MainPanelSlide` and
-   `MachineSlide`. SwiftUI only needs to know when the sidebar becomes
-   visible or finishes closing. `SidebarTransition` drives the blur, the
-   list's transform and two opacity values directly from `SidebarMotion`.
+   `SidebarTransition` moves both sides of the thread, its history and its
+   machine: it drives the blur, a side's transform and its opacities
+   directly from `SidebarMotion`. SwiftUI only hears when a side becomes
+   visible, has settled, or is gone. What moves at the machine is in
+   `MachineMotion.rows`, read only by the small views that place a row, a
+   page or the glass; which row is open is a value of its own.
 
    The same goes for a value that changes once, in the middle of a motion.
-   `PanelMotion.mainPanelDisplaced` is observed by the two composers that
-   need it. It used to be an environment value, and setting one visits
-   every view below it: 10 ms for a thread, on the swipe's first frame.
+   Setting an environment value visits every view below it: 10 ms for a
+   thread, on the swipe's first frame.
 
    The sidebar opens with a drag across 70% of the screen. The list
    fades in over 250 ms once the drag reaches 35% of that distance.
@@ -39,12 +40,14 @@ what lands, leaves and unfolds in a thread.
    capture froze the main thread for 72 ms as the list began to open and
    again as it began to close, at any resolution.
 
+   The glass over the machine's work (`MachineGlass`) is the same filter:
+   what changes per frame is its mask, a column one point wide that says
+   how soft each height is.
+
 4. **Give Core Animation the outline.** A `.shadow` on a view makes the GPU
-   draw that view off screen, every frame it moves, to find its edge. For a
-   panel, that is the whole screen, twice (the shadow has two layers).
-   `PanelShadow` draws the same shadow from a `shadowPath`, and the panel's
-   clip is a plain rounded rectangle, all corners alike. At rest the main
-   panel is not clipped at all, since the display's own corners round it.
+   draw that view off screen, every frame it moves, to find its edge. Draw
+   it from a `shadowPath`, or do without: neither side of the thread has
+   a shadow.
 
 5. **What loops forever runs in Core Animation.** A SwiftUI
    `phaseAnimator`/`keyframeAnimator` that repeats updates the view graph on
@@ -56,9 +59,9 @@ what lands, leaves and unfolds in a thread.
 
 6. **Ask for the full rate only while a panel moves.** Core Animation lowers
    the rate as an animation slows, so a settle used to finish at 60 Hz.
-   `FullFrameRate` holds 80–120 Hz for machine gestures and settling.
-   `SidebarTransition` requests the display's maximum rate for its
-   spring and fades. It stops the display link once those finish.
+   `SidebarTransition` asks for the display's maximum for its spring and
+   fades, and `Frames` does for what folds, parts or grows. Each stops its
+   display link once everything has settled.
 
 7. **Small and slow things stay slow, at an exact rate.** The status mark is
    twelve drawings a second and twenty-four while it bends, so its
@@ -120,14 +123,12 @@ in `DesignSystem/Motion.swift`.
 15. **A spring that bounces is for size and place.** Colour and opacity
     take a plain curve.
 
-16. **The machine is one block, and is never swapped.** Off, watched,
-    driven and held sideways are ways it stands, and it goes from one to
-    the other (`Motion.turn`, [decision 0035](decisions/0035-ios-machine-is-a-block.md)).
-    All of a pose is one vector (`SlabPose`), so whatever interrupts it,
-    what is drawn is still a block. It moves only when something happened,
-    and its screen always faces the user, flat: the block's side closes as
-    it turns. With Reduce Motion it does not
-    move; it is simply there.
+16. **The machine's rows follow a few numbers, and none is swapped.** Which
+    row is open, how far, how much of the page it has, whether the screen
+    is turned or in the user's hands: `MachineRows` works out every place
+    from them, each a damped value that can be turned round on its way.
+    With Reduce Motion they are where they belong at once
+    ([decision 0037](decisions/0037-ios-one-line.md)).
 
 ## What SwiftUI does not tell
 

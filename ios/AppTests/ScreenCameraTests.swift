@@ -9,7 +9,7 @@ struct ScreenCameraTests {
 
     func makeCamera(at stop: ScreenCamera.Stop = .fill) -> ScreenCamera {
         var camera = ScreenCamera(viewport: frame)
-        camera.go(to: stop)
+        camera.go(to: stop, centredOn: CGPoint(x: 640, y: 400))
         return camera
     }
 
@@ -33,11 +33,11 @@ struct ScreenCameraTests {
         #expect(near(camera.zoom(of: .close), 0.75))
     }
 
-    @Test func startsAtFillCentredOnceTheFrameIsKnown() {
+    @Test func startsAtRestOnThePagesTopOnceTheFrameIsKnown() {
         var camera = ScreenCamera()
         camera.resize(to: frame)
-        #expect(near(camera.zoom, 0.4525))
-        #expect(near(camera.centre, CGPoint(x: 640, y: 400)))
+        #expect(near(camera.visible.width, 822))
+        #expect(near(camera.centre.x, 640))
         #expect(near(camera.origin.y, 0))
     }
 

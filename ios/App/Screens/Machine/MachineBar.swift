@@ -1,101 +1,134 @@
 import SwiftUI
 
-/// What the machine is doing, in words under it, as a picture's label is:
-/// the mark, a line, and one quieter line.
-struct MachineWords: View {
+/// History's bar, in history's place: a moon that lets the machine rest,
+/// the one thing to do next, and a white button that makes the open row
+/// larger. While the user drives, the keyboard and the way to hand back;
+/// in the terminal, its keys.
+struct MachineFoot: View {
     let story: MachineStory
-    /// The same for every state, so the title never moves.
-    let height: CGFloat
+    let motion: MachineMotion
+    let asking: Bool
+    let isDriving: Bool
+    let isTurned: Bool
+    let isLit: Bool
+    let isBusy: Bool
+    @Binding var keyboardUp: Bool
+    /// The terminal, while it is the one open.
+    let shell: TerminalAccess?
+    let act: () -> Void
+    let dismiss: () -> Void
+    let confirm: () -> Void
+    let enlarge: () -> Void
+    let rest: () -> Void
+
+    private static let height: CGFloat = 48
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.xs) {
-            HStack(spacing: Spacing.s + Spacing.xxs) {
-                StatusMark(state: story.mark)
-                ZStack(alignment: .leading) {
-                    Text(story.title)
-                        .type(.sheetTitle)
-                        .foregroundStyle(Palette.text)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                        .id(story.title)
-                        .transition(.words)
+        ZStack {
+            if let shell {
+                TerminalFoot(terminal: shell).transition(.focus)
+            } else {
+                HStack(spacing: 10) {
+                    leading
+                    middle.frame(maxWidth: .infinity)
+                    trailing
                 }
-            }
-            ZStack(alignment: .leading) {
-                detail
-                    .lineLimit(1)
-                    // A path keeps its file's name, a command its end.
-                    .truncationMode(story.detailIsCode ? .middle : .tail)
-                    .foregroundStyle(Palette.textSecondary)
-                    .id(story.detail)
-                    .transition(.words)
+                .transition(.focus)
             }
         }
-        .frame(height: height, alignment: .topLeading)
-        .animation(Motion.swapIn, value: story.title)
-        .animation(Motion.swapIn, value: story.detail)
-        .accessibilityElement(children: .combine)
+        .frame(height: Self.height)
+        .padding(.horizontal, Layout.edge)
+        .animation(Motion.swapIn, value: asking)
+        .animation(Motion.swapIn, value: isDriving)
+        .animation(Motion.swapIn, value: isTurned)
+        .animation(Motion.swapIn, value: shell == nil)
+        .modifier(FootPlace(motion: motion))
     }
 
-    @ViewBuilder private var detail: some View {
-        if let pausesAt = story.pausesAt {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let left = MachinePowerState.countdown(pausesAt.timeIntervalSince(context.date))
-                Text(left.map { "It pauses in \($0)." } ?? "It pauses soon.")
-                    .type(.rowTitle, weight: .regular)
-                    .monospacedDigit()
-            }
+    @ViewBuilder private var leading: some View {
+        if asking {
+            pill("Not now", action: dismiss)
+        } else if isDriving {
+            round(keyboardUp ? "keyboard.chevron.compact.down" : "keyboard",
+                  label: keyboardUp ? "Hide the keyboard" : "Type into the machine") { keyboardUp.toggle() }
+        } else if !isTurned {
+            round("moon", label: "Let the machine rest", action: rest)
+        }
+    }
+
+    @ViewBuilder private var middle: some View {
+        if asking {
+            Button(action: confirm) { label("Take control").foregroundStyle(Palette.onPrimary).background(Palette.text, in: .capsule) }
+                .buttonStyle(.press())
+        } else if isTurned {
+            Color.clear
         } else {
-            Text(story.detail ?? "")
-                .type(story.detailIsCode ? .mono : .rowTitle, weight: .regular)
+            pill(story.next.title, busy: isBusy, enabled: story.next != .wait, action: act)
         }
     }
-}
 
-/// The one thing to do next, where the composer is in a thread and shaped
-/// like it: the words on the left, and a round light button that does it.
-/// The whole bar is the button.
-struct MachineBar: View {
-    let title: String
-    let symbol: String
-    var enabled = true
-    var busy = false
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 0) {
-                ZStack(alignment: .leading) {
-                    Text(title)
-                        .type(.headline)
-                        .foregroundStyle(enabled ? Palette.text : Palette.textFaint)
-                        .lineLimit(1)
-                        .id(title)
-                        .transition(.words)
-                }
-                .padding(.leading, Layout.barText)
-                Spacer(minLength: Spacing.s)
-                ZStack {
-                    if busy {
-                        Spinner()
-                    } else {
-                        Glyph(symbol, color: enabled ? Palette.onPrimary : Palette.textFaint)
-                            .id(symbol)
-                            .transition(.swap)
-                    }
-                }
-                .frame(width: 39, height: 39)
-                .background(enabled && !busy ? Palette.text : Palette.fill, in: .circle)
-                .frame(width: Layout.tapTarget, height: Layout.tapTarget)
+    @ViewBuilder private var trailing: some View {
+        if !asking, !isDriving, motion.open != .screen || isLit {
+            let isLarge = isTurned || motion.isWhole
+            Button(action: enlarge) {
+                Glyph(isLarge ? "arrow.up.right.and.arrow.down.left" : "arrow.down.left.and.arrow.up.right", color: Palette.onPrimary)
+                    .frame(width: Self.height, height: Self.height)
+                    .background(Palette.text, in: .circle)
             }
-            .padding(Layout.barInset)
-            .floatingBar()
-            .contentShape(.rounded(Radius.bar))
+            .buttonStyle(.press(.icon))
+            .accessibilityLabel(isLarge ? "Back to all of the machine" : motion.open == .screen ? "Fill the phone, sideways" : "Make it larger")
+            .transition(.swap)
+        }
+    }
+
+    private func pill(_ title: String, busy: Bool = false, enabled: Bool = true, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            label(title, busy: busy)
+                .foregroundStyle(enabled ? Palette.text : Palette.textFaint)
+                .background(Palette.fillQuiet, in: .capsule)
+                .navGlass(in: .capsule, interactive: enabled)
         }
         .buttonStyle(.press(dimsWhenDisabled: false))
         .disabled(!enabled || busy)
+    }
+
+    private func label(_ title: String, busy: Bool = false) -> some View {
+        ZStack {
+            BusyLabel(title, busy: busy)
+                .type(.body, weight: .semibold)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .id(title)
+                .transition(.words)
+        }
         .animation(Motion.swapIn, value: title)
-        .animation(Motion.pressDown, value: enabled)
+        .frame(maxWidth: .infinity)
+        .frame(height: Self.height)
+        .contentShape(.capsule)
+    }
+
+    private func round(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Glyph(symbol)
+                .frame(width: Self.height, height: Self.height)
+                .background(Palette.fillQuiet, in: .circle)
+                .navGlass(in: .circle, interactive: true)
+        }
+        .buttonStyle(.press(.icon))
+        .accessibilityLabel(label)
+        .transition(.swap)
+    }
+}
+
+/// The bar stands still as the side comes in, and on the keyboard while
+/// there is one.
+private struct FootPlace: ViewModifier {
+    let motion: MachineMotion
+
+    func body(content: Content) -> some View {
+        content
+            .offset(y: motion.rows.barTop - motion.rows.lift.value)
+            .opacity(motion.arrival.tools)
     }
 }
 
@@ -107,15 +140,6 @@ extension MachineStory.Next {
         case .handBack: "Hand back"
         case .start: "Start the machine"
         case .retry: "Try again"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .takeControl, .wait, .continueHere: "cursorarrow"
-        case .handBack: "arrow.uturn.backward"
-        case .start: "power"
-        case .retry: "arrow.clockwise"
         }
     }
 }

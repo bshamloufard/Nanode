@@ -1,0 +1,72 @@
+import Foundation
+import NanodeProto
+import Testing
+
+/// What a thread's log gives the rows of its machine, and which of them the
+/// agent is on.
+struct MachineWorkTests {
+    private func work(_ log: ThreadLogBuilder) -> MachineWork {
+        let screen = ThreadMapper.screen(log.inputs(), now: log.now)
+        return MachineWork(screen.entries, status: screen.status)
+    }
+
+    private func edited() throws -> ThreadLogBuilder {
+        var log = ThreadLogBuilder()
+        try log.startTurn()
+        try log.run(.edit("e", "src/limiter.ts", from: "a", to: "b\nc"))
+        return log
+    }
+
+    @Test func theRowsSayWhatWasDoneLast() throws {
+        var log = try edited()
+        try log.run(.shell("t", "pnpm test"), output: "Tests  241 passed (241)")
+        let work = work(log)
+        #expect((work.added, work.removed) == (2, 1))
+        #expect(work.lastCommand == "pnpm test · 241 passed")
+        #expect(work.diff.files.map(\.change.path) == ["src/limiter.ts"])
+    }
+
+    @Test func theyPartWhereTheAgentIs() throws {
+        var log = try edited()
+        try log.begin(.shell("t", "pnpm test"))
+        #expect(work(log).here == .terminal)
+        #expect(work(log).doing == .step("Running the tests"))
+        try log.finish(.shell("t", "pnpm test"))
+        try log.begin(.edit("f", "src/routes.ts", from: "a", to: "b"))
+        #expect(work(log).here == .changes)
+    }
+
+    @Test func doneTheyPartAtWhatCameOfIt() throws {
+        var log = try edited()
+        try log.run(.shell("t", "pnpm test"))
+        try log.endTurn()
+        #expect(work(log).here == .changes)
+
+        var ran = ThreadLogBuilder()
+        try ran.startTurn()
+        try ran.run(.shell("t", "pnpm test"))
+        try ran.endTurn()
+        #expect(work(ran).here == .terminal)
+        #expect(MachineWork().rest == .screen)
+    }
+
+    @Test func aRunWithNothingForARowLeavesItAsItWas() throws {
+        var log = try edited()
+        try log.endTurn()
+        try log.startTurn("And now the tests")
+        try log.run(.shell("t", "pnpm test"))
+        #expect((work(log).added, work(log).removed) == (2, 1))
+        // Its own edits stand alone, not on top of the earlier ones.
+        try log.run(.edit("f", "src/routes.ts", from: "a", to: "b"))
+        #expect((work(log).added, work(log).removed) == (1, 1))
+    }
+
+    @Test func anEditThatFailedChangedNothing() throws {
+        var log = ThreadLogBuilder()
+        try log.startTurn()
+        let edit = ThreadLogBuilder.Call.edit("e", "a.ts", from: "a", to: "b")
+        try log.begin(edit)
+        try log.finish(edit, status: .error, output: "String not found")
+        #expect(!work(log).hasChanges)
+    }
+}

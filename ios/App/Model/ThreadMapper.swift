@@ -31,7 +31,6 @@ nonisolated struct ThreadInputs: Sendable {
     /// The engine's held text for open items: item id, then delta kind.
     var streaming: [String: [DeltaKind: String]]
     var pending: [PendingSend]
-    var desktop: DesktopState?
     var connection: ConnectionState
     var isLoadingOlder: Bool
     var hasOlder: Bool
@@ -75,7 +74,6 @@ nonisolated enum ThreadMapper {
         let listed = threadsByID(input.threads)
 
         var seenClientMsgIDs = Set<String>()
-        var lastToolLine: String?
 
         // What the agent thinks and does between two things it says is one
         // run of work, in order. A `run_subagent` call joins the open
@@ -217,7 +215,6 @@ nonisolated enum ThreadMapper {
                         toldSteps[row] = step
                         continue
                     }
-                    let line = step.action.raw ?? (item.item.title.isEmpty ? call.tool : item.item.title)
                     if let owner = call.agentID {
                         // Never the main agent's own: in its subagent's row,
                         // or nowhere when that subagent is not loaded.
@@ -228,10 +225,8 @@ nonisolated enum ThreadMapper {
                         } else {
                             continue
                         }
-                        lastToolLine = line
                         continue
                     }
-                    lastToolLine = line
                     addWork(.step(step), entryID: entry.id)
                 case .unknown:
                     addWork(.step(StepState(
@@ -344,13 +339,11 @@ nonisolated enum ThreadMapper {
         }
 
         let tone: Tone = pendingApproval != nil ? .user : (status?.tone ?? .idle)
-        let desktop = input.desktop ?? timeline.desktop
 
         return ThreadScreenState(
             id: input.threadID,
             title: title(thread: thread, header: timeline.header),
             tone: tone,
-            machine: machine(thread: thread, phase: power.phase, desktop: desktop, detail: lastToolLine),
             power: power,
             entries: entries,
             status: status,
@@ -764,25 +757,6 @@ nonisolated enum ThreadMapper {
             shutsDownAfterSecs: shutsDownAfterSecs,
             cost: money(thread.usage.sandboxCostUSDMicros),
             repo: repo)
-    }
-
-    private static func machine(
-        thread: NanodeThread?, phase: MachinePhase, desktop: DesktopState?, detail: String?
-    ) -> MachineState {
-        let status: MachineStatus
-        switch phase {
-        case .failed, .refused: status = .failed
-        case .waitingForMachine: status = .waitingForMachine
-        case .starting: status = .starting
-        case .working, .running, .pausing:
-            status = (desktop?.running == true && desktop?.control == .user) ? .userInControl : .agentDriving
-        case .paused: status = .paused
-        case .shuttingDown, .shutDown: status = .shutDown
-        }
-        let name = thread?.repo.map { $0.name } ?? "Machine"
-        return MachineState(
-            title: name, subtitle: thread?.model ?? "", status: status,
-            detail: status == .agentDriving ? detail : nil)
     }
 
     private static func status(

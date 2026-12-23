@@ -1,31 +1,31 @@
 import SwiftUI
 import UIKit
 
-/// The live panels and the menu are siblings, with the blur between them:
-/// the thread goes out of focus and the list over it stays sharp.
-struct SidebarHost<Content: View>: UIViewControllerRepresentable {
+/// The thread and the two places beside it are siblings, each on a glass
+/// of its own: the thread goes out of focus behind it, and what is on it
+/// stays sharp. Its threads come in from the left, its machine from the
+/// right.
+struct SidebarHost<Thread: View, Machine: View>: UIViewControllerRepresentable {
     let state: SidebarState
     let motion: PanelMotion
-    let canOpen: () -> Bool
+    /// There is a thread, and so a machine beside it.
+    let hasMachine: Bool
     let actions: AppActions
     let openSettings: () -> Void
     let confirmDelete: (ThreadRowState) -> Void
-    @ViewBuilder let content: () -> Content
+    @ViewBuilder let thread: () -> Thread
+    @ViewBuilder let machine: () -> Machine
 
     func makeUIViewController(context: Context) -> Controller {
-        let controller = Controller(content: content())
+        let controller = Controller(thread: thread(), machine: machine(), motion: motion)
         controller.loadViewIfNeeded()
-        motion.sidebar = controller.sidebar
-        controller.sidebar.visibilityChanged = { [weak motion, weak controller] visible in
-            motion?.sidebarVisible = visible
-            if !visible { controller?.keyboardMovesPanels = true }
-        }
         return controller
     }
 
     func updateUIViewController(_ controller: Controller, context: Context) {
-        controller.panels.rootView = content()
-        controller.sidebar.canOpen = canOpen
+        controller.thread.rootView = thread()
+        controller.machine.rootView = machine()
+        controller.hasMachine = hasMachine
         let menu = controller.menu
         menu.actions = actions
         menu.onSettings = openSettings
@@ -34,22 +34,28 @@ struct SidebarHost<Content: View>: UIViewControllerRepresentable {
     }
 
     final class Controller: UIViewController {
-        let panels: UIHostingController<Content>
+        let thread: UIHostingController<Thread>
+        let machine: UIHostingController<Machine>
         let menu = SidebarView()
-        private(set) var sidebar: SidebarTransition!
+        var hasMachine = false
+        private let backdrop = BackdropView()
+        private let motion: PanelMotion
+        private var transition: SidebarTransition?
 
-        /// Off while the keyboard is the search field's: searching must not
-        /// resize the conversation behind the menu. Changed only when a
-        /// search begins or is over, since the whole thread is laid out for it.
-        var keyboardMovesPanels = true {
+        /// Off while the keyboard is the search field's or the machine's:
+        /// neither resizes the conversation behind it. Changed only as such
+        /// a use begins or is over, since the whole thread is laid out for it.
+        private var keyboardMovesThread = true {
             didSet {
-                guard keyboardMovesPanels != oldValue else { return }
-                panels.safeAreaRegions = keyboardMovesPanels ? .all : .container
+                guard keyboardMovesThread != oldValue else { return }
+                thread.safeAreaRegions = keyboardMovesThread ? .all : .container
             }
         }
 
-        init(content: Content) {
-            panels = UIHostingController(rootView: content)
+        init(thread: Thread, machine: Machine, motion: PanelMotion) {
+            self.thread = UIHostingController(rootView: thread)
+            self.machine = UIHostingController(rootView: machine)
+            self.motion = motion
             super.init(nibName: nil, bundle: nil)
         }
 
@@ -58,26 +64,59 @@ struct SidebarHost<Content: View>: UIViewControllerRepresentable {
         override func viewDidLoad() {
             super.viewDidLoad()
             view.backgroundColor = UIColor(Palette.background)
-            addChild(panels)
-            view.addSubview(panels.view)
-            panels.didMove(toParent: self)
+            machine.view.backgroundColor = .clear
+            for child in [thread, machine] {
+                addChild(child)
+                view.addSubview(child.view)
+                child.didMove(toParent: self)
+            }
+            view.insertSubview(backdrop, aboveSubview: thread.view)
             view.addSubview(menu)
-            sidebar = SidebarTransition(host: view, thread: panels.view, menu: menu,
-                                        scrollers: [menu.scroll], apply: menu.apply)
-            menu.onDismiss = { [weak self] in self?.sidebar.setOpen(false) }
-            menu.onSearch = { [weak self] in self?.keyboardMovesPanels = false }
+
+            let threads = SidePlace(menu, opensToThe: .right, scrolls: menu.scroll) { [menu, backdrop] pose in
+                backdrop.progress = pose.progress
+                menu.apply(offset: pose.offset, listOpacity: pose.words, toolsOpacity: pose.tools)
+            }
+            threads.visibilityChanged = { [weak self] visible in
+                self?.motion.threadsVisible = visible
+                if !visible { self?.keyboardMovesThread = true }
+            }
+            let rows = motion.rows
+            let machine = SidePlace(machine.view, opensToThe: .left, scrolls: machine.view) { rows.arrive($0) }
+            machine.canOpen = { [weak self] in self?.hasMachine == true }
+            machine.canLeave = { [weak self] in self?.motion.isDriving == false }
+            machine.arrived = { [weak self] in
+                self?.motion.machineShown = true
+                self?.keyboardMovesThread = false
+            }
+            machine.visibilityChanged = { [weak self] visible in
+                self?.motion.machineVisible = visible
+                guard !visible else { return }
+                self?.motion.machineShown = false
+                self?.keyboardMovesThread = true
+            }
+            let transition = SidebarTransition(host: view, thread: thread.view, places: [threads, machine])
+            self.transition = transition
+            motion.showThreads = { [weak transition] in transition?.setOpen($0, threads) }
+            motion.showMachine = { [weak transition] in transition?.setOpen($0, machine, animated: $1) }
+            menu.onDismiss = { [weak transition] in transition?.setOpen(false, threads) }
+            menu.onSearch = { [weak self] in self?.keyboardMovesThread = false }
         }
 
         override func viewDidLayoutSubviews() {
             super.viewDidLayoutSubviews()
-            panels.view.frame = view.bounds
-            menu.frame = view.bounds
-            sidebar.layout()
+            for part in [thread.view, machine.view, backdrop, menu] { part?.frame = view.bounds }
+            transition?.layout()
         }
 
         override func accessibilityPerformEscape() -> Bool {
-            guard !menu.isHidden else { return super.accessibilityPerformEscape() }
-            sidebar.setOpen(false)
+            if motion.threadsVisible {
+                motion.showThreads(false)
+            } else if motion.machineVisible, !motion.isDriving {
+                motion.showMachine(false, true)
+            } else {
+                return super.accessibilityPerformEscape()
+            }
             return true
         }
     }

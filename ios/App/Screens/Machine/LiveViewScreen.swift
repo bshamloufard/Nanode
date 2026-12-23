@@ -313,6 +313,12 @@ final class LiveViewRemote {
         resetPointer()
     }
 
+    /// What the page shows now, to stand in for it once it is gone. It is
+    /// kept in memory only.
+    func picture() async -> UIImage? {
+        try? await webView?.takeSnapshot(configuration: nil)
+    }
+
     private func resetPointer() {
         waitingMove?.point = nil
         waitingMove = nil

@@ -1,45 +1,35 @@
 import SwiftUI
 import UIKit
 
-/// The thread and the machine are SwiftUI's, on one stage. The thread list
-/// moves over that stage in UIKit, with its own gesture and animation.
+/// The thread, with its threads on one side and its machine on the other.
+/// The two come over it in UIKit, under one gesture (`SidebarHost`).
 struct PanelNavigator: View {
     let model: any AppModel
 
     @State private var motion = PanelMotion()
-    /// The machine panel is on screen: from when it settles open until it
-    /// has gone, close animation included. Only then does its live view
-    /// attach. What it says never waits for this: that comes from
-    /// the thread's state, so it is the same while it is dragged in and out.
-    @State private var machineShown = false
-    @State private var decisionSheetUp = false
     /// The settings sheet, and the page it opens on.
     @State private var settingsSheet: SettingsPresentation?
     @State private var githubSheet = false
     @State private var pendingDelete: ThreadRowState?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         SidebarHost(
             state: model.sidebar,
             motion: motion,
-            canOpen: { !decisionSheetUp && motion.machine == 0 && !motion.moving },
+            hasMachine: model.sidebar.selectedID != nil,
             actions: model.appActions,
             openSettings: {
                 model.appActions.openSettings()
                 settingsSheet = SettingsPresentation(startPage: nil)
             },
-            confirmDelete: { pendingDelete = $0 }
-        ) {
-            panels
-                .environment(motion)
-                .environment(\.scenePhase, scenePhase)
-                .tint(Palette.text)
-                .appTextSizes()
-                .scrollEdgeEffectStyle(.soft, for: .all)
-        }
+            confirmDelete: { pendingDelete = $0 },
+            thread: { hosted(mainPanel) },
+            machine: { hosted(machine) }
+        )
         .ignoresSafeArea()
+        // The machine's screen fills the phone.
+        .statusBarHidden(motion.rows.isTurned)
         .alert(
             "Delete this thread?",
             isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
@@ -65,8 +55,8 @@ struct PanelNavigator: View {
             .accessibilityHidden(true)
         }
         .task {
-            // The demo's machine scenes open the panel at launch.
-            if DemoLaunch.opensMachine { settle(machine: 1) }
+            // The demo's machine scenes open its side at launch.
+            if let demo = DemoLaunch.machine { motion.openMachine(at: demo.row, whole: demo.isWhole) }
             if DemoLaunch.settings.open {
                 settingsSheet = SettingsPresentation(startPage: DemoLaunch.settings.page)
             }
@@ -83,242 +73,66 @@ struct PanelNavigator: View {
         }
     }
 
-    private var panels: some View {
-        FullScreenStage { size, insets, keyboard in
-            let width = size.width
-            let keyboardUp = keyboard > 1
-            // A panel that ends where the stage does ends on the keyboard
-            // while it is up: the home indicator's inset is under the
-            // keyboard, and kept, it would hold the panel's bottom bars a
-            // home indicator's height above the keys.
-            let panelInsets = EdgeInsets(
-                top: insets.top, leading: insets.leading,
-                bottom: keyboardUp ? 0 : insets.bottom, trailing: insets.trailing)
-            let hasThread = model.sidebar.selectedID != nil
-
-            ZStack(alignment: .topLeading) {
-                Palette.backdrop
-                mainPanel(size: size, insets: panelInsets)
-
-                if hasThread {
-                    // The machine panel keeps its whole height under the
-                    // keyboard, which rises over its lower half: it is told
-                    // how far, and nothing in it moves.
-                    MachineHost(
-                        model: model, visible: machineShown, keyboard: max(0, keyboard - insets.bottom),
-                        close: { settle(machine: 0) })
-                        .safeAreaPadding(insets)
-                        .frame(width: width, height: size.height + keyboard)
-                        .ignoresSafeArea(.keyboard)
-                        .clipShape(.rect(cornerRadius: Radius.display, style: .continuous))
-                        // In the layout it is the stage's height, or the
-                        // panels beside it would be laid out as tall as
-                        // it is, their composers under the keyboard.
-                        .frame(height: size.height, alignment: .top)
-                        .modifier(MachineSlide(motion: motion, width: width))
-                }
-            }
-            .gesture(
-                HorizontalPan(
-                    shouldBegin: { direction in
-                        !motion.sidebarVisible && (motion.machine > 0 || (direction < 0 && hasThread && !decisionSheetUp))
-                    },
-                    onBegan: beginMachineDrag,
-                    onChanged: { t in track(t, width: width) },
-                    onEnded: { _, v in end(velocity: v, width: width) }
-                )
-            )
-            .onChange(of: hasThread) { _, has in
-                if !has { closeMachineAtOnce() }
-            }
-            // Another thread (from the list or a push): the machine panel
-            // belongs to the old one and closes.
-            .onChange(of: model.sidebar.selectedID) { _, _ in
-                if motion.machine > 0 { closeMachineAtOnce() }
-            }
-            // The live view is asked for only while the panel is shown, and
-            // leaving hands back. Not animated: nothing it changes moves.
-            .onChange(of: machineShown) { _, shown in
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) { model.machineActions.panelVisible(shown) }
-            }
-        }
+    /// What a hosting controller of its own needs handed on.
+    private func hosted(_ side: some View) -> some View {
+        side
+            .environment(motion)
+            .environment(\.scenePhase, scenePhase)
+            .tint(Palette.text)
+            .appTextSizes()
+            .scrollEdgeEffectStyle(.soft, for: .all)
     }
 
-    // MARK: The main panel
-
-    /// The main panel is one card: its surface and its content share one
-    /// shape and move together. Its content keeps the screen's safe areas
-    /// wherever the card is (see `FullScreenStage`).
-    private func mainPanel(size: CGSize, insets: EdgeInsets) -> some View {
+    private var mainPanel: some View {
         ZStack {
-            Palette.background
-            MainPanel(
-                model: model,
-                openSidebar: { motion.sidebar?.setOpen(true) },
-                openMachine: {
-                    model.threadActions.openMachine()
-                    settle(machine: 1)
-                },
-                decisionSheetUp: $decisionSheetUp,
-                openGitHub: { githubSheet = true }
-            )
-            .safeAreaPadding(insets)
-            .modifier(Displaced(motion: motion))
-        }
-        .modifier(MainPanelSlide(motion: motion, size: size, insets: insets))
-    }
-
-    // MARK: Machine gestures
-
-    private func beginMachineDrag() {
-        dismissKeyboard()
-        motion.dragStart = motion.machine
-        FullFrameRate.shared.hold()
-    }
-
-    private func track(_ translation: CGFloat, width: CGFloat) {
-        guard let start = motion.dragStart, width > 0 else { return }
-        var t = Transaction()
-        t.disablesAnimations = true
-        withTransaction(t) {
-            motion.machine = clamp(start - translation / width)
+            Palette.background.ignoresSafeArea()
+            MainPanel(model: model, openGitHub: { githubSheet = true })
         }
     }
 
-    private func end(velocity: CGFloat, width: CGFloat) {
-        guard let start = motion.dragStart else { return }
-        motion.dragStart = nil
-        defer { FullFrameRate.shared.release() }
-        // The machine commits on a flick or a fifth of its width.
-        let open = abs(velocity) > 80 ? velocity < 0 : motion.machine > (start < 0.5 ? 0.2 : 0.8)
-        settle(machine: open ? 1 : 0, velocity: -velocity, span: width)
-    }
-
-    private func settle(machine target: CGFloat, velocity: CGFloat = 0, span: CGFloat = 400) {
-        if target > 0 { dismissKeyboard() }
-        // Opening, it attaches as the panel arrives; closing, it stays
-        // attached until the panel is out of sight.
-        if target == 1 { machineShown = true }
-        let animation = settleAnimation(from: motion.machine, to: target, velocity: velocity, span: span)
-        FullFrameRate.shared.hold()
-        motion.settling += 1
-        withAnimation(animation) {
-            motion.machine = target
-        } completion: {
-            motion.settling -= 1
-            FullFrameRate.shared.release()
-            if motion.machine == 0 { machineShown = false }
-        }
-    }
-
-    private func closeMachineAtOnce() {
-        motion.machine = 0
-        machineShown = false
-    }
-
-    private func settleAnimation(from: CGFloat, to: CGFloat, velocity: CGFloat, span: CGFloat) -> Animation {
-        guard !reduceMotion else { return Motion.navigation(reduced: true) }
-        let distance = abs(to - from) * span
-        let towardTarget = (to - from) * velocity > 0
-        guard towardTarget, abs(velocity) > 1, distance > 1 else { return Motion.navigation() }
-        let duration = Motion.navInitialSlope * distance / abs(velocity)
-        return Motion.navigation(duration: min(Motion.navDuration, max(0.22, duration)))
-    }
-
-    private func clamp(_ v: CGFloat) -> CGFloat { min(1, max(0, v)) }
-
-    private func dismissKeyboard() {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    private var machine: some View {
+        MachineHost(model: model, motion: motion)
+            // Another thread (from the list or a push): the machine was the
+            // old one's, and its side goes with it.
+            .onChange(of: model.sidebar.selectedID) { _, _ in motion.showMachine(false, false) }
     }
 }
 
-/// Where the panels are. Each value is read only by what it moves or
-/// changes, so a frame of motion costs that view and nothing else.
+/// What is over the thread. Each value is read only by what it changes.
 @Observable
 final class PanelMotion {
-    @ObservationIgnored weak var sidebar: SidebarTransition?
-    /// SwiftUI needs only the sidebar's visibility, never its position.
-    var sidebarVisible = false { didSet { updateDisplaced() } }
-    var machine: CGFloat = 0 { didSet { updateDisplaced() } }
-    var dragStart: CGFloat? { didSet { updateDisplaced() } }
-    var settling = 0 { didSet { updateDisplaced() } }
-    var moving: Bool { dragStart != nil || settling > 0 }
+    let rows = MachineMotion()
+    @ObservationIgnored var showThreads: (_ open: Bool) -> Void = { _ in }
+    @ObservationIgnored var showMachine: (_ open: Bool, _ animated: Bool) -> Void = { _, _ in }
 
-    /// The thread list or the machine panel is opening or open: the main
-    /// panel takes no taps and its text fields resign. Stored, so it
-    /// changes once as a drag starts and once when the panel is back, not
-    /// on every frame between. Its few readers observe it here: in the
-    /// environment, a change would visit every view in the thread.
+    /// On screen, from the first point of the way in to the last one out.
+    var threadsVisible = false { didSet { updateDisplaced() } }
+    var machineVisible = false { didSet { updateDisplaced() } }
+    /// The machine's side is on screen, from when it settles open until it
+    /// has gone. Only then does its live view attach. What it says never
+    /// waits for this: that comes from the thread's state.
+    var machineShown = false
+    /// The user drives: a swipe does not lead away.
+    @ObservationIgnored var isDriving = false
+
+    /// Something is over the thread, or on its way: its text fields resign.
+    /// Stored, so it changes once as that starts and once as it is over.
+    /// Its few readers observe it here: in the environment, a change would
+    /// visit every view in the thread.
     private(set) var mainPanelDisplaced = false
 
     private func updateDisplaced() {
-        let displaced = sidebarVisible || machine > 0 || moving
+        let displaced = threadsVisible || machineVisible
         if displaced != mainPanelDisplaced { mainPanelDisplaced = displaced }
     }
-}
 
-private enum Stage {
-    /// How much the main panel shrinks behind the machine.
-    static let machineRecede: CGFloat = 0.03
-    /// How far the main panel slides left under the machine.
-    static let machineShift: CGFloat = 110
-    /// The gap that keeps the machine's shadow off screen while it is away.
-    static let machineGap: CGFloat = 40
-}
-
-// MARK: What moves
-
-/// The main panel's card: its corners, and how it recedes and slides under
-/// the machine.
-private struct MainPanelSlide: ViewModifier {
-    let motion: PanelMotion
-    let size: CGSize
-    let insets: EdgeInsets
-
-    func body(content: Content) -> some View {
-        let machine = motion.machine
-        // At rest the card fills the screen, whose own corners round it, and
-        // over the keyboard its bottom corners must stay square: it is not
-        // clipped at all. Moved, it rounds from the display's corners to a
-        // sheet's. A plain rounded rectangle, all corners alike, is a clip
-        // Core Animation does without drawing the panel off screen.
-        let away = min(1, machine * 4)
-        let radius = away == 0 ? 0 : Radius.display - (Radius.display - Radius.sheet) * away
-        // It recedes about its header's row, so its header stays level.
-        let headerRow = insets.top + Layout.edgeVertical + Layout.tapTarget / 2
-        let anchor = UnitPoint(x: 0.5, y: size.height > 0 ? headerRow / size.height : 0)
-        content
-            .clipShape(.rect(cornerRadius: radius, style: .continuous))
-            .scaleEffect(1 - machine * Stage.machineRecede, anchor: anchor)
-            .offset(x: -machine * Stage.machineShift)
-            .accessibilityHidden(machine > 0.5)
-    }
-}
-
-/// The machine panel, sliding in from the right edge over the main panel.
-private struct MachineSlide: ViewModifier {
-    let motion: PanelMotion
-    let width: CGFloat
-
-    func body(content: Content) -> some View {
-        let machine = motion.machine
-        content
-            .background { PanelShadow(radius: Radius.display, strength: machine > 0 ? 1 : 0) }
-            .offset(x: (1 - machine) * (width + Stage.machineGap))
-            .allowsHitTesting(!motion.moving)
-            .accessibilityHidden(machine < 0.5)
-    }
-}
-
-/// The main panel takes no taps while it is moved: one meant for the
-/// machine sliding over it must not land on the composer.
-private struct Displaced: ViewModifier {
-    let motion: PanelMotion
-
-    func body(content: Content) -> some View {
-        content.allowsHitTesting(!motion.mainPanelDisplaced)
+    /// Opens the machine's side: where the agent is, or at a row.
+    func openMachine(at row: MachineRow? = nil, whole: Bool = false) {
+        if let row {
+            rows.pick(row)
+            rows.setWhole(whole)
+        }
+        showMachine(true, true)
     }
 }
 
@@ -331,9 +145,6 @@ struct SettingsPresentation: Identifiable {
 /// Reads `model.thread` itself so streaming does not re-render the navigator.
 private struct MainPanel: View {
     let model: any AppModel
-    let openSidebar: () -> Void
-    let openMachine: () -> Void
-    @Binding var decisionSheetUp: Bool
     let openGitHub: () -> Void
     @Environment(PanelMotion.self) private var motion
 
@@ -344,21 +155,16 @@ private struct MainPanel: View {
                 ThreadView(
                     state: thread,
                     actions: model.threadActions,
-                    workspace: model.workspaceActions,
                     tasks: model.taskActions,
-                    terminal: {
-                        TerminalSheet(state: model.terminal, actions: model.terminalActions, pipe: model.terminalPipe)
-                    },
-                    openSidebar: openSidebar,
-                    openMachine: openMachine,
-                    sheetUp: $decisionSheetUp
+                    openSidebar: { motion.showThreads(true) },
+                    openMachine: { motion.openMachine(at: $0, whole: $1) }
                 )
                 .id(thread.id)
                 .transition(PageChange())
             } else {
                 NewThreadView(
                     state: model.newThread,
-                    openSidebar: openSidebar,
+                    openSidebar: { motion.showThreads(true) },
                     selectThread: model.appActions.selectThread,
                     create: model.appActions.createThread,
                     linkGitHub: openGitHub
@@ -406,93 +212,66 @@ private struct ThreadChange: ViewModifier {
     }
 }
 
-/// The machine panel for the open thread. It reads the thread here and
-/// hands on only its machine, so a streaming reply does not draw the panel
+/// The machine of the open thread. It reads the thread here and hands on
+/// only what is of its machine, so a streaming reply does not draw the side
 /// again off screen.
 private struct MachineHost: View {
     let model: any AppModel
-    let visible: Bool
-    let keyboard: CGFloat
-    let close: () -> Void
+    let motion: PanelMotion
+    @State private var hands = TerminalHands()
+    @State private var reading = WorkReading()
 
     var body: some View {
-        if let thread = model.thread {
-            ThreadMachine(
-                model: model, threadID: thread.id, machine: thread.machine, power: thread.power, visible: visible,
-                keyboard: keyboard, close: close)
-                .equatable()
-        }
-    }
-}
-
-private struct ThreadMachine: View, Equatable {
-    let model: any AppModel
-    let threadID: String
-    let machine: MachineState
-    let power: MachinePowerState
-    let visible: Bool
-    let keyboard: CGFloat
-    let close: () -> Void
-    @State private var remote = LiveViewRemote()
-    @State private var pageState: LiveViewRemote.PageState = .loading
-
-    /// The model is the app's one; what is read of it here is observed.
-    nonisolated static func == (a: ThreadMachine, b: ThreadMachine) -> Bool {
-        a.threadID == b.threadID && a.machine == b.machine && a.power == b.power && a.visible == b.visible
-            && a.keyboard == b.keyboard
-    }
-
-    var body: some View {
-        let view = model.machineView
-        MachinePanel(
-            state: machine, power: power, view: view, shown: shown(view.phase), canRetry: pageState != .disconnected,
-            actions: model.machineActions, close: close, visible: visible,
-            remote: remote, keyboard: keyboard
-        ) { stage in
-            MachineScreen(view: view, stage: stage, remote: remote, pageState: $pageState)
-        }
-    }
-
-    /// The phase with the page's own connection in it: there is a screen
-    /// to see and to drive only once the page has it.
-    private func shown(_ phase: LiveViewPhase) -> LiveViewPhase {
-        guard case .showing = phase else { return phase }
-        return switch pageState {
-        case .ready: phase
-        case .loading: .loading
-        case .failed: .error("The screen stopped answering")
-        // noVNC's own overlay is hidden; nothing to do but wait or leave.
-        case .disconnected: .unavailable
-        }
-    }
-}
-
-/// The machine's screen: the live page or the demo's sample, seen through
-/// the panel's camera. With neither there is nothing on it.
-private struct MachineScreen: View {
-    let view: MachineViewState
-    let stage: ScreenStage
-    let remote: LiveViewRemote
-    @Binding var pageState: LiveViewRemote.PageState
-
-    var body: some View {
-        switch view.phase {
-        case .showing(let page):
-            camera {
-                LiveViewScreen(page: page, interactive: view.userInControl && pageState == .ready, remote: remote,
-                               onState: { state in pageState = state })
-                    .id(page.id)
+        FullScreenStage { size, insets, keyboard in
+            if let thread = model.thread {
+                // It keeps its whole height under the keyboard, and is told
+                // how far that rises: only what has to make way does.
+                let whole = CGSize(width: size.width, height: size.height + keyboard)
+                MachineSide(
+                    thread: read(thread), view: model.machineView, isShown: motion.machineShown, size: whole,
+                    safeTop: insets.top, keyboard: keyboard, motion: motion, actions: actions)
+                    .equatable()
+                    .id(thread.id)
+                    .frame(width: whole.width, height: whole.height)
+                    .frame(height: size.height, alignment: .top)
             }
-            .onChange(of: page.id) { _, _ in pageState = .loading }
-        case .sample:
-            camera { SampleMachineScreen() }
-        default:
-            Palette.card
+        }
+        // The live view is asked for only while the side is shown, and
+        // leaving hands back. Not animated: nothing it changes moves.
+        .onChange(of: motion.machineShown) { _, shown in
+            var change = Transaction()
+            change.disablesAnimations = true
+            withTransaction(change) { model.machineActions.panelVisible(shown) }
         }
     }
 
-    private func camera(@ViewBuilder _ content: @escaping () -> some View) -> some View {
-        CameraStage(camera: stage.camera, gestures: stage.gestures, tap: stage.tap, pointer: stage.pointer,
-                    content: content)
+    private func read(_ thread: ThreadScreenState) -> MachineThread {
+        MachineThread(
+            id: thread.id, power: thread.power, tasks: thread.tasks,
+            work: reading.work(of: thread, now: motion.machineVisible),
+            isBusy: thread.status?.isUnderWay == true)
+    }
+
+    private var actions: MachineSideActions {
+        MachineSideActions(
+            machine: model.machineActions, workspace: model.workspaceActions, tasks: model.taskActions,
+            terminal: TerminalAccess(
+                state: { model.terminal }, actions: model.terminalActions, pipe: model.terminalPipe, hands: hands),
+            openTerminal: model.threadActions.openTerminal, pause: model.threadActions.pause,
+            stopTurn: model.threadActions.abort)
+    }
+}
+
+/// Reads the thread's log for its machine while that is in sight, and keeps
+/// what it read last while it is not.
+private final class WorkReading {
+    private var threadID: String?
+    private var reader = WorkReader()
+    private var last = MachineWork()
+
+    func work(of thread: ThreadScreenState, now isSeen: Bool) -> MachineWork {
+        if threadID != thread.id { (threadID, reader, last) = (thread.id, WorkReader(), MachineWork()) }
+        if isSeen { last = MachineWork(thread.entries, status: thread.status, words: reader.words(of:)) }
+        return last
     }
 }

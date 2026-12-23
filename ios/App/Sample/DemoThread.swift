@@ -326,7 +326,7 @@ struct DemoThread {
     func screen(among threads: [NanodeThread], needsDecision: Set<String>, shutsDownAfterSecs: Int64?) -> ThreadScreenState {
         var screen = ThreadMapper.screen(ThreadInputs(
             threadID: id, thread: listed, timeline: ThreadTimeline(events: Array(events.dropFirst(unloaded))),
-            streaming: streaming, pending: [], desktop: nil, connection: connection, isLoadingOlder: isLoadingOlder,
+            streaming: streaming, pending: [], connection: connection, isLoadingOlder: isLoadingOlder,
             hasOlder: unloaded > 0, thumbnails: thumbnails, shutsDownAfterSecs: shutsDownAfterSecs, models: SampleData.models,
             tasks: tasks, taskSamples: samples, threads: threads, needsDecision: needsDecision))
         screen.entries = ThreadMapper.withChanges(screen.entries, read: changes, mayAsk: state == .active && !screen.turnOpen)

@@ -8,18 +8,12 @@ import UIKit
 /// three values a frame (a radius, a tint and a scale) and never draws the
 /// thread itself, so opening and closing cost the same however long the
 /// thread is, and a thread that streams or is replaced is never stale.
-///
-/// The blur is Core Animation's variable blur, which is not public API
-/// (`CAFilter`). Where it is missing, the system's blur fades in instead.
 final class BackdropView: UIView {
     enum Look { case leading, even }
 
     private let look: Look
-    private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
+    private let blur = VariableBlur()
     private let veil = CALayer()
-    /// The layer that holds the filter: the effect view's backdrop.
-    private var backdrop: CALayer? { blur.subviews.first?.layer }
-    private let isVariable: Bool
 
     /// 0 is the thread in focus, 1 the list at rest over it.
     var progress: CGFloat = 0 {
@@ -28,31 +22,17 @@ final class BackdropView: UIView {
 
     init(_ look: Look = .leading) {
         self.look = look
-        let filter = Self.makeFilter()
-        isVariable = filter != nil
         super.init(frame: .zero)
         isUserInteractionEnabled = false
         isHidden = true
         blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(blur)
-        if let filter {
-            filter.setValue(true, forKey: "inputNormalizeEdges")
-            filter.setValue(look == .even ? Self.level : Self.slope, forKey: "inputMaskImage")
-            backdrop?.filters = [filter]
-            // The system blur's own tint and grain.
-            for view in blur.subviews.dropFirst() { view.alpha = 0 }
-        }
+        blur.softness = look == .even ? Self.level : Self.slope
         veil.actions = ["contents": NSNull(), "backgroundColor": NSNull(), "bounds": NSNull(), "position": NSNull()]
         layer.addSublayer(veil)
     }
 
     required init?(coder: NSCoder) { fatalError() }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        // The right side is nearly in focus and needs the screen's own pixels.
-        if isVariable, let window { backdrop?.setValue(window.traitCollection.displayScale, forKey: "scale") }
-    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -63,12 +43,7 @@ final class BackdropView: UIView {
     private func apply() {
         isHidden = progress <= 0
         guard !isHidden else { return }
-        if isVariable {
-            // The layer holds its own copy of the filter: change that one.
-            backdrop?.setValue(progress * (look == .even ? Self.evenRadius : bounds.width * Self.softness), forKeyPath: "filters.variableBlur.inputRadius")
-        } else {
-            blur.alpha = progress
-        }
+        blur.radius = progress * (look == .even ? Self.evenRadius : bounds.width * Self.softness)
         if look == .even {
             veil.backgroundColor = UIColor(white: 12 / 255, alpha: 0.44 * progress).cgColor
         } else {
@@ -79,12 +54,6 @@ final class BackdropView: UIView {
     /// The blur's radius at the left edge, as a share of the width.
     private static let softness: CGFloat = 50 / 664
     private static let evenRadius: CGFloat = 14
-
-    private static func makeFilter() -> NSObject? {
-        let make = NSSelectorFromString("filterWithType:")
-        guard let type = NSClassFromString("CAFilter") as? NSObject.Type, type.responds(to: make) else { return nil }
-        return type.perform(make, with: "variableBlur")?.takeUnretainedValue() as? NSObject
-    }
 
     /// How the radius falls across the width, as opacity: to about a quarter at the right.
     private static let slope = Strip.image { x in (0, 1 - 0.73 * x) }
@@ -111,20 +80,72 @@ private enum Veil {
     }
 }
 
-/// An image one pixel high that says how something changes across the width.
-private enum Strip {
-    /// `value` gives a grey and its opacity at `x`, 0...1 across. The grey is premultiplied.
-    static func image(_ value: (_ x: CGFloat) -> (grey: CGFloat, alpha: CGFloat)) -> CGImage? {
-        let width = 128
-        var pixels = [UInt8](repeating: 0, count: width * 4)
-        for i in 0..<width {
-            let (grey, alpha) = value(CGFloat(i) / CGFloat(width - 1))
+/// What is behind it out of focus, as far as `softness` says at each place.
+///
+/// It is Core Animation's variable blur, which is not public API
+/// (`CAFilter`). Where it is missing, the system's blur fades in instead.
+final class VariableBlur: UIVisualEffectView {
+    /// The layer that holds the filter: the effect view's backdrop.
+    private var backdrop: CALayer? { subviews.first?.layer }
+    private let isVariable: Bool
+
+    /// The blur where the strip is opaque.
+    var radius: CGFloat = 0 {
+        didSet {
+            guard radius != oldValue else { return }
+            // The layer holds its own copy of the filter: change that one.
+            if isVariable { backdrop?.setValue(radius, forKeyPath: "filters.variableBlur.inputRadius") } else { alpha = min(1, radius / 14) }
+        }
+    }
+
+    /// How much of the radius there is, as opacity.
+    var softness: CGImage? {
+        didSet { if isVariable { backdrop?.setValue(softness, forKeyPath: "filters.variableBlur.inputMaskImage") } }
+    }
+
+    init() {
+        let filter = Self.makeFilter()
+        isVariable = filter != nil
+        super.init(effect: UIBlurEffect(style: .regular))
+        guard let filter else { return }
+        filter.setValue(true, forKey: "inputNormalizeEdges")
+        backdrop?.filters = [filter]
+        // The system blur's own tint and grain.
+        for view in subviews.dropFirst() { view.alpha = 0 }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // What is nearly in focus needs the screen's own pixels.
+        if isVariable, let window { backdrop?.setValue(window.traitCollection.displayScale, forKey: "scale") }
+    }
+
+    private static func makeFilter() -> NSObject? {
+        let make = NSSelectorFromString("filterWithType:")
+        guard let type = NSClassFromString("CAFilter") as? NSObject.Type, type.responds(to: make) else { return nil }
+        return type.perform(make, with: "variableBlur")?.takeUnretainedValue() as? NSObject
+    }
+}
+
+/// An image one pixel thick that says how something changes across the
+/// width or, upright, down the height.
+enum Strip {
+    /// `value` gives a grey and its opacity at `x`, 0...1 along. The grey is premultiplied.
+    static func image(
+        length: Int = 128, isUpright: Bool = false, _ value: (_ x: CGFloat) -> (grey: CGFloat, alpha: CGFloat)
+    ) -> CGImage? {
+        let length = max(2, length), width = isUpright ? 1 : length
+        var pixels = [UInt8](repeating: 0, count: length * 4)
+        for i in 0..<length {
+            let (grey, alpha) = value(CGFloat(i) / CGFloat(length - 1))
             let g = UInt8((grey * 255).rounded())
             pixels.replaceSubrange(i * 4..<i * 4 + 4, with: [g, g, g, UInt8((alpha * 255).rounded())])
         }
         guard let data = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
         return CGImage(
-            width: width, height: 1, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+            width: width, height: isUpright ? length : 1, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
             space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
             provider: data, decode: nil, shouldInterpolate: true, intent: .defaultIntent)

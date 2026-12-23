@@ -2,7 +2,8 @@
 
 Date: 2026-12-07. Status: provisional (the agent that built step 1).
 How the panel looks, and that its frame never moves, was replaced by
-[0035](0035-ios-machine-is-a-block.md) on 2026-12-16. The camera, who owns
+[0035](0035-ios-machine-is-a-block.md) on 2026-12-16, and that by
+[0037](0037-ios-one-line.md). The camera, who owns
 the touches and what is sent to the machine stand.
 
 The owner asked for the machine panel to be redone, because the desktop

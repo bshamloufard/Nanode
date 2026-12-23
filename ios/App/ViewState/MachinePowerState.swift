@@ -80,24 +80,11 @@ nonisolated struct MachinePowerState: Sendable, Equatable {
     /// The words depend on the clock (a countdown is showing).
     var counts: Bool { phase == .running && !turnOpen && pausesAt != nil }
 
+    /// It runs, so its files can be read and a terminal opened.
+    var isOn: Bool { phase == .working || phase == .running || phase == .pausing }
+
     /// Nothing is using it, so it can be paused now.
     var canPause: Bool { phase == .running && !turnOpen }
-
-    /// The machine sheet's title.
-    var title: String {
-        switch phase {
-        case .working: "The agent is using the machine"
-        case .running: "The machine is on"
-        case .starting: "The machine is starting"
-        case .waitingForMachine: "Waiting for a free machine"
-        case .pausing: "The machine is pausing"
-        case .paused: "The machine is paused"
-        case .shuttingDown: "The machine is shutting down"
-        case .shutDown: "The machine is shut down"
-        case .failed: "The machine failed"
-        case .refused: "No machine was started"
-        }
-    }
 
     /// What the state means and what it costs, under the title.
     var explanation: String {

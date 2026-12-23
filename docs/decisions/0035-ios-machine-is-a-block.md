@@ -1,7 +1,8 @@
 # 0035 The iOS machine page is its screen; the terminal is a line in a menu
 
-Date: 2026-12-16. Status: provisional (the agent that built it), with the
-owner's three corrections of the same day in it.
+Date: 2026-12-16. Status: replaced by [0037](0037-ios-one-line.md) on
+2026-12-22: the block, its page and the terminal's sheet are gone. What
+stands from the handoff, below, still stands.
 
 The owner, on the machine's page:
 
