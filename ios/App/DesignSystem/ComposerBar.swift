@@ -31,6 +31,7 @@ struct ComposerBar<Accessories: View>: View {
     /// What is being written belongs to the bar, beside its field.
     @State private var draft = ""
     @Namespace private var bar
+    @Environment(\.composerCover) private var cover
 
     private var open: Bool { writing }
     private var text: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -42,7 +43,14 @@ struct ComposerBar<Accessories: View>: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .bottom, spacing: 0) {
                     field
-                    if !rows { sendButton }
+                    if cover != .none {
+                        // Something else stands there, and the button must
+                        // not be found under it. In a `safeAreaBar` VoiceOver
+                        // finds what is `accessibilityHidden` all the same.
+                        Color.clear.frame(width: Layout.tapTarget, height: Layout.tapTarget)
+                    } else if !rows {
+                        sendButton.transition(.identity)
+                    }
                 }
                 if rows {
                     HStack(spacing: 0) {
@@ -54,6 +62,9 @@ struct ComposerBar<Accessories: View>: View {
                 }
             }
         }
+        .soft(cover == .whole ? 1 : 0)
+        .animation(cover == .whole ? .easeOut(duration: 0.1) : Motion.swapIn, value: cover == .whole)
+        .allowsHitTesting(cover == .none)
         .padding(Layout.barInset)
         .floatingBar()
         .animation(Motion.pop(), value: open)

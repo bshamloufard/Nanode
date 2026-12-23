@@ -43,6 +43,29 @@ enum SampleData {
 
     // MARK: Needs you: a pending approval the agent asked for (not enforced)
 
+    /// Dozens of runs, to try the page on: the others are short.
+    static func long() -> DemoThread {
+        var t = DemoThread("long", "Dark mode for receipts", ago: 90_000)
+        for n in 0..<60 {
+            t.ask(["Dark mode for receipts, please. The barcode must stay readable.", "The total is wrong with a promo code", "Try it on a small phone too"][n % 3])
+            t.think("The receipt has its own styles, so the page's dark mode never reaches it.", 2)
+            t.say("I'll look at how the receipt is drawn first, then change its colours and check the barcode.")
+            t.run(
+                .read("src/receipt.css", "a\nb"), .read("src/Barcode.tsx", "a"), .grep("receipt"),
+                .edit("src/receipt\(n).css", "color: black", "color: var(--ink)"),
+                .bash("npx vitest run", "Run the tests", " Tests  2 failed | 239 passed (241)", exit: 1, took: 9))
+            t.say("Two tests still expect black. The barcode needs its white ground, so I'll keep that and change the rest.\n\n- The ground follows the page\n- The barcode keeps its own")
+            t.run(
+                .edit("src/Barcode.tsx", "fill=\"black\"", "fill=\"var(--ink)\""),
+                .bash("npx vitest run", "Run the tests", " Tests  241 passed (241)", took: 9),
+                .bash("git commit -am 'Dark mode for receipts'", "Commit", "[main 4e1d0aa] Dark mode for receipts"))
+            t.say("Receipts follow the dark mode now, and the **barcode** keeps its white ground so that a scanner can read it.")
+            t.endTurn(cents: 31)
+            t.pass(600)
+        }
+        return t
+    }
+
     static func stripe() -> DemoThread {
         var t = DemoThread("stripe", "Stripe webhook retries", ago: 1_240, cents: 90)
         t.unread = true

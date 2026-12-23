@@ -2,25 +2,23 @@ import SwiftUI
 
 /// The subagents one message of the agent started. While any of them works
 /// each is a row of its own, in the order they were called: what it is
-/// for, what it is doing now, and a tick for every call it has made, so
-/// several at once can be followed at a glance. Once they are all done
-/// they are one line of the story, and unfold again on a tap.
+/// for and what it is doing now, so several at once can be followed at a
+/// glance. Once they are all done they are one line of the story, and
+/// unfold again on a tap.
 ///
 /// Their calls never enter the timeline; a row opens the agent's own steps
 /// and its result.
 struct AgentsRow: View {
     let state: AgentsState
-    let opened: Set<String>
-    let toggle: (_ id: String) -> Void
+    let isOpen: Bool
+    let toggle: () -> Void
     let open: (_ agentID: String) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var isOpen: Bool { opened.contains(state.id) }
 
     var body: some View {
         Blind {
             if state.working == 0 {
-                MomentRow(text: summary, tone: allFailed ? .failed : nil, isOpen: isOpen) { toggle(state.id) }
+                MomentRow(text: summary, tone: allFailed ? .failed : nil, isOpen: isOpen, action: toggle)
                     .accessibilityHint(isOpen ? "Hides them" : "Shows each of them")
                     .transition(.opacity)
             }
@@ -78,10 +76,6 @@ private struct AgentRow: View {
                         .foregroundStyle(Palette.textTertiary)
                 }
                 latest
-                if agent.status == .running, !agent.steps.isEmpty {
-                    CallTrail(calls: agent.steps.map(\.status))
-                        .padding(.top, Spacing.xxs)
-                }
             }
             .padding(.vertical, TimelineLayout.hold)
             .frame(maxWidth: .infinity, alignment: .leading)

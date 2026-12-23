@@ -674,8 +674,8 @@ Render the log, event by event (`events.md` has every field):
 | `item.started` / `item.completed` | Items (below) |
 | `input.consumed`, `input.cancelled` | Update the fate of the inputs they name |
 | `turn.completed` | How the turn ended: `completed`; `aborted` with `aborted_by` (`user`, `max_turn`, `no_events`, `offline`); `failed` with `error.code` (section 9). Show `usage.model_cost_usd_micros` for the turn if you like |
-| `approval.requested` / `approval.resolved` | The approval card (below) |
-| `git.pushed` | A line "pushed `ref` in `repo`", with `old_sha` and `new_sha` shortened (`new_sha` of forty zeros: the ref was deleted; `old_sha` of forty zeros: it was created). Written by the control plane from what it saw GitHub accept, not by the agent, so it is the trustworthy record of what left the machine. `approval_id?` links it to the approval card that let a default-branch push through |
+| `approval.requested` / `approval.resolved` | The approval's question, then a line (below) |
+| `git.pushed` | A line "pushed `ref` in `repo`", with `old_sha` and `new_sha` shortened (`new_sha` of forty zeros: the ref was deleted; `old_sha` of forty zeros: it was created). Written by the control plane from what it saw GitHub accept, not by the agent, so it is the trustworthy record of what left the machine. `approval_id?` links it to the approval that let a default-branch push through |
 | `artifact.created` | The artifact (below) |
 | `notice` | A line styled by `level` (`info`, `warning`, `error`) with `message`; codes in section 9 |
 | `thread.state` | Update the header; optionally a quiet line with `reason` (`user_message`, `pending_input`, `idle`, `aged`, `trigger`, `capacity`, `capsule_stale`, `capsule_incomplete`, `deleted`, `error`, or a value you do not know) |
@@ -732,11 +732,11 @@ control plane checks those four values against the push it then lets
 through, once. Every other kind, and every `summary`, is the agent's own
 text: the agent asks because it was told to, nothing stops one that does
 not ask, and nothing checks what it wrote (`events.md`, Approvals;
-decision 0020, rules 4 and 6). Label such a card as the agent's request
+decision 0020, rules 4 and 6). Label such a question as the agent's request
 ("The agent asks: …"), never as something Nanode verified, and do not
 tell the user that denying a `deploy` or `spend` request prevents the
 deploy or the spend. Until its `approval.resolved` arrives, show Approve
-and Deny on the card. `approval.resolved` has `decision` (`approved`,
+and Deny for its question. `approval.resolved` has `decision` (`approved`,
 `denied`, `cancelled`) and `by` (`user`, `timeout`, `policy`, `daemon`,
 `turn_closed`). Repeating the same decision is harmless (204); a
 different decision, or any decision on one resolved otherwise, is 409
@@ -1341,8 +1341,8 @@ removed by the server; registering again on the next launch restores it.
 **On tap.** Read `thread_id`, `seq` and `kind` (validate them; ignore
 anything else in the payload). Open the thread from the cache, connect,
 subscribe from your own `lastApplied` (not from the push's `seq`), and
-scroll to `seq` once it is applied. For `needs_input`, the approval card
-is at that `seq`; the user decides there (section 8). If the thread is
+scroll to `seq` once it is applied. For `needs_input`, the approval's
+question is at that `seq`; the user decides there (section 8). If the thread is
 gone, `thread_not_found`: show the list.
 
 **Foreground.** The server already skips a push for the thread on screen
@@ -1468,16 +1468,19 @@ them; each has its reason.
    automatic action is a way to act as the user.
 
 9. **Approvals are explicit taps on the approval itself.** Approve or deny
-   only from the approval card, which shows what is being approved (for a
-   push to the default branch: repository, branch, both commits), and
-   send that card's `approval_id`. No approval from a notification action,
+   only under the approval's question, on the thread's page, which shows
+   what is being approved (for a push to the default branch: repository,
+   branch, both commits), and send that question's `approval_id`. The two
+   buttons are there only while the question is on the screen, once all of
+   it has been, and take no tap before their words have stood for half a
+   second: they stand where Stop was. No approval from a notification action,
    a lock-screen action, a bulk "approve all", or a typed message.
    *Why:* an approval of a push to a default branch is enforced: the git
    proxy lets the push through only against an approval with the same
    four values, once, so the decision must be the user's informed one.
    Approvals of other kinds are the agent's own request and are not
-   enforced by anything (section 6, Approvals); the card must not look
-   as if they were.
+   enforced by anything (section 6, Approvals); the question must not
+   look as if they were.
 
 ---
 
@@ -1501,7 +1504,7 @@ people; you may show it.
 | `not_allowed` | 403 | The operator has not listed this user: say so, offer sign out, do not retry |
 | `recent_sign_in_required` | 403 | Only from `DELETE /v1/me`: refresh the session and call once more |
 | `thread_not_found` | 404 | Remove the thread locally (also answers a malformed thread id in a path) |
-| `approval_not_found` | 404 | Remove the card's buttons |
+| `approval_not_found` | 404 | Remove the question's buttons |
 | `artifact_not_found` | 404 | "Expired or unavailable" |
 | `terminal_not_found` | 404 | `term.open` named a terminal that does not exist or has ended: refresh the terminals list |
 | `path_not_found` | 404 | Go up a directory |

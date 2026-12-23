@@ -10,6 +10,9 @@ import SwiftUI
 /// just printed. A tap opens that work while it is still going on.
 struct NowRow: View {
     let state: NowState
+    /// Whether the run it ends is open; nil when there is nothing to fold.
+    var isOpen: Bool?
+    var toggle: () -> Void = {}
     let openPart: (_ partID: String) -> Void
     let openTask: (_ taskID: String) -> Void
 
@@ -29,10 +32,10 @@ struct NowRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(.press(.row, dimsWhenDisabled: false))
-        .disabled(target == nil)
+        .disabled(target == nil && isOpen == nil)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spoken)
-        .accessibilityHint(target == nil ? "" : "Shows it as it happens")
+        .accessibilityHint(hint)
         .sensoryFeedback(trigger: ending) { old, new in
             guard old == nil else { return nil }
             return switch new {
@@ -41,6 +44,11 @@ struct NowRow: View {
             case .stopped, nil: nil
             }
         }
+    }
+
+    private var hint: String {
+        if let isOpen { return isOpen ? "Folds the run into a sentence" : "Shows how it got there" }
+        return target == nil ? "" : "Shows it as it happens"
     }
 
     private var ending: TurnOutcome? {
@@ -98,12 +106,19 @@ struct NowRow: View {
                     .id(words.text)
                     .transition(words.isFiller ? .filler : .words)
             } else {
-                Text(words.text)
+                ending(words.text)
                     .type(.rowTitle, weight: .regular)
-                    .foregroundStyle(Palette.textSecondary)
+                    .textRenderer(TurningChevron(isOpen: isOpen == true))
+                    .animation(Motion.disclose, value: isOpen)
                     .transition(.words)
             }
         }
+    }
+
+    private func ending(_ words: String) -> Text {
+        let isFailure = if case .failed = ending { true } else { false }
+        let text = Text(words).foregroundStyle(isFailure ? Tone.failed.color : Palette.textSecondary)
+        return isOpen == nil ? text : text.withChevron
     }
 
     /// The row keeps the room for this line while the turn runs, so what
@@ -164,6 +179,7 @@ struct NowRow: View {
     }
 
     private func open() {
+        if isOpen != nil { return toggle() }
         switch target {
         case .part(let id): openPart(id)
         case .task(let id): openTask(id)
@@ -180,77 +196,6 @@ struct NowRow: View {
             var parts = [end.outcome.words, end.detail].compactMap { $0 }
             if case .failed(let message) = end.outcome { parts.append(message) }
             return parts.joined(separator: ", ")
-        }
-    }
-}
-
-// MARK: - The same, from further back
-
-/// What is happening now, for a reader who is somewhere back in the story:
-/// the live row's words, small, over the page's end, and a tap
-/// goes there. While nothing is under way it is only the way to the end.
-struct NowPill: View {
-    let status: ThreadStatusState?
-    let action: () -> Void
-
-    var body: some View {
-        let now = status.flatMap(Now.init)
-        Button(action: action) {
-            Paced(value: now, pace: Now.pace) { now in
-                HStack(spacing: Spacing.s) {
-                    if let now {
-                        ZStack(alignment: .leading) {
-                            Text(now.text)
-                                .type(.label)
-                                .foregroundStyle(Palette.text)
-                                .lineLimit(1)
-                                .id(now.text)
-                                .transition(.words)
-                        }
-                        .clipped()
-                        .transition(.words)
-                    }
-                    Image(systemName: "arrow.down")
-                        .icon(.small)
-                        .foregroundStyle(Palette.textStrong)
-                }
-                .padding(.horizontal, Spacing.m + Spacing.xxs)
-                .frame(minWidth: 40, minHeight: 40)
-                .navGlass(in: .capsule, interactive: true, overPictures: true)
-                // It opens and closes around its middle, once the words
-                // that leave are gone from where the arrow goes.
-                .frame(maxWidth: .infinity)
-                .animation(Motion.disclose.delay(Motion.swapOutDuration), value: now)
-            }
-            .padding(.horizontal, Layout.tapTarget)
-            .frame(minHeight: Layout.tapTarget)
-        }
-        .buttonStyle(.press())
-        .accessibilityLabel(now.map { "Now: \($0.text)" } ?? "Go to the end")
-        .accessibilityHint(now == nil ? "" : "Goes to the end of the thread and follows it")
-    }
-
-    /// What it says while something is under way.
-    private struct Now: Equatable {
-        var text: String
-        var isFiller = false
-
-        init?(_ status: ThreadStatusState) {
-            guard status.isUnderWay else { return nil }
-            switch status.doing {
-            case .part(let part): text = part.now
-            case .speaking: text = "Writing"
-            case nil:
-                text = status.text
-                isFiller = status.isFiller
-            }
-        }
-
-        /// It is read out of the corner of an eye: each thing stays a
-        /// while, and the gap between two is not worth a word.
-        static func pace(_ shown: Now?, _ next: Now?) -> Pace {
-            guard shown != nil, let next else { return .atOnce }
-            return Pace(stay: .seconds(1), settle: next.isFiller ? .seconds(1.5) : .milliseconds(200))
         }
     }
 }

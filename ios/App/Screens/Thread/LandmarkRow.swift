@@ -30,10 +30,6 @@ struct LandmarkRow: View {
             case .pushed(let repo, let branch, let commits):
                 VStack(spacing: Spacing.xs) {
                     HStack(spacing: Spacing.s - Spacing.xxs) {
-                        Image(systemName: "arrow.up")
-                            .icon(.micro)
-                            .foregroundStyle(Palette.textTertiary)
-                            .accessibilityHidden(true)
                         Text("Pushed to \(branch)")
                             .type(.label)
                             .foregroundStyle(Palette.textSecondary)

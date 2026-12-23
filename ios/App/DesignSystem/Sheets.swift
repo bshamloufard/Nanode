@@ -59,7 +59,7 @@ struct SheetHeading: View {
 
 /// Labelled values, each label in a column of its own: "Repository
 /// northwind/api". Values wrap, so nothing asked about is cut short. A
-/// sheet's facts, and an approval card's.
+/// sheet's facts, and a question's.
 struct FactRows: View {
     let facts: [(label: String, value: String, mono: Bool)]
     /// A record, not a question: one step quieter.

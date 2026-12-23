@@ -9,6 +9,9 @@ import SwiftUI
 enum ControlSurface {
     /// On the navigation layer, over content: a 44 pt glass circle.
     case glass
+    /// The same over a page that does not dim under it, as a thread's
+    /// pictures (`navGlass`).
+    case smokedGlass
     /// Inside a card, a bar or a sheet (glass never sits on glass): a
     /// 36 pt filled circle with a 44 pt target.
     case fill
@@ -27,9 +30,9 @@ extension View {
     @ViewBuilder
     func iconControl(_ surface: ControlSurface = .glass, diameter: CGFloat = Layout.tapTarget) -> some View {
         switch surface {
-        case .glass:
+        case .glass, .smokedGlass:
             frame(width: diameter, height: diameter)
-                .navGlass(in: .circle, interactive: true)
+                .navGlass(in: .circle, interactive: true, overPictures: surface == .smokedGlass)
         case .primary:
             frame(width: diameter, height: diameter)
                 .background(Palette.text, in: .circle)
@@ -105,7 +108,7 @@ extension IconButton where Label == Glyph {
 
     private static func glyphSize(_ surface: ControlSurface, diameter: CGFloat) -> IconSize {
         switch surface {
-        case .glass, .primary: diameter > Layout.tapTarget ? .large : .medium
+        case .glass, .smokedGlass, .primary: diameter > Layout.tapTarget ? .large : .medium
         case .fill, .plain: .small
         }
     }
@@ -114,7 +117,7 @@ extension IconButton where Label == Glyph {
         switch surface {
         case .plain: Palette.textSecondary
         case .primary: Palette.onPrimary
-        case .glass, .fill: Palette.text
+        case .glass, .smokedGlass, .fill: Palette.text
         }
     }
 }

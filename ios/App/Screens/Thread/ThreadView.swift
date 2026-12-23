@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// One thread: the floating header, which says what the thread is doing,
-/// the timeline, the composer, the decision sheet and the machine sheet.
+/// the timeline, the composer and the machine sheet.
 struct ThreadView: View {
     let state: ThreadScreenState
     let actions: ThreadActions
@@ -14,11 +14,9 @@ struct ThreadView: View {
     let openMachine: () -> Void
     @Binding var sheetUp: Bool
 
-    @State private var presentedApprovalID: String?
+    @State private var page = ThreadPage()
     /// The machine sheet, opened from the header's status line.
     @State private var machineSheetUp = false
-    /// The user is writing a message: the composer is open on the keyboard.
-    @State private var writing = false
     @State private var workspaceMode: WorkspaceMode?
     @State private var terminalUp = false
     /// The Tasks sheet, and what it opened on.
@@ -31,17 +29,6 @@ struct ThreadView: View {
     @State private var askedLink: String?
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    /// The approval the sheet shows: the pending one, or (once decided) the
-    /// same approval as it now stands in the timeline.
-    private var presentedApproval: ApprovalState? {
-        guard let id = presentedApprovalID else { return nil }
-        if let p = state.pendingApproval, p.id == id { return p }
-        for entry in state.entries.reversed() {
-            if case .approval(let a) = entry, a.id == id { return a }
-        }
-        return nil
-    }
 
     /// The subagent the sheet shows, as the timeline has it now.
     private var presentedAgent: AgentState? {
@@ -63,9 +50,9 @@ struct ThreadView: View {
             status: state.status,
             hasOlder: state.hasOlder,
             isLoadingOlder: state.isLoadingOlder,
+            page: page,
             handlers: TimelineHandlers(
-                decide: { id, approve in actions.decide(id, approve) },
-                review: { id in present(id) },
+                replyInstead: { page.writing = true },
                 openArtifact: actions.openArtifact,
                 loadOlder: actions.loadOlder,
                 loadChanges: actions.loadChanges,
@@ -84,7 +71,7 @@ struct ThreadView: View {
                     pendingApprovalID: state.pendingApproval?.id,
                     openSidebar: openSidebar, openScreen: openMachine, openPower: presentMachineSheet,
                     openWorkspace: { workspaceMode = $0 }, openTasks: { tasksRoute = $0 },
-                    openTerminal: { terminalUp = true }, openDecision: present
+                    openTerminal: { terminalUp = true }, openDecision: { page.follows = true }
                 )
                 .equatable()
                 if let origin = state.origin {
@@ -97,26 +84,11 @@ struct ThreadView: View {
         }
         .safeAreaBar(edge: .bottom, spacing: 0) {
             ThreadBottomBar(
-                tasks: state.tasks, turnOpen: state.turnOpen, model: state.model, writing: $writing,
+                tasks: state.tasks, turnOpen: state.turnOpen, model: state.model, page: page,
                 openTask: { tasksRoute = .output(taskID: $0) },
-                send: actions.send, stop: actions.abort, changeModel: actions.changeModel
+                send: actions.send, stop: actions.abort, changeModel: actions.changeModel, decide: actions.decide
             )
             .equatable()
-        }
-        .bottomSheet(isPresented: presentedApproval != nil, dismiss: dismissSheet) {
-            if let approval = presentedApproval {
-                DecisionSheet(
-                    approval: approval,
-                    decide: { approve in
-                        actions.decide(approval.id, approve)
-                        dismissSheet()
-                    },
-                    replyInstead: {
-                        dismissSheet()
-                        writing = true
-                    }
-                )
-            }
         }
         .bottomSheet(isPresented: machineSheetUp, dismiss: dismissMachineSheet) {
             MachineSheet(power: state.power, pause: actions.pause, stopTurn: actions.abort)
@@ -124,14 +96,12 @@ struct ThreadView: View {
         .linkConfirmation($askedLink) { url in openURL(url) }
         .onChange(of: state.arrival, initial: true) { _, arrival in
             switch arrival {
-            case .writing: writing = true
+            case .writing: page.writing = true
             case .link(let url): askedLink = url.absoluteString
             case nil: return
             }
             actions.arrived()
         }
-        // An approval that was already waiting does not spring up when the
-        // thread opens; the status line and the card open it.
         .onAppear {
             actions.markRead()
             if let mode = DemoLaunch.takeWorkspaceMode() { workspaceMode = mode }
@@ -141,10 +111,8 @@ struct ThreadView: View {
             if DemoLaunch.takeTerminal() { terminalUp = true }
         }
         .onChange(of: state.entries.count) { _, _ in actions.markRead() }
-        .onChange(of: state.pendingApproval?.id) { old, new in
-            // A decision that arrives while the thread is open springs up.
-            if let new, new != old { present(new) }
-        }
+        .onChange(of: state.pendingApproval?.id, initial: true) { _, id in page.asked = id }
+        .task(id: page.isAsking) { await page.waitForQuestion() }
         .sheet(item: $workspaceMode) { mode in
             WorkspaceSheet(
                 threadID: state.id, mode: mode,
@@ -197,14 +165,6 @@ struct ThreadView: View {
         terminalUp = true
     }
 
-    private func present(_ approvalID: String) {
-        withAnimation(Motion.arrive(reduced: reduceMotion)) {
-            machineSheetUp = false
-            presentedApprovalID = approvalID
-            sheetUp = true
-        }
-    }
-
     private func presentMachineSheet() {
         withAnimation(Motion.arrive(reduced: reduceMotion)) {
             machineSheetUp = true
@@ -215,13 +175,6 @@ struct ThreadView: View {
     private func dismissMachineSheet() {
         withAnimation(Motion.dismiss(reduced: reduceMotion)) {
             machineSheetUp = false
-            sheetUp = false
-        }
-    }
-
-    private func dismissSheet() {
-        withAnimation(Motion.dismiss(reduced: reduceMotion)) {
-            presentedApprovalID = nil
             sheetUp = false
         }
     }
@@ -246,7 +199,7 @@ private struct ThreadHeader: View, Equatable {
     let openWorkspace: (WorkspaceMode) -> Void
     let openTasks: (TasksRoute) -> Void
     let openTerminal: () -> Void
-    let openDecision: (_ approvalID: String) -> Void
+    let openDecision: () -> Void
 
     /// What the turn is doing changes with every word of output; the
     /// header says only what sort of thing it is.
@@ -304,9 +257,9 @@ private struct ThreadHeader: View, Equatable {
             mark: now.mark, helpers: now.helpers, owner: threadID,
             text: { now.words ?? power.headline(now: $0) }, ticks: now.words == nil && power.counts)
         guard connection == .live else { return line }
-        if let id = pendingApprovalID {
-            line.hint = "Opens the decision"
-            line.action = { openDecision(id) }
+        if pendingApprovalID != nil {
+            line.hint = "Goes to the question"
+            line.action = openDecision
         } else if let taskID = status?.taskID {
             line.hint = "Shows the task's output"
             line.action = { openTasks(.output(taskID: taskID)) }
@@ -323,13 +276,14 @@ private struct ThreadBottomBar: View, Equatable {
     let tasks: TasksState
     let turnOpen: Bool
     let model: ThreadModelState?
-    @Binding var writing: Bool
+    @Bindable var page: ThreadPage
     let openTask: (_ taskID: String) -> Void
     let send: (String, SendMode) -> Void
     let stop: () -> Void
     let changeModel: (String, String?) -> Void
+    let decide: (_ approvalID: String, _ approve: Bool) -> Void
 
-    /// `writing` is watched through its binding.
+    /// `page` is watched by itself.
     nonisolated static func == (a: ThreadBottomBar, b: ThreadBottomBar) -> Bool {
         a.tasks == b.tasks && a.turnOpen == b.turnOpen && a.model == b.model
     }
@@ -337,18 +291,25 @@ private struct ThreadBottomBar: View, Equatable {
     var body: some View {
         VStack(spacing: Spacing.s) {
             // Writing, the keyboard has the bottom: the dock steps aside.
-            if !writing {
+            if !page.writing {
                 TaskDock(tasks: tasks, open: openTask)
                     // The dock runs to the screen's edges; its chips start
                     // on the bars' own edge.
                     .padding(.horizontal, -Layout.edge)
             }
-            Composer(
-                turnOpen: turnOpen, model: model, writing: $writing,
-                send: send, stop: stop, changeModel: changeModel)
+            AnswerBar(answers: answers) {
+                Composer(
+                    turnOpen: turnOpen, model: model, writing: $page.writing,
+                    send: send, stop: stop, changeModel: changeModel)
+            }
         }
-        .floatingBarInset(onKeyboard: writing)
-        .animation(Motion.pop(), value: writing)
+        .floatingBarInset(onKeyboard: page.writing)
+        .animation(Motion.pop(), value: page.writing)
+    }
+
+    private var answers: Answers? {
+        guard page.canAnswer, let id = page.asked else { return nil }
+        return Answers(approvalID: id) { decide(id, $0) }
     }
 }
 

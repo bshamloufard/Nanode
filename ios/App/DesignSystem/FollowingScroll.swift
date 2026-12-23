@@ -40,6 +40,8 @@ struct FollowingScroll<Row, ID: Hashable & Sendable, Content: View>: View {
     /// What it opens with rises into its place: it is the page, and not a
     /// part of one that moves by itself.
     let rises: Bool
+    /// Keeps a row in its place while the ones above it open and close.
+    let hold: ScrollHold?
     let rows: [Row]
     let id: KeyPath<Row, ID>
     /// `waits`: more rows have loaded above the ones it is given.
@@ -62,12 +64,13 @@ struct FollowingScroll<Row, ID: Hashable & Sendable, Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(
-        following: Binding<Bool>, stride: Stride, rises: Bool = false, rows: [Row], id: KeyPath<Row, ID>,
+        following: Binding<Bool>, stride: Stride, rises: Bool = false, hold: ScrollHold? = nil, rows: [Row], id: KeyPath<Row, ID>,
         @ViewBuilder content: @escaping (_ rows: ArraySlice<Row>, _ waits: Bool) -> Content
     ) {
         _following = following
         self.stride = stride
         self.rises = rises
+        self.hold = hold
         self.rows = rows
         self.id = id
         self.content = content
@@ -118,12 +121,25 @@ struct FollowingScroll<Row, ID: Hashable & Sendable, Content: View>: View {
             .onChange(of: first, initial: true) { old, _ in
                 if !isOpen || old == nil || page.place.isBare { open(in: scroll) } else { hold(landed, in: scroll) }
             }
+            .onAppear {
+                hold?.attach(page) {
+                    stopGliding()
+                    leastHeight = Page.tallest
+                } scroll: {
+                    position.scrollTo(y: $0)
+                } end: {
+                    page.settled = page.place
+                    leastHeight = page.place.top + page.place.floor
+                    land()
+                    settleSoon(in: scroll)
+                }
+            }
             .onDisappear { stopGliding() }
         }
     }
 
     private func land() {
-        guard page.phase == .idle, !isGliding, page.putting == nil else { return }
+        guard page.phase == .idle, !isGliding, !page.isHeld, page.putting == nil else { return }
         let now = rows.prefix(2).map { $0[keyPath: id] }
         if firsts != now { firsts = now }
     }
@@ -208,7 +224,7 @@ struct FollowingScroll<Row, ID: Hashable & Sendable, Content: View>: View {
 
     private func settle(in scroll: ScrollViewProxy) {
         // What puts the page somewhere, or takes it there, looks for itself.
-        guard isOpen, page.putting == nil, !isGliding else { return }
+        guard isOpen, page.putting == nil, !isGliding, !page.isHeld else { return }
         page.look()
         if following, !page.follows {
             // Asked to follow again, from somewhere back. From far back,
@@ -343,6 +359,8 @@ private final class Page {
     /// set since: that is a request, and stands until it is seen to.
     var follows = true
     var settlesSoon = false
+    /// A ``ScrollHold`` has it.
+    var isHeld = false
     /// A row is being put where it belongs.
     var putting: Task<Void, Never>?
 
@@ -357,6 +375,12 @@ private final class Page {
         place = Place(
             top: -all.minY, floor: (content.bounds(of: .scrollView)?.height ?? 0).rounded(),
             rows: rows, end: rows[ScrollEnd.id]?.maxY ?? all.maxY)
+    }
+
+    /// Where its upper edge is on the screen.
+    var screenTop: CGFloat {
+        guard let content else { return 0 }
+        return content.frame(in: .global).minY - content.frame(in: .scrollView).minY
     }
 
     /// A bar over the page has changed its height, and grew.
@@ -465,6 +489,76 @@ private final class Glide {
         speed = (speed - pace * pull * seconds) * decay
         asked += left - leftAfter
         move(asked, goal)
+    }
+}
+
+/// Keeps a row of a ``FollowingScroll`` where it is on the page while the
+/// rows above it open and close, a frame at a time. Whoever changes them
+/// says how much taller they get: putting the page right a frame later
+/// would show.
+@MainActor
+final class ScrollHold {
+    private var page: Page?
+    private var begin: () -> Void = {}
+    private var scroll: (_ top: CGFloat) -> Void = { _ in }
+    private var end: () -> Void = {}
+    private var row: AnyHashable?
+    private var y: CGFloat = 0
+
+    fileprivate func attach(
+        _ page: Page, begin: @escaping () -> Void, scroll: @escaping (_ top: CGFloat) -> Void, end: @escaping () -> Void
+    ) {
+        self.page = page
+        self.begin = begin
+        self.scroll = scroll
+        self.end = end
+    }
+
+    func keep(_ row: some Hashable) {
+        guard let page else { return }
+        page.look()
+        if !page.isHeld { begin() }
+        page.isHeld = true
+        // One that is not on the page has nothing to keep.
+        self.row = page.place.rows[row].map { _ in AnyHashable(row) }
+        y = page.place.rows[row]?.minY ?? 0
+    }
+
+    /// Keeps the nearest to a point of the screen.
+    func keep(near screenY: CGFloat, among rows: some Sequence<String>) {
+        guard let page else { return }
+        page.look()
+        let y = screenY - page.screenTop
+        let near = rows.compactMap { row in page.place.rows[row].map { (row, abs($0.midY - y)) } }.min { $0.1 < $1.1 }
+        keep(near?.0 ?? "")
+    }
+
+    /// The row goes with the fingers.
+    func move(by distance: CGFloat) { y += distance }
+
+    /// The rows above it that are laid out, and where.
+    var above: [AnyHashable: CGRect] {
+        guard let page else { return [:] }
+        page.look()
+        guard let row, let top = page.place.rows[row]?.minY else { return [:] }
+        return page.place.rows.filter { $0.key != row && $0.value.minY <= top }
+    }
+
+    /// `height`: how tall one of the rows above is with the next frame, from
+    /// how tall it is now.
+    func follow(_ height: (_ row: AnyHashable, _ now: CGFloat) -> CGFloat) {
+        let gained = above.reduce(0) { $0 + height($1.key, $1.value.height) - $1.value.height }
+        guard let page, let row, let now = page.place.rows[row]?.minY else { return }
+        let off = now - y + gained
+        if abs(off) > 0.01 { scroll(max(0, page.place.top + off)) }
+    }
+
+    func letGo() {
+        guard let page, page.isHeld else { return }
+        page.look()
+        page.isHeld = false
+        row = nil
+        end()
     }
 }
 

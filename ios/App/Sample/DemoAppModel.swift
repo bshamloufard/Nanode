@@ -77,6 +77,10 @@ final class DemoAppModel: AppModel {
                 try await DemoStories.flake(p)
                 try await DemoStories.flakePushed(p)
             }
+        case "long":
+            let long = SampleData.long()
+            threads[long.id] = long
+            select(long.id)
         case "machine", "files", "diff", "terminal", "working": select("node22")
         case "task-output", "tasks-list": select("waiting")
         case "agent-sheet": select("agents")

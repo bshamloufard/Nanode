@@ -160,3 +160,64 @@ struct ChangesPlaceTests {
         #expect(cards(diff("two", in: "a.ts")) == ["changes:9", "changes:12"])
     }
 }
+
+@Suite("A run folded into a sentence")
+struct RunFoldTests {
+    /// What stands while every run is folded.
+    private func folded(_ entries: [TimelineEntry], _ status: ThreadStatusState? = nil, isCut: Bool = false) -> [String] {
+        TimelineLayout.rows(entries, status: status, isCut: isCut).flatMap { row in
+            [row.summary?.id, row.folds ? nil : row.id].compactMap(\.self)
+        }
+    }
+
+    private func settled(_ id: String, _ resolution: ApprovalResolution) -> TimelineEntry {
+        .approval(ApprovalState(id: id, kind: .deploy, summary: "Deploy", details: [], resolution: resolution, enforced: false))
+    }
+
+    @Test func itsFirstSentenceItsLastWordsAndItsEndStay() {
+        let run = [message("a"), said("s"), work("w"), said("t"), work("v"), said("u"), ended("1")]
+        #expect(folded(run) == ["user:a", "sum:w", "text:u", "now:user:a"])
+        #expect(ids(run, nil) == ["user:a", "text:s", "work:w", "text:t", "work:v", "text:u", "now:user:a"])
+    }
+
+    @Test func theSentenceTellsAllOfItsWork() throws {
+        let rows = TimelineLayout.rows([message("a"), work("w"), said("t"), work("v"), ended("1")], status: nil)
+        let row = try #require(rows.first { $0.summary != nil })
+        #expect(row.id == "work:w")
+        #expect(row.summary?.parts.map(\.id) == ["w", "v"])
+        // The two that fold the run and open it are about the same one.
+        #expect(row.run != nil && row.run == rows.last?.run)
+    }
+
+    @Test func oneStretchOfWorkIsItsOwnSummary() {
+        let run = [message("a"), said("s"), work("w"), said("t"), ended("1")]
+        #expect(folded(run) == ids(run, nil))
+        #expect(TimelineLayout.rows(run, status: nil).last?.run == nil)
+    }
+
+    @Test func whatTheUserSaidMeanwhileStaysWhereItWasSaid() {
+        let run = [
+            message("a"), work("w"), said("t"), work("v"), message("b"), work("x"), said("u"), work("y"), said("z"), ended("1"),
+        ]
+        #expect(folded(run) == ["user:a", "sum:w", "user:b", "sum:x", "text:z", "now:user:b"])
+        #expect(Set(TimelineLayout.rows(run, status: nil).compactMap(\.run)).count == 1)
+    }
+
+    @Test func aQuestionThatWaitsStaysAndASettledOneFolds() {
+        let run = [message("a"), work("w"), said("t"), work("v")]
+        #expect(folded(run + [settled("q", .pending)]) == ["user:a", "sum:w", "approval:q"])
+        #expect(folded(run + [settled("q", .approved), said("u"), ended("1")]) == ["user:a", "sum:w", "text:u", "now:user:a"])
+    }
+
+    @Test func workThatGoesOnKeepsTheRowThatSaysSo() {
+        let run = [message("a"), work("w"), said("t"), work("v", isLive: true)]
+        #expect(folded(run, live) == ["user:a", "sum:w", "now:user:a"])
+    }
+
+    @Test func aRunWhoseBeginningIsNotLoadedDoesNotLookWhole() {
+        let cut = [work("w"), said("t"), work("v"), said("u"), ended("1")]
+        let whole = [message("a"), work("x"), said("y"), work("z"), said("o"), ended("2")]
+        #expect(folded(cut + whole, isCut: true).filter { $0.hasPrefix("sum:") } == ["sum:x"])
+        #expect(folded(cut + whole).filter { $0.hasPrefix("sum:") } == ["sum:w", "sum:x"])
+    }
+}

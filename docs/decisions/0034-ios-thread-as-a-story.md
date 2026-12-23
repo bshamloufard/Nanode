@@ -29,7 +29,9 @@ This is what a thread looks like since, and why. How it is coloured is
 
 ## What was decided
 
-1. **Work is told at three distances.** Read past, a stretch of it is one
+1. **Work is told at three distances.** (A whole run now folds into a
+   sentence too, a beat opens in its place on the page, and the sheet is a
+   tap further: [0037](0037-ios-one-line.md).) Read past, a stretch of it is one
    sentence: what was done and what came of it ("Edited limiter.ts, ran
    the tests · 241 passed +38 −4"). A tap unfolds its beats, in order,
    down a thin line; looking around is one beat, however many files it
@@ -57,8 +59,8 @@ This is what a thread looks like since, and why. How it is coloured is
    they fold too. So the page does not grow with the work.
 
 4. **One live row, from a turn's first moment to its last.** (Its mark
-   went, and the header names the kind of work:
-   [0037](0037-ios-one-line.md).) The status mark, what is being done, the turn's clock, and the last line the work
+   went, the header names the kind of work, and the pill is a round arrow
+   to the end: [0037](0037-ios-one-line.md).) The status mark, what is being done, the turn's clock, and the last line the work
    itself said. It turns into how the turn ended. While the reader is
    somewhere back in the thread, its mark and words stand in a small pill
    over the composer, and a tap goes there. The header says only
@@ -74,7 +76,9 @@ This is what a thread looks like since, and why. How it is coloured is
    carried on"): what is above it is all still there for the reader, and
    no longer for the agent.
 
-6. **A card is something made, or asked.** An artifact, the files a turn
+6. **A card is something made, or asked.** (A decision that waits is no
+   card any more. It stands on the page, and the rest goes soft:
+   [0037](0037-ios-one-line.md).) An artifact, the files a turn
    changed, a thread it started, a decision that waits. A picture is
    shown as itself; things that only have a name share one card when they
    come together. Once it is made, a decision is a line. Everything else

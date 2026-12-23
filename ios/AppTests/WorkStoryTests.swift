@@ -31,6 +31,30 @@ private func failed(_ id: String) -> WorkPart {
 
 private func story(_ parts: WorkPart...) -> WorkStory { WorkStory(WorkState(id: "w", parts: parts)) }
 
+@Suite("A run in a sentence")
+struct RunStoryTests {
+    private func told(_ parts: WorkPart...) -> WorkStory { WorkStory(WorkState(id: "w", parts: parts), isRun: true) }
+
+    @Test func whatChangedComesFirstAndTheLastCheckSpeaksForAll() {
+        let run = told(
+            read("1", "src/limiter.ts"), failed("2"), edit("3", "src/limiter.ts", adds: 3, removes: 2), failed("4"),
+            edit("5", "src/routes.ts"), passed("6"), call("7", "git commit -m 'Make the limiter atomic'"))
+        #expect(run.sentence == "Edited limiter.ts and routes.ts, ran the tests (241 passed), committed “Make the limiter atomic”")
+        #expect((run.added, run.removed) == (4, 2))
+        #expect(!run.isTrouble)
+    }
+
+    @Test func oneThatChangedNothingSaysWhatItLookedAt() {
+        #expect(told(read("1", "a.ts"), read("2", "b.ts")).sentence == "Read a.ts and b.ts")
+    }
+
+    @Test func oneThatEndedBadlySaysSo() {
+        let run = told(edit("1", "a.ts"), passed("2"), edit("3", "a.ts"), failed("4"))
+        #expect(run.outcome == "2 failed")
+        #expect(run.isTrouble)
+    }
+}
+
 @Suite("A stretch of work in a sentence")
 struct WorkStoryTests {
     @Test func whatWasReadChangedAndWhatCameOfIt() {

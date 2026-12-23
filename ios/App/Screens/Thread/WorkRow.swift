@@ -4,79 +4,129 @@ import SwiftUI
 //
 // - Read past, a stretch of it is one sentence that says what was done and
 //   what came of it ("Edited limiter.ts, ran the tests · 241 passed").
-// - Opened, it is its beats, in order, down a thin line.
-// - A beat opens to the thing itself: the diff, the output, the thought.
+// - Opened, it is its beats, in order, beside a plain line.
+// - A beat opens to the thing itself, under it: the diff, the output, the
+//   thought.
 //
-// While the agent is at it the last few beats stay unfolded above the live
-// row and the ones before them fold into the sentence, so the page tells
-// the past briefly, the present in full, and never grows with the work.
+// While the agent is at it the last few beats stay open above the live row
+// and the ones before them are in the sentence, so the page tells the past
+// briefly, the present in full, and never grows with the work.
 
-/// A stretch of work in the timeline.
-struct WorkRow: View {
+extension WorkStory {
+    /// How many beats stay open while the agent is at it.
+    private static var unfolded: Int { 3 }
+
+    /// The beats of live work that stand open, and the ones before them.
+    var parted: (earlier: [WorkBeat], latest: [WorkBeat]) {
+        (beats.dropLast(Self.unfolded), beats.suffix(Self.unfolded))
+    }
+
+    /// The one thing there is to open, when there is no more than that.
+    var only: WorkBeat? { beats.leaves.count == 1 ? beats.leaves[0] : nil }
+}
+
+/// A stretch of work in a sentence. While the agent is at it, the sentence
+/// tells what the steps below it do not.
+struct WorkSentence: View {
     let work: WorkState
-    /// The runs and beats the reader has opened.
-    let opened: Set<String>
-    let toggle: (_ id: String) -> Void
-    let open: (WorkBeat) -> Void
+    let folding: Folding
+    let openTask: (_ taskID: String) -> Void
 
     @State private var reader = WorkReader()
     @State private var earlierReader = WorkReader()
-
-    /// How many beats a live run leaves unfolded.
-    static let unfolded = 3
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let story = reader.story(of: work)
-        let isOpen = opened.contains(work.id)
-        let shown = isOpen ? story.beats : work.isLive ? story.beats.suffix(Self.unfolded) : []
-        let line = isOpen || !work.isLive ? story : earlier(than: shown, in: story)
-
-        VStack(alignment: .leading, spacing: 0) {
+        let isOpen = folding.isOpen(.stretch(work.id))
+        let line = isOpen || !work.isLive ? story : earlier(in: story)
+        VStack(spacing: 0) {
             if let line {
-                StoryLine(story: line, isOpen: isOpen) {
-                    // With one thing to open there is nothing to unfold.
-                    if !work.isLive, !isOpen, let only = story.beats.leaves.first, story.beats.leaves.count == 1 {
-                        open(only)
-                    } else {
-                        toggle(work.id)
-                    }
-                }
-                .transition(.words)
-            }
-            // The rail opens and closes like a blind. While the agent is at
-            // it the beats move along it like a belt: the newest comes out
-            // of the live row, the oldest goes in under the sentence.
-            Blind {
-                WorkRail(beats: shown, opened: opened, isBrief: !isOpen, toggle: toggle, open: open)
+                StoryLine(story: line, isOpen: isOpen, action: action(story))
+                    .transition(.words)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// What the live run did before the beats on show.
-    private func earlier(than shown: [WorkBeat], in story: WorkStory) -> WorkStory? {
-        let beats = story.beats.dropLast(shown.count)
+    /// Nil where there is nothing more to see.
+    private func action(_ story: WorkStory) -> (() -> Void)? {
+        if !work.isLive, let only = story.only {
+            if let task = only.taskID { return { openTask(task) } }
+            // The sentence says how long it thought, and not what.
+            if !only.hasThing, only.kind != .thought || only.text.isEmpty { return nil }
+        }
+        return { folding.toggle(.stretch(work.id), at: "work:" + work.id, still: reduceMotion) }
+    }
+
+    private func earlier(in story: WorkStory) -> WorkStory? {
+        let beats = story.parted.earlier
         guard !beats.isEmpty else { return nil }
         return earlierReader.story(of: WorkState(id: work.id, parts: beats.flatMap(\.parts)))
     }
 }
 
+/// The steps of a stretch of work, under its sentence.
+struct WorkSteps: View {
+    let work: WorkState
+    let folding: Folding
+    let open: (WorkBeat) -> Void
+
+    @State private var reader = WorkReader()
+
+    var body: some View {
+        let story = reader.story(of: work)
+        VStack(alignment: .leading, spacing: 0) {
+            if work.isLive {
+                let (earlier, latest) = story.parted
+                Unfold(share: folding.share(.stretch(work.id)), ready: folding.isReady) {
+                    WorkRail(beats: earlier, folding: folding, goesOn: true, open: open)
+                }
+                // The beats move along the line like a belt: the newest
+                // comes out of the live row, the oldest goes in under the
+                // sentence.
+                Blind {
+                    WorkRail(beats: latest, folding: folding, isBrief: true, goesOn: true, open: open)
+                }
+            } else if let only = story.only {
+                StepThing(beat: only, open: open).equatable()
+                    .padding(.leading, WorkRail.inset)
+            } else {
+                WorkRail(beats: story.beats, folding: folding, open: open)
+            }
+        }
+    }
+}
+
+/// All the work of a run in a sentence, while the run is folded.
+struct RunSentence: View {
+    let work: WorkState
+    let toggle: () -> Void
+    @State private var reader = WorkReader(isRun: true)
+
+    var body: some View {
+        StoryLine(story: reader.story(of: work), isOpen: false, hint: "Shows how it got there", action: toggle)
+    }
+}
+
 // MARK: - The sentence
 
-/// A stretch of work in a sentence, ending in what came of it and a
-/// chevron that turns as it opens.
+/// A stretch of work in a sentence, ending in what came of it and, where it
+/// opens, a chevron that turns as it does.
 struct StoryLine: View {
     let story: WorkStory
     let isOpen: Bool
-    let action: () -> Void
+    var hint: String?
+    let action: (() -> Void)?
 
     var body: some View {
-        Button(action: action) {
+        Button { action?() } label: {
             ZStack(alignment: .topLeading) {
                 words
                     .type(.rowTitle, weight: .regular)
                     .lineSpacing(3)
                     .textRenderer(TurningChevron(isOpen: isOpen))
+                    .animation(Motion.disclose, value: isOpen)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
                     // It is told again each time a beat joins it.
@@ -86,9 +136,10 @@ struct StoryLine: View {
             .padding(.vertical, TimelineLayout.hold)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .buttonStyle(.press(.row))
+        .buttonStyle(.press(.row, dimsWhenDisabled: false))
+        .disabled(action == nil)
         .accessibilityLabel(spoken)
-        .accessibilityHint(isOpen ? "Hides the steps" : "Shows the steps")
+        .accessibilityHint(action == nil ? "" : hint ?? (isOpen ? "Hides the steps" : "Shows the steps"))
     }
 
     /// One text, so the ending follows the last word wherever the sentence
@@ -97,12 +148,9 @@ struct StoryLine: View {
     private var words: Text {
         var text = Text(story.sentence).foregroundStyle(Palette.textSecondary)
         if let outcome = story.outcome {
-            let mark = Text(story.isTrouble ? "\(Image(systemName: "xmark"))\u{A0}" : "")
-                .font(.system(size: IconSize.micro.points, weight: .heavy))
-                .foregroundStyle(Tone.failed.color)
             let words = Text(outcome.unbroken)
-                .foregroundStyle(story.isTrouble ? Palette.text : Palette.textSecondary)
-            text = Text("\(text)\(Text("\u{A0}· ").foregroundStyle(Palette.textFaint))\(mark)\(words)")
+                .foregroundStyle(story.isTrouble ? Tone.failed.color : Palette.textSecondary)
+            text = Text("\(text)\(Text("\u{A0}· ").foregroundStyle(Palette.textFaint))\(words)")
         }
         if story.added > 0 {
             text = Text("\(text)\u{A0}\(Text("+\(story.added)").foregroundStyle(Tone.done.color).monospacedDigit())")
@@ -110,7 +158,7 @@ struct StoryLine: View {
         if story.removed > 0 {
             text = Text("\(text)\u{A0}\(Text("−\(story.removed)").foregroundStyle(Tone.failed.color).monospacedDigit())")
         }
-        return text.withChevron
+        return action == nil ? text : text.withChevron
     }
 
     private var spoken: String {
@@ -122,42 +170,41 @@ struct StoryLine: View {
     }
 }
 
-// MARK: - The rail
+// MARK: - The steps
 
-/// Beats down a thin line, in the order they happened: each with a node on
-/// the line, what it was, and at the end of its row what came of it.
+/// Beats beside a plain line, in the order they happened: what each was,
+/// and at the end of its row what came of it.
 struct WorkRail: View {
+    /// How far in from the sentence what it opened to stands.
+    static let inset: CGFloat = 20
+
     let beats: [WorkBeat]
-    let opened: Set<String>
+    let folding: Folding
     /// One line a beat: the last few of a run that is still going.
     var isBrief = false
-    let toggle: (_ id: String) -> Void
+    /// More follows below: the line does not end here.
+    var goesOn = false
     let open: (WorkBeat) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private struct Row: Identifiable {
-        var beat: WorkBeat
-        var isMember = false
-        var id: String { beat.id }
-    }
-
-    private var rows: [Row] {
-        beats.flatMap { beat in
-            let members = opened.contains(beat.id) ? beat.members : []
-            return [Row(beat: beat)] + members.map { Row(beat: $0, isMember: true) }
-        }
-    }
-
     var body: some View {
-        let rows = rows
-        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-            BeatRow(
-                beat: row.beat, isMember: row.isMember, isOpen: opened.contains(row.beat.id), isBrief: isBrief,
-                starts: index == 0, ends: index == rows.count - 1
-            ) {
-                if row.beat.members.isEmpty { open(row.beat) } else { toggle(row.beat.id) }
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(beats) { beat in
+                BeatRows(beat: beat, folding: folding, isBrief: isBrief, open: open)
+                    .transition(isBrief && !reduceMotion ? .belt : .opacity)
             }
-            .transition(isBrief && !reduceMotion ? .belt : .opacity)
+        }
+        .padding(.leading, Self.inset)
+        .background(alignment: .topLeading) {
+            if !beats.isEmpty {
+                Capsule()
+                    .fill(Palette.fillStrong)
+                    .frame(width: 2)
+                    .padding(.top, TimelineLayout.hold)
+                    .padding(.bottom, goesOn ? 0 : TimelineLayout.hold)
+                    .padding(.leading, 1)
+                    .accessibilityHidden(true)
+            }
         }
     }
 }
@@ -173,54 +220,64 @@ private extension AnyTransition {
     }
 }
 
-private struct BeatRow: View {
+/// A beat, and under it what it opens to: the beats folded into it, or the
+/// thing itself.
+private struct BeatRows: View {
     let beat: WorkBeat
-    /// It is inside the beat above it.
-    let isMember: Bool
-    let isOpen: Bool
+    let folding: Folding
     let isBrief: Bool
-    let starts: Bool
-    let ends: Bool
-    let action: () -> Void
+    let open: (WorkBeat) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Button(action: action) {
+        let thing = Folding.Thing.part(beat.id)
+        VStack(alignment: .leading, spacing: 0) {
+            BeatRow(beat: beat, isOpen: folding.isOpen(thing), isBrief: isBrief, action: action(thing))
+            Unfold(share: folding.share(thing)) {
+                if beat.members.isEmpty {
+                    StepThing(beat: beat, open: open).equatable()
+                        .padding(.bottom, TimelineLayout.hold)
+                } else {
+                    VStack(alignment: .leading, spacing: 0) {
+                        // Typed, as a view cannot hold more of itself.
+                        ForEach(beat.members) { AnyView(BeatRows(beat: $0, folding: folding, isBrief: isBrief, open: open)) }
+                    }
+                    .padding(.leading, Spacing.m)
+                }
+            }
+        }
+    }
+
+    /// Nil where there is nothing more to see. One that started a task
+    /// leads to what the task prints.
+    private func action(_ thing: Folding.Thing) -> (() -> Void)? {
+        if beat.taskID != nil { return { open(beat) } }
+        guard !beat.members.isEmpty || beat.hasThing else { return nil }
+        return { folding.toggle(thing, at: beat.id, still: reduceMotion) }
+    }
+}
+
+private struct BeatRow: View {
+    let beat: WorkBeat
+    let isOpen: Bool
+    let isBrief: Bool
+    let action: (() -> Void)?
+
+    var body: some View {
+        Button { action?() } label: {
             HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
-                node
                 words
                 Spacer(minLength: 0)
                 ending
             }
             .padding(.vertical, TimelineLayout.hold)
-            .background(alignment: .topLeading) { RailLine(starts: starts, ends: ends) }
         }
-        .buttonStyle(.press(.row))
+        .buttonStyle(.press(.row, dimsWhenDisabled: false))
+        .disabled(action == nil)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spoken)
-        .accessibilityHint(beat.members.isEmpty ? "Opens it" : isOpen ? "Hides what it took" : "Shows what it took")
+        .accessibilityHint(action == nil ? "" : isOpen ? "Hides what it took" : "Shows what it took")
         .accessibilityAddTraits(.isButton)
-    }
-
-    /// What sort of thing it was; a cross where it ended badly. A thought,
-    /// and a beat inside another, is only a point on the line.
-    @ViewBuilder
-    private var node: some View {
-        if beat.isTrouble {
-            glyph("xmark", weight: .heavy, color: Tone.failed.color)
-        } else if case .step(let kind) = beat.kind, !isMember {
-            glyph(kind.symbol, weight: .medium, color: Palette.textTertiary)
-        } else {
-            RailNode(width: 10) { Circle().fill(Palette.textFaint).frame(width: 4, height: 4) }
-                .besideWords()
-        }
-    }
-
-    private func glyph(_ name: String, weight: Font.Weight, color: Color) -> some View {
-        RailNode(width: 24) {
-            Image(systemName: name)
-                .icon(name == "xmark" ? .micro : .small, weight: weight)
-                .foregroundStyle(color)
-        }
     }
 
     @ViewBuilder
@@ -228,7 +285,6 @@ private struct BeatRow: View {
         if beat.kind == .thought {
             Text(beat.text.isEmpty ? "Thought" : beat.text)
                 .type(.subtitle)
-                .lineSpacing(3)
                 .foregroundStyle(Palette.textTertiary)
                 .lineLimit(isBrief ? 1 : 3)
                 .multilineTextAlignment(.leading)
@@ -238,7 +294,7 @@ private struct BeatRow: View {
             ZStack(alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline)) {
                 Text(beat.text)
                     .type(.callout, weight: .regular)
-                    .foregroundStyle(isMember ? Palette.textTertiary : Palette.textSecondary)
+                    .foregroundStyle(beat.isTrouble && beat.outcome == nil ? Tone.failed.color : Palette.textSecondary)
                     .lineLimit(isBrief ? 1 : 2)
                     .multilineTextAlignment(.leading)
                     .contentTransition(.numericText())
@@ -249,12 +305,15 @@ private struct BeatRow: View {
     }
 
     private var ending: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
+        HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
             BeatResult(beat: beat)
             Image(systemName: "chevron.right")
                 .icon(.micro)
                 .foregroundStyle(Palette.textFaint)
                 .rotationEffect(.degrees(isOpen ? 90 : 0))
+                .animation(Motion.disclose, value: isOpen)
+                // The results stand in one column, with or without it.
+                .opacity(action == nil ? 0 : 1)
         }
         // The words give way before the result does.
         .fixedSize()
@@ -281,7 +340,7 @@ private struct BeatResult: View {
             if beat.added > 0 || beat.removed > 0 {
                 LineCounts(added: beat.added, removed: beat.removed)
             } else if let outcome = beat.outcome {
-                Text(outcome).foregroundStyle(beat.isTrouble ? Palette.text : Palette.textTertiary)
+                Text(outcome).foregroundStyle(beat.isTrouble ? Tone.failed.color : Palette.textTertiary)
             } else if let time = beat.time {
                 Text(time).foregroundStyle(Palette.textTertiary)
             }
@@ -307,74 +366,6 @@ struct LineCounts: View {
         .monospacedDigit()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(added) added, \(removed) removed")
-    }
-}
-
-// MARK: - The line and its nodes
-
-/// A point on the line: what stands there, with the line parted around it.
-struct RailNode<Content: View>: View {
-    /// How much of the line it clears.
-    let width: CGFloat
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        content
-            .frame(width: RailLine.column)
-            .background { Circle().fill(Palette.background).frame(width: width, height: width) }
-            .accessibilityHidden(true)
-    }
-}
-
-/// The line down a stretch of work, behind its nodes: from the first one
-/// to the last.
-struct RailLine: View {
-    /// The nodes' column.
-    static let column: CGFloat = 18
-    /// Where a row's node stands, from the row's top.
-    static let nodeY: CGFloat = TimelineLayout.hold + 9
-
-    /// It begins at this row's node.
-    var starts = false
-    /// It stops at this row's node.
-    var ends = false
-    @Environment(\.pixelLength) private var pixel
-
-    var body: some View {
-        Rectangle()
-            .fill(Palette.fillStrong)
-            // Two pixels, so it sits on whole ones in the column's middle.
-            .frame(width: pixel * 2)
-            .padding(.top, starts ? Self.nodeY : 0)
-            .frame(maxHeight: ends ? Self.nodeY : .infinity, alignment: .top)
-            .frame(width: Self.column)
-            .accessibilityHidden(true)
-    }
-}
-
-extension View {
-    /// Stands a mark with its middle on the middle of the letters beside
-    /// it, in a stack aligned on their first baseline.
-    func besideWords() -> some View {
-        alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
-    }
-}
-
-extension StepKind {
-    var symbol: String {
-        switch self {
-        case .read: "doc.text"
-        case .search: "magnifyingglass"
-        case .web: "globe"
-        case .edit: "pencil"
-        case .create: "plus"
-        case .command: "terminal"
-        case .check: "checkmark"
-        case .ship: "arrow.triangle.branch"
-        case .screen: "cursorarrow"
-        case .task: "square.stack.3d.up"
-        case .note: "list.bullet"
-        }
     }
 }
 

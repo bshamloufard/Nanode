@@ -19,7 +19,9 @@ nonisolated struct WorkStory: Sendable, Equatable {
     var beats: [WorkBeat]
 
     /// `words` reads a step; a caller that holds the words already gives them.
-    init(_ work: WorkState, words: (StepState) -> StepWords = { StepWords($0) }) {
+    /// `isRun`: all the work of a run, told from its end: what was changed
+    /// comes first, and the last check speaks for them all.
+    init(_ work: WorkState, isRun: Bool = false, words: (StepState) -> StepWords = { StepWords($0) }) {
         let told = work.parts.enumerated().map { index, part in
             if case .step(let step) = part { return ToldPart(index: index, part: part, words: words(step)) }
             return ToldPart(index: index, part: part, words: nil)
@@ -35,7 +37,7 @@ nonisolated struct WorkStory: Sendable, Equatable {
             return
         }
         isTrouble = Self.endsBadly(steps)
-        let clauses = Self.clauses(steps)
+        let clauses = isRun ? Self.summary(steps) : Self.clauses(steps)
         outcome = clauses.last?.outcome
         sentence = clauses.enumerated().map { index, clause in
             // Away from the end, only a check's result is worth the words.
@@ -253,6 +255,19 @@ private nonisolated extension WorkStory {
         return told
     }
 
+    /// A run in a sentence.
+    static func summary(_ steps: [ToldPart]) -> [Clause] {
+        let checks = steps.filter { $0.words?.kind == .check }
+        // Once something was changed, what was read for it goes without saying.
+        let changed = steps.contains { $0.words?.kind.isChange == true && $0.words?.isTrouble == false }
+        var told = clauses(steps.filter { step in
+            if step.words?.kind == .check { return step.index == checks.last?.index }
+            return !changed || !step.isLook
+        })
+        if let change = told.firstIndex(where: { $0.sort == .change }) { told.insert(told.remove(at: change), at: 0) }
+        return told
+    }
+
     /// The one file all of these were about.
     private static func onlyFile(_ steps: [ToldPart]) -> String? {
         guard let path = steps.first?.words?.path, steps.allSatisfy({ $0.words?.path == path }) else { return nil }
@@ -432,12 +447,15 @@ private nonisolated extension WorkStory {
 /// Reads the story of one stretch of work, again each time a step is
 /// added. A step that is over never changes, so each is read once.
 nonisolated final class WorkReader {
+    private let isRun: Bool
     private var words: [String: StepWords] = [:]
     private var last: (work: WorkState, story: WorkStory)?
 
+    init(isRun: Bool = false) { self.isRun = isRun }
+
     func story(of work: WorkState) -> WorkStory {
         if let last, last.work == work { return last.story }
-        let story = WorkStory(work) { step in
+        let story = WorkStory(work, isRun: isRun) { step in
             if let known = words[step.id] { return known }
             let read = StepWords(step)
             if step.status != .running { words[step.id] = read }

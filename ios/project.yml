@@ -219,6 +219,8 @@ targets:
       - path: App/ViewState/ThreadState.swift
       - path: App/ViewState/TimelineState.swift
       - path: App/ViewState/TimelineLayout.swift
+      - path: App/ViewState/Folding.swift
+      - path: App/ViewState/QuestionView.swift
       - path: App/ViewState/WorkspaceState.swift
       # The agent's work in words: what a call did, what came of it, and
       # the story a stretch of them makes.

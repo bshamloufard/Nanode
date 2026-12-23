@@ -2,8 +2,8 @@ import SwiftUI
 
 /// What timeline rows can ask for.
 struct TimelineHandlers {
-    var decide: (_ approvalID: String, _ approve: Bool) -> Void
-    var review: (_ approvalID: String) -> Void
+    /// The user would rather write than approve or deny.
+    var replyInstead: () -> Void
     /// A stored artifact, in the viewer; a linked one is a link.
     var openArtifact: (_ artifactID: String) -> Void
     var loadOlder: () -> Void
@@ -36,14 +36,12 @@ struct TimelineList: View, Equatable {
     let status: ThreadStatusState?
     let hasOlder: Bool
     let isLoadingOlder: Bool
+    @Bindable var page: ThreadPage
     let handlers: TimelineHandlers
 
-    @State private var pinned = true
     /// The loader has stood above the rows. It keeps its place once there
     /// is nothing left to load, or what is under it would jump.
     @State private var keepsLoader = false
-    /// What the reader has unfolded: work, helpers, long words.
-    @State private var opened: Set<String> = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     nonisolated static func == (a: TimelineList, b: TimelineList) -> Bool {
@@ -52,8 +50,10 @@ struct TimelineList: View, Equatable {
     }
 
     var body: some View {
-        FollowingScroll(following: $pinned, stride: .page, rises: true, rows: entries, id: \.id) { entries, waits in
-            let rows = TimelineLayout.rows(Array(entries), status: status)
+        FollowingScroll(
+            following: $page.follows, stride: .page, rises: true, hold: page.hold, rows: entries, id: \.id
+        ) { entries, waits in
+            let rows = TimelineLayout.rows(Array(entries), status: status, isCut: hasOlder || waits)
             let ids = rows.map(\.id)
             // The earlier ones are asked for before the reader is at the first.
             let early = hasOlder ? ids.prefix(8).last : nil
@@ -62,18 +62,16 @@ struct TimelineList: View, Equatable {
                     olderLoader(isBusy: isLoadingOlder || waits)
                 }
                 ForEach(rows) { row in
-                    TimelineRow(row: row, opened: row.unfolds ? opened : [], handlers: handlers, toggle: toggle)
-                        .equatable()
-                        .padding(.horizontal, Layout.edge)
-                        .padding(.top, row.gap)
-                        .scrollRow(row.id)
-                        .transition(.rise)
-                        .onAppear { if row.id == early { loadOlder() } }
+                    FoldingRow(row: row, page: page, handlers: handlers)
+                    .scrollRow(row.id)
+                    .transition(.rise)
+                    .onAppear { if row.id == early { loadOlder() } }
                 }
                 ScrollEnd(height: Spacing.xl)
             }
             .animation(Motion.rise(reduced: reduceMotion), value: ids)
             .animation(Motion.rise(reduced: reduceMotion), value: rows.workParts)
+            .onChange(of: rows, initial: true) { page.rows = rows }
         }
         .onChange(of: loads && !entries.isEmpty, initial: true) { _, now in
             if now { keepsLoader = true }
@@ -81,23 +79,17 @@ struct TimelineList: View, Equatable {
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.interactively)
+        // Two fingers fold the page, and do not scroll it as well.
+        .scrollDisabled(page.isPinched)
+        .gesture(PagePinch(page: page, still: reduceMotion))
         .overlay(alignment: .bottom) {
-            if !pinned {
-                NowPill(status: status) { pinned = true }
+            if !page.follows {
+                IconButton("arrow.down", label: "Go to the end", surface: .smokedGlass) { page.follows = true }
                     .padding(.bottom, Spacing.xs)
                     .transition(.opacity.combined(with: .offset(y: Spacing.s)))
             }
         }
-        .animation(Motion.pop(reduced: reduceMotion), value: pinned)
-    }
-
-    /// Unfolds or folds something where it stands: the reader is looking at
-    /// it, so the page stops following its end.
-    private func toggle(_ id: String) {
-        pinned = false
-        withAnimation(reduceMotion ? nil : Motion.disclose) {
-            if opened.remove(id) == nil { opened.insert(id) }
-        }
+        .animation(Motion.pop(reduced: reduceMotion), value: page.follows)
     }
 
     /// There is, or may be, more above the rows.
@@ -122,6 +114,56 @@ struct TimelineList: View, Equatable {
     }
 }
 
+/// A row as far open as the thread's length has it, and soft while a
+/// question asks for the reader.
+private struct FoldingRow: View {
+    let row: TimelineRowState
+    let page: ThreadPage
+    let handlers: TimelineHandlers
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let summary = row.summary {
+                part(.summary) { RunSentence(work: summary, toggle: toggleRun) }
+            }
+            part(.story) { TimelineRow(row: row, page: page, handlers: handlers, toggleRun: toggleRun).equatable() }
+            if case .entry(.work(let work)) = row.content {
+                part(.steps) { WorkSteps(work: work, folding: page.folding, open: open) }
+            }
+        }
+        .soft(page.isHushed && !row.asks ? 1 : 0, opacity: 0.38)
+        .animation(.spring(Motion.focus), value: page.isHushed)
+    }
+
+    @ViewBuilder
+    private func part(_ kind: ThreadPage.Part.Kind, @ViewBuilder content: () -> some View) -> some View {
+        if let look = page.look(kind, of: row) {
+            Unfold(
+                share: look.share, ready: page.folding.isReady, gap: look.gap,
+                measured: { page.heights[.init(row: row.id, kind: kind)] = $0 }
+            ) {
+                content().padding(.horizontal, Layout.edge)
+            }
+            .soft(1 - look.sharpness)
+        }
+    }
+
+    private func toggleRun() {
+        if let run = row.run { page.folding.toggle(.run(run), at: row.id, still: reduceMotion) }
+    }
+
+    /// A beat up close. One that started a task leads to what the task
+    /// prints, which is what there is to see.
+    private func open(_ beat: WorkBeat) {
+        if let task = beat.taskID {
+            handlers.openTask(task)
+        } else if let part = beat.parts.last {
+            handlers.openPart(part.id)
+        }
+    }
+}
+
 private extension TimelineRowState {
     /// The edges at which its card goes on.
     var joins: Edge.Set {
@@ -131,12 +173,8 @@ private extension TimelineRowState {
         return edges
     }
 
-    /// It has something inside that the reader can unfold.
-    var unfolds: Bool {
-        switch content {
-        case .entry(.work), .entry(.agents), .entry(.userMessage), .entry(.trigger): true
-        default: false
-        }
+    var asks: Bool {
+        if case .entry(.approval(let approval)) = content { approval.resolution == .pending } else { false }
     }
 }
 
@@ -154,57 +192,53 @@ private extension Sequence<TimelineRowState> {
 /// One row. `Equatable` on what it shows alone: handlers are stable in effect.
 private struct TimelineRow: View, Equatable {
     let row: TimelineRowState
-    let opened: Set<String>
+    let page: ThreadPage
     let handlers: TimelineHandlers
-    let toggle: (_ id: String) -> Void
+    let toggleRun: () -> Void
     @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    nonisolated static func == (a: TimelineRow, b: TimelineRow) -> Bool { a.row == b.row && a.opened == b.opened }
+    nonisolated static func == (a: TimelineRow, b: TimelineRow) -> Bool { a.row == b.row }
 
     var body: some View {
         switch row.content {
         case .now(let state):
-            NowRow(state: state, openPart: handlers.openPart, openTask: handlers.openTask)
+            NowRow(state: state, isOpen: row.run.map { folding.isOpen(.run($0)) }, toggle: toggleRun,
+                   openPart: handlers.openPart, openTask: handlers.openTask)
         case .entry(let entry):
             switch entry {
-            case .userMessage(let s): UserBubble(state: s, isOpen: opened.contains(s.id)) { toggle(s.id) }
-            case .trigger(let s): TriggerRow(state: s, opened: opened, toggle: toggle)
+            case .userMessage(let s): UserBubble(state: s, isOpen: isOpen(s.id)) { toggle(s.id) }
+            case .trigger(let s): TriggerRow(state: s, isOpen: isOpen, toggle: toggle)
             case .agentText(let s): AgentTextRow(state: s)
-            case .work(let s): WorkRow(work: s, opened: opened, toggle: toggle, open: open)
+            case .work(let s): WorkSentence(work: s, folding: folding, openTask: handlers.openTask)
             case .approval(let s):
-                ApprovalRow(
-                    state: s,
-                    decide: { approve in handlers.decide(s.id, approve) },
-                    review: { handlers.review(s.id) }
-                )
+                ApprovalRow(state: s, page: page, isOpen: isOpen(s.id), toggle: { toggle(s.id) }, replyInstead: handlers.replyInstead)
             case .artifact(let s):
                 ArtifactCard(state: s, joins: row.joins, open: {
                     if let link = s.link { openURL(link) } else { handlers.openArtifact(s.id) }
                 })
             case .notice(let s): NoticeRow(state: s)
             case .landmark(let s): LandmarkRow(state: s, open: handlers.openPart)
-            case .turnEnd(let s): NowRow(state: .ended(s), openPart: handlers.openPart, openTask: handlers.openTask)
+            // Its row is the turn's own (`TimelineLayout`).
+            case .turnEnd: EmptyView()
             case .changes(let s): ChangesCard(state: s) { handlers.openChanges(s, $0) }
             case .unreadChanges(let turnEndID):
                 Color.clear
                     .frame(height: 1)
                     .onAppear { handlers.loadChanges(turnEndID) }
                     .accessibilityHidden(true)
-            case .agents(let s): AgentsRow(state: s, opened: opened, toggle: toggle, open: handlers.openAgent)
+            case .agents(let s): AgentsRow(state: s, isOpen: isOpen(s.id), toggle: { toggle(s.id) }, open: handlers.openAgent)
             case .taskMoment(let s): TaskMomentRow(state: s, open: handlers.openTask)
             case .startedThread(let s): StartedThreadCard(state: s, open: handlers.openThread)
             }
         }
     }
 
-    /// A beat up close. One that started a task leads to what the task
-    /// prints, which is what there is to see.
-    private func open(_ beat: WorkBeat) {
-        guard let part = beat.parts.last else { return }
-        if case .step(let step) = part, let taskID = step.taskID, beat.parts.count == 1 {
-            handlers.openTask(taskID)
-        } else {
-            handlers.openPart(part.id)
-        }
+    private var folding: Folding { page.folding }
+    private func isOpen(_ id: String) -> Bool { folding.isOpen(.part(id)) }
+
+    /// Unfolds or folds something inside the row, where it stands.
+    private func toggle(_ id: String) {
+        withAnimation(reduceMotion ? nil : Motion.disclose) { folding.toggle(.part(id), at: row.id, still: reduceMotion) }
     }
 }

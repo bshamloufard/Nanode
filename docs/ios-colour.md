@@ -111,7 +111,7 @@ would be right on one of them and wrong on the rest.
 | `fill` | white 10% | Chips, keys, secondary buttons, round controls inside a bar. |
 | `fillStrong` | white 18% | `fill`, pressed or switched on. |
 | `hairline` | white 10% | Dividers and the edge of imagery, one pixel wide. |
-| `shade` | `card` 75% | The pill that floats over a thread's pictures ([section 7](#7-glass)). |
+| `shade` | `card` 75% | The round arrow that floats over a thread's pictures ([section 7](#7-glass)). |
 
 Solid when the place is known; an overlay when it is not.
 
@@ -147,8 +147,8 @@ can carry the signal:
 - a glyph (`StatusLabel`, `.flagged(_:)`): a warning on a line;
 - a sign: the `+14` and `−6` of a change, the `+` and `-` that open a
   diff's lines;
-- the sign of how a step or a task ended badly: the small cross beside
-  "3 failed". What went well has no sign.
+- the sign of how a task ended badly, in the list of tasks. What went well
+  has no sign.
 
 The words beside it stay grey. A sentence in a hue is harder to read and
 says nothing the mark has not said. And a mark never stands alone: words
@@ -283,8 +283,8 @@ text to read, so every sheet is solid `background`, the system's.
 
 - **Glass is clear**: the system's own, with no tint. All of it was smoked
   with a card's grey for a day, and the owner asked for the clear one
-  back. One piece still is (`shade`): the pill over a thread that goes to
-  its end. The page does not dim under it, and over a white screenshot
+  back. One piece still is (`shade`): the round arrow over a thread that
+  goes to its end. The page does not dim under it, and over a white screenshot
   small clear glass turns white, its arrow with it.
 - It takes no hue and no ring. What a bar reports is said by the mark and
   the words inside it.
@@ -304,7 +304,7 @@ Every control is grey. Emphasis is lightness.
 | Destructive | `fill` | the failed red | It removes something. |
 | Plain | none | `textSecondary` | A way out that should not compete. |
 
-- **One primary per place.** A sheet's "Approve", a page's "Save", the
+- **One primary per place.** A question's "Approve", a page's "Save", the
   composer's send, which is Stop while the agent works and nothing is
   written.
 - **Pressed** is one step: `fill` to `fillStrong`, clear to `fillQuiet`,

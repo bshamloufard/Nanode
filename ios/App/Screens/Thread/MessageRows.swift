@@ -71,7 +71,7 @@ private struct FoldedText: View {
     }
 }
 
-/// The user's message. A steer carries a small mark; a message not yet
+/// The user's message. A steer says that it is one; a message not yet
 /// heard says so; one that never was says why.
 struct UserBubble: View {
     let state: UserMessageState
@@ -81,7 +81,7 @@ struct UserBubble: View {
     var body: some View {
         AskBubble(text: state.text, isDropped: state.fate.isDropped, isOpen: isOpen, open: open) {
             if state.isSteer, state.fate == .waiting {
-                BubbleNote("Steer", systemImage: "arrow.turn.down.right")
+                BubbleNote("Steer")
                     .accessibilityLabel("Sent as a steer")
             }
         } below: {
@@ -96,19 +96,19 @@ struct UserBubble: View {
 struct TriggerRow: View {
     let state: TriggerState
     /// What the reader has opened: the words, the prompt.
-    let opened: Set<String>
+    let isOpen: (_ id: String) -> Bool
     let toggle: (_ id: String) -> Void
     @Environment(\.openURL) private var openURL
 
     private var promptID: String { "\(state.id).prompt" }
 
     var body: some View {
-        let promptOpen = opened.contains(promptID)
+        let promptOpen = isOpen(promptID)
         AskBubble(
             text: state.summary, isUsers: false, isDropped: state.fate.isDropped,
-            isOpen: opened.contains(state.id), open: { toggle(state.id) }
+            isOpen: isOpen(state.id), open: { toggle(state.id) }
         ) {
-            BubbleNote(state.source, systemImage: symbol)
+            BubbleNote(state.source)
         } below: {
             FateLine(fate: state.fate)
             if state.runURL != nil || state.prompt != nil {
@@ -145,25 +145,13 @@ struct TriggerRow: View {
         Button {
             openURL(url) // routed to the thread's link confirmation
         } label: {
-            Label(url.host() ?? "Run", systemImage: "arrow.up.right")
-                .labelStyle(.titleAndIcon)
-                .imageScale(.small)
+            Text(url.host() ?? "Run")
                 .type(.label)
                 .foregroundStyle(Palette.textSecondary)
                 .frame(minHeight: Layout.tapTarget)
         }
         .buttonStyle(.press())
         .accessibilityLabel("Open the run at \(url.host() ?? "its host")")
-    }
-
-    private var symbol: String {
-        switch state.source {
-        case "CI": "checklist"
-        case "Schedule": "clock"
-        case "Recovery": "arrow.clockwise"
-        case "Thread": "arrow.turn.down.right"
-        default: "bolt"
-        }
     }
 }
 
@@ -181,9 +169,9 @@ private struct FateLine: View {
     var body: some View {
         switch fate {
         case .taken, .sent: EmptyView()
-        case .waiting: BubbleNote("Waiting for the agent", systemImage: "clock")
-        case .waitingForWake: BubbleNote("Will be delivered when the thread wakes", systemImage: "moon.zzz")
-        case .cancelled(let reason): BubbleNote(reason, systemImage: "xmark.circle")
+        case .waiting: BubbleNote("Waiting for the agent")
+        case .waitingForWake: BubbleNote("Will be delivered when the thread wakes")
+        case .cancelled(let reason): BubbleNote(reason)
         }
     }
 }
@@ -191,18 +179,12 @@ private struct FateLine: View {
 /// A few quiet words over or under a bubble.
 private struct BubbleNote: View {
     let text: String
-    let systemImage: String
 
-    init(_ text: String, systemImage: String) {
-        self.text = text
-        self.systemImage = systemImage
-    }
+    init(_ text: String) { self.text = text }
 
     var body: some View {
-        Label(text, systemImage: systemImage)
-            .labelStyle(.titleAndIcon)
+        Text(text)
             .type(.caption)
-            .imageScale(.small)
             .foregroundStyle(Palette.textTertiary)
             .padding(.horizontal, Spacing.xs)
     }

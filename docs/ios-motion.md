@@ -88,7 +88,8 @@ How a thread reads is decision
 in `DesignSystem/Motion.swift`.
 
 10. **Out, then in.** What gives way is gone before what replaces it
-    shows: marks (`.swap`), words (`.words`), rows and whole pages. Two
+    shows: marks (`.swap`), words (`.words`, out of focus and back), rows
+    and whole pages. Two
     sentences over each other can be read as neither. What fits itself to
     its words, as the header's glass does, takes its new width between the
     two (`Motion.refit`, `.fittedWords`), so its edge never passes through
@@ -101,7 +102,10 @@ in `DesignSystem/Motion.swift`.
 12. **What unfolds is a blind.** `Blind` for rows, `folded(to:)` for words.
     Layout takes the new height at once and only the drawing moves. A
     height that grows with every frame lays out the page with every frame,
-    and is news each time to a page that follows its end.
+    and is news each time to a page that follows its end. The exception is
+    what a pinch can hold half-way, a thread's sentences and runs:
+    `Unfold` is as tall as `Folding` has it in every frame, and the page is
+    held meanwhile (`ScrollHold`).
 
 13. **A page with a scroll view in it never moves.** The system makes the
     soft edge under the header anew when such a page comes to rest, and the
@@ -139,6 +143,16 @@ Each of these was a bug in the thread screen first.
 - **A lazy stack's place.** It holds when up to fifteen or so rows land
   above, and is lost past that. `scrollTo` a row that was not laid out
   lands near it: ask again once it is.
+- **Rows of a lazy stack without a height.** With a few dozen of them and
+  VoiceOver or a test reading the page, SwiftUI lays the stack out for
+  ever and the app hangs. Rows that come and go by the dozen instead move
+  the page for a frame. So a row that can be folded keeps its place in the
+  stack, with all its parts in it, and only its height changes.
+- **A scroll view moved between two frames** is drawn there before its rows
+  are laid out for it. Move it once a frame, from the display link, along
+  with the heights.
+- **`accessibilityHidden` in a `safeAreaBar`** does nothing: VoiceOver finds
+  the button all the same. Take away what must not be found.
 - **A transition with an animation of its own**
   (`AnyTransition.animation(_:)`) plays it also when the change is not
   animated.

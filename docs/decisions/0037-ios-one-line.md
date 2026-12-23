@@ -10,7 +10,7 @@ that says what is going on; the machine's side is history's twin.
 
 Replaces [0027](0027-ios-status-mark.md) and
 [0030](0030-ios-working-loops.md), and changes parts of
-[0034](0034-ios-thread-as-a-story.md) (4) and
+[0034](0034-ios-thread-as-a-story.md) (1, 4 and 6) and
 [0036](0036-ios-live-activity.md) (its mark).
 
 ## 1. The line
@@ -44,7 +44,46 @@ What was given up: the header's title is cut sooner (some 190 points beside
 the line, where it had 225), and a finished turn's header says how long it
 took and not what it cost. The cost is still where the turn ends.
 
-## How the line was checked
+## 2. The thread and its questions
+
+- **Nothing is drawn beside words.** The symbols of steps, the cross at a
+  failure, the ticks under a helper and the small signs under a message are
+  gone. A failure is in red words, a warning in amber ones. Cards keep
+  their pictures.
+- **A run can be one sentence.** It leaves out what stands on the page
+  anyway: cards, helpers, notices. A run whose beginning is not loaded is
+  not summed up, as the sentence would claim to be all of it.
+- **One value says how far everything is open** (`Folding`), and rows only
+  follow it. So a pinch can be turned round, and a tap can come in the
+  middle of it.
+- **The page is held while rows change their height** (`ScrollHold`): in
+  each frame it is moved by what the rows above the held one are about to
+  gain. *Tried first, twice:* a run's sentence and its steps as rows of
+  their own. Without a height they made SwiftUI hang once VoiceOver read
+  the page; taken out and put back they moved the page for a frame, by up
+  to 600 points. Now no row comes or goes: a sentence and its steps are one
+  row, and a run's sentence is a part of the first row it stands for.
+- **A question stands on the page and is answered there.** The card and the
+  sheet are gone. The safety rules are section 8, rule 9 of the
+  [handoff](../ios-handoff.md); the two that are new are that the answers
+  wait until all of the question has been on the screen, and that they take
+  no tap for half a second, as Approve grows out of Stop. On the way back
+  the composer takes none either, so a second tap on Approve cannot stop
+  what it let go on.
+- **An unanswered question does not spring up** when its thread is opened.
+  It is where it was asked, and the header leads to it.
+- **While the reader is further up,** a round arrow leads to the end. What
+  is going on is in the header.
+
+What was left out, as the app has nothing behind it: editing and resending
+a message, and starting a thread from the middle of one.
+
+Known and small: under the answers VoiceOver still finds the composer's
+field. Using it does what "Reply instead" does.
+
+## How it was checked
+
+The line:
 
 - `LineTests`: every drawing of all 17 statuses within 0.15 of a point (in a
   box 120 wide) of the design's, and three bends between statuses.
@@ -54,3 +93,17 @@ took and not what it cost. The cost is still where the turn ends.
 - On an iPhone 18 Pro (iOS 27.3, optimised), the thread list swiped open and
   shut (`SidebarSwipePerfTests`): no hitches before or after, and the app's
   processor time for it went from 3.35 s to 2.24 s.
+
+The thread:
+
+- `FoldingTests`, `TimelineLayoutTests` and `WorkStoryTests` for the state
+  behind every gesture; `ThreadFoldingTests` pinches, folds and answers in
+  the running app, on the smallest and the largest current iPhone, and with
+  Reduce Motion.
+- Watched beside the design frame by frame: a run folding and unfolding, a
+  question coming and going.
+- On an iPhone 18 Pro (iOS 27.3, optimised), a made-up thread of 60 runs
+  pinched by a script: 10 of 5,054 frames took longer than 17 ms, the
+  longest 25 ms, nearly all in the first three frames of a pinch, when the
+  rows it will show are made. The row between the fingers stayed within
+  0.3 of a point. Small changes came after; it was not measured again.

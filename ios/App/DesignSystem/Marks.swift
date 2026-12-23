@@ -42,61 +42,6 @@ struct ActivityTrace: View {
     }
 }
 
-// MARK: - The calls a helper made
-
-/// A tally of tool calls: one tick each, in order. Grey when done, the
-/// agent's colour while it runs, the failed colour when it failed. Past
-/// `limit` it shows the latest and counts the rest in words.
-struct CallTrail: View {
-    static let limit = 32
-
-    let calls: [StepStatus]
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let hidden = max(0, calls.count - Self.limit)
-        HStack(spacing: Spacing.s - Spacing.xxs) {
-            if hidden > 0 {
-                Text("+\(hidden)")
-                    .type(.monoTiny)
-                    .foregroundStyle(Palette.textTertiary)
-            }
-            HStack(spacing: 3) {
-                // Keyed by place: a tick keeps its identity as it resolves.
-                ForEach(Array(calls.enumerated()).suffix(Self.limit), id: \.offset) { _, status in
-                    Tick(status: status)
-                        .transition(reduceMotion ? .opacity : .scale(scale: 0.2, anchor: .bottom).combined(with: .opacity))
-                }
-            }
-        }
-        .frame(height: Tick.height)
-        .animation(Motion.disclose, value: calls.count)
-        .animation(Motion.tone, value: calls)
-        .accessibilityHidden(true)
-    }
-
-    private struct Tick: View {
-        static let height: CGFloat = 10
-        let status: StepStatus
-
-        var body: some View {
-            Capsule()
-                .fill(color)
-                .frame(width: 3, height: status == .interrupted ? 4 : Self.height)
-                .frame(height: Self.height, alignment: .bottom)
-        }
-
-        private var color: Color {
-            switch status {
-            case .running: Tone.agent.color
-            case .ok: Palette.textFaint
-            case .error: Tone.failed.color
-            case .interrupted: Palette.textFaint
-            }
-        }
-    }
-}
-
 // MARK: - A line that changes
 
 /// One line of text that is replaced as news arrives (a process's last

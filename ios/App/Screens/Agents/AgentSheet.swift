@@ -11,8 +11,8 @@ struct AgentSheet: View {
     var openTask: (String) -> Void = { _ in }
 
     @State private var taskOpen = false
-    /// The beats unfolded, and the step whose page is open.
-    @State private var opened: Set<String> = []
+    /// The steps unfolded, and the one whose page is open.
+    @State private var folding = Folding()
     @State private var presentedPartID: String?
     @State private var reader = WorkReader()
     @Environment(\.dismiss) private var dismiss
@@ -123,14 +123,9 @@ struct AgentSheet: View {
                 Text("No steps yet").cardCaption()
             }
         } else {
-            Blind {
-                WorkRail(
-                    beats: reader.story(of: work).beats, opened: opened,
-                    toggle: { id in
-                        withAnimation(Motion.disclose) { if opened.remove(id) == nil { opened.insert(id) } }
-                    },
-                    open: { presentedPartID = $0.parts.last?.id })
-            }
+            WorkRail(
+                beats: reader.story(of: work).beats, folding: folding,
+                open: { presentedPartID = $0.parts.last?.id })
             .padding(.horizontal, Layout.cardPadding)
         }
     }

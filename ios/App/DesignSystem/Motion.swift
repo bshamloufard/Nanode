@@ -78,6 +78,12 @@ enum Motion {
     static let refit: Animation = disclose.delay(swapOutDuration)
     static let refitDuration: Double = 0.15
 
+    /// Something going out of focus, or coming into it.
+    static let focus = Spring(duration: 2 * .pi / 10, bounce: 0)
+
+    /// The composer making way for a question's answers.
+    static let answers = Spring(duration: 2 * .pi / 11, bounce: 0)
+
     /// A page that was got ready out of sight, coming into it.
     static let reveal: Animation = .easeOut(duration: 0.2)
 
@@ -108,8 +114,11 @@ extension AnyTransition {
     /// Words giving way to others in the same place, in the same order: a
     /// crossfade of two sentences can be read as neither.
     static var words: AnyTransition {
-        .asymmetric(insertion: .opacity.animation(Motion.swapIn), removal: .opacity.animation(Motion.swapOut))
+        .asymmetric(insertion: .focus.animation(Motion.swapIn), removal: .focus.animation(Motion.swapOut))
     }
+
+    /// Out of focus and gone, or back.
+    static var focus: AnyTransition { .modifier(active: Soft(amount: 1, opacity: 0), identity: Soft(amount: 0, opacity: 0)) }
 
     /// The same for words that something fits itself to: the new ones come
     /// once it has the room for them (`Motion.refit`), so that its edge
@@ -185,6 +194,22 @@ struct RiseOnAppear: ViewModifier {
     }
 }
 
+/// Out of focus: blur means "not now".
+struct Soft: ViewModifier {
+    /// 0 sharp … 1 as soft as it gets.
+    var amount: CGFloat
+    /// How much of it still shows then.
+    var opacity: Double
+
+    func body(content: Content) -> some View {
+        content
+            .blur(radius: 4.3 * amount)
+            .opacity(1 - amount * (1 - opacity))
+    }
+}
+
 extension View {
+    func soft(_ amount: CGFloat, opacity: Double = 0) -> some View { modifier(Soft(amount: amount, opacity: opacity)) }
+
     func riseOnAppear(delay: Double = 0) -> some View { modifier(RiseOnAppear(delay: delay)) }
 }

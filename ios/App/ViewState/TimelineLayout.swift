@@ -16,8 +16,18 @@ nonisolated struct TimelineRowState: Identifiable, Sendable, Equatable {
 
     var id: String
     var content: Content
-    /// The room above it, in points.
+    /// The room above it, in points, and the same while its run is folded.
     var gap: CGFloat
+    var foldedGap: CGFloat
+    /// The run it is a part of, where that can fold.
+    var run: String?
+    /// It goes away as its run folds.
+    var folds = false
+    /// All of the run's work, for the one sentence that comes in its place.
+    /// It is a part of the first row that goes away and not a row of its
+    /// own: a lazy stack guesses the height of rows it has not laid out,
+    /// and loses its place among many that have none.
+    var summary: WorkState?
     /// It shares a card with the row above it, or with the one below.
     var joinsAbove = false
     var joinsBelow = false
@@ -36,7 +46,10 @@ nonisolated enum TimelineLayout {
     /// The room between the header and the first thing on the page.
     private static let top: CGFloat = 16
 
-    static func rows(_ entries: [TimelineEntry], status: ThreadStatusState?) -> [TimelineRowState] {
+    /// `isCut`: there is more of the thread before the first entry.
+    static func rows(
+        _ entries: [TimelineEntry], status: ThreadStatusState?, isCut: Bool = false
+    ) -> [TimelineRowState] {
         let live = status.flatMap { $0.isUnderWay ? $0 : nil }
         let place = live == nil ? nil : self.place(ofNowIn: entries)
 
@@ -57,7 +70,7 @@ nonisolated enum TimelineLayout {
         func addNow(_ state: NowState) {
             var gap = self.gap(above, .line)
             if case .doing(_, joined: true) = state { gap = 0 }
-            rows.append(TimelineRowState(id: name(), content: .now(state), gap: gap))
+            rows.append(TimelineRowState(id: name(), content: .now(state), gap: gap, foldedGap: gap))
             above = .line
         }
         func addLive(after index: Int) {
@@ -76,21 +89,97 @@ nonisolated enum TimelineLayout {
                 continue
             }
             guard let kind = Kind(entry) else {
-                rows.append(TimelineRowState(id: entry.id, content: .entry(entry), gap: 0))
+                rows.append(TimelineRowState(id: entry.id, content: .entry(entry), gap: 0, foldedGap: 0))
                 continue
             }
-            var row = TimelineRowState(id: entry.id, content: .entry(entry), gap: gap(above, kind))
+            let gap = gap(above, kind)
+            var row = TimelineRowState(id: entry.id, content: .entry(entry), gap: gap, foldedGap: gap)
             if entry.isListed, let last = rows.indices.last, case .entry(let previous) = rows[last].content, previous.isListed {
                 rows[last].joinsBelow = true
                 row.joinsAbove = true
                 row.gap = 0
+                row.foldedGap = 0
             }
             rows.append(row)
             if kind == .input { answers = entry.id }
             above = kind
         }
         if place == entries.count { addLive(after: entries.count) }
-        return rows
+        return folding(rows, isCut: isCut)
+    }
+
+    // MARK: Runs
+
+    /// Marks what folds away with each run, and leaves the sentence it folds
+    /// into where that began. What the user says while the agent works
+    /// stays where it was said, so a run can have a sentence before it and
+    /// one after.
+    private static func folding(_ rows: [TimelineRowState], isCut: Bool) -> [TimelineRowState] {
+        var out: [TimelineRowState] = []
+        out.reserveCapacity(rows.count + rows.count / 8)
+        var start = 0
+        var run: String?
+        var folds = false
+        var isWhole = !isCut
+        while start < rows.count {
+            if rows[start].isInput {
+                isWhole = true
+                out.append(rows[start])
+                start += 1
+                continue
+            }
+            let end = rows[start...].firstIndex { $0.isInput || $0.isEnd } ?? rows.count
+            let isOver = end < rows.count && rows[end].isEnd
+            // Named after what it answers, which stays as the run grows.
+            let name = run ?? "run:" + (start > 0 ? rows[start - 1].id : "start")
+            run = name
+            if isWhole, let told = told(rows[start..<end], of: name, isOver: isOver) {
+                out += told
+                folds = true
+            } else {
+                out += rows[start..<end]
+            }
+            start = end
+            if isOver {
+                var row = rows[end]
+                if folds { row.run = name }
+                out.append(row)
+                start += 1
+                run = nil
+                folds = false
+                isWhole = true
+            }
+        }
+        return out
+    }
+
+    /// A part of a run that folds; nil when there is nothing to gain. One
+    /// stretch of work is its own summary.
+    private static func told(_ rows: ArraySlice<TimelineRowState>, of run: String, isOver: Bool) -> [TimelineRowState]? {
+        let works = rows.compactMap(\.work)
+        guard works.count > 1, let lastWork = rows.lastIndex(where: { $0.work != nil }) else { return nil }
+        let lastWords = rows.lastIndex(where: \.isWords)
+        var out = Array(rows)
+        var above: Kind? = .input
+        var isTold = false
+        for index in out.indices {
+            // Its last words are what came of it.
+            let isAnswer = rows.startIndex + index == lastWords && (isOver || rows.startIndex + index > lastWork)
+            out[index].run = run
+            out[index].folds = out[index].isDetail && !isAnswer
+            if out[index].folds {
+                guard !isTold else { continue }
+                isTold = true
+                out[index].summary = WorkState(
+                    id: "sum:" + works[0].id, parts: rows.flatMap(\.told), isLive: works.last?.isLive == true)
+                out[index].foldedGap = gap(above, .line)
+                above = .line
+            } else if let kind = out[index].kind {
+                if out[index].gap > 0 { out[index].foldedGap = gap(above, kind) }
+                above = kind
+            }
+        }
+        return out
     }
 
     /// After everything the agent has heard: what still waits for it stands
@@ -103,7 +192,7 @@ nonisolated enum TimelineLayout {
 
     // MARK: Rhythm
 
-    private enum Kind: Equatable {
+    fileprivate enum Kind: Equatable {
         /// The user's words, or what stood in for them.
         case input
         /// The agent's words.
@@ -147,6 +236,64 @@ nonisolated enum TimelineLayout {
         default: 16
         }
         return max(0, wanted - above.hold - below.hold)
+    }
+}
+
+private nonisolated extension TimelineRowState {
+    var kind: TimelineLayout.Kind? {
+        switch content {
+        case .entry(let entry): TimelineLayout.Kind(entry)
+        case .now: .line
+        }
+    }
+
+    var isInput: Bool { kind == .input }
+    var isWords: Bool { kind == .words }
+
+    var isEnd: Bool {
+        if case .now(.ended) = content { true } else { false }
+    }
+
+    var work: WorkState? {
+        if case .entry(.work(let work)) = content { work } else { nil }
+    }
+
+    /// What it adds to its run's sentence.
+    var told: [WorkPart] {
+        switch content {
+        case .entry(.work(let work)): work.parts
+        case .entry(.landmark(let landmark)): landmark.step.map { [.step($0)] } ?? []
+        default: []
+        }
+    }
+
+    /// The run's sentence says it, or it is how the run got there. What the
+    /// sentence cannot say stays: what was made, helpers, what went wrong.
+    var isDetail: Bool {
+        switch content {
+        case .now: false
+        case .entry(let entry):
+            switch entry {
+            case .agentText, .work: true
+            case .landmark(let landmark): landmark.isPassing
+            case .approval(let approval): approval.resolution != .pending
+            case .taskMoment(let moment): !moment.wentWrong
+            default: false
+            }
+        }
+    }
+}
+
+private nonisolated extension LandmarkState {
+    /// The hour belongs to what follows it, whatever the length.
+    var isPassing: Bool {
+        if case .time = kind { false } else { true }
+    }
+}
+
+private nonisolated extension TaskMomentState {
+    var wentWrong: Bool {
+        if case .ended(let status) = kind { status != .finished } else { false }
     }
 }
 
