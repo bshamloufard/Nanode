@@ -78,6 +78,9 @@ struct TimelineList: View, Equatable {
                     FoldingRow(row: row, page: page, handlers: handlers)
                         .scrollRow(row.id)
                         .transition(.asymmetric(insertion: .rise, removal: .identity))
+                        // Read last, as it stands.
+                        .accessibilityElement(children: .contain)
+                        .accessibilitySortPriority(-1)
                 }
                 ScrollEnd(height: Spacing.xl)
             }
@@ -251,7 +254,8 @@ private struct TimelineRow: View, Equatable {
                 Color.clear
                     .frame(height: 1)
                     .onAppear { handlers.loadChanges(turnEndID) }
-                    .accessibilityHidden(true)
+                    // Nothing in it: no stop for VoiceOver. Hidden, it is one.
+                    .accessibilityElement(children: .contain)
             case .agents(let s): AgentsRow(state: s, isOpen: isOpen(s.id), toggle: { toggle(s.id) }, open: handlers.openAgent)
             case .taskMoment(let s): TaskMomentRow(state: s, open: handlers.openTask)
             case .startedThread(let s): StartedThreadCard(state: s, open: handlers.openThread)

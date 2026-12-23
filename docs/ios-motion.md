@@ -170,6 +170,13 @@ Each of these was a bug in the thread screen first.
   with the heights.
 - **`accessibilityHidden` in a `safeAreaBar`** does nothing: VoiceOver finds
   the button all the same. Take away what must not be found.
+- **What VoiceOver reads** is in the `accessibilityElements` of the hosting
+  view, and not in the order a UI test prints. They are empty until something
+  asks for them, such as a UI test. Views that come one by one are read in the
+  order they came: give them an `accessibilitySortPriority`.
+- **`accessibilityHidden` on something without words** (a line, an empty
+  stack) makes it a stop without a name. `accessibilityElement(children:
+  .contain)` does not.
 - **A transition with an animation of its own**
   (`AnyTransition.animation(_:)`) plays it also when the change is not
   animated.

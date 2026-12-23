@@ -80,8 +80,11 @@ took and not what it cost. The cost is still where the turn ends.
 What was left out, as the app has nothing behind it: editing and resending
 a message, and starting a thread from the middle of one.
 
-Known and small: under the answers VoiceOver still finds the composer's
-field. Using it does what "Reply instead" does.
+VoiceOver is given the question, its facts, "Reply instead" and then the
+answers, and not the composer's field under them. This was read from the
+app's own lists, for a question that waits and for one that arrives in a run;
+nobody has listened to it yet. No test keeps it: a UI test is told another
+order, and a unit test, which has no app around it, is told nothing.
 
 ## 3. The header
 

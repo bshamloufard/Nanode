@@ -22,9 +22,13 @@ struct MarkdownText: View {
             ForEach(blocks.indices, id: \.self) { i in
                 MarkdownBlock(block: blocks[i], gap: i == 0 ? 0 : Self.gap(between: blocks[i - 1], and: blocks[i]))
                     .equatable()
+                    .accessibilitySortPriority(Double(-i))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        // In the order it is written: one that arrived bit by bit was read
+        // with its first paragraph after its list.
+        .accessibilityElement(children: .contain)
     }
 
     /// A heading stands nearer to what it opens than to what it ends, and

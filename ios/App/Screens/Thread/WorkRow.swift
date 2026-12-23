@@ -48,6 +48,8 @@ struct WorkSentence: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        // With nothing to say yet it is no stop for VoiceOver.
+        .accessibilityElement(children: .contain)
         // Its steps tell which of them it is about.
         .off(only != nil && story.only == nil)
     }
@@ -199,6 +201,8 @@ struct WorkRail: View {
             }
         }
         .padding(.leading, Self.inset)
+        // The line beside them belongs to none of them.
+        .accessibilityElement(children: .contain)
         .background(alignment: .topLeading) {
             if !beats.isEmpty {
                 Capsule()
@@ -208,7 +212,6 @@ struct WorkRail: View {
                     .padding(.bottom, goesOn ? 0 : TimelineLayout.hold)
                     .padding(.leading, 1)
                     .off(only != nil, blur: 0)
-                    .accessibilityHidden(true)
             }
         }
     }

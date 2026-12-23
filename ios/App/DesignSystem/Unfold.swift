@@ -17,7 +17,13 @@ struct Unfold<Content: View>: View {
 
     var body: some View {
         UnfoldLayout(share: share, gap: gap) {
-            if share > 0 || ready { content.onGeometryChange(for: CGFloat.self, of: \.size.height, action: measured) }
+            if share > 0 || ready {
+                content
+                    .onGeometryChange(for: CGFloat.self, of: \.size.height, action: measured)
+                    // Not on the whole: hidden with nothing in it, it is a
+                    // stop without a name for VoiceOver.
+                    .accessibilityHidden(share < 0.5)
+            }
         }
         .overlay(alignment: .bottom) {
             // The page is one flat colour, so its edge can be drawn over
@@ -30,7 +36,6 @@ struct Unfold<Content: View>: View {
         }
         .clipShape(Shown(isWhole: share >= 1))
         .allowsHitTesting(share > 0.5)
-        .accessibilityHidden(share < 0.5)
     }
 }
 
