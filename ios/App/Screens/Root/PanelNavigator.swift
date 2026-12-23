@@ -126,7 +126,7 @@ final class PanelMotion {
         if displaced != mainPanelDisplaced { mainPanelDisplaced = displaced }
     }
 
-    /// Opens the machine's side: where the agent is, or at a row.
+    /// Opens the machine's side: the screen, or a row.
     func openMachine(at row: MachineRow? = nil, whole: Bool = false) {
         if let row {
             rows.pick(row)

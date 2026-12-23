@@ -26,7 +26,7 @@ struct MachineWorkTests {
         #expect(work.diff.files.map(\.change.path) == ["src/limiter.ts"])
     }
 
-    @Test func theyPartWhereTheAgentIs() throws {
+    @Test func theyKnowWhereTheAgentIs() throws {
         var log = try edited()
         try log.begin(.shell("t", "pnpm test"))
         #expect(work(log).here == .terminal)
@@ -36,18 +36,22 @@ struct MachineWorkTests {
         #expect(work(log).here == .changes)
     }
 
-    @Test func doneTheyPartAtWhatCameOfIt() throws {
+    @Test func theWholeDiffIsNotCountedOnTopOfItsEdits() throws {
         var log = try edited()
-        try log.run(.shell("t", "pnpm test"))
         try log.endTurn()
-        #expect(work(log).here == .changes)
-
-        var ran = ThreadLogBuilder()
-        try ran.startTurn()
-        try ran.run(.shell("t", "pnpm test"))
-        try ran.endTurn()
-        #expect(work(ran).here == .terminal)
-        #expect(MachineWork().rest == .screen)
+        let screen = ThreadMapper.screen(log.inputs(), now: log.now)
+        guard case .turnEnd(let end)? = screen.entries.last(where: { if case .turnEnd = $0 { true } else { false } }) else {
+            Issue.record("The run has no end")
+            return
+        }
+        var file = FileDiffState(path: "src/limiter.ts")
+        file.add("a", .removed)
+        file.add("b", .added)
+        file.add("c", .added)
+        let diff = [RepoDiffState(path: "api", base: "4e1c9a2", files: [file], text: "", truncated: false)]
+        let work = MachineWork(ThreadMapper.withChanges(screen.entries, read: [end.id: diff], mayAsk: false), status: nil)
+        #expect(work.changes != nil)
+        #expect((work.added, work.removed) == (2, 1))
     }
 
     @Test func aRunWithNothingForARowLeavesItAsItWas() throws {

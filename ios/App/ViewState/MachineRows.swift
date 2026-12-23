@@ -18,9 +18,9 @@ nonisolated struct MachineRows: Sendable, Equatable {
     private(set) var size = CGSize(width: 402, height: 874)
     private(set) var safeTop: CGFloat = 59
 
-    private(set) var open = MachineRow.changes
+    private(set) var open = MachineRow.screen
     /// Each row's share of the gap.
-    private var gaps = MachineRow.allCases.map { Damped($0 == .changes ? 1 : 0, goal: $0 == .changes ? 1 : 0, pace: 10.5) }
+    private var gaps = MachineRow.allCases.map { Damped($0 == .screen ? 1 : 0, goal: $0 == .screen ? 1 : 0, pace: 10.5) }
     /// How far the open row has the whole page.
     private(set) var whole = Damped(0, pace: 11)
     /// How far the screen is turned to fill the phone.

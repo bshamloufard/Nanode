@@ -15,8 +15,8 @@ has to outlast it is written here and in decision 0037.
    the whole thread. A question stands on the page.
 4. **The header says what is going on**, and opens into what the run read,
    changed, checked, asked and shipped.
-5. **The machine's side is history's twin**: its rows part where the agent
-   works, and the glass clears there.
+5. **The machine's side is history's twin**: its rows part at the machine's
+   screen, and the glass clears there.
 
 Not wanted: 3D, a check mark for success, a framed window on the machine's
 side, a side that is mostly empty, anything that moves once work is over.
@@ -159,8 +159,9 @@ answers under the panel. Watched as in part 2.
   the glass is clear. The rows go with the finger, push the ones in their way,
   and pulled on, the open one takes the whole page. All of it follows a few
   numbers (`MachineRows`), so any of it can be turned round half-way.
-- **It follows the agent** from row to row and stays with each for 1.6 s at
-  least. A row the reader opened stays, until they open the agent's again.
+- **It always opens at the screen.** Another row opens only when the reader
+  opens it, and the next visit starts at the screen again. Code is never what
+  is shown first. The row the agent is on has its value in blue.
 - **What is behind a row comes from the log**, so it is there at once, with the
   machine asleep or away: the file read last, the edits of the run, what ran
   and what it printed, helpers and tasks, the cost. Only the screen, the folder
@@ -187,8 +188,8 @@ is asked for once the side has settled; the terminal's sentences whenever it is
 open, its questions before a long paste and a link; nothing of the machine in
 the app switcher.
 
-Tested: both sides of the motion, how the rows part, push and grow, which row
-follows the agent, what each says and holds, the story's new words, a pull in
+Tested: both sides of the motion, how the rows part, push and grow, that a
+visit starts at the screen, what each says and holds, the story's new words, a pull in
 the UI tests. Watched: beside the strips, in every state, with the keyboard,
 turned, on the smallest and the largest phone, in large text, with Reduce
 Motion and VoiceOver.

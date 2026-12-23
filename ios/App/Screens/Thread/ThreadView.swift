@@ -7,7 +7,7 @@ struct ThreadView: View {
     let actions: ThreadActions
     let tasks: TaskActions
     let openSidebar: () -> Void
-    /// The machine's side, where the agent is or at a row, which may have
+    /// The machine's side, at its screen or at a row, which may have
     /// the whole page.
     let openMachine: (_ row: MachineRow?, _ whole: Bool) -> Void
 

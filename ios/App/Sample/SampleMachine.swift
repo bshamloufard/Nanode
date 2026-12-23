@@ -9,8 +9,8 @@ enum DemoLaunch {
         return arguments[i + 1]
     }
 
-    /// The machine's side opens at launch, for `-demoScene machine…` where
-    /// the agent is, for `files | diff | terminal | tasks-list` and
+    /// The machine's side opens at launch, for `-demoScene machine…` at
+    /// its screen, for `files | diff | terminal | tasks-list` and
     /// `-demoSheet machine` at that row.
     static var machine: (row: MachineRow?, isWhole: Bool)? {
         #if DEBUG

@@ -85,14 +85,13 @@ private struct Made<ID: Equatable>: ViewModifier {
 
 // MARK: - Files
 
-/// What the agent read or found last. Opened by the user, the folder; with
-/// the machine off, the files the run read.
+/// The folder on the machine. With the machine off, the files the run read.
 struct FilesPage: View {
     let thread: MachineThread
     let motion: MachineMotion
     let list: (_ threadID: String, _ path: String) async -> Result<WorkspaceListing, WorkspaceProblem>
 
-    /// The folder or the file the user is in; nil follows the agent.
+    /// The folder or the file the user is in, once the row was opened.
     @State private var path: String?
     /// Where the files are: the one repository, or the folder over several.
     @State private var root = ""
@@ -107,35 +106,31 @@ struct FilesPage: View {
         var attempt: Int
     }
 
-    private var isBrowsing: Bool { motion.open == .files && motion.isPicked }
     /// The step whose file is shown.
-    private var step: StepState? {
-        if isBrowsing, !thread.isOn { return thread.work.reads.first { $0.id == stepID } }
-        return thread.work.reads.last
-    }
+    private var step: StepState? { thread.isOn ? nil : thread.work.reads.first { $0.id == stepID } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if isBrowsing, let place { up(place) }
+            if let place { up(place) }
             content.frame(maxHeight: .infinity)
         }
-        .onChange(of: isBrowsing, initial: true) { _, now in
-            path = now && thread.isOn ? root : nil
+        .onChange(of: [motion.open == .files, thread.isOn], initial: true) { _, _ in
+            guard motion.open == .files else { return }
+            path = thread.isOn ? root : nil
             stepID = nil
+            attempt += 1
         }
         .task(id: Asked(path: path, attempt: attempt)) { await read() }
         .modifier(Made(id: step, document: $document) { await step?.document })
     }
 
     @ViewBuilder private var content: some View {
-        if isBrowsing, thread.isOn {
+        if thread.isOn {
             folder
-        } else if isBrowsing, step == nil {
+        } else if step == nil {
             runs
         } else if let document, let step {
             RowCode(document: document, row: .files, motion: motion).id(step.id).transition(.words)
-        } else if step == nil {
-            Said("Nothing has been read yet.")
         }
     }
 

@@ -2,8 +2,8 @@ import SwiftUI
 import UIKit
 
 /// The thread's machine, history's twin: six rows on glass, coming in from
-/// the right. The rows part where the agent is, the glass is clear there,
-/// and the work is seen through it.
+/// the right. The rows part at the screen, or at the row the user opened;
+/// the glass is clear there, and the work is seen through it.
 ///
 /// The first "Take control" of a visit shows the warning handoff 8.1
 /// requires; only its own "Take control" asks the backend. In control is
@@ -62,6 +62,9 @@ struct MachineSide: View, Equatable {
         default: false
         }
     }
+    /// Off, its last picture is out of focus. Without one there are words
+    /// in its place, to be read.
+    private var isMisty: Bool { !isLit && !(view.phase == .asleep && picture == nil) }
     /// This visit drives: the backend says so, this visit asked after its
     /// warning, and the screen is connected.
     private var isDriving: Bool { view.userInControl && isLit }
@@ -101,14 +104,11 @@ struct MachineSide: View, Equatable {
         .modifier(MachineSheets(thread: thread, actions: actions, openTerminal: openTerminal))
         .onChange(of: size, initial: true) { _, _ in fit() }
         .onChange(of: safeTop) { _, _ in fit() }
-        .onChange(of: thread.work.here, initial: true) { _, row in rows.follow(row) }
         .onChange(of: isShown) { _, now in if now { arrive() } else { leave() } }
         .onChange(of: rows.leaves) { _, _ in takePicture() }
         .onChange(of: isDriving, initial: true) { _, now in drive(now) }
-        .onChange(of: isLit, initial: true) { _, lit in
-            rows.change { $0.setMist(!lit, still: $1) }
-            if !lit { turn(nil) }
-        }
+        .onChange(of: isMisty, initial: true) { _, now in rows.change { $0.setMist(now, still: $1) } }
+        .onChange(of: isLit) { _, lit in if !lit { turn(nil) } }
         .onChange(of: asking) { _, now in rows.change { $0.setAsks(now, still: $1) } }
         .task(id: asking) {
             hasStood = false
@@ -319,7 +319,7 @@ struct MachineSide: View, Equatable {
             } }
         }
         switch row {
-        case .files: return RowMenu(wraps: $wraps, copy: copy(work.reads.last?.output))
+        case .files: return RowMenu(wraps: $wraps)
         case .changes: return RowMenu(wraps: $wraps, copy: copy(work.changes?.repos.map(\.text).joined(separator: "\n")))
         case .terminal:
             guard hasShell else { return RowMenu(wraps: $wraps, copy: copy(work.commands.last?.output)) }
@@ -418,8 +418,9 @@ private struct MachineTitle: View {
     }
 }
 
-/// The words come in from the edge, and fade as history's do.
-private struct WordsPlace: ViewModifier {
+/// The words, and the work behind them, come in from the edge and fade as
+/// history's do.
+struct WordsPlace: ViewModifier {
     let motion: MachineMotion
 
     func body(content: Content) -> some View {

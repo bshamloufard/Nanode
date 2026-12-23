@@ -39,13 +39,6 @@ nonisolated struct MachineWork: Sendable, Equatable {
 
     var hasChanges: Bool { changes != nil || !edits.isEmpty }
 
-    /// Where the rows part when the agent is on none: at what came of the
-    /// work.
-    var rest: MachineRow {
-        if hasChanges { return .changes }
-        return commands.isEmpty ? .screen : .terminal
-    }
-
     init() {}
 
     init(_ entries: [TimelineEntry], status: ThreadStatusState?, words: (StepState) -> StepWords = { StepWords($0) }) {
@@ -55,7 +48,6 @@ nonisolated struct MachineWork: Sendable, Equatable {
         edits.reverse()
         commands.reverse()
         (here, doing) = Self.now(status, words)
-        if here == nil, status?.isUnderWay != true || doing == .asking { here = rest }
     }
 
     /// Reads back from the end. A run's end closes what has been filled:
@@ -92,7 +84,8 @@ nonisolated struct MachineWork: Sendable, Equatable {
             if lastRead == nil, words.kind == .read { lastRead = words.object }
             reads.append(step)
         case .changes:
-            guard words.ending != .failed else { return }
+            // The whole diff has them already.
+            guard changes == nil, words.ending != .failed else { return }
             edits.append(step)
             added += words.added
             removed += words.removed

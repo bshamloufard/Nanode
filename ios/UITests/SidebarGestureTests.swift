@@ -175,6 +175,23 @@ final class SidebarGestureTests: XCTestCase {
         XCTAssertFalse(app.buttons["New thread"].exists)
     }
 
+    /// Whatever the run did, and whatever was open the last time.
+    func testTheMachineAlwaysOpensAtItsScreen() {
+        let app = launch(scene: "done")
+        app.swipeLeft()
+        let screen = row("Screen", in: app), changes = row("Changes", in: app)
+        XCTAssertTrue(screen.waitForExistence(timeout: 4))
+        XCTAssertTrue(screen.isSelected)
+        changes.tap()
+        XCTAssertTrue(changes.isSelected)
+        app.swipeRight()
+        XCTAssertTrue(app.buttons["Threads"].waitForExistence(timeout: 4))
+        XCTAssertTrue(wait(until: { app.buttons["Threads"].isHittable }))
+        app.swipeLeft()
+        XCTAssertTrue(screen.waitForExistence(timeout: 4))
+        XCTAssertTrue(screen.isSelected)
+    }
+
     func testAPulledRowOpensAndGoesOnToTheWholePage() {
         let app = launch(scene: "done")
         app.swipeLeft()

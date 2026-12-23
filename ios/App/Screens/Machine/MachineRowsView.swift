@@ -174,7 +174,7 @@ extension MachineRow {
 // MARK: - What is seen through the gap
 
 /// Puts a page behind its row: at the gap's top, and only as much of it as
-/// the gap shows.
+/// the gap shows. It comes in from the edge with the words.
 struct BehindRow: ViewModifier {
     let row: MachineRow
     let motion: MachineMotion
@@ -184,11 +184,14 @@ struct BehindRow: ViewModifier {
         let band = Band(from: gap.lowerBound - 14, to: gap.upperBound + 14)
         ZStack(alignment: .topLeading) {
             Self.ground
-            if row == .screen {
-                content
-            } else {
-                content.frame(height: rows.tallRoom).offset(y: gap.lowerBound)
+            Group {
+                if row == .screen {
+                    content
+                } else {
+                    content.frame(height: rows.tallRoom).offset(y: gap.lowerBound)
+                }
             }
+            .modifier(WordsPlace(motion: motion))
         }
         .clipShape(band)
         .contentShape(band)

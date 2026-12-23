@@ -126,8 +126,12 @@ panel's words. With a question out of sight a tap still goes there.
 - **The glass is one live blur with a mask** (`MachineGlass`), as in the
   sidebar, over pages that never move with the rows. So nothing is drawn
   again while rows part.
-- **It follows the agent** and stays with a row for 1.6 s at least. A row
-  the user opened stays until they open the agent's own again.
+- **It always opens at the screen**, and only the user opens another row.
+  *Built first, as designed:* the rows followed the agent and rested on
+  Changes. So the first thing seen was nearly always code, in an app that is
+  there to show less of it. The row the agent is on still says so in blue.
+- **What is behind the rows comes and goes with the words**, by the same way
+  and fade. The design had it only fade where it stood.
 - **What the log knows needs no machine**: the file read last, the edits,
   what ran and what it printed, helpers, tasks, the cost. They are there
   with the machine asleep or away. Only its screen, its folder, its

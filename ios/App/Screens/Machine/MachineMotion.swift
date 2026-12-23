@@ -9,21 +9,14 @@ final class MachineMotion {
     private(set) var arrival = SidePlace.Pose()
 
     /// The open row, and what is done with it. Apart from `rows`, which
-    /// changes with every frame.
-    private(set) var open = MachineRow.changes
+    /// changes with every frame. It is the screen until the user opens
+    /// another: code is never what they are shown first.
+    private(set) var open = MachineRow.screen
     private(set) var isWhole = false
     private(set) var isTurned = false
-    /// The user opened this row, or made it larger: it stays, whatever the
-    /// agent goes on to.
-    private(set) var isPicked = false
 
     @ObservationIgnored private var frames: Frames?
     @ObservationIgnored private var hold: MachineRows.Hold?
-    /// Where the agent is, and since when its row is open.
-    @ObservationIgnored private var agentRow: MachineRow?
-    @ObservationIgnored private var follows: Task<Void, Never>?
-    @ObservationIgnored private var openedAt = ContinuousClock.now
-    private static let stay = Duration.milliseconds(1_600)
     private var isStill: Bool { UIAccessibility.isReduceMotionEnabled || arrival.progress == 0 }
 
     /// Counts the times the user began to go back.
@@ -47,42 +40,19 @@ final class MachineMotion {
 
     // MARK: Which row is open
 
-    /// The user opened a row. The agent's own is followed again.
     func pick(_ row: MachineRow) {
-        isPicked = row != agentRow
-        part(at: row)
+        change { $0.part(at: row, still: $1) }
     }
 
     func setWhole(_ on: Bool) {
         change { $0.setWhole(on, still: $1) }
-        if on { isPicked = true } else { isPicked = open != agentRow }
-        follow(agentRow)
     }
 
-    /// The agent is on this row now, or on none: then the open one stays.
-    func follow(_ row: MachineRow?) {
-        if let row { agentRow = row }
-        follows?.cancel()
-        guard let agentRow, !isPicked, hold == nil, agentRow != open else { return }
-        let left = arrival.progress == 0 ? .zero : Self.stay - openedAt.duration(to: .now)
-        guard left > .zero else { return part(at: agentRow) }
-        follows = Task {
-            try? await Task.sleep(for: left)
-            if !Task.isCancelled { follow(nil) }
-        }
-    }
-
-    /// Another visit starts where the agent is.
+    /// Another visit starts at the screen.
     func reset() {
-        isPicked = false
         rows.setWhole(false, still: true)
+        rows.part(at: .screen, still: true)
         settle()
-        follow(nil)
-    }
-
-    private func part(at row: MachineRow) {
-        openedAt = .now
-        change { $0.part(at: row, still: $1) }
     }
 
     // MARK: A pull
@@ -99,10 +69,7 @@ final class MachineMotion {
         self.hold = nil
         rows.release(hold, by: distance, speed: speed)
         if isStill { rows.finish() }
-        openedAt = .now
-        isPicked = rows.open != agentRow || rows.whole.goal == 1
         settle()
-        follow(nil)
     }
 
     // MARK: Frames
