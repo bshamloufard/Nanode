@@ -11,8 +11,7 @@ import SwiftUI
 // MARK: - Content layer
 
 extension View {
-    /// A card: the timeline's steps, artifacts and approvals, a settings
-    /// section. `padding` is the card's own inset (`Layout.cardPadding`
+    /// A card: the timeline's artifacts and changes. `padding` is the card's own inset (`Layout.cardPadding`
     /// for free content, less when it holds rows that pad themselves).
     /// `joins`: the edges at which it goes on into the part above or below,
     /// for a card that is drawn row by row.
@@ -27,22 +26,20 @@ extension View {
             .background(Palette.fillQuiet, in: .rounded(Radius.row))
     }
 
-    /// A row in a card of rows: the card's inset, and at least a row's height.
+    /// A row on a page of words: at least a row's height.
     func listRow(alignment: Alignment = .center) -> some View {
-        padding(.horizontal, Layout.cardPadding)
-            .frame(maxWidth: .infinity, minHeight: Layout.rowHeight, alignment: alignment)
+        frame(maxWidth: .infinity, minHeight: Layout.rowHeight, alignment: alignment)
     }
 
-    /// A caption under or over a card, on the card's inset. A `flag` marks
-    /// it as a warning or an error (`flagged`) and brings the words up a
-    /// level, so they are read.
-    func cardCaption(_ color: Color = Palette.textTertiary, flag: Tone? = nil) -> some View {
+    /// What there is to say of the rows over it. A `flag` marks it as a
+    /// warning or an error (`flagged`) and brings the words up a level, so
+    /// they are read.
+    func smallPrint(_ color: Color = Palette.textTertiary, flag: Tone? = nil) -> some View {
         flagged(flag)
             .type(.caption)
             .foregroundStyle(flag == nil ? color : Palette.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, Layout.cardPadding)
     }
 
     /// A recess for monospaced text: a command, its output, a prompt. It

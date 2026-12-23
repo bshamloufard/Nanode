@@ -135,7 +135,10 @@ in `DesignSystem/Motion.swift`.
 17. **A sheet is the page going soft, then words.** `glassSheet`, not
     `.sheet`: the page behind stays where it is, and its words come once it
     is out of focus. It is pulled down to leave (`VerticalPan`), which the
-    scroll views on it give way to only at their top.
+    scroll views on it give way to only at their top. Not while something
+    typed on it is being sent (`staysUp`), and not where a pull asks for news
+    (`pulledForNews`). Pages of a sheet change places (`.words`): a push
+    draws both through each other.
 
 ## What SwiftUI does not tell
 

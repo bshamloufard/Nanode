@@ -17,6 +17,9 @@ struct SignInView: View {
 
     private enum Field { case email, password, controlPlane, supabase, key }
 
+    /// What is being filled in is all that is in focus: who signs in, or where.
+    private var isOnServer: Bool { [.controlPlane, .supabase, .key].contains(field) }
+
     private var canSubmit: Bool {
         !busy && email.contains("@") && !password.isEmpty && server.isComplete
     }
@@ -34,7 +37,7 @@ struct SignInView: View {
                         .foregroundStyle(Palette.textSecondary)
                 }
                 .padding(.top, 72)
-                .padding(.horizontal, Layout.rowInset)
+                .off(field != nil, takesTaps: true)
 
                 VStack(spacing: Spacing.s) {
                     InputField(placeholder: "Email", text: $email)
@@ -52,6 +55,7 @@ struct SignInView: View {
                         .onSubmit(submit)
                 }
                 .padding(.top, Spacing.xxl)
+                .off(isOnServer, takesTaps: true)
 
                 if let error {
                     Text(error)
@@ -60,7 +64,6 @@ struct SignInView: View {
                         .type(.subtitle)
                         .foregroundStyle(Palette.textStrong)
                         .accessibilityElement(children: .combine)
-                        .padding(.horizontal, Layout.rowInset)
                         .padding(.top, Spacing.m)
                         .transition(.rise)
                 }
@@ -71,9 +74,11 @@ struct SignInView: View {
                 .buttonStyle(.action(.primary, size: .large))
                 .disabled(!canSubmit)
                 .padding(.top, Spacing.xl)
+                .off(isOnServer, takesTaps: true)
 
                 serverDisclosure
                     .padding(.top, Spacing.xxl)
+                    .off(field != nil && !isOnServer, takesTaps: true)
             }
             .padding(.horizontal, Layout.edge)
             .padding(.bottom, Spacing.xxl)
@@ -102,7 +107,6 @@ struct SignInView: View {
                         .foregroundStyle(Palette.textTertiary)
                 }
             }
-            .padding(.horizontal, Layout.rowInset)
 
             if showServer {
                 VStack(alignment: .leading, spacing: Spacing.m) {
@@ -125,7 +129,6 @@ struct SignInView: View {
                         .type(.caption)
                         .foregroundStyle(Palette.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, Layout.rowInset)
                 }
                 .transition(.rise)
             }
@@ -176,7 +179,7 @@ private struct LabeledField: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
-            SectionLabel(label).padding(.horizontal, Layout.rowInset)
+            SectionLabel(label)
             TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(Palette.textFaint))
                 .type(.mono)
                 .keyboardType(.URL)
@@ -213,7 +216,6 @@ struct NotAllowedView: View {
                     .foregroundStyle(Palette.textTertiary)
                     .padding(.top, Spacing.xs)
             }
-            .padding(.horizontal, Layout.rowInset)
             Spacer()
             Button("Sign out", action: signOut)
                 .buttonStyle(.action(.secondary, size: .large))

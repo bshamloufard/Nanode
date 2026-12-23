@@ -28,21 +28,3 @@ struct FactRows: View {
         }
     }
 }
-
-extension View {
-    /// A system sheet's presentation: full height, the grabber, the
-    /// surface colour, the app's text sizes.
-    func appSheet() -> some View {
-        appTextSizes()
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
-            .presentationBackground(Palette.background)
-    }
-
-    /// The margins of a page's content inside a system sheet.
-    func pageContent() -> some View {
-        padding(.horizontal, Layout.pageMargin)
-            .padding(.top, Spacing.s)
-            .padding(.bottom, Spacing.xxl + Spacing.m)
-    }
-}

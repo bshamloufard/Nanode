@@ -19,10 +19,11 @@ struct ProviderPage: View {
     private var provider: ProviderState? { accounts.providers.first { $0.id == id } }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Spacing.xxl) {
+        SettingsPageScroll(title: ProviderCopy.name(id)) { _ in
+            Group {
                 if let provider {
-                    ProviderHeader(provider: provider)
+                    let status = ProviderCopy.status(provider)
+                    SettingsHeading(title: status.title, detail: status.detail, flag: status.flag, provider: id)
                     if provider.planKind != nil {
                         PlanSection(provider: provider, chatgpt: accounts.chatgpt, actions: actions.modelAccounts,
                                     addClaudePlan: { addingClaudePlan = true }, remove: { removingPlan = true })
@@ -30,34 +31,25 @@ struct ProviderPage: View {
                     if provider.offersAPIKey || provider.key != nil {
                         KeySection(provider: provider, add: { addingKey = true }, remove: { removingKey = true })
                     }
-                    if let error = accounts.error {
-                        Text(error).cardCaption(flag: .failed)
-                    }
-                    Text(ProviderCopy.storage(provider))
-                        .cardCaption()
+                    if let error = accounts.error { Text(error).smallPrint(flag: .failed) }
+                    Text(ProviderCopy.storage(provider)).smallPrint()
                 } else if let error = accounts.error {
                     Text(error)
                         .type(.subtitle)
                         .foregroundStyle(Palette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .card(padding: Layout.cardPadding)
                 } else {
                     EmptyState(mark: .progress, title: "").frame(minHeight: 120)
                 }
             }
-            .pageContent()
             .animation(Motion.disclose, value: accounts)
         }
-        .background(Palette.background)
-        .refreshable { actions.modelAccounts.load() }
-        .navigationTitle(ProviderCopy.name(id))
-        .navigationBarTitleDisplayMode(.inline)
+        .pulledForNews(isLoading: accounts.isLoading, load: actions.modelAccounts.load)
         .onAppear(perform: actions.modelAccounts.load)
-        .sheet(isPresented: $addingKey) {
+        .glassSheet(isPresented: $addingKey) {
             APIKeySheet(provider: id, save: actions.modelAccounts.saveKey)
         }
-        .sheet(isPresented: $addingClaudePlan) {
+        .glassSheet(isPresented: $addingClaudePlan) {
             ClaudePlanSheet(save: actions.modelAccounts.saveClaudePlan)
         }
         .confirmationDialog("Remove your API key?", isPresented: $removingKey, titleVisibility: .visible) {
@@ -80,57 +72,50 @@ struct ProviderPage: View {
 
 // MARK: - Default model
 
-/// The model new threads start on, picked in place from the runnable ones.
-/// One the user cannot run (no plan or key for its provider) says so.
+/// The model new threads start on, chosen from the ones the user can run.
+/// One they cannot (no plan or key for its provider) says so.
 struct DefaultModelRow: View {
     let state: SettingsState
     let actions: SettingsActions
+    @State private var choosing = false
 
     var body: some View {
         if let values = state.values {
             let runnable = state.models.filter(\.available)
             let current = state.models.first { $0.id == values.defaultModelID }
+            let name = current?.name ?? values.defaultModelID
             VStack(spacing: 0) {
-                HStack {
-                    RowLabel("Default model")
-                    Spacer(minLength: Spacing.m)
-                    if state.saving.contains(.defaultModel) { Spinner(.mini) }
-                    Menu {
-                        Picker("Default model", selection: Binding(
-                            get: { values.defaultModelID },
-                            set: { actions.change(.defaultModel(id: $0)) }
-                        )) {
-                            ForEach(Self.byProvider(runnable), id: \.name) { group in
-                                Section(group.name) {
-                                    ForEach(group.models) { model in Text(model.name).tag(model.id) }
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: Spacing.xs) {
-                            Text(current?.name ?? values.defaultModelID)
-                                .type(.subtitle)
-                                .foregroundStyle(Palette.textTertiary)
-                                .lineLimit(1)
-                            Glyph("chevron.up.chevron.down", size: .micro, color: Palette.textFaint)
-                        }
-                        .frame(minHeight: Layout.tapTarget)
-                        .contentShape(.rect)
+                Button { choosing = true } label: {
+                    HStack(spacing: Spacing.m) {
+                        RowLabel("Default model")
+                        Spacer(minLength: Spacing.m)
+                        if state.saving.contains(.defaultModel) { Spinner(.mini) }
+                        Text(name)
+                            .type(.rowTitle, weight: .regular)
+                            .foregroundStyle(Palette.textTertiary)
+                            .lineLimit(1)
+                        Glyph("chevron.right", size: .micro, color: Palette.textFaint)
                     }
-                    .disabled(runnable.isEmpty)
-                    .accessibilityLabel("Default model, \(current?.name ?? values.defaultModelID)")
+                    .listRow()
                 }
-                .listRow()
+                .buttonStyle(.press(.row))
+                .disabled(runnable.isEmpty)
+                .accessibilityLabel("Default model, \(name)")
                 if let error = state.errors[.defaultModel] {
                     SettingsMessage(text: error)
                 } else if let current, !current.available {
                     SettingsMessage(text: "Nothing runs \(current.name) yet. Connect \(ProviderCopy.name(current.provider)) above, or pick another.")
                 }
             }
+            .glassSheet(isPresented: $choosing, look: .rising) {
+                DefaultModelChoice(groups: Self.byProvider(runnable), chosen: values.defaultModelID) {
+                    actions.change(.defaultModel(id: $0))
+                }
+            }
         }
     }
 
-    /// Models in the picker's groups: one per provider, in the order they come.
+    /// Models in groups: one per provider, in the order they come.
     static func byProvider(_ models: [ModelChoice]) -> [(name: String, models: [ModelChoice])] {
         var groups: [(name: String, models: [ModelChoice])] = []
         for model in models {
@@ -145,34 +130,29 @@ struct DefaultModelRow: View {
     }
 }
 
-// MARK: - The provider's parts
-
-/// The provider's mark, and what runs its models now.
-private struct ProviderHeader: View {
-    let provider: ProviderState
+private struct DefaultModelChoice: View {
+    let groups: [(name: String, models: [ModelChoice])]
+    let chosen: String
+    let choose: (String) -> Void
+    @Namespace private var checks
 
     var body: some View {
-        let status = ProviderCopy.status(provider)
-        HStack(spacing: Spacing.m) {
-            ProviderMark(provider: provider.id, size: 26)
-                .frame(width: Layout.fieldHeight, height: Layout.fieldHeight)
-                .background(Palette.raised, in: .circle)
-            VStack(alignment: .leading, spacing: Spacing.xxs) {
-                Text(status.title)
-                    .type(.headline, weight: .semibold)
-                    .foregroundStyle(Palette.text)
-                Text(status.detail)
-                    .type(.subtitle)
-                    .foregroundStyle(Palette.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .flagged(status.flag)
+        ChoicePage(title: "Default model") {
+            ForEach(groups, id: \.name) { group in
+                SectionLabel(group.name)
+                    .padding(.horizontal, Layout.edge)
+                    .padding(.top, Spacing.m)
+                ForEach(group.models) { model in
+                    ChoiceRow(name: model.name, detail: model.description, value: model.id, chosen: chosen, checks: checks) { id in
+                        withAnimation(ChoiceMotion.check) { choose(id) }
+                    }
+                }
             }
-            Spacer(minLength: 0)
         }
-        .card(padding: Layout.cardPadding)
-        .accessibilityElement(children: .combine)
     }
 }
+
+// MARK: - The provider's parts
 
 /// A connected plan's or key's first row: its name, then a few facts.
 private struct FactsRow: View {
@@ -242,7 +222,7 @@ private struct PlanSection: View {
             }
             if isChatGPT, let message = chatgpt.message {
                 Text(message)
-                    .cardCaption(Palette.textSecondary, flag: chatgpt.messageIsError ? .failed : nil)
+                    .smallPrint(Palette.textSecondary, flag: chatgpt.messageIsError ? .failed : nil)
                     .accessibilityLabel(chatgpt.messageIsError ? "Error: \(message)" : message)
             }
         }
@@ -466,6 +446,40 @@ enum ProviderCopy {
     }
 }
 
+// MARK: - What is typed
+
+/// What happens to what is typed here, said before it is.
+private struct EntryNote: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .type(.callout, weight: .regular)
+            .foregroundStyle(Palette.textStrong)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// A page outside the app.
+private struct OutsideLink: View {
+    let title: String
+    let url: URL
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Button { openURL(url) } label: {
+            HStack(spacing: Spacing.xs) {
+                Text(title)
+                Glyph("arrow.up.right", size: .micro, color: Palette.textSecondary)
+            }
+            .type(.subtitle)
+            .foregroundStyle(Palette.textSecondary)
+            .frame(minHeight: Layout.tapTarget)
+        }
+    }
+}
+
 // MARK: - API key
 
 /// A key, pasted into a secure field, sent once for the server to check
@@ -478,66 +492,27 @@ private struct APIKeySheet: View {
     @State private var saving = false
     @State private var error: String?
     @State private var field = SecretFieldHandle()
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
+    @Environment(\.leave) private var leave
 
     private var source: (page: String, url: URL?, placeholder: String) { ProviderCopy.keySource(provider) }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: Spacing.xl) {
-                    Text("Nanode checks the key with \(ProviderCopy.company(provider)), then keeps it encrypted on your server. It is never shown again, and never enters a machine.")
-                        .type(.subtitle)
-                        .foregroundStyle(Palette.textStrong)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .panel()
-                    VStack(alignment: .leading, spacing: Spacing.s) {
-                        SectionLabel("API key").padding(.horizontal, Layout.cardPadding)
-                        SecretValueField(handle: field, hasText: $hasKey, placeholder: source.placeholder,
-                                         label: "\(ProviderCopy.name(provider)) API key")
-                            .inputField()
-                        if let url = source.url {
-                            Button {
-                                openURL(url)
-                            } label: {
-                                HStack(spacing: Spacing.xs) {
-                                    Text(source.page)
-                                    Glyph("arrow.up.right", size: .micro, color: Palette.textSecondary)
-                                }
-                                .type(.caption)
-                                .foregroundStyle(Palette.textSecondary)
-                                .frame(minHeight: Layout.tapTarget)
-                            }
-                            .padding(.horizontal, Layout.cardPadding)
-                        }
-                    }
-                    if let error { SettingsMessage(text: error) }
-                    Button {
-                        submit()
-                    } label: {
-                        BusyLabel(saving ? "Checking with \(ProviderCopy.company(provider))…" : "Connect", busy: saving)
-                    }
-                    .buttonStyle(.action(.primary, size: .large))
-                    .disabled(saving || !hasKey)
-                }
-                .pageContent()
+        SettingsEntry(title: "\(ProviderCopy.name(provider)) API key", isSending: saving) {
+            EntryNote("Nanode checks the key with \(ProviderCopy.company(provider)), then keeps it encrypted on your server. It is never shown again, and never enters a machine.")
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                SectionLabel("API key")
+                SecretValueField(handle: field, hasText: $hasKey, placeholder: source.placeholder,
+                                 label: "\(ProviderCopy.name(provider)) API key")
+                    .inputField()
+                if let url = source.url { OutsideLink(title: source.page, url: url) }
             }
-            .scrollDismissesKeyboard(.interactively)
-            .background(Palette.background)
-            .navigationTitle("\(ProviderCopy.name(provider)) API key")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .close) {
-                        field.clear()
-                        dismiss()
-                    }
-                }
+            if let error { SettingsMessage(text: error) }
+            Button(action: submit) {
+                BusyLabel(saving ? "Checking with \(ProviderCopy.company(provider))…" : "Connect", busy: saving)
             }
+            .buttonStyle(.action(.primary, size: .large))
+            .disabled(saving || !hasKey)
         }
-        .appSheet()
-        .interactiveDismissDisabled(saving)
         .onDisappear { field.clear() }
     }
 
@@ -552,7 +527,7 @@ private struct APIKeySheet: View {
                 // The key is gone from the field: it is pasted again.
                 error = problem
             } else {
-                dismiss()
+                leave()
             }
         }
     }
@@ -570,93 +545,51 @@ private struct ClaudePlanSheet: View {
     @State private var error: String?
     @State private var copies = 0
     @State private var field = SecretFieldHandle()
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
+    @Environment(\.leave) private var leave
 
     static let command = "claude setup-token"
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: Spacing.xl) {
-                    Text("On a computer with Claude Code, run this command. It opens Anthropic's sign-in page, then prints a token that lasts a year.")
-                        .type(.subtitle)
-                        .foregroundStyle(Palette.textStrong)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .panel()
-                    VStack(alignment: .leading, spacing: Spacing.s) {
-                        SectionLabel("Command").padding(.horizontal, Layout.cardPadding)
-                        Button {
-                            UIPasteboard.general.string = Self.command
-                            copies += 1
-                        } label: {
-                            HStack(spacing: Spacing.m) {
-                                Text(Self.command)
-                                    .type(.mono)
-                                    .foregroundStyle(Palette.text)
-                                Spacer(minLength: Spacing.m)
-                                Glyph(copies > 0 ? "checkmark" : "doc.on.doc", size: .micro,
-                                      color: Palette.textSecondary)
-                            }
-                            .listRow()
-                            .contentShape(.rect)
-                        }
-                        .buttonStyle(.press(.row))
-                        .card()
-                        .accessibilityLabel("Copy the command \(Self.command)")
-                        link("Install Claude Code", "https://code.claude.com/docs/en/setup")
+        SettingsEntry(title: "Claude plan", isSending: saving) {
+            EntryNote("On a computer with Claude Code, run this command. It opens Anthropic's sign-in page, then prints a token that lasts a year.")
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                SectionLabel("Command")
+                Button {
+                    UIPasteboard.general.string = Self.command
+                    copies += 1
+                } label: {
+                    HStack(spacing: Spacing.m) {
+                        Text(Self.command)
+                            .type(.mono)
+                            .foregroundStyle(Palette.text)
+                        Spacer(minLength: Spacing.m)
+                        Text(copies > 0 ? "Copied" : "Copy")
+                            .type(.subtitle)
+                            .foregroundStyle(Palette.textSecondary)
                     }
-                    VStack(alignment: .leading, spacing: Spacing.s) {
-                        SectionLabel("Token").padding(.horizontal, Layout.cardPadding)
-                        SecretValueField(handle: field, hasText: $hasToken, placeholder: "sk-ant-oat01-…",
-                                         label: "Claude Code token")
-                            .inputField()
-                    }
-                    if let error { SettingsMessage(text: error) }
-                    Button {
-                        submit()
-                    } label: {
-                        BusyLabel(saving ? "Connecting…" : "Connect", busy: saving)
-                    }
-                    .buttonStyle(.action(.primary, size: .large))
-                    .disabled(saving || !hasToken)
-                    Text("Nanode keeps the token encrypted and gives it only to Claude Code in your own machines. Your plan's limits apply, shared with your other Claude use.")
-                        .cardCaption()
+                    .listRow()
                 }
-                .pageContent()
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .background(Palette.background)
-            .navigationTitle("Claude plan")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .close) {
-                        field.clear()
-                        dismiss()
-                    }
+                .buttonStyle(.press(.row))
+                .accessibilityLabel("Copy the command \(Self.command)")
+                if let url = URL(string: "https://code.claude.com/docs/en/setup") {
+                    OutsideLink(title: "Install Claude Code", url: url)
                 }
             }
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                SectionLabel("Token")
+                SecretValueField(handle: field, hasText: $hasToken, placeholder: "sk-ant-oat01-…",
+                                 label: "Claude Code token")
+                    .inputField()
+            }
+            if let error { SettingsMessage(text: error) }
+            Button(action: submit) { BusyLabel(saving ? "Connecting…" : "Connect", busy: saving) }
+                .buttonStyle(.action(.primary, size: .large))
+                .disabled(saving || !hasToken)
+            Text("Nanode keeps the token encrypted and gives it only to Claude Code in your own machines. Your plan's limits apply, shared with your other Claude use.")
+                .smallPrint()
         }
-        .appSheet()
-        .interactiveDismissDisabled(saving)
         .sensoryFeedback(.success, trigger: copies)
         .onDisappear { field.clear() }
-    }
-
-    private func link(_ title: String, _ address: String) -> some View {
-        Button {
-            if let url = URL(string: address) { openURL(url) }
-        } label: {
-            HStack(spacing: Spacing.xs) {
-                Text(title)
-                Glyph("arrow.up.right", size: .micro, color: Palette.textSecondary)
-            }
-            .type(.caption)
-            .foregroundStyle(Palette.textSecondary)
-            .frame(minHeight: Layout.tapTarget)
-        }
-        .padding(.horizontal, Layout.cardPadding)
     }
 
     private func submit() {
@@ -669,7 +602,7 @@ private struct ClaudePlanSheet: View {
             if let problem {
                 error = problem
             } else {
-                dismiss()
+                leave()
             }
         }
     }

@@ -140,7 +140,8 @@ extension DemoAppModel {
             modelAccounts: ModelAccountActions(
                 load: {},
                 saveKey: { [weak self] provider, key in
-                    try? await Task.sleep(for: .seconds(1))
+                    // Long enough to try to leave meanwhile.
+                    try? await Task.sleep(for: .seconds(3))
                     guard let self else { return nil }
                     if key.count < 20 { return "\(ProviderCopy.name(provider)) didn't accept that key. Check it and paste it again." }
                     self.demoKey(provider, KeyState(

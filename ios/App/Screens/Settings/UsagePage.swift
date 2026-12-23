@@ -46,7 +46,7 @@ struct UsagePage: View {
                 }
             }
         }
-        .refreshable { actions.refreshUsage() }
+        .pulledForNews(isLoading: usage.isLoading, load: actions.refreshUsage)
         .onAppear(perform: actions.refreshUsage)
     }
 
@@ -61,7 +61,6 @@ struct UsagePage: View {
                     .type(.subtitle)
                     .foregroundStyle(Palette.textSecondary)
             }
-            .padding(.horizontal, Layout.cardPadding)
             .padding(.bottom, Spacing.s)
             SettingsSection {
                 SettingsValueRow(label: "Models", value: total.modelCost, mono: true)
@@ -72,7 +71,7 @@ struct UsagePage: View {
             }
             if usage.failed {
                 Text("Showing the last figures read; the latest could not be read.")
-                    .cardCaption(flag: .user)
+                    .smallPrint(flag: .user)
             }
         }
     }

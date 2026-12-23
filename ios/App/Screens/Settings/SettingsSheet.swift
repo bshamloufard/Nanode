@@ -1,87 +1,55 @@
 import NanodeProto
 import SwiftUI
-import UIKit
 
-/// Settings, as a full-height sheet. Its first page is an index: who is
-/// signed in; the model providers, each with its own mark and what runs
-/// it; then the agent and the account. Each row says where it stands and
-/// opens a page of its own. Every change on those pages is sent alone and
+/// Settings, on glass. The first page is an index: who is signed in; the
+/// model providers, each with its own mark and what runs it; then the agent
+/// and the account. Each row says where it stands and opens a page of its
+/// own, which takes the index's place: a push would draw the two through
+/// each other. Every change on those pages is sent alone and
 /// shows at once; a refusal puts the old value back and says why.
 struct SettingsSheet: View {
     let state: SettingsState
     let actions: SettingsActions
     let signOut: () -> Void
-    /// The page to open on (a model the user cannot run yet).
-    var startPage: SettingsPage?
+    /// The pages opened, the last one on show.
+    @State private var path: [SettingsPage]
+    /// Where the index was left for a page.
+    @State private var place = ScrollPosition()
+    @State private var confirmSignOut = false
+    @Environment(\.scenePhase) private var scenePhase
 
+    /// `startPage` is the page to open on (a model the user cannot run yet).
     init(state: SettingsState, actions: SettingsActions, signOut: @escaping () -> Void, startPage: SettingsPage? = nil) {
         self.state = state
         self.actions = actions
         self.signOut = signOut
-        self.startPage = startPage
+        _path = State(initialValue: startPage.map(Self.path) ?? [])
     }
 
-    @State private var path: [SettingsPage] = []
-    @State private var startedOn = false
-    @State private var confirmSignOut = false
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scenePhase
-
     var body: some View {
-        NavigationStack(path: $path) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: Spacing.xxl) {
-                    ProfileCard(email: state.email, server: state.server)
-                    SettingsSection(title: "Models", footer: "Your plan runs first. Your API key takes over while the plan is used up.") {
-                        ForEach(providers, id: \.self) { id in
-                            let provider = state.modelAccounts.providers.first { $0.id == id }
-                            SettingsLinkRow(label: ProviderCopy.name(id),
-                                            detail: provider.map(ProviderCopy.summary),
-                                            flag: provider.flatMap(ProviderCopy.attention),
-                                            provider: id, value: SettingsPage.provider(id))
+        NavigationStack {
+            ZStack {
+                if let page = path.last {
+                    self.page(page)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button("Back", systemImage: "chevron.left", action: goBack)
+                            }
                         }
-                    }
-                    SettingsSection(title: "Agent") {
-                        DefaultModelRow(state: state, actions: actions)
-                        SettingsLinkRow(label: "Machines", detail: machinesDetail, value: SettingsPage.machines)
-                        SettingsLinkRow(label: "Secrets", detail: secretsDetail, value: SettingsPage.secrets)
-                        SettingsLinkRow(label: "GitHub", detail: state.github.login.map { "@\($0)" },
-                                        value: SettingsPage.github)
-                            .accessibilityIdentifier("settings.github")
-                    }
-                    SettingsSection(title: "Account") {
-                        SettingsLinkRow(label: "Usage", detail: state.usage.total?.cost, value: SettingsPage.usage)
-                        SettingsLinkRow(label: "Notifications", detail: notificationsDetail,
-                                        value: SettingsPage.notifications)
-                        SettingsLinkRow(label: "Password and security", value: SettingsPage.security)
-                    }
-                    Button("Sign out") { confirmSignOut = true }
-                        .buttonStyle(.action(.secondary, size: .large))
-                    BrandFooter(version: state.version)
-                }
-                .pageContent()
-                .animation(Motion.disclose, value: state.modelAccounts)
-            }
-            .background(Palette.background)
-            .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .close) { dismiss() }
+                        .accessibilityAction(.escape, goBack)
+                        .simultaneousGesture(swipeBack)
+                        .id(page)
+                        .transition(.words)
+                } else {
+                    index.transition(.words)
                 }
             }
-            .navigationDestination(for: SettingsPage.self, destination: page)
+            .animation(Motion.swapIn, value: path)
+            .leaves()
         }
-        .appSheet()
+        .environment(\.settingsPath, $path)
+        .onChange(of: path) { AccessibilityNotification.ScreenChanged().post() }
         .onAppear(perform: actions.modelAccounts.load)
-        .task {
-            // Opened for one page (a model the user cannot run yet):
-            // pushed once the sheet is up, so Back leads to Settings.
-            guard let startPage, !startedOn else { return }
-            startedOn = true
-            try? await Task.sleep(for: .milliseconds(300))
-            path = Self.path(to: startPage)
-        }
         .onChange(of: scenePhase) { _, phase in
             // Back from the system's settings: the permission may have changed.
             if phase == .active { actions.refreshNotifications() }
@@ -92,6 +60,50 @@ struct SettingsSheet: View {
         } message: {
             Text("Threads keep running on the server.")
         }
+    }
+
+    private func goBack() { path.removeLast() }
+
+    /// From the screen's left edge, as everywhere on the phone.
+    private var swipeBack: some Gesture {
+        DragGesture(minimumDistance: Spacing.m, coordinateSpace: .global).onEnded { drag in
+            let (across, down) = (drag.translation.width, abs(drag.translation.height))
+            if drag.startLocation.x < Layout.edge, across > 60, across > down { goBack() }
+        }
+    }
+
+    private var index: some View {
+        SettingsPageScroll(title: "Settings") { _ in
+            let host = URL(string: state.server)?.host() ?? state.server
+            SettingsHeading(title: state.email, detail: host)
+                .accessibilityLabel("Signed in as \(state.email), on \(host)")
+            Group {
+                SettingsSection(title: "Models", footer: "Your plan runs first. Your API key takes over while the plan is used up.") {
+                    ForEach(providers, id: \.self) { id in
+                        let provider = state.modelAccounts.providers.first { $0.id == id }
+                        SettingsLinkRow(label: ProviderCopy.name(id), detail: provider.map(ProviderCopy.summary),
+                                        flag: provider.flatMap(ProviderCopy.attention), provider: id, page: .provider(id))
+                    }
+                }
+                SettingsSection(title: "Agent") {
+                    DefaultModelRow(state: state, actions: actions)
+                    SettingsLinkRow(label: "Machines", detail: machinesDetail, page: .machines)
+                    SettingsLinkRow(label: "Secrets", detail: secretsDetail, page: .secrets)
+                    SettingsLinkRow(label: "GitHub", detail: state.github.login.map { "@\($0)" }, page: .github)
+                        .accessibilityIdentifier("settings.github")
+                }
+                SettingsSection(title: "Account") {
+                    SettingsLinkRow(label: "Usage", detail: state.usage.total?.cost, page: .usage)
+                    SettingsLinkRow(label: "Notifications", detail: notificationsDetail, page: .notifications)
+                    SettingsLinkRow(label: "Password and security", page: .security)
+                }
+            }
+            .animation(Motion.disclose, value: state.modelAccounts)
+            Button("Sign out") { confirmSignOut = true }
+                .buttonStyle(.action(.secondary, size: .large))
+            BrandFooter(version: state.version)
+        }
+        .scrollPosition($place)
     }
 
     @ViewBuilder
@@ -144,44 +156,7 @@ struct SettingsSheet: View {
     }
 }
 
-/// Who is signed in, and to which server, at the top of Settings.
-private struct ProfileCard: View {
-    let email: String
-    let server: String
-
-    var body: some View {
-        HStack(spacing: Spacing.m) {
-            Text(initial)
-                .type(.headline, weight: .semibold)
-                .foregroundStyle(Palette.textStrong)
-                .frame(width: Layout.fieldHeight, height: Layout.fieldHeight)
-                .background(Palette.raised, in: .circle)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: Spacing.xxs) {
-                Text(email)
-                    .type(.headline, weight: .semibold)
-                    .foregroundStyle(Palette.text)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(host)
-                    .type(.subtitle)
-                    .foregroundStyle(Palette.textTertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            Spacer(minLength: 0)
-        }
-        .card(padding: Layout.cardPadding)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Signed in as \(email), on \(host)")
-    }
-
-    private var initial: String {
-        email.first.map { String($0).uppercased() } ?? "?"
-    }
-
-    /// The server's host: the whole address is on Password and security.
-    private var host: String {
-        URL(string: server)?.host() ?? server
-    }
+extension EnvironmentValues {
+    /// The pages of settings that are open: a row adds its own.
+    @Entry var settingsPath: Binding<[SettingsPage]> = .constant([])
 }

@@ -10,28 +10,22 @@ struct SecretsPage: View {
     @State private var deleting: String?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Spacing.xxl) {
-                if state.unavailable {
-                    note("Secrets are not available on this server.")
-                } else {
-                    if state.secrets.isEmpty && state.loaded {
-                        SecretsNotice()
-                    }
-                    Button("Add a secret") { editor = SecretEditor(name: nil) }
-                        .buttonStyle(.action(.primary, size: .large))
-                        .disabled(!state.loaded || state.secrets.count >= SecretsState.maxCount)
-                    list
+        SettingsPageScroll(title: "Secrets") { _ in
+            if state.unavailable {
+                note("Secrets are not available on this server.")
+            } else {
+                if state.secrets.isEmpty && state.loaded {
+                    SecretsNotice()
                 }
+                Button("Add a secret") { editor = SecretEditor(name: nil) }
+                    .buttonStyle(.action(.primary, size: .large))
+                    .disabled(!state.loaded || state.secrets.count >= SecretsState.maxCount)
+                list
             }
-            .pageContent()
         }
-        .background(Palette.background)
-        .refreshable { actions.load() }
-        .navigationTitle("Secrets")
-        .navigationBarTitleDisplayMode(.inline)
+        .pulledForNews(isLoading: state.isLoading, load: actions.load)
         .onAppear(perform: actions.load)
-        .sheet(item: $editor) { editor in
+        .glassSheet($editor) { editor in
             AddSecretSheet(fixedName: editor.name, existing: Set(state.secrets.map(\.name)), save: actions.save)
         }
         .confirmationDialog(
@@ -92,8 +86,7 @@ struct SecretsPage: View {
                 Glyph("ellipsis", color: Palette.textSecondary).iconControl(.plain)
             }
             .accessibilityLabel("Actions for \(secret.name)")
-            // The control's target reaches the card's edge; its glyph sits
-            // on the card's inset.
+            // Its target reaches past the words' edge; its glyph sits on it.
             .padding(.trailing, -Spacing.m)
         }
         .padding(.vertical, Spacing.xs)
@@ -106,7 +99,6 @@ struct SecretsPage: View {
             .foregroundStyle(Palette.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .card(padding: Layout.cardPadding)
     }
 }
 
@@ -119,15 +111,10 @@ private struct SecretEditor: Identifiable {
 /// one is saved.
 struct SecretsNotice: View {
     var body: some View {
-        HStack(alignment: .top, spacing: Spacing.m) {
-            Glyph("eye", color: Tone.user.color)
-                .padding(.top, Spacing.xxs)
-            Text("Secrets are given to the agent in every one of your threads, as environment variables. The agent, and any program it runs, can read them. If the agent prints a secret, it is sent to the model provider with the rest of the conversation. Nanode hides secret values in the thread's history, but not in terminals.")
-                .type(.subtitle)
-                .foregroundStyle(Palette.textStrong)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .panel()
+        Text("Secrets are given to the agent in every one of your threads, as environment variables. The agent, and any program it runs, can read them. If the agent prints a secret, it is sent to the model provider with the rest of the conversation. Nanode hides secret values in the thread's history, but not in terminals.")
+            .type(.callout, weight: .regular)
+            .foregroundStyle(Palette.textStrong)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -143,7 +130,7 @@ private struct AddSecretSheet: View {
     @State private var saving = false
     @State private var error: String?
     @State private var field = SecretFieldHandle()
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.leave) private var leave
 
     /// The name as it will be saved: capitals, spaces as underscores.
     /// (Not rewritten in the field while typing, which drops keystrokes.)
@@ -155,61 +142,34 @@ private struct AddSecretSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: Spacing.xl) {
-                    SecretsNotice()
-                    VStack(alignment: .leading, spacing: Spacing.s) {
-                        SectionLabel("Name").padding(.horizontal, Layout.cardPadding)
-                        TextField("", text: $name, prompt: Text("OPENAI_API_KEY").foregroundStyle(Palette.textFaint))
-                            .type(.mono)
-                            .textInputAutocapitalization(.characters)
-                            .autocorrectionDisabled()
-                            .disabled(fixedName != nil)
-                            .inputField()
-                        if let nameProblem {
-                            SettingsMessage(text: nameProblem)
-                        } else if !trimmed.isEmpty && trimmed != name {
-                            SettingsMessage(text: "Saved as \(trimmed)", isError: false)
-                        } else if existing.contains(trimmed) && fixedName == nil {
-                            SettingsMessage(text: "Saving replaces the value of \(trimmed).", isError: false)
-                        }
-                    }
-                    VStack(alignment: .leading, spacing: Spacing.s) {
-                        SectionLabel("Value").padding(.horizontal, Layout.cardPadding)
-                        SecretValueField(handle: field, hasText: $hasValue)
-                            .inputField()
-                        Text("Shown as dots, sent once, never shown again.")
-                            .cardCaption()
-                    }
-                    if let error {
-                        SettingsMessage(text: error)
-                    }
-                    Button {
-                        submit()
-                    } label: {
-                        BusyLabel("Save", busy: saving)
-                    }
-                    .buttonStyle(.action(.primary, size: .large))
-                    .disabled(saving || trimmed.isEmpty || nameProblem != nil || !hasValue)
-                }
-                .pageContent()
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .background(Palette.background)
-            .navigationTitle(fixedName == nil ? "New secret" : "Replace value")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .close) {
-                        field.clear()
-                        dismiss()
-                    }
+        SettingsEntry(title: fixedName == nil ? "New secret" : "Replace value", isSending: saving) {
+            SecretsNotice()
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                SectionLabel("Name")
+                TextField("", text: $name, prompt: Text("OPENAI_API_KEY").foregroundStyle(Palette.textFaint))
+                    .type(.mono)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .disabled(fixedName != nil)
+                    .inputField()
+                if let nameProblem {
+                    SettingsMessage(text: nameProblem)
+                } else if !trimmed.isEmpty && trimmed != name {
+                    SettingsMessage(text: "Saved as \(trimmed)", isError: false)
+                } else if existing.contains(trimmed) && fixedName == nil {
+                    SettingsMessage(text: "Saving replaces the value of \(trimmed).", isError: false)
                 }
             }
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                SectionLabel("Value")
+                SecretValueField(handle: field, hasText: $hasValue).inputField()
+                Text("Shown as dots, sent once, never shown again.").smallPrint()
+            }
+            if let error { SettingsMessage(text: error) }
+            Button(action: submit) { BusyLabel("Save", busy: saving) }
+                .buttonStyle(.action(.primary, size: .large))
+                .disabled(saving || trimmed.isEmpty || nameProblem != nil || !hasValue)
         }
-        .appSheet()
-        .interactiveDismissDisabled(saving)
         .onAppear { if let fixedName { name = fixedName } }
         .onDisappear { field.clear() }
     }
@@ -226,7 +186,7 @@ private struct AddSecretSheet: View {
                 // The value is gone from the field: it is typed again.
                 error = problem
             } else {
-                dismiss()
+                leave()
             }
         }
     }

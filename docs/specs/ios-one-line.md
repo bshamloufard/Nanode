@@ -52,7 +52,7 @@ stood for half a second and the whole question has been on the screen.
 2. **The thread and its questions.**
 3. **The header** and its panel.
 4. **The machine.**
-5. **The start page, sheets, menus and changes.** Settings and sign-in wait.
+5. **The start page, sheets, menus and changes.** Settings and sign-in came after.
 
 A part is done when it looks and moves like the design, no frame is longer
 than 17 ms on a phone, nothing runs while a thread is at rest, and its tests
@@ -215,9 +215,8 @@ Motion and VoiceOver.
   under both.
 
 Left as they are: the system's menus, alerts and confirmations; a file, picture
-or recording, full screen; settings and sign-in. Left out: "Edit and resend",
-"New thread from here" and the tests' count, as the app has nothing behind them,
-and the string that is pulled to refresh, as only settings refresh by a pull.
+or recording, full screen. Left out: "Edit and resend",
+"New thread from here" and the tests' count, as the app has nothing behind them.
 
 What stays safe, each as it was: the question before a link is opened, control
 characters shown and not obeyed, Approve and Stop on the Lock Screen with the
@@ -227,3 +226,31 @@ Tested: which file is in focus as a diff is scrolled; opening, pulling and
 leaving in the UI tests. Watched: beside the strips, over long and short pages,
 with the keyboard, on the smallest and the largest phone, in large text, with
 Reduce Motion and VoiceOver.
+
+## Settings and sign-in
+
+The design has no picture of either, so its rules decide.
+
+- **Settings are words on history, out of focus** (`glassSheet`): a group's name
+  and its rows, without cards, circles or marks for what is well. A provider
+  keeps its own mark.
+- **One page gives way to the next**, words out and then in. A push would draw
+  both through each other on glass. The way back is the arrow, or a finger from
+  the screen's left edge, and the first page is where it was left.
+- **What is typed for one thing** (a secret, a key, a token, a new password) is a
+  glass sheet on the settings. While it is being sent, it can't be pulled away.
+- **The default model** is chosen as every model is (`ChoicePage`).
+- **Where the app refreshes by a pull today**, the pull is on a string. Let go,
+  it rings, and it hums until the answer is there. These pages are left by the
+  arrow or the cross, not by a pull.
+- **Signing in**: what is not being filled in goes soft, as on the start page.
+
+What stays safe, word for word: where a secret goes, said before the first is
+saved; the email typed to delete the account, and the question after it; the
+questions before signing out, unlinking, disconnecting and removing; a link code
+only while a linking of this app goes on; values typed into the secure field,
+sent once and cleared, and the field kept from the password manager.
+
+Tested: the way in and back, a sheet held while it sends, the page after a
+refused save. Watched: every page and state of the demo, on the smallest and
+the largest phone, in large text, with Reduce Motion, before and after.

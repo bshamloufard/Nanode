@@ -173,8 +173,27 @@ keys have the bar's place.
   [0036](0036-ios-live-activity.md)'s, unchanged.
 
 What was left out: "Edit and resend" and "New thread from here" under a held
-message; how many tests have passed; the string that is pulled to refresh,
-since only settings refresh by a pull.
+message; how many tests have passed.
+
+### 6. Settings and signing in
+
+The design has no picture of them, so they follow its rules.
+
+- **Settings are words on history, out of focus.** Cards, dividers, the circle
+  with an initial and the green check of a linked GitHub are gone, and every
+  warning is said as it was. A provider's mark stays: it is the maker's.
+- **Pages change places instead of being pushed**, as a push draws both through
+  each other on glass. So the way back is ours: the arrow, or a finger from
+  the left edge as it lifts. The page does not follow the finger.
+- **What is typed is a sheet on the sheet**, held while it is being sent. Each
+  sheet's way out knows its own sheet: before, a key that was taken closed all
+  of settings.
+- **The string that is pulled to refresh** is here, the only place where a pull
+  refreshes. The system asks for the news with the finger still down, so the
+  string waits for it to lift before it rings. These pages are not left by a
+  pull.
+- **Signing in** keeps its layout. Who signs in and where are never in focus
+  together.
 
 ## How it was checked
 
@@ -249,6 +268,15 @@ Sheets, choosing and changes:
   longer than 17 ms while sheets came and went and a diff of 61 files was
   scrolled. Opening a step takes one frame of 50 to 90 ms before anything
   moves. An empty page there took 35 ms, which is iOS putting one up.
+
+Settings and signing in:
+
+- `SettingsTests`: a page and back by the arrow and by the edge, a pull that
+  leaves and one that asks for news, a key held while it is sent, refused and
+  then taken, signing out and in; on the smallest and the largest current
+  iPhone.
+- Every page watched, on the smallest phone and in the largest text; the string
+  frame by frame.
 
 At rest a thread wakes the app one to five times a second and takes about 1%
 of a core (simulator). It was not measured cleanly on a phone.

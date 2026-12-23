@@ -20,7 +20,9 @@ struct SettingsPageScroll<Content: View>: View {
                 VStack(alignment: .leading, spacing: Spacing.xxl) {
                     content($editing)
                 }
-                .pageContent()
+                .padding(.horizontal, Layout.edge)
+                .padding(.top, Spacing.s)
+                .padding(.bottom, Spacing.xxl + Spacing.m)
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: editing) { _, field in
@@ -32,9 +34,22 @@ struct SettingsPageScroll<Content: View>: View {
                 }
             }
         }
-        .background(Palette.background)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// Something typed for one of the settings, on a glass sheet over them.
+struct SettingsEntry<Content: View>: View {
+    let title: String
+    let isSending: Bool
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        NavigationStack {
+            SettingsPageScroll(title: title) { _ in content }.leaves()
+        }
+        .staysUp(isSending)
     }
 }
 
@@ -262,10 +277,10 @@ struct SecurityPage: View {
                 SettingsButtonRow(label: "Change password") { changing = true }
             }
             SettingsSection {
-                SettingsLinkRow(label: "Delete account", destructive: true, value: SettingsPage.deleteAccount)
+                SettingsLinkRow(label: "Delete account", destructive: true, page: .deleteAccount)
             }
         }
-        .sheet(isPresented: $changing) {
+        .glassSheet(isPresented: $changing) {
             ChangePasswordSheet(change: actions.changePassword)
         }
     }
@@ -280,55 +295,35 @@ private struct ChangePasswordSheet: View {
     @State private var saving = false
     @State private var error: String?
     @FocusState private var focused: Field?
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.leave) private var leave
 
     private enum Field { case old, new, again }
 
     private var mismatch: Bool { !again.isEmpty && again != new }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: Spacing.xl) {
-                    field("Current password", text: $old, field: .old, content: .password)
-                    VStack(alignment: .leading, spacing: Spacing.s) {
-                        field("New password", text: $new, field: .new, content: .newPassword)
-                        field("New password again", text: $again, field: .again, content: .newPassword)
-                        if mismatch {
-                            SettingsMessage(text: "The two new passwords differ.")
-                        } else {
-                            Text("At least 8 characters. Other devices stay signed in.").cardCaption()
-                        }
-                    }
-                    if let error { SettingsMessage(text: error) }
-                    Button {
-                        submit()
-                    } label: {
-                        BusyLabel("Change password", busy: saving)
-                    }
-                    .buttonStyle(.action(.primary, size: .large))
-                    .disabled(saving || old.isEmpty || new.count < 8 || again != new)
-                }
-                .pageContent()
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .background(Palette.background)
-            .navigationTitle("Change password")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .close) { dismiss() }
+        SettingsEntry(title: "Change password", isSending: saving) {
+            field("Current password", text: $old, field: .old, content: .password)
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                field("New password", text: $new, field: .new, content: .newPassword)
+                field("New password again", text: $again, field: .again, content: .newPassword)
+                if mismatch {
+                    SettingsMessage(text: "The two new passwords differ.")
+                } else {
+                    Text("At least 8 characters. Other devices stay signed in.").smallPrint()
                 }
             }
+            if let error { SettingsMessage(text: error) }
+            Button(action: submit) { BusyLabel("Change password", busy: saving) }
+                .buttonStyle(.action(.primary, size: .large))
+                .disabled(saving || old.isEmpty || new.count < 8 || again != new)
         }
-        .appSheet()
-        .interactiveDismissDisabled(saving)
         .onAppear { focused = .old }
     }
 
     private func field(_ label: String, text: Binding<String>, field: Field, content: UITextContentType) -> some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
-            SectionLabel(label).padding(.horizontal, Layout.cardPadding)
+            SectionLabel(label)
             SecureField("", text: text)
                 .textContentType(content)
                 .type(.rowTitle, weight: .regular)
@@ -349,7 +344,7 @@ private struct ChangePasswordSheet: View {
             if let problem {
                 error = problem
             } else {
-                dismiss()
+                leave()
             }
         }
     }

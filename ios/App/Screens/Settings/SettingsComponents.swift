@@ -1,32 +1,51 @@
 import NanodeProto
 import SwiftUI
 
-// The settings pages' parts: sections on the content layer (cards, no
-// glass), rows, and the inline editors for durations and money.
+// The settings pages' parts: groups of rows, which are words on glass, and
+// the inline editors for durations and money.
 
-/// A titled card of rows, with an optional footer.
+/// What a page of settings is about, over its rows.
+struct SettingsHeading: View {
+    let title: String
+    let detail: String
+    /// The detail needs the user: it takes the tone's mark.
+    var flag: Tone?
+    /// A model provider's own mark.
+    var provider: ModelProvider?
+    var busy = false
+
+    var body: some View {
+        HStack(spacing: Spacing.m) {
+            if let provider { ProviderMark(provider: provider, size: 26) }
+            VStack(alignment: .leading, spacing: Spacing.xxs) {
+                Text(title)
+                    .type(.headline, weight: .semibold)
+                    .foregroundStyle(Palette.text)
+                Text(detail)
+                    .type(.subtitle)
+                    .foregroundStyle(Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .flagged(flag)
+            }
+            Spacer(minLength: 0)
+            if busy { Spinner() }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Rows that belong together, under a name of their own, and what there is
+/// to say of them.
 struct SettingsSection<Content: View>: View {
     var title: String?
     var footer: String?
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.s) {
-            if let title {
-                SectionLabel(title).padding(.horizontal, Layout.cardPadding)
-            }
-            VStack(spacing: 0) {
-                Group(subviews: content) { rows in
-                    ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
-                        if index > 0 { RowDivider() }
-                        row
-                    }
-                }
-            }
-            .card()
-            if let footer {
-                Text(footer).cardCaption()
-            }
+        VStack(alignment: .leading, spacing: Spacing.xs) {
+            if let title { SectionLabel(title) }
+            VStack(spacing: 0) { content }
+            if let footer { Text(footer).smallPrint() }
         }
     }
 }
@@ -43,7 +62,7 @@ struct RowLabel: View {
 
     var body: some View {
         Text(text)
-            .type(.rowTitle, weight: .regular)
+            .type(.headline)
             .foregroundStyle(color)
     }
 }
@@ -59,7 +78,7 @@ struct SettingsValueRow: View {
             RowLabel(label, color: Palette.textSecondary)
             Spacer(minLength: Spacing.l)
             Text(value)
-                .type(mono ? .mono : .rowTitle, weight: .regular)
+                .type(mono ? .mono : .headline, weight: .regular)
                 .foregroundStyle(Palette.text)
                 .lineLimit(1)
                 .truncationMode(.middle)
@@ -70,33 +89,30 @@ struct SettingsValueRow: View {
 }
 
 /// A row that opens a page.
-struct SettingsLinkRow<Value: Hashable>: View {
+struct SettingsLinkRow: View {
     let label: String
     var detail: String?
     /// The detail needs the user: it takes the tone's mark.
     var flag: Tone?
-    var systemImage: String?
     /// A model provider's row leads with the provider's own mark.
     var provider: ModelProvider?
-    /// It leads to something that cannot be undone: its name and glyph are
-    /// in the failed colour, as the platform writes a destructive action.
+    /// It leads to something that cannot be undone: its name is in the
+    /// failed colour, as the platform writes a destructive action.
     var destructive = false
-    let value: Value
+    let page: SettingsPage
+    @Environment(\.settingsPath) private var path
 
     var body: some View {
-        let color = destructive ? Tone.failed.color : Palette.text
-        NavigationLink(value: value) {
+        Button { path.wrappedValue.append(page) } label: {
             HStack(spacing: Spacing.m) {
                 if let provider {
                     ProviderMark(provider: provider).frame(width: 22)
-                } else if let systemImage {
-                    Glyph(systemImage, color: color).frame(width: 22)
                 }
-                RowLabel(label, color: color)
+                RowLabel(label, color: destructive ? Tone.failed.color : Palette.text)
                 Spacer(minLength: Spacing.m)
                 if let detail {
                     Text(detail)
-                        .type(.subtitle)
+                        .type(.rowTitle, weight: .regular)
                         .foregroundStyle(flag == nil ? Palette.textTertiary : Palette.textSecondary)
                         .lineLimit(1)
                         .flagged(flag)
@@ -109,11 +125,10 @@ struct SettingsLinkRow<Value: Hashable>: View {
     }
 }
 
-/// A row that acts on a tap: a glyph, its name, and a spinner while it works.
+/// A row that acts on a tap: its name, and a spinner while it works.
 struct SettingsButtonRow: View {
     let label: String
-    var systemImage: String?
-    /// It removes or ends something: name and glyph in the failed colour.
+    /// It removes or ends something: its name is in the failed colour.
     var destructive = false
     /// It opens a page outside the app: an arrow at the end says so.
     var external = false
@@ -121,13 +136,9 @@ struct SettingsButtonRow: View {
     let action: () -> Void
 
     var body: some View {
-        let color = destructive ? Tone.failed.color : Palette.text
         Button(action: action) {
             HStack(spacing: Spacing.m) {
-                if let systemImage {
-                    Glyph(systemImage, color: color).frame(width: 22)
-                }
-                RowLabel(label, color: color)
+                RowLabel(label, color: destructive ? Tone.failed.color : Palette.text)
                 Spacer(minLength: Spacing.m)
                 if busy {
                     Spinner(.mini)
@@ -176,7 +187,7 @@ struct SettingsMessage: View {
 
     var body: some View {
         Text(text)
-            .cardCaption(flag: isError ? .failed : nil)
+            .smallPrint(flag: isError ? .failed : nil)
             .padding(.bottom, Spacing.m)
             .accessibilityLabel(isError ? "Error: \(text)" : text)
     }
@@ -234,7 +245,6 @@ struct SettingsEditableRow<Editor: View>: View {
             .accessibilityHint(isEditing ? "Closes the editor" : "Edits it")
             if isEditing {
                 editor
-                    .padding(.horizontal, Layout.cardPadding)
                     .padding(.bottom, Spacing.m)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }

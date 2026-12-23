@@ -7,6 +7,8 @@ import UIKit
 struct VerticalPan: UIGestureRecognizerRepresentable {
     /// Only down, and only once what scrolls under the finger is at its top.
     var leaves = false
+    /// Off, it also lets go of a finger that is down, for good.
+    var isOn = true
     var changed: (_ distance: CGFloat) -> Void
     /// The distance, and the finger's speed in points a second, as it lifts.
     var ended: (_ distance: CGFloat, _ speed: CGFloat) -> Void
@@ -18,6 +20,10 @@ struct VerticalPan: UIGestureRecognizerRepresentable {
         pan.maximumNumberOfTouches = 1
         pan.delegate = context.coordinator
         return pan
+    }
+
+    func updateUIGestureRecognizer(_ pan: UIPanGestureRecognizer, context: Context) {
+        pan.isEnabled = isOn
     }
 
     func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
@@ -52,7 +58,9 @@ struct VerticalPan: UIGestureRecognizerRepresentable {
             guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
             let speed = pan.velocity(in: pan.view)
             guard abs(speed.y) > abs(speed.x) else { return false }
-            return !leaves || speed.y > 0 && scrolls.allSatisfy { $0.contentOffset.y <= 1 - $0.adjustedContentInset.top }
+            guard leaves else { return true }
+            // Where a pull asks for news, it is not the way out.
+            return speed.y > 0 && scrolls.allSatisfy { $0.refreshControl == nil && $0.contentOffset.y <= 1 - $0.adjustedContentInset.top }
         }
     }
 }

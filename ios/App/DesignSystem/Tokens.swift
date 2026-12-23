@@ -53,7 +53,7 @@ nonisolated enum Layout {
     /// The space between the top safe area and a header's controls, and
     /// between the bottom bars and the bottom safe area.
     static let edgeVertical: CGFloat = Spacing.xs
-    /// Pages inside a system sheet (their cards pad 16 again inside).
+    /// Beside code, output and a terminal.
     static let pageMargin: CGFloat = 16
     /// A surface's distance from the screen's edge where it hugs it (a bar
     /// over the keyboard, the panel's deck).
@@ -74,7 +74,7 @@ nonisolated enum Layout {
     static let barInset: CGFloat = 6
     /// Where text in a floating bar starts: on a chip's label.
     static let barText: CGFloat = Spacing.l
-    /// A row in a card of rows.
+    /// A row of settings.
     static let rowHeight: CGFloat = 50
     /// A text field on the content layer.
     static let fieldHeight: CGFloat = 48

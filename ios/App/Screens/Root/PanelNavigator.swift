@@ -62,13 +62,13 @@ struct PanelNavigator: View {
             }
             githubSheet = DemoLaunch.opensGitHub
         }
-        .sheet(item: $settingsSheet) { presentation in
+        .glassSheet($settingsSheet) { presentation in
             SettingsSheet(state: model.settings, actions: model.settingsActions, signOut: {
                 settingsSheet = nil
                 model.appActions.signOut()
             }, startPage: presentation.startPage)
         }
-        .sheet(isPresented: $githubSheet) {
+        .glassSheet(isPresented: $githubSheet) {
             GitHubSheet(state: model.settings.github, actions: model.settingsActions.github)
         }
     }

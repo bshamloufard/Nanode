@@ -195,8 +195,7 @@ judgement made on one screen.
    stays `textStrong` (Lc 77 on both), and only the sign takes the
    signal.
 3. **A destructive action's label.** "Delete account", "Unlink GitHub":
-   the label (and, in a settings row, its glyph) is the failed red on the
-   ordinary neutral fill, as the system's own destructive actions are.
+   the label is the failed red, on the ordinary neutral fill or none, as the system's own destructive actions are.
 4. **A switch that is on** is the done green, as the system's is.
 5. **The user's pointer.** While the user controls the machine, their
    pointer on its screen is an arrow in the user's colour with a small
@@ -276,8 +275,9 @@ never sits on glass: a control inside a bar is a `fill`.
 
 A sheet over a thread or the start page is words on that page, out of focus
 (`glassSheet`): the blur, a grey over it, and under both a cap on how bright
-the page can be, so that text keeps its contrast over a white picture. The
-sheets of settings are still solid `background`, the system's.
+the page can be, so that text keeps its contrast over a white picture.
+Settings are such a sheet too: rows without cards, and what is typed for one
+of them a sheet on that.
 
 - **Glass is clear**: the system's own, with no tint. All of it was smoked
   with a card's grey for a day, and the owner asked for the clear one

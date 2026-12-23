@@ -25,6 +25,10 @@ extension View {
     /// A page with a bar of its own on a glass sheet: the way out is at
     /// the bar's end.
     func leaves() -> some View { modifier(LeaveButton()) }
+
+    /// Neither a pull nor VoiceOver's escape takes the glass sheet away,
+    /// while what was typed on it is being sent.
+    func staysUp(_ stays: Bool) -> some View { modifier(StaysUp(stays: stays)) }
 }
 
 extension EnvironmentValues {
@@ -33,12 +37,15 @@ extension EnvironmentValues {
 }
 
 struct LeaveSheet: Equatable {
+    /// The sheet it closes: one can stand on another.
+    fileprivate var sheet: UUID?
     fileprivate var act: () -> Void = {}
+    fileprivate var hold: (Bool) -> Void = { _ in }
 
     func callAsFunction() { act() }
 
     /// A sheet closes the same way for as long as it is up.
-    static func == (a: LeaveSheet, b: LeaveSheet) -> Bool { true }
+    static func == (a: LeaveSheet, b: LeaveSheet) -> Bool { a.sheet == b.sheet }
 }
 
 private struct OnePage: Identifiable {
@@ -54,6 +61,17 @@ private struct LeaveButton: ViewModifier {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { Button(role: .close) { leave() } }
             }
+    }
+}
+
+private struct StaysUp: ViewModifier {
+    let stays: Bool
+    @Environment(\.leave) private var leave
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: stays, initial: true) { _, stays in leave.hold(stays) }
+            .onDisappear { leave.hold(false) }
     }
 }
 
@@ -98,6 +116,8 @@ private struct GlassPage<Page: View>: View {
     @State private var rise: CGFloat = GlassMotion.rise
     /// How far the finger has pulled it.
     @State private var pull: CGFloat = 0
+    @State private var isHeld = false
+    @State private var id = UUID()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -109,9 +129,9 @@ private struct GlassPage<Page: View>: View {
                 .offset(y: reduceMotion ? 0 : rise + pull)
         }
         .allowsHitTesting(isOpen)
-        .gesture(VerticalPan(leaves: true, changed: { pull = max(0, $0) }, ended: release))
-        .environment(\.leave, LeaveSheet(act: leave))
-        .accessibilityAction(.escape, leave)
+        .gesture(VerticalPan(leaves: true, isOn: !isHeld, changed: { pull = max(0, $0) }, ended: release))
+        .environment(\.leave, LeaveSheet(sheet: id, act: leave, hold: { isHeld = $0 }))
+        .accessibilityAction(.escape) { if !isHeld { leave() } }
         .appTextSizes()
         .presentationBackground(.clear)
         .onAppear { go(isOpen) }

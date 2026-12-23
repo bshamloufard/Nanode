@@ -149,8 +149,8 @@ private struct ArtifactText: View {
         VStack(alignment: .leading, spacing: 0) {
             if truncated {
                 Text("Only the first megabyte is shown.")
-                    .cardCaption(flag: .user)
-                    .padding(.horizontal, Layout.pageMargin)
+                    .smallPrint(flag: .user)
+                    .padding(.horizontal, Layout.edge)
                     .padding(.vertical, Spacing.s)
             }
             if let document {

@@ -4,18 +4,9 @@ import SwiftUI
 struct GitHubSheet: View {
     let state: GitHubState
     let actions: GitHubActions
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            GitHubPage(state: state, actions: actions)
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button(role: .close) { dismiss() }
-                    }
-                }
-        }
-        .appSheet()
+        NavigationStack { GitHubPage(state: state, actions: actions).leaves() }
     }
 }
 
@@ -36,26 +27,21 @@ struct GitHubPage: View {
     private var busy: Bool { linking.phase != .idle && linking.phase != .waitingForCode }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Spacing.xxl) {
-                statusCard
-                if linking.phase == .waitingForCode { pasteCard }
+        SettingsPageScroll(title: "GitHub") { _ in
+            Group {
+                status
+                if linking.phase == .waitingForCode { paste }
                 if !linking.unavailable { buttons }
                 if let message = linking.message {
                     Text(message)
-                        .cardCaption(Palette.textSecondary, flag: linking.messageIsError ? .failed : nil)
+                        .smallPrint(Palette.textSecondary, flag: linking.messageIsError ? .failed : nil)
                         .accessibilityLabel(linking.messageIsError ? "Error: \(message)" : message)
                 }
                 repositories
             }
-            .pageContent()
             .animation(Motion.disclose, value: linking)
         }
-        .scrollDismissesKeyboard(.interactively)
-        .background(Palette.background)
-        .refreshable { actions.refresh() }
-        .navigationTitle("GitHub")
-        .navigationBarTitleDisplayMode(.inline)
+        .pulledForNews(isLoading: state.isRefreshing, load: actions.refresh)
         .onAppear(perform: actions.refresh)
         .onChange(of: linking.phase) { _, phase in
             if phase != .waitingForCode { pasted = "" }
@@ -70,37 +56,14 @@ struct GitHubPage: View {
 
     // MARK: Status
 
-    private var statusCard: some View {
-        HStack(spacing: Spacing.m) {
-            Glyph(state.login == nil ? "link" : "checkmark",
-                  color: state.login == nil ? Palette.textSecondary : Tone.done.color)
-                .frame(width: Layout.fieldHeight, height: Layout.fieldHeight)
-                .background(Palette.raised, in: .circle)
-            VStack(alignment: .leading, spacing: Spacing.xs) {
-                if let login = state.login {
-                    Text("@\(login)")
-                        .type(.headline, weight: .semibold)
-                        .foregroundStyle(Palette.text)
-                    Text("\(state.repoCount) \(state.repoCount == 1 ? "repository" : "repositories") the agent can push to")
-                        .type(.subtitle)
-                        .foregroundStyle(Palette.textSecondary)
-                } else {
-                    Text(state.known ? "Not linked" : "GitHub")
-                        .type(.headline, weight: .semibold)
-                        .foregroundStyle(Palette.text)
-                    Text(linking.unavailable
-                         ? "GitHub linking is not available on this server."
-                         : "Link GitHub to let the agent work on your repositories.")
-                        .type(.subtitle)
-                        .foregroundStyle(Palette.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 0)
-            if state.isRefreshing || busy { Spinner() }
-        }
-        .card(padding: Layout.cardPadding)
-        .accessibilityElement(children: .combine)
+    private var status: some View {
+        let count = "\(state.repoCount) \(state.repoCount == 1 ? "repository" : "repositories") the agent can push to"
+        let unlinked = linking.unavailable
+            ? "GitHub linking is not available on this server."
+            : "Link GitHub to let the agent work on your repositories."
+        return SettingsHeading(
+            title: state.login.map { "@\($0)" } ?? (state.known ? "Not linked" : "GitHub"),
+            detail: state.login == nil ? unlinked : count, busy: state.isRefreshing || busy)
     }
 
     // MARK: Linking
@@ -143,7 +106,7 @@ struct GitHubPage: View {
                 Text(state.login == nil
                      ? "GitHub asks which repositories Nanode may use. Then a Nanode page shows a link code, which comes back to this app. Never give a link code to anyone."
                      : "Add repositories installs Nanode's app on more of them. Refresh access reads again which repositories you can push to.")
-                    .cardCaption()
+                    .smallPrint()
                     .padding(.top, Spacing.xxs)
             }
         }
@@ -157,11 +120,11 @@ struct GitHubPage: View {
                 .foregroundStyle(Palette.textStrong)
             Spacer(minLength: 0)
         }
-        .panel(padding: Spacing.m)
+        .listRow()
     }
 
     /// Only while this page's linking is in progress.
-    private var pasteCard: some View {
+    private var paste: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
             Text("Paste the link code the GitHub page just showed you")
                 .type(.callout)
@@ -186,7 +149,6 @@ struct GitHubPage: View {
                     .disabled(pasted.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
-        .card(padding: Layout.cardPadding)
         .transition(.opacity.combined(with: .move(edge: .top)))
     }
 
@@ -203,7 +165,7 @@ struct GitHubPage: View {
     private var repositories: some View {
         if state.showingCached {
             Text("GitHub did not answer; this is the last list read.")
-                .cardCaption(flag: .user)
+                .smallPrint(flag: .user)
         }
         ForEach(state.installations) { installation in
             SettingsSection(title: installation.account) {
