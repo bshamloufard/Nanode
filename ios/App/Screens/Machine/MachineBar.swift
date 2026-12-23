@@ -61,7 +61,7 @@ struct MachineFoot: View {
             Button(action: confirm) { label("Take control").foregroundStyle(Palette.onPrimary).background(Palette.text, in: .capsule) }
                 .buttonStyle(.press())
         } else if isTurned {
-            Color.clear
+            Spacer()
         } else {
             pill(story.next.title, busy: isBusy, enabled: story.next != .wait, action: act)
         }
