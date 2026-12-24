@@ -20,6 +20,7 @@ final class LiveAppModel: AppModel {
     var machineView: MachineViewState = .idle
     var terminal: TerminalPanelState = .idle
     var artifactViewer: ArtifactViewerState?
+    let liveWords: LiveWords? = LiveWords()
 
     // MARK: What the engine gave us
 
@@ -493,8 +494,15 @@ final class LiveAppModel: AppModel {
             noteDecisions()
             redrawThread()
 
-        case .olderEventsFailed, .streaming, .streamingTexts, .outbox:
+        case .olderEventsFailed, .outbox:
             if take(update) { redrawThread() }
+
+        case .streaming, .streamingTexts:
+            switch open?.apply(update) {
+            case .screen: redrawThread()
+            case .words: liveWords?.show(open?.words ?? [:])
+            case .nothing, nil: break
+            }
 
         case .live(let threadID, let list, _, _):
             guard take(update) else { return }
@@ -516,7 +524,10 @@ final class LiveAppModel: AppModel {
     }
 
     /// Hands an update to the open thread, and says whether it was for it.
-    private func take(_ update: EngineUpdate) -> Bool { open?.apply(update) ?? false }
+    private func take(_ update: EngineUpdate) -> Bool {
+        guard let change = open?.apply(update) else { return false }
+        return change != .nothing
+    }
 
     /// A thread as the list has it.
     private func listed(_ id: UUIDString) -> NanodeThread? { threads.first { $0.id == id } }
@@ -741,6 +752,8 @@ final class LiveAppModel: AppModel {
     }
 
     private func redrawThread() {
+        // The screen is drawn with all the words there are.
+        liveWords?.show([:])
         guard let current = open else {
             thread = nil
             machine.update(threadID: nil, thread: nil, desktop: nil, connection: connection)

@@ -222,6 +222,7 @@ targets:
       - path: App/ViewState/BackgroundState.swift
       - path: App/ViewState/SidebarState.swift
       - path: App/ViewState/ThreadState.swift
+      - path: App/ViewState/LiveWords.swift
       - path: App/ViewState/TimelineState.swift
       - path: App/ViewState/TimelineLayout.swift
       - path: App/ViewState/Folding.swift

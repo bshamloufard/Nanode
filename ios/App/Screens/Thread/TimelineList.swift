@@ -27,9 +27,10 @@ struct TimelineHandlers {
 /// its work is told in a sentence that opens, and the last row is what is
 /// happening now.
 ///
-/// Built for streaming: a lazy stack, stable ids and `Equatable` rows, so
-/// an agent message growing 20 times a second lays out only itself. It
-/// follows the bottom only while the user is already there.
+/// Built for streaming: a lazy stack, stable ids and `Equatable` rows, and
+/// what grows reads its own words (`WithLiveWords`), so an agent message
+/// growing 20 times a second lays out only itself. It follows the bottom
+/// only while the user is already there.
 struct TimelineList: View, Equatable {
     let entries: [TimelineEntry]
     /// What the thread is doing: a row of its own while it is under way.
@@ -235,13 +236,15 @@ private struct TimelineRow: View, Equatable {
     var body: some View {
         switch row.content {
         case .now(let state):
-            NowRow(state: state, isOpen: row.run.map { folding.isOpen(.run($0)) }, toggle: toggleRun,
-                   openPart: handlers.openPart, openTask: handlers.openTask)
+            WithLiveWords(isGrowing: state.isGrowing) { words in
+                NowRow(state: state.with(words), isOpen: row.run.map { folding.isOpen(.run($0)) }, toggle: toggleRun,
+                       openPart: handlers.openPart, openTask: handlers.openTask)
+            }
         case .entry(let entry):
             switch entry {
             case .userMessage(let s): UserBubble(state: s, isOpen: isOpen(s.id), open: { toggle(s.id) }, hold: { page.held = $0 })
             case .trigger(let s): TriggerRow(state: s, isOpen: isOpen, toggle: toggle, hold: { page.held = $0 })
-            case .agentText(let s): AgentTextRow(state: s)
+            case .agentText(let s): WithLiveWords(isGrowing: s.streaming) { AgentTextRow(state: s.with($0)) }
             case .work(let s): WorkSentence(work: s, folding: folding, openTask: handlers.openTask)
             case .approval(let s):
                 ApprovalRow(state: s, page: page, isOpen: isOpen(s.id), toggle: { toggle(s.id) }, replyInstead: handlers.replyInstead)

@@ -76,14 +76,22 @@ nonisolated struct OpenThread {
 
     // MARK: Updates
 
+    /// What of the screen an update changes.
+    enum Change {
+        case nothing
+        /// The words of things still going on, and nothing around them.
+        case words
+        case screen
+    }
+
     /// Takes in an update. Those of another thread, and those that are not
     /// about a thread's content, change nothing.
-    mutating func apply(_ update: EngineUpdate) -> Bool {
+    mutating func apply(_ update: EngineUpdate) -> Change {
         switch update {
         case .threadOpened(let snapshot) where snapshot.threadID == id:
             timeline = ThreadTimeline(events: snapshot.events)
             streaming = [:]
-            hold(snapshot.streaming)
+            _ = hold(snapshot.streaming)
             outbox = snapshot.outbox
             liveDesktop = snapshot.desktop
             tasks = snapshot.tasks
@@ -101,28 +109,52 @@ nonisolated struct OpenThread {
             older = hasOlder ? .more : .none
 
         case .olderEventsFailed(id):
-            guard older == .loading else { return false }
+            guard older == .loading else { return .nothing }
             older = .failed
 
         case .connection(.connected):
-            guard older == .failed else { return false }
+            guard older == .failed else { return .nothing }
             older = .more
 
-        case .streaming(id, let text): hold([text])
-        case .streamingTexts(id, let texts): hold(texts)
+        case .streaming(id, let text): return hold([text])
+        case .streamingTexts(id, let texts): return hold(texts)
         case .outbox(id, let rows): outbox = rows
 
         case .live(id, _, let desktop, let tasks):
             liveDesktop = desktop
             self.tasks = tasks
 
-        default: return false
+        default: return .nothing
         }
-        return true
+        return .screen
     }
 
-    private mutating func hold(_ texts: [StreamingText]) {
-        for text in texts { streaming[text.itemID, default: [:]][text.kind] = text.text }
+    private mutating func hold(_ texts: [StreamingText]) -> Change {
+        var change = Change.nothing
+        for text in texts {
+            if !isMoreWords(text) { change = .screen } else if change == .nothing { change = .words }
+            streaming[text.itemID, default: [:]][text.kind] = text.text
+        }
+        return change
+    }
+
+    /// Whether `text` only makes something on the screen longer. The first
+    /// words of a message do more: until they come there is no message, and
+    /// they end the work before it.
+    private func isMoreWords(_ text: StreamingText) -> Bool {
+        guard let item = timeline.itemEntry(id: text.itemID)?.item, item.state == .open, item.deltaKind == text.kind
+        else { return false }
+        guard case .agentMessage(let start) = item.item.detail else { return true }
+        return (streaming[text.itemID]?[.text] ?? start).isEmpty == text.text.isEmpty
+    }
+
+    /// The whole text so far of each thing that is still going on.
+    var words: [String: String] {
+        var words: [String: String] = [:]
+        for item in timeline.openItems {
+            for kind in item.deltaKinds { words[item.itemID] = streaming[item.itemID]?[kind] }
+        }
+        return words
     }
 
     /// Someone wants the events before the first one: whether to ask.

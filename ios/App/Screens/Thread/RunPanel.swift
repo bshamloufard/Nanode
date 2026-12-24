@@ -48,14 +48,16 @@ struct PanelContent: View {
     /// What the thread's last row says: the panel stands over it.
     @ViewBuilder private var headline: some View {
         if state.connection == .live, let status = state.status, status.isUnderWay {
-            Paced(value: NowRow.Words(.doing(status, joined: false)), pace: NowRow.Words.pace) { words in
-                let title = title(words.text.isEmpty ? status.kind : words.text)
-                if let task = status.taskID {
-                    Button { openTask(task) } label: { title }
-                        .buttonStyle(.press(.row))
-                        .accessibilityHint("Shows the task's output")
-                } else {
-                    title
+            WithLiveWords { live in
+                Paced(value: NowRow.Words(.doing(status.with(live), joined: false)), pace: NowRow.Words.pace) { words in
+                    let title = title(words.text.isEmpty ? status.kind : words.text)
+                    if let task = status.taskID {
+                        Button { openTask(task) } label: { title }
+                            .buttonStyle(.press(.row))
+                            .accessibilityHint("Shows the task's output")
+                    } else {
+                        title
+                    }
                 }
             }
         } else {

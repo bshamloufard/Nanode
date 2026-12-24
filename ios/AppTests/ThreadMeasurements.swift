@@ -1,4 +1,5 @@
 import Foundation
+import NanodeClient
 import NanodeProto
 import NanodeSync
 import Testing
@@ -38,6 +39,27 @@ struct ThreadMeasurements {
         Self.measure("compare two such lists of rows") { #expect(rows == others) }
         let events = log.events
         Self.measure("reduce its last 400 events") { #expect(!ThreadTimeline(events: events.suffix(400)).entries.isEmpty) }
+    }
+
+    /// What a word costs, where the thread is not drawn again for it.
+    @Test func takingInAWordOfALongThread() throws {
+        let (log, item) = try LongThread.make(items: 3_000)
+        var open = OpenThread(id: ThreadLogBuilder.threadID)
+        _ = open.apply(.eventsAppended(threadID: open.id, events: log.events))
+        func say(_ text: String) -> EngineUpdate {
+            .streamingTexts(threadID: open.id, [StreamingText(itemID: item, kind: .text, text: text, base: 0)])
+        }
+        #expect(open.apply(say("Half")) == .screen)
+        let row = AgentTextState(id: item, text: "Half", streaming: true)
+        var said = "Half"
+        Self.measure("take in 1,000 words, and put each in its row", runs: 5) {
+            var taken = 0
+            for n in 0..<1_000 {
+                said += " \(n)"
+                if open.apply(say(said)) == .words, row.with(open.words).text == said { taken += 1 }
+            }
+            #expect(taken == 1_000)
+        }
     }
 
     @Test func splittingALongMessage() {

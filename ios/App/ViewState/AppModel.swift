@@ -5,7 +5,7 @@ import Observation
 ///
 /// Implementations are `@Observable` classes: the UI reads these properties
 /// in its views and SwiftUI tracks them. Keep `thread` separate from the
-/// rest so streaming into it does not touch the sidebar.
+/// rest so what happens in it does not touch the sidebar.
 @MainActor
 protocol AppModel: AnyObject, Observable {
     var session: SessionState { get }
@@ -13,6 +13,9 @@ protocol AppModel: AnyObject, Observable {
     var newThread: NewThreadState { get }
     /// The open thread, or nil for the new-thread screen.
     var thread: ThreadScreenState? { get }
+    /// What the open thread's words have grown to since `thread` was set;
+    /// nil when `thread` is set again with every word.
+    var liveWords: LiveWords? { get }
     var settings: SettingsState { get }
     var toast: ToastState? { get }
     /// The open thread's machine panel: its live view and who holds control.
@@ -33,4 +36,8 @@ protocol AppModel: AnyObject, Observable {
     var terminalActions: TerminalActions { get }
     /// Carries the terminal's output to the emulator on screen.
     var terminalPipe: TerminalPipe { get }
+}
+
+extension AppModel {
+    var liveWords: LiveWords? { nil }
 }

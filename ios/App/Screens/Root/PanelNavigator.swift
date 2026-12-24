@@ -142,7 +142,8 @@ struct SettingsPresentation: Identifiable {
 }
 
 /// The main panel's content: a thread or the new-thread screen.
-/// Reads `model.thread` itself so streaming does not re-render the navigator.
+/// Reads `model.thread` itself so what happens in it does not re-render the
+/// navigator.
 private struct MainPanel: View {
     let model: any AppModel
     let openGitHub: () -> Void
@@ -173,6 +174,7 @@ private struct MainPanel: View {
             }
         }
         .modifier(ThreadChange(id: thread?.id, motion: motion))
+        .environment(model.liveWords)
     }
 }
 
@@ -248,7 +250,7 @@ private struct MachineHost: View {
     private func read(_ thread: ThreadScreenState) -> MachineThread {
         MachineThread(
             id: thread.id, power: thread.power, tasks: thread.tasks,
-            work: reading.work(of: thread, now: motion.machineVisible),
+            work: reading.work(now: motion.machineVisible ? thread.with(model.liveWords?.texts ?? [:]) : nil, of: thread.id),
             isBusy: thread.status?.isUnderWay == true)
     }
 
@@ -269,9 +271,10 @@ private final class WorkReading {
     private var reader = WorkReader()
     private var last = MachineWork()
 
-    func work(of thread: ThreadScreenState, now isSeen: Bool) -> MachineWork {
-        if threadID != thread.id { (threadID, reader, last) = (thread.id, WorkReader(), MachineWork()) }
-        if isSeen { last = MachineWork(thread.entries, status: thread.status, words: reader.words(of:)) }
+    /// `thread` is nil while its machine is out of sight.
+    func work(now thread: ThreadScreenState?, of id: String) -> MachineWork {
+        if threadID != id { (threadID, reader, last) = (id, WorkReader(), MachineWork()) }
+        if let thread { last = MachineWork(thread.entries, status: thread.status, words: reader.words(of:)) }
         return last
     }
 }
