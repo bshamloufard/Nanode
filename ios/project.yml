@@ -272,6 +272,7 @@ targets:
       - path: App/Model/LaunchArgument.swift
       - path: App/Model/Hex.swift
       - path: App/DesignSystem/Forms/Sending.swift
+      - path: App/Screens/Tasks/TaskStopping.swift
     dependencies:
       - package: NanodeKit
         product: NanodeProto
