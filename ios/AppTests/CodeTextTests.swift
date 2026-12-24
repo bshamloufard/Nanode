@@ -79,7 +79,6 @@ import UIKit
                     view.layoutManager.ensureLayout(for: view.textContainer)
                 }
                 #expect(grown.textStorage.isEqual(to: whole.textStorage), "\(step)")
-                #expect(grown.attributedText.isEqual(to: OldCodeMetrics(look, traits: .current).set(document)), "\(step)")
                 #expect(grown.layoutManager.usedRect(for: grown.textContainer) == whole.layoutManager.usedRect(for: whole.textContainer))
                 grown.scrollToEnd()
                 whole.scrollToEnd()
@@ -96,7 +95,7 @@ import UIKit
         return UIGraphicsImageRenderer(bounds: view.bounds, format: format).image { view.layer.render(in: $0.cgContext) }.pngData()
     }
 
-    /// Who reads further up stays there.
+    /// Who reads further up stays there, and so does what they selected.
     @Test func moreOfItMovesNoOne() {
         let metrics = CodeMetrics(.behind, traits: .current), view = view(metrics)
         func document(_ lines: Int) -> CodeDocument {
@@ -105,9 +104,10 @@ import UIKit
         view.show(document(200), metrics: metrics)
         view.scrollToEnd()
         view.contentOffset.y = 900
+        view.selectedRange = NSRange(location: 400, length: 20)
         view.show(document(240), metrics: metrics)
         view.layoutIfNeeded()
-        #expect(view.contentOffset.y == 900)
+        #expect(view.contentOffset.y == 900 && view.selectedRange == NSRange(location: 400, length: 20))
     }
 
     /// Larger type sets all of it again.
@@ -121,31 +121,6 @@ import UIKit
         #expect(grown.textStorage.isEqual(to: fresh.textStorage))
     }
 
-    /// Files and diffs, as they were set before.
-    @Test func codeIsSetAsItWas() throws {
-        let code = String(repeating: "/// A page.\nstruct Page: View {\n\tlet a = \"b\", c = 12\n    @State var isOn = f(true)\n}\n", count: 20)
-        var file = FileDiffState(path: "src/page.swift"), other = FileDiffState(path: "b.txt")
-        file.notes = ["was app.swift"]
-        for (text, kind) in [("Line 40", DiffLineKind.hunk), (" struct Page {", .context), ("-    let a = 1", .removed), ("+\tlet a = 2", .added), ("+", .added)] {
-            file.add(text, kind)
-        }
-        other.add("-gone", .removed)
-        let documents = [
-            CodeDocument(file: code, language: .of(fileName: "a.swift")),
-            CodeDocument(file: code, language: .of(fileName: "a.swift"), firstLine: 40, under: "src/a.swift"),
-            CodeDocument(file: "", language: nil),
-            CodeDocument(DiffState(preface: ["one"], files: [file, other])),
-        ]
-        for look in [CodeLook.behind, .page] {
-            let new = CodeMetrics(look, traits: .current), old = OldCodeMetrics(look, traits: .current)
-            for document in documents {
-                #expect(new.attributed(document).isEqual(to: old.attributed(document)))
-                #expect(new.inset(document) == old.inset(document))
-            }
-            #expect((new.numberAttributes as NSDictionary).isEqual(to: old.numberAttributes))
-        }
-    }
-
     /// So it need not be measured as it is drawn.
     @Test func aNumberIsAsWideAsItsDigits() {
         for look in [CodeLook.behind, .page] {
@@ -157,58 +132,5 @@ import UIKit
                 }
             }
         }
-    }
-
-    /// Prints what code costs on the main thread. Run it optimised.
-    @Test func howLongCodeTakes() {
-        func milliseconds(_ times: Int = 5, _ work: () -> Void) -> String {
-            let best = (0..<times).map { _ in ContinuousClock().measure(work) }.min() ?? .zero
-            return String(format: "%.2f ms", Double(best.components.attoseconds) / 1e15 + Double(best.components.seconds) * 1e3)
-        }
-        let metrics = CodeMetrics(.behind, traits: .current), before = OldCodeMetrics(.behind, traits: .current)
-        let code = String(repeating: "struct Page: View {\n\tlet a = \"b\", c = 12\n    @State var isOn = f(true)\n}\n", count: 1_000)
-        let file = CodeDocument(file: code, language: .of(fileName: "a.swift"))
-        print("MEASURED a file of \(file.spans.count) spans: old \(milliseconds { _ = before.attributed(file) }), new \(milliseconds { _ = metrics.attributed(file) })")
-
-        for count in [1_000, 4_000] {
-            func output(_ lines: Int) -> [CodeRun] {
-                [CodeRun(command: "make", output: (0..<lines).map { "[\($0)] compiling src/module_\($0).c with a few flags, and linked\n" }.joined())]
-            }
-            let documents = (0..<6).map { CodeDocument(output(count + $0 * 20)) }
-            print("MEASURED \(count) lines printed, \(documents[0].text.utf8.count) bytes; the document, off the main thread: \(milliseconds { _ = CodeDocument(output(count)) })")
-            for isNew in [false, true] {
-                let view = view(metrics)
-                view.isLive = true
-                view.textContainerInset = metrics.inset(documents[0])
-                var i = 0
-                func show() {
-                    if isNew { view.show(documents[i], metrics: metrics) } else {
-                        // As it was: all of it, each time.
-                        _ = documents[i].text.hasPrefix(view.textStorage.string)
-                        view.attributedText = before.attributed(documents[i])
-                    }
-                    view.scrollToEnd()
-                    i += 1
-                }
-                show()
-                print("MEASURED 20 more after \(count) lines, \(isNew ? "new" : "old"): \(milliseconds(5, show))")
-            }
-        }
-        let view = view(metrics), changes = CodeDocument(file: code, language: nil)
-        view.show(changes, metrics: metrics)
-        let end = changes.lineStarts[changes.lineCount - 1]
-        print("MEASURED the height over a line: first \(milliseconds(1) { _ = view.height(fromCharacter: end) }), again \(milliseconds { _ = view.height(fromCharacter: end) })")
-        let gutter = (0..<40).map { "\($0 + 100)" as NSString }
-        print("MEASURED 40 numbers measured: old \(milliseconds { for n in gutter { _ = n.size(withAttributes: before.numberAttributes) } }), new \(milliseconds { for n in gutter { _ = n.size(withAttributes: metrics.numberAttributes) } }); attributes alone old \(milliseconds { _ = before.numberAttributes })")
-    }
-}
-
-private extension OldCodeMetrics {
-    /// As a text view keeps it, which puts in the fonts that have what the
-    /// code's does not.
-    @MainActor func set(_ document: CodeDocument) -> NSAttributedString {
-        let view = UITextView(usingTextLayoutManager: false)
-        view.attributedText = attributed(document)
-        return view.attributedText
     }
 }
