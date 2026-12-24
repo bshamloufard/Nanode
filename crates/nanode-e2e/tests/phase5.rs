@@ -14,7 +14,8 @@
 use std::time::Duration;
 
 use base64::Engine as _;
-use nanode_e2e::screen::{self, Frame, Proc, Vnc};
+use nanode_e2e::procs::{self, Proc};
+use nanode_e2e::screen::{self, Frame, Vnc};
 use nanode_e2e::{DEFAULT_BRANCH, Options, REPO_OWNER, System, screen_or_skip, system_or_skip};
 use nanode_fakes::anthropic::script;
 use serde_json::{Value, json};
@@ -212,7 +213,7 @@ fn last_seq(events: &[nanode_e2e::StoredEvent]) -> i64 {
 async fn machine_of(sys: &System, thread: Uuid) -> (std::path::PathBuf, Option<i32>) {
     let machine = sys.only_machine(thread).await;
     let dir = sys.machine_dir(&machine);
-    let group = screen::machine_group(&dir);
+    let group = procs::machine_group(&dir);
     (dir, group)
 }
 
@@ -221,10 +222,10 @@ fn list(procs: &[Proc]) -> String {
 }
 
 /// The directories the machine's running browser holds outside the
-/// machine (see [`screen::browser_temp_dirs`]); there is one.
+/// machine (see [`procs::browser_temp_dirs`]); there is one.
 fn browser_dirs(dir: &std::path::Path, group: Option<i32>) -> Vec<std::path::PathBuf> {
-    let running = screen::screen_processes(dir, group);
-    let dirs = screen::browser_temp_dirs(&running);
+    let running = procs::screen_processes(dir, group);
+    let dirs = procs::browser_temp_dirs(&running);
     assert!(!dirs.is_empty(), "the browser's directories:{}", list(&running));
     dirs
 }
@@ -244,7 +245,7 @@ fn assert_gone(dirs: &[std::path::PathBuf]) {
 async fn stop_and_check_clean(sys: System) {
     let dir = sys.dir();
     sys.stop().await;
-    let left = screen::processes_of(&dir, None);
+    let left = procs::processes_of(&dir, None);
     assert!(left.is_empty(), "processes left behind:{}", list(&left));
     assert!(!dir.exists(), "{} is left behind", dir.display());
 }
@@ -489,13 +490,13 @@ async fn the_agent_sends_a_video() {
     // The recorder and the server are gone; the desktop and browser stay
     // until the thread pauses.
     let (dir, group) = machine_of(&sys, thread).await;
-    let screen_procs = screen::screen_processes(&dir, group);
+    let screen_procs = procs::screen_processes(&dir, group);
     assert!(
         !screen_procs.iter().any(|p| p.screen_part() == Some("recorder")),
         "no recorder after stop:{}",
         list(&screen_procs)
     );
-    let left = screen::processes_of(&dir, group);
+    let left = procs::processes_of(&dir, group);
     assert!(
         !left.iter().any(|p| p.cmdline.contains("http.server")),
         "the agent stopped its server:{}",
@@ -505,7 +506,7 @@ async fn the_agent_sends_a_video() {
     let outside = browser_dirs(&dir, group);
     sys.set_sleep_intervals(1, AWAKE.1).await;
     sys.wait_state(thread, "warm", STATE_LIMIT).await;
-    let left = screen::screen_processes(&dir, group);
+    let left = procs::screen_processes(&dir, group);
     assert!(
         left.is_empty(),
         "nothing of the screen after the pause:{}",
@@ -858,7 +859,7 @@ async fn the_user_takes_control() {
         "the live view's WebSocket no longer opens"
     );
     assert!(vnc.closed_within(EVENT_LIMIT).await, "the open viewer was cut");
-    let left = screen::screen_processes(&dir, group);
+    let left = procs::screen_processes(&dir, group);
     assert!(
         left.is_empty(),
         "nothing of the screen after the pause:{}",
@@ -893,13 +894,13 @@ async fn nothing_runs_without_a_screen_task() {
     )
     .await;
     let (plain_dir, plain_group) = machine_of(&sys, plain).await;
-    let plain_procs = screen::processes_of(&plain_dir, plain_group);
+    let plain_procs = procs::processes_of(&plain_dir, plain_group);
     assert!(
         plain_procs.iter().any(|p| p.name.starts_with("nanoded")),
         "the machine's processes are found (its daemon at least):{}",
         list(&plain_procs)
     );
-    let screen_procs = screen::screen_processes(&plain_dir, plain_group);
+    let screen_procs = procs::screen_processes(&plain_dir, plain_group);
     assert!(
         screen_procs.is_empty(),
         "no screen without a screen task:{}",
@@ -925,7 +926,7 @@ async fn nothing_runs_without_a_screen_task() {
     let calls = tool_calls(&sys, used, 0).await;
     assert!(calls.iter().all(|(_, status, _)| status == "ok"), "{calls:#?}");
     let (used_dir, used_group) = machine_of(&sys, used).await;
-    let running = screen::screen_processes(&used_dir, used_group);
+    let running = procs::screen_processes(&used_dir, used_group);
     let parts: std::collections::BTreeSet<&str> = running.iter().filter_map(Proc::screen_part).collect();
     eprintln!(
         "{NAME}: while the screen thread is idle its machine runs:{}",
@@ -944,7 +945,7 @@ async fn nothing_runs_without_a_screen_task() {
         );
     }
     // The other thread's machine still runs none of it.
-    let screen_procs = screen::screen_processes(&plain_dir, plain_group);
+    let screen_procs = procs::screen_processes(&plain_dir, plain_group);
     assert!(
         screen_procs.is_empty(),
         "the screen is the other machine's:{}",
@@ -964,7 +965,7 @@ async fn nothing_runs_without_a_screen_task() {
     sys.wait_state(plain, "warm", STATE_LIMIT).await;
     sys.wait_state(used, "warm", STATE_LIMIT).await;
     for (thread, dir, group) in [(plain, &plain_dir, plain_group), (used, &used_dir, used_group)] {
-        let left = screen::screen_processes(dir, group);
+        let left = procs::screen_processes(dir, group);
         assert!(
             left.is_empty(),
             "thread {thread}: nothing of a screen after the pause:{}",

@@ -18,6 +18,7 @@ pub mod bins;
 pub mod db;
 pub mod git;
 pub mod nanode;
+pub mod procs;
 pub mod relay;
 pub mod screen;
 pub mod socket;
