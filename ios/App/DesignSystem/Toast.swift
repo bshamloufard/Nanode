@@ -13,7 +13,7 @@ struct ToastView: View {
             .padding(.horizontal, Spacing.l)
             .frame(height: Layout.tapTarget)
             .navGlass(in: .capsule)
-            .elevation(.bar)
+            .elevation()
             .accessibilityAddTraits(.isStaticText)
     }
 }

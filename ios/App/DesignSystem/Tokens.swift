@@ -6,14 +6,14 @@ import UIKit
 // one of these. Changing a value here changes it everywhere.
 //
 // The layers, back to front. Nearer is lighter; that is the whole of depth
-// until something floats (see `Elevation`).
+// until something floats (see `elevation`).
 //
 // 1. Backdrop (`Palette.backdrop`): what panels slide over. The thread list
 //    sits directly on it.
 // 2. Surface (`Palette.background`): a panel or a system sheet.
-// 3. Content: cards, panels, wells and fields (`Surfaces.swift`). Never glass.
-// 4. Navigation: Liquid Glass. Header controls, floating bars, bottom
-//    sheets and the toast, and nothing else. Glass stays clear: it takes no
+// 3. Content: cards, panels and fields (`Surfaces.swift`). Never glass.
+// 4. Navigation: Liquid Glass. Header controls, floating bars and the
+//    toast, and nothing else. Glass stays clear: it takes no
 //    hue and no coloured ring.
 
 /// Corner radii. Every rounded rectangle is continuous (`.rounded(_:)`).
@@ -32,10 +32,6 @@ nonisolated enum Radius {
     static let bar: CGFloat = 28
     /// The trackpad: the largest thing with corners.
     static let pad: CGFloat = 34
-    /// A panel while it is away from its place.
-    static let sheet: CGFloat = 40
-    /// A panel at rest: the display's own corners.
-    static let display: CGFloat = 60
 }
 
 /// Spacing: a 4 pt grid, and between its small steps the halves.
@@ -81,9 +77,6 @@ nonisolated enum Layout {
     static let barButton: CGFloat = 48
     /// One of the things to choose from, and a field among them.
     static let choiceRow: CGFloat = 48
-    /// A round control on a panel's bottom row (the thread list's account
-    /// and new-thread buttons): the large action button's height.
-    static let largeControl: CGFloat = 52
     /// A one-row floating bar.
     static let barHeight: CGFloat = 56
     /// The padding inside a floating bar. A control in it is drawn at 36 pt
@@ -109,37 +102,16 @@ nonisolated enum Layout {
     static let machineTrailing: CGFloat = 24
 }
 
-/// The two shadows: under a floating bar, and under a sheet or a panel.
-///
-/// Only what floats over content casts one. Light comes from above, so a
-/// shadow falls straight down, and it is two layers: a tight one that pins
-/// the edge to what is under it, and a wide one that says how far up the
-/// thing floats. Black only: a shadow never takes a hue and nothing glows.
-enum Elevation {
-    case bar
-    case sheet
-
-    var contact: Double {
-        switch self {
-        case .bar: 0.35
-        case .sheet: 0.45
-        }
-    }
-
-    var ambient: (opacity: Double, radius: CGFloat, y: CGFloat) {
-        switch self {
-        case .bar: (0.32, 12, 6)
-        case .sheet: (0.45, 28, 12)
-        }
-    }
-}
-
 extension View {
-    /// The shadow of something that floats over content.
-    func elevation(_ elevation: Elevation, visible: Bool = true) -> some View {
-        let ambient = elevation.ambient
-        return shadow(color: .black.opacity(visible ? elevation.contact : 0), radius: 1, y: 1)
-            .shadow(color: .black.opacity(visible ? ambient.opacity : 0), radius: ambient.radius, y: ambient.y)
+    /// The one shadow: under a bar, a key's pad or the toast.
+    ///
+    /// Only what floats over content casts one. Light comes from above, so it
+    /// falls straight down, and it is two layers: a tight one that pins the
+    /// edge to what is under it, and a wide one that says how far up the
+    /// thing floats. Black only: a shadow never takes a hue and nothing glows.
+    func elevation() -> some View {
+        shadow(color: .black.opacity(0.35), radius: 1, y: 1)
+            .shadow(color: .black.opacity(0.32), radius: 12, y: 6)
     }
 }
 

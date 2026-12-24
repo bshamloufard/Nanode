@@ -4,7 +4,7 @@ import UIKit
 /// Shows `content` (the live web view, or the demo's sample screen) through a camera.
 ///
 /// The caller gives the stage its frame, keeps `camera.viewport` equal to
-/// that frame's size, and draws the clip, the hairline or focus ring and the
+/// that frame's size, and draws the clip, the hairline and the
 /// corners around it. Every touch on the stage is the stage's: the content
 /// never takes one.
 struct CameraStage<Content: View>: View {

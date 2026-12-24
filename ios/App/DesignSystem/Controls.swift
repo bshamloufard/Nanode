@@ -12,35 +12,19 @@ enum ControlSurface {
     /// The same over a page that does not dim under it, as a thread's
     /// pictures (`navGlass`).
     case smokedGlass
-    /// Inside a card, a bar or a sheet (glass never sits on glass): a
-    /// 36 pt filled circle with a 44 pt target.
-    case fill
     /// Inside a row: the symbol alone, with a 44 pt target.
     case plain
-    /// The one primary action of a place, on the navigation layer: a
-    /// white circle (the primary action button's fill).
-    case primary
 }
 
 extension View {
     /// Draws a glyph as a round control on `surface`. For a `Menu`'s label;
     /// buttons use `IconButton`.
-    /// `diameter` sizes the glass and primary circles: a header's 44 pt, or
-    /// `Layout.largeControl` on a bottom row.
     @ViewBuilder
-    func iconControl(_ surface: ControlSurface = .glass, diameter: CGFloat = Layout.tapTarget) -> some View {
+    func iconControl(_ surface: ControlSurface = .glass) -> some View {
         switch surface {
         case .glass, .smokedGlass:
-            frame(width: diameter, height: diameter)
+            frame(width: Layout.tapTarget, height: Layout.tapTarget)
                 .navGlass(in: .circle, interactive: true, overPictures: surface == .smokedGlass)
-        case .primary:
-            frame(width: diameter, height: diameter)
-                .background(Palette.text, in: .circle)
-        case .fill:
-            frame(width: Layout.control, height: Layout.control)
-                .background(Palette.fill, in: .circle)
-                .frame(width: Layout.tapTarget, height: Layout.tapTarget)
-                .contentShape(.rect)
         case .plain:
             frame(width: Layout.tapTarget, height: Layout.tapTarget)
                 .contentShape(.rect)
@@ -81,13 +65,12 @@ struct Glyph: View {
 struct IconButton<Label: View>: View {
     let label: String
     var surface: ControlSurface = .glass
-    var diameter: CGFloat = Layout.tapTarget
     let action: () -> Void
     @ViewBuilder var glyph: () -> Label
 
     var body: some View {
         Button(action: action) {
-            glyph().iconControl(surface, diameter: diameter)
+            glyph().iconControl(surface)
         }
         .buttonStyle(.press(.icon))
         .accessibilityLabel(label)
@@ -98,26 +81,24 @@ extension IconButton where Label == Glyph {
     /// - Parameters:
     ///   - label: what VoiceOver says.
     init(
-        _ systemName: String, label: String, surface: ControlSurface = .glass,
-        diameter: CGFloat = Layout.tapTarget, action: @escaping () -> Void
+        _ systemName: String, label: String, surface: ControlSurface = .glass, action: @escaping () -> Void
     ) {
-        self.init(label: label, surface: surface, diameter: diameter, action: action) {
-            Glyph(systemName, size: Self.glyphSize(surface, diameter: diameter), color: Self.glyphColor(surface))
+        self.init(label: label, surface: surface, action: action) {
+            Glyph(systemName, size: Self.glyphSize(surface), color: Self.glyphColor(surface))
         }
     }
 
-    private static func glyphSize(_ surface: ControlSurface, diameter: CGFloat) -> IconSize {
+    private static func glyphSize(_ surface: ControlSurface) -> IconSize {
         switch surface {
-        case .glass, .smokedGlass, .primary: diameter > Layout.tapTarget ? .large : .medium
-        case .fill, .plain: .small
+        case .glass, .smokedGlass: .medium
+        case .plain: .small
         }
     }
 
     private static func glyphColor(_ surface: ControlSurface) -> Color {
         switch surface {
         case .plain: Palette.textSecondary
-        case .primary: Palette.onPrimary
-        case .glass, .smokedGlass, .fill: Palette.text
+        case .glass, .smokedGlass: Palette.text
         }
     }
 }
@@ -435,7 +416,7 @@ struct ArrowKey: View {
         .frame(width: Self.padSide, height: Self.padSide)
         .background(Palette.raised, in: .rounded(Radius.bar))
         .outlined(in: .rounded(Radius.bar))
-        .elevation(.bar)
+        .elevation()
         .animation(Motion.pressDown, value: aimed)
         .allowsHitTesting(false)
         .accessibilityHidden(true)

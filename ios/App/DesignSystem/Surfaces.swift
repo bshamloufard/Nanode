@@ -42,14 +42,6 @@ extension View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// A recess for monospaced text: a command, its output, a prompt. It
-    /// is the page's own grey, seen through the card.
-    func well() -> some View {
-        padding(.horizontal, Spacing.m - Spacing.xxs)
-            .padding(.vertical, Spacing.s)
-            .background(Palette.background, in: .rounded(Radius.inset))
-    }
-
     /// A text field on the content layer: one height, one shape.
     func inputField() -> some View {
         foregroundStyle(Palette.text)
@@ -126,7 +118,7 @@ extension View {
     func floatingBar() -> some View {
         frame(minHeight: Layout.barHeight)
             .navGlass(in: .rounded(Radius.bar))
-            .elevation(.bar)
+            .elevation()
     }
 
     /// Places floating bars at the bottom of a panel, on the navigation

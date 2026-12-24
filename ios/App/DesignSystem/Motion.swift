@@ -4,12 +4,12 @@ import SwiftUI
 ///
 /// - SwiftUI navigation uses cubic-bezier(.32,.72,0,1) over 500 ms.
 ///   The thread list uses the interruptible spring in SidebarMotion.
-/// - Things that ask for the user (sheet, toast, control bar) overshoot
-///   slightly: they are arriving, not navigating.
+/// - Things that ask for the user (the toast, a pill, the bar as it opens)
+///   overshoot slightly: they are arriving, not navigating.
 /// - Every press scales to .88–.96 with a springy release.
 /// - Streamed and landing rows rise 14 pt.
-/// - Nothing drifts or loops for decoration: what repeats (a pulsing dot,
-///   a ringing dot, the thinking shimmer) says something is happening.
+/// - Nothing drifts or loops for decoration: what repeats (the working
+///   mark, the thinking shimmer) says something is happening.
 enum Motion {
     /// The navigation curve's control points.
     static let navCurve = (x1: 0.32, y1: 0.72, x2: 0.0, y2: 1.0)
@@ -22,12 +22,7 @@ enum Motion {
         return .timingCurve(navCurve.x1, navCurve.y1, navCurve.x2, navCurve.y2, duration: d)
     }
 
-    /// Things that arrive for the user: sheet, toast, control bar.
-    static func arrive(reduced: Bool = false) -> Animation {
-        reduced ? .easeOut(duration: reducedDuration) : .spring(duration: 0.6, bounce: 0.22)
-    }
-
-    /// A smaller arrival: the toast.
+    /// What arrives for the user: the toast, a pill, the bar as it opens.
     static func pop(reduced: Bool) -> Animation {
         reduced ? .easeOut(duration: reducedDuration) : .spring(duration: 0.5, bounce: 0.3)
     }
@@ -62,7 +57,7 @@ enum Motion {
     /// A row opening or closing in place (an inline editor, a disclosure).
     static let disclose: Animation = .snappy(duration: 0.3)
 
-    /// A change of state: a mark's colour, the focus ring, a card that
+    /// A change of state: a mark's colour, a card that
     /// resolves.
     static let tone: Animation = .easeInOut(duration: 0.6)
 

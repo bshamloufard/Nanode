@@ -1,30 +1,16 @@
 import SwiftUI
 
-/// A state dot: the smallest mark, and where most of the app's colour
-/// lives. Pulsing (the prototype's tern-pulse: opacity 1 → .35, scale
-/// 1 → .8) means something is happening right now.
+/// A state dot: the smallest mark, and where much of the app's colour
+/// lives.
 struct StatusDot: View {
-    /// Beside small text: a header's status line.
-    static let small: CGFloat = 6
-
     var color: Color
-    var size: CGFloat = 8
-    var pulsing = false
-    var period: Double = 1.4
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private static let size: CGFloat = 8
 
     var body: some View {
-        if pulsing && !reduceMotion {
-            // Core Animation runs the pulse (Loops.swift).
-            PulsingDot(color: color, period: period)
-                .frame(width: size, height: size)
-                .accessibilityHidden(true)
-        } else {
-            Circle()
-                .fill(color)
-                .frame(width: size, height: size)
-                .accessibilityHidden(true)
-        }
+        Circle()
+            .fill(color)
+            .frame(width: Self.size, height: Self.size)
+            .accessibilityHidden(true)
     }
 }
 
@@ -171,22 +157,5 @@ private extension Tone {
         case .done: "checkmark.circle.fill"
         case .agent, .user, .idle: "exclamationmark.triangle.fill"
         }
-    }
-}
-
-/// A thin bar filled to a fraction (the month's budget).
-struct Meter: View {
-    let fraction: Double
-    var color: Color = Palette.textSecondary
-
-    var body: some View {
-        GeometryReader { geo in
-            Capsule()
-                .fill(color)
-                .frame(width: geo.size.width * min(1, max(0, fraction)))
-        }
-        .frame(height: 3)
-        .background(Palette.fill, in: .capsule)
-        .accessibilityHidden(true)
     }
 }

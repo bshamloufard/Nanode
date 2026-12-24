@@ -1,12 +1,12 @@
 import SwiftUI
 import UIKit
 
-// The indicators that loop for as long as they are on screen (a pulsing
-// dot, the thinking shimmer), run by Core Animation.
+// The indicators that loop for as long as they are on screen (the thinking
+// shimmer), run by Core Animation.
 //
 // SwiftUI's repeating animations (`phaseAnimator`, `keyframeAnimator`)
 // update the view graph on the main thread every frame they are on screen:
-// at 120 Hz, a frame's work 120 times a second, forever, for a dot. A
+// at 120 Hz, a frame's work 120 times a second, forever, for one word. A
 // swipe then shares the main thread with them and drops frames. Here each
 // loop is handed to Core Animation once, as a repeating animation the
 // render server plays by itself: the main thread does nothing per frame.
@@ -60,61 +60,6 @@ class LoopView: UIView {
         animation.repeatCount = .infinity
         animation.isRemovedOnCompletion = false
         return animation
-    }
-}
-
-// MARK: - A pulsing dot
-
-/// The pulse of `StatusDot`: opacity 1 → .35 and scale 1 → .8 and back,
-/// eased, a whole `period` for the round trip.
-struct PulsingDot: UIViewRepresentable {
-    var color: Color
-    var period: Double
-
-    func makeUIView(context: Context) -> PulsingDotView { PulsingDotView() }
-
-    func updateUIView(_ view: PulsingDotView, context: Context) {
-        view.set(color: UIColor(color), period: period)
-    }
-}
-
-final class PulsingDotView: LoopView {
-    private let dot = CALayer()
-    private var period: Double = 1.4
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        layer.addSublayer(dot)
-    }
-
-    func set(color: UIColor, period: Double) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        dot.backgroundColor = color.cgColor
-        CATransaction.commit()
-        if period != self.period {
-            self.period = period
-            restartLoop()
-        }
-    }
-
-    override var loopLayers: [CALayer] { [dot] }
-
-    override func startLoop() {
-        dot.frame = bounds
-        dot.cornerRadius = min(bounds.width, bounds.height) / 2
-        let opacity = CABasicAnimation(keyPath: "opacity")
-        opacity.fromValue = 1
-        opacity.toValue = 0.35
-        let scale = CABasicAnimation(keyPath: "transform.scale")
-        scale.fromValue = 1
-        scale.toValue = 0.8
-        let pulse = CAAnimationGroup()
-        pulse.animations = [opacity, scale]
-        pulse.duration = period / 2
-        pulse.autoreverses = true
-        pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        dot.add(Self.forever(pulse), forKey: "pulse")
     }
 }
 
