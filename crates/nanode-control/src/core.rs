@@ -43,7 +43,8 @@ pub struct Tunables {
     pub daemon_ping_interval: Duration,
     /// Frames a client socket may have queued before it is closed with 4408.
     pub client_queue: usize,
-    /// How often coalesced deltas are forwarded (about 50 ms).
+    /// The least time between two flushes of coalesced deltas and thread
+    /// patches (about 50 ms).
     pub delta_flush_interval: Duration,
     /// Fresh proxy and git tokens are sent this long after the last ones:
     /// when a third of their 15 minutes is left (daemon-protocol.md), so
