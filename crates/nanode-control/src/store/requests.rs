@@ -153,7 +153,7 @@ impl Store {
                 expires_at: None,
             }),
         )?;
-        let stored = append_into(&mut tx, thread_id, &event, &mut committed).await?;
+        let seq = append_into(&mut tx, thread_id, event, &mut committed).await?;
         sqlx::query(
             "INSERT INTO artifacts (id, thread_id, user_id, kind, title, url, seq) VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
@@ -163,7 +163,7 @@ impl Store {
         .bind(artifact.kind.as_str())
         .bind(&artifact.title)
         .bind(&artifact.url)
-        .bind(stored.seq)
+        .bind(seq)
         .execute(&mut *tx)
         .await?;
         let response = StoredResponse::Ok {

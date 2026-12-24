@@ -485,7 +485,7 @@ async fn busy_notice(
                 message: message.to_owned(),
             }),
         )?;
-        append_into(conn, thread_id, &notice, committed).await?;
+        append_into(conn, thread_id, notice, committed).await?;
     }
     Ok(())
 }
@@ -593,7 +593,7 @@ pub(super) async fn cas_state(
     append_into(
         conn,
         thread_id,
-        &state_event(m.to.clone(), m.reason.clone(), m.detail.clone())?,
+        state_event(m.to.clone(), m.reason.clone(), m.detail.clone())?,
         committed,
     )
     .await?;
@@ -1131,7 +1131,7 @@ impl Store {
                         .to_owned(),
             }),
         )?;
-        append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+        append_into(&mut tx, thread_id, notice, &mut committed).await?;
         tx.commit().await?;
         Ok(Some(committed))
     }
@@ -1353,7 +1353,7 @@ impl Store {
                         .to_owned(),
                 }),
             )?;
-            append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+            append_into(&mut tx, thread_id, notice, &mut committed).await?;
         }
         tx.commit().await?;
         Ok(committed)
@@ -1397,7 +1397,7 @@ impl Store {
                     ),
                 }),
             )?;
-            append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+            append_into(&mut tx, thread_id, notice, &mut committed).await?;
         }
         tx.commit().await?;
         Ok(committed)
@@ -1494,7 +1494,7 @@ impl Store {
                 at_seq,
             }),
         )?;
-        append_into(&mut tx, thread_id, &restored, &mut committed).await?;
+        append_into(&mut tx, thread_id, restored, &mut committed).await?;
         if stale || latest.is_some_and(|l| restore_n < l) {
             let notice = NewEvent::control(
                 None,
@@ -1504,7 +1504,7 @@ impl Store {
                     message: "The thread was restored from an older capsule; later work was lost.".to_owned(),
                 }),
             )?;
-            append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+            append_into(&mut tx, thread_id, notice, &mut committed).await?;
         }
         tx.commit().await?;
         Ok(Some(committed))
@@ -1695,7 +1695,7 @@ impl Store {
                     reason: CancelReason::NoEvents,
                 }),
             )?;
-            append_into(&mut tx, thread_id, &cancelled, &mut committed).await?;
+            append_into(&mut tx, thread_id, cancelled, &mut committed).await?;
         }
         let notice = NewEvent::control(
             None,
@@ -1707,7 +1707,7 @@ impl Store {
                     .to_owned(),
             }),
         )?;
-        append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+        append_into(&mut tx, thread_id, notice, &mut committed).await?;
         sqlx::query("UPDATE threads SET delivered_input_seq = last_input_seq WHERE id = $1")
             .bind(thread_id)
             .execute(&mut *tx)
@@ -2016,7 +2016,7 @@ async fn close_turn_in(
             duration_ms,
         }),
     )?;
-    append_into(conn, thread_id, &completed, committed).await?;
+    append_into(conn, thread_id, completed, committed).await?;
     cancel_turn(conn, thread_id, turn_id, &ResolvedBy::TurnClosed, committed).await?;
     if recovery {
         sqlx::query("UPDATE threads SET recovery_turn_id = $2 WHERE id = $1")

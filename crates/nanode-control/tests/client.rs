@@ -7,7 +7,7 @@ use std::time::Duration;
 use common::{ClientConn, Read, TestApp, WAIT, item, turn_started};
 use nanode_control::store::NewEvent;
 use nanode_proto::EventData;
-use nanode_proto::client::{ClientOp, SendMessage, ServerMsg, Subscribe, close};
+use nanode_proto::client::{ClientOp, SendMessage, ServerMsg, Subscribe, Thread, ThreadPatch, close};
 use nanode_proto::daemon::{DaemonDelta, DaemonToControl};
 use nanode_proto::events::{Notice, NoticeLevel};
 use serde_json::json;
@@ -690,7 +690,7 @@ async fn caught_up_waits_for_a_commit_not_yet_published() {
     let (release, gate) = tokio::sync::oneshot::channel::<()>();
     let core = app.core.clone();
     let commit = tokio::spawn(async move {
-        core.commit_events(thread, move |store| async move {
+        core.commit(thread, move |store| async move {
             let notice = EventData::Notice(Notice {
                 level: NoticeLevel::Info,
                 code: "extension_notify".into(),
@@ -701,7 +701,7 @@ async fn caught_up_waits_for_a_commit_not_yet_published() {
                 .await?;
             // In the database, not yet published.
             let _ = gate.await;
-            Ok(committed)
+            Ok((committed.events[0].seq, committed))
         })
         .await
         .unwrap()
@@ -726,7 +726,7 @@ async fn caught_up_waits_for_a_commit_not_yet_published() {
         "caught_up at {early:?} before the commit was published"
     );
     release.send(()).unwrap();
-    let last = commit.await.unwrap().events[0].seq;
+    let last = commit.await.unwrap();
     let mut seen = Vec::new();
     let caught_up = loop {
         match c.recv_skip_patches().await {
@@ -988,6 +988,98 @@ async fn thread_patches_reach_every_socket_of_the_user() {
         })
         .await;
     assert_eq!(patched["thread"]["id"], thread.to_string());
+}
+
+/// Events that move only a thread's log share its patches (client-protocol.md,
+/// The thread list): fewer patches than events, each newer than the one
+/// before, and the last says where the thread is.
+#[tokio::test]
+async fn a_run_of_events_shares_thread_patches_and_the_last_is_current() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| t.delta_flush_interval = Duration::from_millis(500)).await;
+    let (_, token) = app.user().await;
+    let thread = app.thread(&token).await;
+    let (mut daemon, _) = app.running_daemon(&token, thread).await;
+    let turn = Uuid::new_v4();
+    let input = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    daemon.event(turn_started(1, turn, &[input])).await.unwrap();
+    let mut c = ClientConn::open(&app, &token).await;
+    for n in 2..=41 {
+        daemon
+            .event(item(n, "item.started", turn, &format!("it-{n}"), ""))
+            .await
+            .unwrap();
+    }
+    let stored = app.core.store.thread(thread).await.unwrap().unwrap();
+    let mut revs = Vec::new();
+    let last = c
+        .until(|m| match m {
+            ServerMsg::ThreadPatch(ThreadPatch::Full { thread }) => {
+                revs.push(thread.rev);
+                (thread.last_seq == stored.last_seq).then(|| thread.clone())
+            }
+            _ => None,
+        })
+        .await;
+    // As written: a message's times have milliseconds, a row's microseconds.
+    let written = |thread: &Thread| serde_json::to_value(thread).unwrap();
+    assert_eq!(written(&last), written(&stored.to_api()));
+    assert!(revs.is_sorted_by(|a, b| a < b), "{revs:?}");
+    assert!(revs.len() < 40, "{} patches for 40 events", revs.len());
+}
+
+/// A patch that waits is dropped when a newer one, or the thread's end,
+/// goes before it.
+#[tokio::test]
+async fn a_patch_that_waits_never_follows_a_newer_one_or_the_threads_end() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| t.delta_flush_interval = Duration::from_secs(3600)).await;
+    let (user, token) = app.user().await;
+    let thread = app.thread(&token).await;
+    let mut old = app.core.store.thread(thread).await.unwrap().unwrap();
+    old.rev += 100;
+    let hub = &app.core.hub;
+    let mut c = ClientConn::open(&app, &token).await;
+    // The first flush goes at once; the ones below are this test's.
+    hub.thread_patch_soon(&old);
+    // The thread's own patches, of its wake, are far below these revisions.
+    let mut sent = async |rev: i64| {
+        c.until(|m| match m {
+            ServerMsg::ThreadPatch(ThreadPatch::Full { thread }) => {
+                Some(thread.rev).filter(|rev| *rev >= 100)
+            }
+            ServerMsg::ThreadPatch(ThreadPatch::Deleted { rev, .. }) => Some(-rev),
+            _ => None,
+        })
+        .await
+            == rev
+    };
+    assert!(sent(old.rev).await);
+
+    let mut newer = old.clone();
+    old.rev += 1;
+    newer.rev += 2;
+    hub.thread_patch_soon(&old);
+    hub.thread_patch(&newer);
+    hub.flush();
+    assert!(sent(newer.rev).await);
+
+    newer.rev += 1;
+    hub.thread_patch_soon(&newer);
+    hub.thread_deleted(thread, user, newer.rev + 1);
+    hub.flush();
+    assert!(sent(-(newer.rev + 1)).await);
+    // Whatever is sent next is the next thing the socket hears.
+    newer.rev += 10;
+    hub.thread_patch(&newer);
+    assert!(sent(newer.rev).await);
 }
 
 /// `ready` is a socket's first message even while the user's threads change

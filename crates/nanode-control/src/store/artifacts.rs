@@ -257,10 +257,10 @@ impl Store {
                 expires_at,
             }),
         )?;
-        let stored = append_into(&mut tx, thread_id, &event, &mut committed).await?;
+        let seq = append_into(&mut tx, thread_id, event, &mut committed).await?;
         sqlx::query("UPDATE artifacts SET pending = false, seq = $2, expires_at = $3 WHERE id = $1")
             .bind(artifact_id)
-            .bind(stored.seq)
+            .bind(seq)
             .bind(expires_at)
             .execute(&mut *tx)
             .await?;

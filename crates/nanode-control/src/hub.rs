@@ -26,6 +26,8 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::store::ThreadRow;
+
 /// Identifies one client socket for the life of the process.
 pub type SocketId = u64;
 
@@ -522,8 +524,10 @@ impl ThreadHub {
 #[derive(Debug, Default)]
 struct HubInner {
     threads: HashMap<Uuid, ThreadHub>,
-    /// The threads whose deltas wait for [`Hub::flush_deltas`].
+    /// The threads whose deltas wait for [`Hub::flush`].
     dirty: Vec<Uuid>,
+    /// The newest row of each thread whose patch waits for [`Hub::flush`].
+    unsent_patches: HashMap<Uuid, ThreadRow>,
     /// Open client sockets per user.
     users: HashMap<Uuid, HashMap<SocketId, ClientSink>>,
     /// The socket of each `(user, device)`.
@@ -554,13 +558,31 @@ impl HubInner {
             None => threads.retain(|id, t| !is_unwatched(id, t)),
         }
     }
+
+    /// Send a message to every socket of `user_id`; it is made only if there
+    /// is one.
+    fn send_to_user(&self, user_id: Uuid, msg: impl FnOnce() -> ServerMsg) {
+        let Some(sockets) = self.users.get(&user_id) else {
+            return;
+        };
+        let Some(text) = encode(&msg()) else { return };
+        for sink in sockets.values() {
+            sink.send_text(text.clone());
+        }
+    }
+}
+
+fn full_patch(thread: &ThreadRow) -> ServerMsg {
+    ServerMsg::ThreadPatch(ThreadPatch::Full {
+        thread: Box::new(thread.to_api()),
+    })
 }
 
 /// The hub. Cheap to clone.
 #[derive(Debug, Clone, Default)]
 pub struct Hub {
     inner: Arc<Mutex<HubInner>>,
-    /// Told when the first delta waits for [`Hub::flush_deltas`].
+    /// Told when something waits for [`Hub::flush`].
     flush_wanted: Arc<Notify>,
 }
 
@@ -680,20 +702,28 @@ impl Hub {
     }
 
     /// Send the whole thread to every socket of its owner.
-    pub fn thread_patch(&self, thread: &Thread, user_id: Uuid) {
-        if self.user_socket_count(user_id) == 0 {
+    pub fn thread_patch(&self, thread: &ThreadRow) {
+        let mut inner = self.lock();
+        let says_it_too = |unsent: &ThreadRow| unsent.rev <= thread.rev;
+        if inner.unsent_patches.get(&thread.id).is_some_and(says_it_too) {
+            inner.unsent_patches.remove(&thread.id);
+        }
+        inner.send_to_user(thread.user_id, || full_patch(thread));
+    }
+
+    /// Like [`Hub::thread_patch`], with the next [`Hub::flush`]: of the
+    /// patches until then only the newest is sent (client-protocol.md allows
+    /// it). For changes that nobody waits for.
+    pub fn thread_patch_soon(&self, thread: &ThreadRow) {
+        let mut inner = self.lock();
+        let is_old = |unsent: &ThreadRow| unsent.rev >= thread.rev;
+        if !inner.users.contains_key(&thread.user_id)
+            || inner.unsent_patches.get(&thread.id).is_some_and(is_old)
+        {
             return;
         }
-        let msg = ServerMsg::ThreadPatch(ThreadPatch::Full {
-            thread: Box::new(thread.clone()),
-        });
-        let Some(text) = encode(&msg) else { return };
-        let inner = self.lock();
-        if let Some(sockets) = inner.users.get(&user_id) {
-            for sink in sockets.values() {
-                sink.send_text(text.clone());
-            }
-        }
+        inner.unsent_patches.insert(thread.id, thread.clone());
+        self.flush_wanted.notify_one();
     }
 
     // ---- Subscriptions --------------------------------------------------
@@ -932,14 +962,14 @@ impl Hub {
         }
     }
 
-    /// Resolves when deltas wait for [`Hub::flush_deltas`]. For one caller
-    /// at a time.
+    /// Resolves when something waits for [`Hub::flush`]. For one caller at
+    /// a time.
     pub async fn flush_wanted(&self) {
         self.flush_wanted.notified().await;
     }
 
-    /// Forward the coalesced deltas of every thread.
-    pub fn flush_deltas(&self) {
+    /// Send the coalesced deltas and thread patches.
+    pub fn flush(&self) {
         let mut inner = self.lock();
         for thread_id in std::mem::take(&mut inner.dirty) {
             if let Some(thread) = inner.threads.get_mut(&thread_id)
@@ -947,6 +977,9 @@ impl Hub {
             {
                 thread.flush(thread_id, None);
             }
+        }
+        for thread in std::mem::take(&mut inner.unsent_patches).values() {
+            inner.send_to_user(thread.user_id, || full_patch(thread));
         }
     }
 
@@ -1052,19 +1085,17 @@ impl Hub {
     /// The thread is gone: tell every socket of its owner, and forget what
     /// the hub held for it.
     pub fn thread_deleted(&self, thread_id: Uuid, user_id: Uuid, rev: i64) {
-        let msg = ServerMsg::ThreadPatch(ThreadPatch::Deleted {
-            thread_id,
-            rev,
-            deleted: true,
-        });
         let mut inner = self.lock();
         inner.threads.remove(&thread_id);
-        let Some(text) = encode(&msg) else { return };
-        if let Some(sockets) = inner.users.get(&user_id) {
-            for sink in sockets.values() {
-                sink.send_text(text.clone());
-            }
-        }
+        // Nothing of the thread follows its end.
+        inner.unsent_patches.remove(&thread_id);
+        inner.send_to_user(user_id, || {
+            ServerMsg::ThreadPatch(ThreadPatch::Deleted {
+                thread_id,
+                rev,
+                deleted: true,
+            })
+        });
     }
 }
 
@@ -1345,7 +1376,7 @@ mod tests {
         hub.delta(thread, "it", &DeltaKind::Text, 2, "der");
         hub.delta(thread, "it", &DeltaKind::Text, 5, "stood");
         assert!(hub.flush_wanted().now_or_never().is_some());
-        hub.flush_deltas();
+        hub.flush();
         let Some(ServerMsg::Delta(delta)) = next() else {
             panic!("no delta");
         };

@@ -501,7 +501,7 @@ impl Meter {
 /// when it shows nothing running this makes no query.
 pub async fn tick(core: &Core, due: &DueThreads) -> StoreResult<()> {
     for thread in meter_running(&core.store, due, Utc::now()).await? {
-        core.hub.thread_patch(&thread.to_api(), thread.user_id);
+        core.hub.thread_patch(&thread);
     }
     Ok(())
 }

@@ -502,7 +502,7 @@ impl Store {
                     message: message.to_owned(),
                 }),
             )?;
-            append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+            append_into(&mut tx, thread_id, notice, &mut committed).await?;
         }
         tx.commit().await?;
         Ok(committed)

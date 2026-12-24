@@ -452,15 +452,15 @@ impl Core {
     }
 
     /// Like [`Core::commit`] for work that returns only what it committed.
-    pub async fn commit_events<F, Fut>(&self, thread_id: Uuid, work: F) -> StoreResult<Committed>
+    pub async fn commit_events<F, Fut>(&self, thread_id: Uuid, work: F) -> StoreResult<()>
     where
         F: FnOnce(Store) -> Fut + Send + 'static,
         Fut: Future<Output = StoreResult<Committed>> + Send + 'static,
     {
-        self.commit(thread_id, move |store| async move {
-            let committed = work(store).await?;
-            Ok((committed.clone(), committed))
-        })
+        self.commit(
+            thread_id,
+            move |store| async move { Ok(((), work(store).await?)) },
+        )
         .await
     }
 
@@ -475,7 +475,11 @@ impl Core {
             if thread.state() != nanode_proto::common::ThreadState::Active {
                 self.revoke_live_views(thread_id, "thread not active");
             }
-            self.hub.thread_patch(&thread.to_api(), thread.user_id);
+            if committed.only_log_moved {
+                self.hub.thread_patch_soon(thread);
+            } else {
+                self.hub.thread_patch(thread);
+            }
             if !committed.events.is_empty() {
                 self.push.committed(self, thread.user_id, &committed.events);
             }
@@ -487,7 +491,7 @@ impl Core {
     /// `pauses_at`. Every use outside the event log comes through here.
     pub async fn touch_used(&self, user_id: Uuid, thread_id: Uuid) -> StoreResult<()> {
         if let Some(thread) = self.store.touch_used(user_id, thread_id).await? {
-            self.hub.thread_patch(&thread.to_api(), user_id);
+            self.hub.thread_patch(&thread);
         }
         Ok(())
     }

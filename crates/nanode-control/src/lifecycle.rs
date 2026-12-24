@@ -1537,7 +1537,7 @@ impl Core {
             self.hub.thread_deleted(thread_id, user_id, deleted.rev);
             // The threads started from it lost their `parent_thread_id`.
             for child in &deleted.children {
-                self.hub.thread_patch(&child.to_api(), child.user_id);
+                self.hub.thread_patch(child);
             }
             // The account's deletion goes on once its last thread is gone,
             // without waiting for the reaper.
@@ -1890,11 +1890,11 @@ impl Core {
     /// [`Core::poke`] (any request) or until the next `warm` thread ages,
     /// so an idle service makes no query and can be put to sleep. Beside
     /// it, the sweep's own timer ([`Core::sweep_timer`]) and the forwarding
-    /// of deltas ([`Core::forward_deltas`]).
+    /// of deltas and thread patches ([`Core::forward_coalesced`]).
     pub fn spawn_background(&self) -> tokio::task::JoinHandle<()> {
         let core = self.clone();
         let sweeps = self.clone().sweep_timer();
-        let deltas = self.clone().forward_deltas();
+        let coalesced = self.clone().forward_coalesced();
         let reaper = async move {
             let mut tick = tokio::time::interval(core.config.tick_interval.max(Duration::from_millis(100)));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1939,21 +1939,21 @@ impl Core {
             }
         };
         tokio::spawn(async move {
-            tokio::join!(reaper, sweeps, deltas);
+            tokio::join!(reaper, sweeps, coalesced);
         })
     }
 
-    /// Forward coalesced deltas when there are some, at most once every
-    /// `delta_flush_interval`, until shutdown: a delta after a pause goes at
-    /// once, and nothing runs while none come.
-    async fn forward_deltas(self) {
+    /// Forward coalesced deltas and thread patches when there are some, at
+    /// most once every `delta_flush_interval`, until shutdown: one after a
+    /// pause goes at once, and nothing runs while none come.
+    async fn forward_coalesced(self) {
         let mut may_flush = tokio::time::interval(self.tunables.delta_flush_interval);
         may_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let forward = async {
             loop {
                 self.hub.flush_wanted().await;
                 may_flush.tick().await;
-                self.hub.flush_deltas();
+                self.hub.flush();
             }
         };
         tokio::select! {
