@@ -32,6 +32,12 @@ enum Motion {
         reduced ? .easeOut(duration: reducedDuration) : .spring(duration: 0.5, bounce: 0.3)
     }
 
+    /// What the toast is on its way in and out: a little smaller, a little
+    /// higher. With Reduce Motion it stays where it is and only fades.
+    static func toastAway(reduced: Bool) -> (scale: CGFloat, rise: CGFloat) {
+        reduced ? (1, 0) : (0.9, 16)
+    }
+
     /// The release of a press.
     static let pressRelease: Animation = .spring(duration: 0.3, bounce: 0.5)
     static let pressDown: Animation = .easeOut(duration: 0.12)

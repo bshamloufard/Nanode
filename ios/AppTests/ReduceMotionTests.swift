@@ -9,4 +9,9 @@ struct ReduceMotionTests {
         #expect(Motion.pop(reduced: true) == .easeOut(duration: 0.2))
         #expect(Motion.pop(reduced: false) == .spring(duration: 0.5, bounce: 0.3))
     }
+
+    @Test func theToastOnlyFades() {
+        #expect(Motion.toastAway(reduced: true) == (scale: 1, rise: 0))
+        #expect(Motion.toastAway(reduced: false) == (scale: 0.9, rise: 16))
+    }
 }

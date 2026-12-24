@@ -26,9 +26,13 @@ struct ToastHost: ViewModifier {
 
     /// Under the header's controls, so that both can be read.
     private static let top: CGFloat = 52
-    /// What it is on its way in and out: a little smaller, a little higher.
-    private static let away = (scale: 0.9, rise: CGFloat(16))
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// In and out by the same way.
+    private var arrival: AnyTransition {
+        let away = Motion.toastAway(reduced: reduceMotion)
+        return .opacity.combined(with: .scale(scale: away.scale)).combined(with: .offset(y: -away.rise))
+    }
 
     func body(content: Content) -> some View {
         content
@@ -36,12 +40,7 @@ struct ToastHost: ViewModifier {
                 ZStack {
                     if let visible {
                         ToastView(text: visible.text)
-                            .transition(
-                                .asymmetric(
-                                    insertion: .opacity.combined(with: .scale(scale: Self.away.scale)).combined(with: .offset(y: -Self.away.rise)),
-                                    removal: .opacity.combined(with: .scale(scale: Self.away.scale)).combined(with: .offset(y: -Self.away.rise))
-                                )
-                            )
+                            .transition(arrival)
                             .id(visible.id)
                     }
                 }
