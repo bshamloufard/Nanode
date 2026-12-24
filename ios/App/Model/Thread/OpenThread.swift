@@ -56,7 +56,7 @@ nonisolated struct OpenThread {
         outbox.compactMap { row in
             guard let text = row.text else { return nil }
             var failure: String?
-            if case .failed(let code, let message) = row.state { failure = message.isEmpty ? code.rawValue : message }
+            if case .failed(let code, let message) = row.state { failure = code.words(message) }
             switch row.kind {
             case .message(let message):
                 return PendingSend(clientMsgID: message.clientMsgID, text: text, isSteer: message.mode == .steer, failure: failure)

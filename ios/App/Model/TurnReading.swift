@@ -54,11 +54,16 @@ nonisolated extension TurnCompleted {
 
     /// Why a failed turn failed.
     var failure: String {
-        error.map { $0.message.isEmpty ? $0.code.rawValue : $0.message } ?? "The turn failed"
+        error.map { $0.code.words($0.message) } ?? "The turn failed"
     }
 }
 
 nonisolated extension String {
     /// A branch's ref by the name people use: "refs/heads/main" is "main".
     var branchName: String { hasPrefix("refs/heads/") ? String(dropFirst("refs/heads/".count)) : self }
+}
+
+nonisolated extension ErrorCode {
+    /// What came with the code, or the code where nothing did.
+    func words(_ message: String) -> String { message.isEmpty ? rawValue : message }
 }

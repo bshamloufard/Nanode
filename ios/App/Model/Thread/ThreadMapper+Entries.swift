@@ -190,7 +190,7 @@ nonisolated extension ThreadMapper {
     }
 
     static func noticeText(_ notice: Notice) -> String {
-        notice.message.isEmpty ? notice.code.rawValue : notice.message
+        notice.code.words(notice.message)
     }
 
     static func level(_ level: NanodeProto.NoticeLevel) -> NoticeLevel {
