@@ -55,6 +55,7 @@ use tokio::time::Instant;
 
 use crate::redact::Redactor;
 use crate::socket::LocalReply;
+use crate::sync::lock;
 use crate::term::EnvFn;
 use crate::term::procs::{self, Target};
 use crate::users::Runner;
@@ -251,10 +252,6 @@ pub struct StartParams {
 pub struct Started {
     pub task_id: String,
     pub log_path: PathBuf,
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl State {

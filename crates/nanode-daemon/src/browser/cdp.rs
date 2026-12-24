@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::sync::lock;
+
 /// The largest message read from the browser. A larger one (a page with an
 /// enormous accessibility tree) is skipped and every call waiting fails.
 pub const MAX_MESSAGE: usize = 32 * 1024 * 1024;
@@ -117,12 +119,6 @@ impl Cdp {
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.events.subscribe()
     }
-}
-
-fn lock(
-    waiting: &Waiters,
-) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<Result<Value, String>>>> {
-    waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn fail_all(waiting: &Waiters, why: &str) {

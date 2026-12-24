@@ -31,6 +31,7 @@ mod secrets;
 mod settings;
 mod socket;
 mod state;
+mod sync;
 mod tasks;
 mod term;
 mod tools;

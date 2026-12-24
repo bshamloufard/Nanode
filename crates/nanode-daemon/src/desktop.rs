@@ -63,6 +63,7 @@ use tokio::sync::watch;
 
 pub use bridge::command as bridge_command;
 pub use setup::{Setup, find_program};
+use crate::sync::lock;
 
 use crate::users::Runner;
 use session::Session;
@@ -271,11 +272,7 @@ impl Desktop {
 
     /// Where every start, stop and change of hands is reported.
     pub fn report_to(&self, reporter: impl Fn(DesktopState) + Send + Sync + 'static) {
-        *self
-            .inner
-            .reporter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(reporter));
+        *lock(&self.inner.reporter) = Some(Box::new(reporter));
     }
 
     /// Why this machine cannot run a desktop; `None` when it can.
@@ -552,11 +549,7 @@ impl Desktop {
     /// reports come in the order of the changes and the last one says what
     /// is true.
     fn report(&self, state: &State, reason: &str) {
-        let reporter = self
-            .inner
-            .reporter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reporter = lock(&self.inner.reporter);
         if let Some(report) = reporter.as_ref() {
             report(DesktopState {
                 running: state.running(),
@@ -575,10 +568,7 @@ impl Desktop {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.inner.state)
     }
 }
 

@@ -36,6 +36,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+use crate::sync::lock;
+
 /// The path Claude Code posts to.
 pub const PATH: &str = "/mcp";
 
@@ -568,17 +570,13 @@ impl Server {
     pub fn new_token(&self) -> Secret {
         let bytes: [u8; 32] = rand::random();
         let token = Secret::new(format!("nanode-mcp-{}", hex::encode(bytes)));
-        if let Ok(mut held) = self.token.lock() {
-            *held = Some(token.clone());
-        }
+        *lock(&self.token) = Some(token.clone());
         token
     }
 
     /// No token is taken: the `claude` that held the last one is gone.
     pub fn revoke(&self) {
-        if let Ok(mut held) = self.token.lock() {
-            *held = None;
-        }
+        *lock(&self.token) = None;
     }
 
     /// The `--mcp-config` for a `claude` holding `token`.
@@ -595,9 +593,7 @@ impl Server {
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
-        let Ok(held) = self.token.lock() else {
-            return false;
-        };
+        let held = lock(&self.token);
         match (given, held.as_ref()) {
             (Some(given), Some(held)) => same(given.as_bytes(), held.expose().as_bytes()),
             _ => false,

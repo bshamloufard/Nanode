@@ -33,6 +33,7 @@ use tokio::io::AsyncReadExt;
 use self::cdp::Cdp;
 use self::outline::Target;
 use crate::desktop::Screen;
+use crate::sync::lock;
 use crate::users::Runner;
 
 /// Error codes of the browser tools' answers on the local socket.
@@ -272,7 +273,7 @@ impl Browser {
     pub async fn notes_waiting(&self) -> u64 {
         let mut state = self.state.lock().await;
         state.live().map_or(0, |r| {
-            let notes = r.notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let notes = lock(&r.notes);
             notes.kept.len() as u64 + notes.dropped
         })
     }
@@ -967,17 +968,11 @@ impl Notes {
 
 impl Running {
     fn take_notes(&self) -> Vec<String> {
-        self.notes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        lock(&self.notes).take()
     }
 
     fn stderr_tail(&self) -> String {
-        self.stderr
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock(&self.stderr).clone()
     }
 
     /// Asks the browser to close, then ends its process group. A stop
@@ -1118,11 +1113,7 @@ async fn close_new_tabs(running: &Running) {
                 outline::quoted(&url)
             )
         };
-        running
-            .notes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(note);
+        lock(&running.notes).push(note);
     }
     // `Target.closeTarget` answers when the close has begun; the page goes
     // a little later (its unload runs first). Until then the next call
@@ -1177,10 +1168,7 @@ async fn watch_dialogs(cdp: Cdp, session: String, notes: Arc<Mutex<Notes>>) {
             "Inspector.targetCrashed" => "the page crashed; call browser_open to load it again.".to_owned(),
             _ => continue,
         };
-        notes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(note);
+        lock(&notes).push(note);
     }
 }
 
@@ -1463,7 +1451,7 @@ async fn keep_tail(mut from: tokio::process::ChildStderr, tail: Arc<Mutex<String
         match from.read(&mut buf).await {
             Ok(0) | Err(_) => return,
             Ok(n) => {
-                let mut tail = tail.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut tail = lock(&tail);
                 tail.push_str(&String::from_utf8_lossy(&buf[..n]));
                 if tail.len() > 4096 {
                     let mut cut = tail.len() - 4096;

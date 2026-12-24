@@ -38,6 +38,7 @@ use pty_process::Size;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 
+use crate::sync::lock;
 use crate::users::Runner;
 
 pub use agent::{METHOD as BASH_RUN, serve as serve_bash_run};
@@ -235,10 +236,6 @@ impl Term {
         let mut data = lock(&self.data);
         data.scrollback.make_contiguous().to_vec()
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The bound on unsent output ([`MAX_UNSENT`]), for one connection or one

@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::marks::{Mark, Parser, Piece, Tail, Utf8};
 use super::{Budget, Term, Terminals};
+use crate::sync::lock;
 
 /// The socket method.
 pub const METHOD: &str = "bash.run";
@@ -324,7 +325,7 @@ impl Shell {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, St> {
-        self.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.st)
     }
 
     fn bump(&self) {

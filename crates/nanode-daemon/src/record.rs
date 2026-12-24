@@ -38,6 +38,7 @@ use crate::desktop::Screen;
 use crate::publish::{ControlFn, RunFn};
 use crate::screen::{AGENT_PATH, fit};
 use crate::users::Runner;
+use crate::sync::lock;
 
 /// How long a publish (`artifact.begin`, the upload, `artifact.commit`) may
 /// take in all, across reconnects; under the upload URL's 15 minutes.
@@ -691,10 +692,6 @@ fn clean_title(title: Option<&str>) -> String {
         .filter(|c| !c.is_control())
         .take(MAX_TITLE)
         .collect()
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Reads `ffmpeg -progress` lines and keeps the last `out_time_us`.

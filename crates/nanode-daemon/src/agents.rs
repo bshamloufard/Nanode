@@ -56,6 +56,7 @@ use uuid::Uuid;
 
 use crate::calls::{Calls, SEEN_WAIT};
 use crate::harness::Launch;
+use crate::sync::lock;
 use crate::term::procs::{self, Target};
 use crate::users::Runner;
 
@@ -239,10 +240,6 @@ struct TurnSlot {
     started: usize,
     /// Raised when the turn ends: its children end, its waits too.
     cancel: watch::Sender<bool>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Agents {

@@ -47,6 +47,7 @@ use tokio::sync::{oneshot, watch};
 use super::Screen;
 use super::bridge::{PASSWORD_VAR, READY_LINE, WEB_PATH_VAR};
 use super::setup::{CHILD_PATH, Setup};
+use crate::sync::lock;
 use crate::users::Runner;
 
 /// How long a part may take to say it is ready.
@@ -194,11 +195,7 @@ impl Session {
 
     /// The screen now.
     pub fn screen(&self) -> Screen {
-        self.shared
-            .screen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock(&self.shared.screen).clone()
     }
 
     pub fn web_port(&self) -> u16 {
@@ -403,10 +400,7 @@ async fn supervise(
         if part == Part::Display {
             shared.pgid.store(stack.pgid, Ordering::SeqCst);
             let moved = {
-                let mut screen = shared
-                    .screen
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut screen = lock(&shared.screen);
                 let moved = screen.display != display;
                 screen.display.clone_from(&display);
                 moved
