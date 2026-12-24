@@ -19,21 +19,24 @@ public enum JSONValue: Sendable, Hashable {
 
 extension JSONValue: Codable {
     public init(from decoder: any Decoder) throws {
+        // Every type tried in vain throws an error, which costs more than the
+        // reading, so the commonest come first. The order matters to the
+        // result only for numbers: `Int64` before `Double`.
         let c = try decoder.singleValueContainer()
         if c.decodeNil() {
             self = .null
-        } else if let b = try? c.decode(Bool.self) {
-            self = .bool(b)
-        } else if let i = try? c.decode(Int64.self) {
-            self = .int(i)
-        } else if let d = try? c.decode(Double.self) {
-            self = .double(d)
         } else if let s = try? c.decode(String.self) {
             self = .string(s)
-        } else if let a = try? c.decode([JSONValue].self) {
-            self = .array(a)
         } else if let o = try? c.decode([String: JSONValue].self) {
             self = .object(o)
+        } else if let i = try? c.decode(Int64.self) {
+            self = .int(i)
+        } else if let b = try? c.decode(Bool.self) {
+            self = .bool(b)
+        } else if let a = try? c.decode([JSONValue].self) {
+            self = .array(a)
+        } else if let d = try? c.decode(Double.self) {
+            self = .double(d)
         } else {
             throw DecodingError.dataCorruptedError(in: c, debugDescription: "not a JSON value")
         }
@@ -155,14 +158,4 @@ public enum NanodeJSON {
     public static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         try decoder().decode(type, from: data)
     }
-}
-
-/// A coding key built from any string, for objects whose keys are not
-/// known in advance.
-struct AnyKey: CodingKey, Hashable {
-    var stringValue: String
-    var intValue: Int? { nil }
-    init(_ s: String) { stringValue = s }
-    init?(stringValue: String) { self.stringValue = stringValue }
-    init?(intValue: Int) { nil }
 }

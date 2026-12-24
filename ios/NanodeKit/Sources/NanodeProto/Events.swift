@@ -8,7 +8,9 @@
 ///
 /// `data` is kept verbatim as JSON, so an event of a type this build does
 /// not know, or whose data this build cannot read, is still stored and
-/// applied (it advances the log). ``body`` is the typed view.
+/// applied (it advances the log). ``body`` is the typed view, read once with
+/// the event: the log, the timeline and the screen all use it. Two events are
+/// equal when what was received is.
 public struct Event: Codable, Hashable, Sendable {
     /// The thread the event belongs to.
     public var threadID: UUIDString
@@ -17,12 +19,16 @@ public struct Event: Codable, Hashable, Sendable {
     /// When the event happened at its origin. Not used for ordering.
     public var ts: Timestamp
     /// Dotted type name, such as `item.completed`.
-    public var type: String
+    public var type: String { didSet { body = .read(type: type, data: data, from: data) } }
     /// The agent turn the event belongs to.
     public var turnID: UUIDString?
     /// Type-specific object, as received. Always present; `null` or absent
     /// reads as `{}`.
-    public var data: JSONValue
+    public var data: JSONValue { didSet { body = .read(type: type, data: data, from: data) } }
+    /// The typed view of `type` and `data`. An unknown type is
+    /// ``EventBody/unknown(type:data:)``; a known type whose data cannot be
+    /// read is ``EventBody/invalid(type:data:reason:)``.
+    public private(set) var body: EventBody
 
     public init(
         threadID: UUIDString, seq: Int64, ts: Timestamp, type: String, turnID: UUIDString? = nil,
@@ -34,23 +40,13 @@ public struct Event: Codable, Hashable, Sendable {
         self.type = type
         self.turnID = turnID
         self.data = data.isNull ? .emptyObject : data
+        body = .read(type: type, data: self.data, from: self.data)
     }
 
     /// An event built from its typed body.
     public init(threadID: UUIDString, seq: Int64, ts: Timestamp, turnID: UUIDString? = nil, body: EventBody) throws {
         let (type, data) = try body.parts()
         self.init(threadID: threadID, seq: seq, ts: ts, type: type, turnID: turnID, data: data)
-    }
-
-    /// The typed view of `type` and `data`. An unknown type is
-    /// ``EventBody/unknown(type:data:)``; a known type whose data cannot be
-    /// read is ``EventBody/invalid(type:data:reason:)``. Never fails.
-    public var body: EventBody {
-        do {
-            return try parse()
-        } catch {
-            return .invalid(type: type, data: data, reason: String(describing: error))
-        }
     }
 
     /// The typed view; throws when a known type's data cannot be read.
@@ -75,8 +71,13 @@ public struct Event: Codable, Hashable, Sendable {
         ts = try c.decode(Timestamp.self, forKey: .ts)
         type = try c.decode(String.self, forKey: .type)
         turnID = try c.decodeIfPresent(UUIDString.self, forKey: .turnID)
-        let raw = try c.decodeIfPresent(JSONValue.self, forKey: .data) ?? .emptyObject
-        data = raw.isNull ? .emptyObject : raw
+        if let received = try c.decodeIfPresent(JSONValue.self, forKey: .data) {
+            data = received
+            body = .read(type: type, data: data, from: ReceivedEventData(event: c))
+        } else {
+            data = .emptyObject
+            body = .read(type: type, data: data, from: data)
+        }
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -88,6 +89,40 @@ public struct Event: Codable, Hashable, Sendable {
         try c.encodeIfPresent(turnID, forKey: .turnID)
         try c.encode(data, forKey: .data)
     }
+
+    public static func == (a: Event, b: Event) -> Bool {
+        a.seq == b.seq && a.threadID == b.threadID && a.ts == b.ts && a.type == b.type && a.turnID == b.turnID
+            && a.data == b.data
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(threadID)
+        hasher.combine(seq)
+        hasher.combine(ts)
+        hasher.combine(type)
+        hasher.combine(turnID)
+        hasher.combine(data)
+    }
+}
+
+/// What an event's typed body is read from.
+protocol EventDataSource {
+    func decode<T: Decodable>(as type: T.Type) throws -> T
+}
+
+extension EventDataSource {
+    func decode<T: Decodable>() throws -> T { try decode(as: T.self) }
+}
+
+/// The data as a value.
+extension JSONValue: EventDataSource {}
+
+/// The data in the JSON being decoded: read from there, it is not written
+/// out and parsed a second time.
+private struct ReceivedEventData: EventDataSource {
+    let event: KeyedDecodingContainer<Event.CodingKeys>
+
+    func decode<T: Decodable>(as type: T.Type) throws -> T { try event.decode(type, forKey: .data) }
 }
 
 // MARK: - Typed view
@@ -181,32 +216,45 @@ public enum EventBody: Hashable, Sendable {
     /// Build the typed value from a type and its data. A known type whose
     /// data does not match is an error; an unknown type is not.
     public static func parse(type: String, data: JSONValue) throws -> EventBody {
-        let d: JSONValue = data.isNull ? .emptyObject : data
+        try parse(type: type, data: data, from: data.isNull ? .emptyObject : data)
+    }
+
+    /// The same, never failing: data that does not match is
+    /// ``invalid(type:data:reason:)``.
+    static func read(type: String, data: JSONValue, from source: some EventDataSource) -> EventBody {
+        do {
+            return try parse(type: type, data: data, from: source)
+        } catch {
+            return .invalid(type: type, data: data, reason: String(describing: error))
+        }
+    }
+
+    private static func parse(type: String, data: JSONValue, from source: some EventDataSource) throws -> EventBody {
         switch type {
-        case "message.user": return .messageUser(try d.decode())
-        case "trigger.received": return .triggerReceived(try d.decode())
-        case "turn.started": return .turnStarted(try d.decode())
-        case "input.consumed": return .inputConsumed(try d.decode())
-        case "input.cancelled": return .inputCancelled(try d.decode())
-        case "turn.completed": return .turnCompleted(try d.decode())
-        case "item.started": return .itemStarted(try d.decode(as: ItemEnvelope.self).item)
-        case "item.completed": return .itemCompleted(try d.decode(as: ItemEnvelope.self).item)
-        case "context.compacted": return .contextCompacted(try d.decode())
-        case "approval.requested": return .approvalRequested(try d.decode())
-        case "git.pushed": return .gitPushed(try d.decode())
-        case "approval.resolved": return .approvalResolved(try d.decode())
-        case "artifact.created": return .artifactCreated(try d.decode())
-        case "notice": return .notice(try d.decode())
-        case "thread.created": return .threadCreated(try d.decode())
-        case "thread.state": return .threadState(try d.decode())
-        case "capsule.written": return .capsuleWritten(try d.decode())
-        case "thread.restored": return .threadRestored(try d.decode())
-        case "terminal.opened": return .terminalOpened(try d.decode())
-        case "terminal.closed": return .terminalClosed(try d.decode())
-        case "desktop.state": return .desktopState(try d.decode())
-        case "task.started": return .taskStarted(try d.decode())
-        case "task.ended": return .taskEnded(try d.decode())
-        case "thread.spawned": return .threadSpawned(try d.decode())
+        case "message.user": return .messageUser(try source.decode())
+        case "trigger.received": return .triggerReceived(try source.decode())
+        case "turn.started": return .turnStarted(try source.decode())
+        case "input.consumed": return .inputConsumed(try source.decode())
+        case "input.cancelled": return .inputCancelled(try source.decode())
+        case "turn.completed": return .turnCompleted(try source.decode())
+        case "item.started": return .itemStarted(try source.decode(as: ItemEnvelope.self).item)
+        case "item.completed": return .itemCompleted(try source.decode(as: ItemEnvelope.self).item)
+        case "context.compacted": return .contextCompacted(try source.decode())
+        case "approval.requested": return .approvalRequested(try source.decode())
+        case "git.pushed": return .gitPushed(try source.decode())
+        case "approval.resolved": return .approvalResolved(try source.decode())
+        case "artifact.created": return .artifactCreated(try source.decode())
+        case "notice": return .notice(try source.decode())
+        case "thread.created": return .threadCreated(try source.decode())
+        case "thread.state": return .threadState(try source.decode())
+        case "capsule.written": return .capsuleWritten(try source.decode())
+        case "thread.restored": return .threadRestored(try source.decode())
+        case "terminal.opened": return .terminalOpened(try source.decode())
+        case "terminal.closed": return .terminalClosed(try source.decode())
+        case "desktop.state": return .desktopState(try source.decode())
+        case "task.started": return .taskStarted(try source.decode())
+        case "task.ended": return .taskEnded(try source.decode())
+        case "thread.spawned": return .threadSpawned(try source.decode())
         default: return .unknown(type: type, data: data)
         }
     }
@@ -916,24 +964,15 @@ public struct Item: Codable, Hashable, Sendable {
     /// The item's `kind`.
     public var kind: String { detail.kind }
 
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case id, kind, title
+    }
+
     public init(from decoder: any Decoder) throws {
-        var object = try decoder.singleValueContainer().decode([String: JSONValue].self)
-        func take(_ field: String) throws -> String {
-            guard let value = object.removeValue(forKey: field) else {
-                throw DecodingError.keyNotFound(
-                    AnyKey(field), .init(codingPath: decoder.codingPath, debugDescription: "item has no \(field)"))
-            }
-            guard case .string(let s) = value else {
-                throw DecodingError.typeMismatch(
-                    String.self,
-                    .init(codingPath: decoder.codingPath, debugDescription: "item \(field) is not a string"))
-            }
-            return s
-        }
-        id = try take("id")
-        let kind = try take("kind")
-        title = try take("title")
-        detail = try ItemDetail.parse(kind: kind, fields: object)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        detail = try ItemDetail(kind: try c.decode(String.self, forKey: .kind), from: decoder)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -990,12 +1029,16 @@ public enum ItemDetail: Hashable, Sendable {
         }
     }
 
-    static func parse(kind: String, fields: [String: JSONValue]) throws -> ItemDetail {
+    /// Read the fields that go with `kind` from the item they are part of.
+    init(kind: String, from item: any Decoder) throws {
         switch kind {
-        case "agent_message": .agentMessage(text: try JSONValue.object(fields).decode(as: TextFields.self).text)
-        case "reasoning": .reasoning(text: try JSONValue.object(fields).decode(as: TextFields.self).text)
-        case "tool_call": .toolCall(try JSONValue.object(fields).decode())
-        default: .unknown(kind: kind, fields: fields)
+        case "agent_message": self = .agentMessage(text: try TextFields(from: item).text)
+        case "reasoning": self = .reasoning(text: try TextFields(from: item).text)
+        case "tool_call": self = .toolCall(try ToolCall(from: item))
+        default:
+            var fields = try item.singleValueContainer().decode([String: JSONValue].self)
+            for key in Item.CodingKeys.allCases { fields[key.rawValue] = nil }
+            self = .unknown(kind: kind, fields: fields)
         }
     }
 
