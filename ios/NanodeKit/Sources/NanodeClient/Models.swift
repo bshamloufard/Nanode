@@ -148,6 +148,9 @@ public enum EngineUpdate: Sendable, Hashable {
     /// An open item's whole held text (at most 30 times a second per
     /// thread). An `item.completed` among `eventsAppended` ends it.
     case streaming(threadID: UUIDString, StreamingText)
+    /// The same when several texts grew since the last update: one update,
+    /// so that the interface is drawn once.
+    case streamingTexts(threadID: UUIDString, [StreamingText])
     /// The thread's outbox rows, oldest first, after any change.
     case outbox(threadID: UUIDString, rows: [OutboxRow])
     /// Terminals, the desktop and the background tasks, from `caught_up`,

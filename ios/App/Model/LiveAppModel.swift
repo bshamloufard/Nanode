@@ -544,6 +544,11 @@ final class LiveAppModel: AppModel {
             open?.streaming[text.itemID, default: [:]][text.kind] = text.text
             redrawThread()
 
+        case .streamingTexts(let threadID, let texts):
+            guard open?.id == threadID else { return }
+            for text in texts { open?.streaming[text.itemID, default: [:]][text.kind] = text.text }
+            redrawThread()
+
         case .outbox(let threadID, let rows):
             guard open?.id == threadID else { return }
             open?.outbox = rows

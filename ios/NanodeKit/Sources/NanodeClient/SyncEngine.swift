@@ -782,9 +782,9 @@ public actor SyncEngine {
         open.streamingTimer = nil
         let texts = open.texts(open.changedTexts)
         open.changedTexts.removeAll()
-        guard !texts.isEmpty else { return }
+        guard let first = texts.first else { return }
         open.streamedAt = clock.uptime()
-        for text in texts { emit(.streaming(threadID: open.id, text)) }
+        emit(texts.count == 1 ? .streaming(threadID: open.id, first) : .streamingTexts(threadID: open.id, texts))
     }
 
     private func onResync(_ resync: Resync, connection id: Int) {

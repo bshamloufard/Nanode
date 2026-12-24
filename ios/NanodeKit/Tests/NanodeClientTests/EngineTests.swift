@@ -738,6 +738,32 @@ struct Harness {
         await engine.stop()
     }
 
+    @Test func textsThatGrowTogetherAreOneUpdate() async throws {
+        let h = try await Harness { $0.streamingInterval = .milliseconds(34) }
+        let tid = h.server.addThread(events: 1)
+        try h.storeFirst(1, of: tid)
+        let (engine, updates) = h.engine()
+        await engine.open(tid)
+        await engine.start()
+        try await h.waitLive(engine, tid)
+        h.server.itemStarted(tid, "it_1")
+        h.server.itemStarted(tid, "it_2")
+        h.server.delta(tid, "it_1", offset: 0, "a")
+        try await eventually("first") { updates.streaming.map(\.text) == ["a"] }
+        h.server.delta(tid, "it_2", offset: 0, "x")
+        h.server.delta(tid, "it_1", offset: 1, "b")
+        try await eventually("both held") { await engine.snapshot(threadID: tid)?.streaming.map(\.text) == ["ab", "x"] }
+        h.clock.advance(by: .milliseconds(34))
+        try await eventually("the second flush") { updates.streaming.count == 3 }
+        let last = updates.all.last { if case .streaming = $0 { true } else if case .streamingTexts = $0 { true } else { false } }
+        guard case .streamingTexts(tid, let texts) = last else {
+            Issue.record("two updates for one flush")
+            return
+        }
+        #expect(texts.map(\.itemID) == ["it_1", "it_2"] && texts.map(\.text) == ["ab", "x"])
+        await engine.stop()
+    }
+
     @Test func markReadIsCoalescedHighestWins() async throws {
         let h = try await Harness()
         let tid = h.server.addThread(events: 9)
