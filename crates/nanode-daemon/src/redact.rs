@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, LazyLock, RwLock};
+use std::time::{Duration, Instant};
 
 use aho_corasick::AhoCorasick;
 use serde_json::Value;
@@ -31,10 +32,17 @@ pub const MIN_CHARS: usize = 8;
 /// characters has at least this many bytes.
 const KEY_LEN: usize = 8;
 
-/// How many of the daemon's own token values are kept; the oldest go
-/// first. (A user's secrets are all kept: old values stay for the life of
-/// the daemon.)
-const MAX_TOKENS: usize = 64;
+/// How many of the daemon's own token values are always kept of each name,
+/// however old: the newest. Of the tokens that live long (the session's,
+/// the running harness's) only the newest one or two are ever valid. (A
+/// user's secrets are all kept: old values stay for the life of the
+/// daemon.)
+const KEPT_PER_NAME: usize = 4;
+
+/// How long every token is kept, however many newer ones came. The short
+/// tokens (boot, proxy, git) overlap: each stays valid for its 15 minutes
+/// after the next was given out. A margin on top covers the two clocks.
+const TOKEN_LIFE: Duration = Duration::from_secs(20 * 60);
 
 /// A shared, growing list of values to scrub.
 #[derive(Clone, Default)]
@@ -47,7 +55,9 @@ pub struct Redactor {
 struct Entry {
     value: String,
     name: Arc<str>,
-    token: bool,
+    /// When one of the daemon's own tokens was last given; `None` for a
+    /// secret of the user's.
+    given: Option<Instant>,
 }
 
 #[derive(Clone, Default)]
@@ -74,15 +84,17 @@ impl Redactor {
 
     /// Remembers one of the daemon's own tokens under `name`.
     pub fn add(&self, name: &str, value: &str) {
+        self.add_at(name, value, Instant::now());
+    }
+
+    /// [`Redactor::add`] at `now`, forgetting the tokens that can no
+    /// longer be valid.
+    fn add_at(&self, name: &str, value: &str, now: Instant) {
         self.change(|entries| {
-            if push(entries, name, value, true) {
-                let tokens = entries.iter().filter(|e| e.token).count();
-                if tokens > MAX_TOKENS
-                    && let Some(i) = entries.iter().position(|e| e.token)
-                {
-                    entries.remove(i);
-                }
-            }
+            // A token given again is as new as any: it moves to the end.
+            entries.retain(|e| e.given.is_none() || e.value != value);
+            push(entries, name, value, Some(now));
+            forget_old_tokens(entries, now);
         });
     }
 
@@ -93,9 +105,9 @@ impl Redactor {
         let secrets: Vec<(&str, &str)> = secrets.into_iter().collect();
         self.change(|entries| {
             for (name, value) in secrets {
-                push(entries, name, value, false);
+                push(entries, name, value, None);
                 if let Some(escaped) = json_escaped(value) {
-                    push(entries, name, &escaped, false);
+                    push(entries, name, &escaped, None);
                 }
             }
         });
@@ -210,18 +222,34 @@ impl Redactor {
     }
 }
 
-/// Adds a value unless it is too short or already known. Whether it was added.
-fn push(entries: &mut Vec<Entry>, name: &str, value: &str, token: bool) -> bool {
+/// Adds a value unless it is too short or already known.
+fn push(entries: &mut Vec<Entry>, name: &str, value: &str, given: Option<Instant>) {
     if value.chars().count() < MIN_CHARS || value.len() < KEY_LEN || entries.iter().any(|e| e.value == value)
     {
-        return false;
+        return;
     }
     entries.push(Entry {
         value: value.to_owned(),
         name: Arc::from(name),
-        token,
+        given,
     });
-    true
+}
+
+/// Drops the tokens older than [`TOKEN_LIFE`] that have at least
+/// [`KEPT_PER_NAME`] newer ones of their name.
+fn forget_old_tokens(entries: &mut Vec<Entry>, now: Instant) {
+    let mut newer: HashMap<Arc<str>, usize> = HashMap::new();
+    let mut keep = vec![true; entries.len()];
+    // Tokens lie in the order they were given, so the newest come first
+    // from the end.
+    for (i, entry) in entries.iter().enumerate().rev() {
+        let Some(given) = entry.given else { continue };
+        let newer = newer.entry(Arc::clone(&entry.name)).or_default();
+        keep[i] = *newer < KEPT_PER_NAME || now.duration_since(given) <= TOKEN_LIFE;
+        *newer += 1;
+    }
+    let mut keep = keep.into_iter();
+    entries.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// `value` as it is written inside a JSON string, when that differs.
@@ -482,17 +510,56 @@ mod tests {
     }
 
     #[test]
-    fn old_tokens_go_first_and_secrets_stay() {
+    fn a_token_goes_once_it_is_old_and_replaced_and_secrets_stay() {
         let r = Redactor::default();
         r.add_secrets([("KEEP", "nanode-dummy-keep")]);
-        for i in 0..=MAX_TOKENS {
-            r.add("token", &format!("nanode-dummy-token-{i:04}"));
+        let start = Instant::now();
+        r.add_at("token", "nanode-dummy-first", start);
+        for i in 0..KEPT_PER_NAME {
+            r.add_at("token", &format!("nanode-dummy-token-{i:04}"), start + TOKEN_LIFE);
         }
-        assert_eq!(r.text("nanode-dummy-token-0000"), "nanode-dummy-token-0000");
-        assert_eq!(r.text("nanode-dummy-token-0001"), "[redacted:token]");
+        // Replaced many times over, and still within its life.
+        assert_eq!(r.text("nanode-dummy-first"), "[redacted:token]");
+        let later = start + TOKEN_LIFE + Duration::from_secs(1);
+        r.add_at("other", "nanode-dummy-other", later);
+        assert_eq!(r.text("nanode-dummy-first"), "nanode-dummy-first");
+        // Older than any life, and still the newest of their name.
+        r.add_at("other", "nanode-dummy-other-2", later + TOKEN_LIFE * 100);
+        assert_eq!(r.text("nanode-dummy-token-0000"), "[redacted:token]");
         assert_eq!(r.text("nanode-dummy-keep"), "[redacted:KEEP]");
         assert_eq!(r.find("a nanode-dummy-keep b").as_deref(), Some("KEEP"));
         assert_eq!(r.find("nothing here"), None);
+    }
+
+    #[test]
+    fn a_token_given_again_is_new_again() {
+        let r = Redactor::default();
+        let start = Instant::now();
+        r.add_at("token", "nanode-dummy-again", start);
+        let later = start + TOKEN_LIFE * 2;
+        r.add_at("token", "nanode-dummy-again", later);
+        for i in 0..KEPT_PER_NAME {
+            r.add_at("token", &format!("nanode-dummy-token-{i:04}"), later);
+        }
+        assert_eq!(r.text("nanode-dummy-again"), "[redacted:token]");
+    }
+
+    /// A daemon connected for hours gets a proxy and a git token every ten
+    /// minutes; its session token and the running harness's token are still
+    /// the ones it began with.
+    #[test]
+    fn a_token_still_in_use_outlives_many_newer_ones_of_other_names() {
+        let r = Redactor::default();
+        r.add("session_token", "nanode-dummy-session");
+        r.add("mcp_token", "nanode-dummy-mcp");
+        for i in 0..100 {
+            r.add("proxy_token", &format!("nanode-dummy-proxy-{i:04}"));
+            r.add("git_token", &format!("nanode-dummy-git-{i:04}"));
+        }
+        assert_eq!(
+            r.text("nanode-dummy-session nanode-dummy-mcp nanode-dummy-git-0099"),
+            "[redacted:session_token] [redacted:mcp_token] [redacted:git_token]"
+        );
     }
 
     /// The bound of daemon-protocol.md's best effort, measured: 200 values
