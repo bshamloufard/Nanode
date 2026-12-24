@@ -54,12 +54,14 @@ final class LiveActivityTests: XCTestCase {
         leave(newsEvery: 5)
         let mark = springboard.descendants(matching: .any)["Testing"].firstMatch
         XCTAssertTrue(mark.waitForExistence(timeout: 3))
-        var last = mark.screenshot().pngRepresentation
         for _ in 1...4 {
-            sleep(6)
-            let next = mark.screenshot().pngRepresentation
-            XCTAssertNotEqual(next, last, "The mark stood still")
-            last = next
+            // Each move is waited for: two of them bring the mark back to
+            // where it was.
+            let last = mark.screenshot().pngRepresentation, deadline = Date.now + 12
+            while mark.screenshot().pngRepresentation == last {
+                guard Date.now < deadline else { return XCTFail("The mark stood still") }
+            }
+            sleep(2)
         }
     }
 }
