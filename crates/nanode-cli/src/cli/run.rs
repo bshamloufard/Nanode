@@ -15,12 +15,12 @@ use super::args::NewArgs;
 use super::{Ctx, EXIT_ABORTED, EXIT_FAILED};
 use crate::client::{Connection, Handler};
 use crate::log::{DeltaOutcome, ThreadLog};
-use crate::output::{Printer, line};
+use crate::output::Printer;
 
 /// A created thread and the `client_msg_id` of its first message, if any.
-pub(super) struct Created(pub(super) nanode_proto::client::Thread, Option<String>);
+struct Created(nanode_proto::client::Thread, Option<String>);
 
-pub(super) async fn create(ctx: &Ctx, a: &NewArgs) -> anyhow::Result<Created> {
+async fn create(ctx: &Ctx, a: &NewArgs) -> anyhow::Result<Created> {
     let repo = match &a.repo {
         None => None,
         Some(full) => {
@@ -55,6 +55,12 @@ pub(super) async fn create(ctx: &Ctx, a: &NewArgs) -> anyhow::Result<Created> {
         })
         .await?;
     Ok(Created(thread, client_msg_id))
+}
+
+/// `nanode new`: starts a thread and leaves it.
+pub(super) async fn new(ctx: &Ctx, a: &NewArgs) -> anyhow::Result<()> {
+    let Created(thread, _) = create(ctx, a).await?;
+    ctx.print(&thread, || format!("{} {}", thread.id, thread.title))
 }
 
 /// Follows a thread until the turn one message started ends.
@@ -137,9 +143,7 @@ pub(super) async fn run(ctx: &Ctx, a: &NewArgs) -> anyhow::Result<ExitCode> {
         bail!("run needs a message");
     }
     let Created(thread, client_msg_id) = create(ctx, a).await?;
-    if !ctx.json {
-        line(&format!("thread {}", thread.id));
-    }
+    ctx.say(&format!("thread {}", thread.id));
     let mut watch = RunWatch {
         printer: Printer::new(ctx.json),
         client_msg_id: client_msg_id.unwrap_or_default(),

@@ -1,47 +1,46 @@
 //! `nanode secrets`: the secrets given to the agents of every thread.
 
 use std::io::IsTerminal as _;
-use std::process::ExitCode;
 
 use anyhow::{Context as _, bail};
 use serde_json::json;
 
 use super::Ctx;
 use super::args::SecretsAction;
-use crate::output::{json_line, line};
+use crate::output::{self, line};
 use crate::tty;
 
-pub(super) async fn secrets_command(ctx: &Ctx, action: SecretsAction) -> anyhow::Result<ExitCode> {
+pub(super) async fn secrets(ctx: &Ctx, action: SecretsAction) -> anyhow::Result<()> {
     match action {
         SecretsAction::List => {
             let list = ctx.api.secrets().await?;
             if ctx.json {
-                json_line(&serde_json::to_value(&list)?);
-            } else if list.secrets.is_empty() {
-                line("No secrets.");
-            } else {
-                for s in &list.secrets {
-                    line(&format!("{:<24} set {}", s.name, s.updated_at.to_rfc3339()));
-                }
+                return output::json(&list);
             }
+            if list.secrets.is_empty() {
+                line("No secrets.");
+            }
+            for s in &list.secrets {
+                line(&format!("{:<24} set {}", s.name, s.updated_at.to_rfc3339()));
+            }
+            Ok(())
         }
         SecretsAction::Set { name } => {
             check_secret_name(&name)?;
             let value = read_secret_value(&name).await?;
             ctx.api.put_secret(&name, value).await?;
-            ctx.print(&json!({ "name": name, "saved": true }), |v| {
-                format!("Saved {}.", v["name"].as_str().unwrap_or(""))
-            });
+            ctx.print(&json!({ "name": name, "saved": true }), || {
+                format!("Saved {name}.")
+            })
         }
         SecretsAction::Delete { name } => {
             check_secret_name(&name)?;
             ctx.api.delete_secret(&name).await?;
-            ctx.print(&json!({ "name": name, "deleted": true }), |v| {
-                format!("Deleted {}.", v["name"].as_str().unwrap_or(""))
-            });
+            ctx.print(&json!({ "name": name, "deleted": true }), || {
+                format!("Deleted {name}.")
+            })
         }
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 /// The server checks names too; checking here keeps a name that is not one

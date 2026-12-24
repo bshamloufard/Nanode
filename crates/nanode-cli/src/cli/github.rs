@@ -1,81 +1,78 @@
 //! `nanode github`: linking a GitHub account, and what is linked.
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
-use std::process::ExitCode;
 
 use anyhow::{Context as _, bail};
 use serde_json::json;
 
 use super::Ctx;
 use super::args::GithubAction;
-use crate::output::{json_line, line};
+use crate::output::{self, line};
 
-pub(super) async fn github_command(ctx: &Ctx, action: GithubAction) -> anyhow::Result<ExitCode> {
+pub(super) async fn github(ctx: &Ctx, action: GithubAction) -> anyhow::Result<()> {
     match action {
-        GithubAction::Link { code } => {
-            let code = match code {
-                Some(code) => link_code(&code)?,
-                None => {
-                    let urls = ctx.api.github_install_url().await?;
-                    if ctx.json {
-                        json_line(&serde_json::to_value(&urls)?);
-                    } else {
-                        line(&format!(
-                            "Open one of these in a browser before {} (each works once):\n\n\
-                             To install Nanode's GitHub App, or add repositories to it:\n  {}\n\n\
-                             If your repositories already have the App, to let Nanode see which you can reach:\n  {}\n\n\
-                             The last page shows a link code.",
-                            urls.expires_at.to_rfc3339(),
-                            urls.url.expose(),
-                            urls.authorize_url.expose()
-                        ));
-                    }
-                    read_link_code()?
-                }
-            };
-            match ctx.api.github_link(code).await {
-                Ok(()) => {}
-                Err(e) if e.code() == Some("invalid_request") => bail!(
-                    "the link code did not work: it is used, older than ten minutes, mistyped, or from a \
-                     linking another account started. Run `nanode github link` again"
-                ),
-                Err(e) => return Err(e.into()),
-            }
-            ctx.print(&json!({ "linked": true }), |_| {
-                "Linked. `nanode github repos` lists the repositories.".to_owned()
-            });
-        }
-        GithubAction::Repos => {
-            let repos = ctx.api.github_repos().await?;
-            if ctx.json {
-                json_line(&serde_json::to_value(&repos)?);
-            } else {
-                match &repos.github_login {
-                    None => line("No GitHub account is linked: run `nanode github link`."),
-                    Some(login) => {
-                        line(&format!("GitHub account: {login}"));
-                        let mut any = false;
-                        for installation in &repos.installations {
-                            for r in &installation.repos {
-                                any = true;
-                                line(&format!("  {}/{} ({})", r.owner, r.name, r.default_branch));
-                            }
-                        }
-                        if !any {
-                            line("  No repository is linked.");
-                        }
-                    }
-                }
-            }
-        }
+        GithubAction::Link { code } => link(ctx, code).await,
+        GithubAction::Repos => repos(ctx).await,
         GithubAction::Unlink => {
             ctx.api.github_unlink().await?;
-            ctx.print(&json!({ "unlinked": true }), |_| {
+            ctx.print(&json!({ "unlinked": true }), || {
                 "The GitHub account and its repositories are forgotten.".to_owned()
-            });
+            })
         }
     }
-    Ok(ExitCode::SUCCESS)
+}
+
+/// Finishes a linking with `code`, or starts one and asks for its code.
+async fn link(ctx: &Ctx, code: Option<String>) -> anyhow::Result<()> {
+    let code = match code {
+        Some(code) => link_code(&code)?,
+        None => {
+            let urls = ctx.api.github_install_url().await?;
+            ctx.print(&urls, || {
+                format!(
+                    "Open one of these in a browser before {} (each works once):\n\n\
+                     To install Nanode's GitHub App, or add repositories to it:\n  {}\n\n\
+                     If your repositories already have the App, to let Nanode see which you can reach:\n  {}\n\n\
+                     The last page shows a link code.",
+                    urls.expires_at.to_rfc3339(),
+                    urls.url.expose(),
+                    urls.authorize_url.expose()
+                )
+            })?;
+            read_link_code()?
+        }
+    };
+    match ctx.api.github_link(code).await {
+        Ok(()) => {}
+        Err(e) if e.code() == Some("invalid_request") => bail!(
+            "the link code did not work: it is used, older than ten minutes, mistyped, or from a \
+             linking another account started. Run `nanode github link` again"
+        ),
+        Err(e) => return Err(e.into()),
+    }
+    ctx.print(&json!({ "linked": true }), || {
+        "Linked. `nanode github repos` lists the repositories.".to_owned()
+    })
+}
+
+async fn repos(ctx: &Ctx) -> anyhow::Result<()> {
+    let linked = ctx.api.github_repos().await?;
+    if ctx.json {
+        return output::json(&linked);
+    }
+    let Some(login) = &linked.github_login else {
+        line("No GitHub account is linked: run `nanode github link`.");
+        return Ok(());
+    };
+    line(&format!("GitHub account: {login}"));
+    let mut repos = linked.installations.iter().flat_map(|i| &i.repos).peekable();
+    if repos.peek().is_none() {
+        line("  No repository is linked.");
+    }
+    for r in repos {
+        line(&format!("  {}/{} ({})", r.owner, r.name, r.default_branch));
+    }
+    Ok(())
 }
 
 /// Reads the link code: a prompt on a terminal, else the first line of

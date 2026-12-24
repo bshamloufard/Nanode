@@ -8,6 +8,7 @@ use std::ops::ControlFlow;
 use chrono::{DateTime, Utc};
 use nanode_proto::common::{DeltaKind, TaskInfo};
 use nanode_proto::events::{Delta, Event, EventData, ItemDetail, ToolCall, ToolChannel, TriggerSource};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::client::Handler;
@@ -51,6 +52,19 @@ pub fn json_line(value: &Value) {
     line(&value.to_string());
 }
 
+/// Writes `value` as one line of JSON, its keys in order.
+pub fn json(value: &impl Serialize) -> anyhow::Result<()> {
+    json_line(&serde_json::to_value(value)?);
+    Ok(())
+}
+
+/// Writes text to stdout as it is, with no newline of its own.
+pub fn raw_text(text: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
 fn indent(text: &str, prefix: &str) -> String {
     text.lines()
         .map(|l| format!("{prefix}{l}"))
@@ -58,7 +72,7 @@ fn indent(text: &str, prefix: &str) -> String {
         .join("\n")
 }
 
-/// `$1.23` from micro-dollars.
+/// `$1.2345` from micro-dollars.
 pub fn dollars(micros: i64) -> String {
     format!("${:.4}", micros as f64 / 1_000_000.0)
 }
