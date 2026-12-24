@@ -536,9 +536,17 @@ final class LiveAppModel: AppModel {
             noteDecisions()
             redrawThread()
 
+        case .olderEventsFailed:
+            break
+
         case .streaming(let threadID, let text):
             guard open?.id == threadID else { return }
             open?.streaming[text.itemID, default: [:]][text.kind] = text.text
+            redrawThread()
+
+        case .streamingTexts(let threadID, let texts):
+            guard open?.id == threadID else { return }
+            for text in texts { open?.streaming[text.itemID, default: [:]][text.kind] = text.text }
             redrawThread()
 
         case .outbox(let threadID, let rows):

@@ -71,23 +71,26 @@ public struct Held: Sendable, Hashable {
     /// Whether nothing is held.
     public var isEmpty: Bool { length == 0 }
 
-    mutating func replace(base: Int64, text: String) {
-        self = Held(base: base, text: text)
-    }
-
-    /// Cut the text to its first `keep` scalars and append `more`. Returns
-    /// whether anything was cut.
-    mutating func cutAndAppend(keep: Int, _ more: String) -> Bool {
-        let view = text.unicodeScalars
-        let cut = view.index(view.startIndex, offsetBy: keep, limitedBy: view.endIndex) ?? view.endIndex
-        let rewound = cut < view.endIndex
-        if rewound {
+    /// Take in the text of a delta (events.md, guarantee 10).
+    mutating func apply(offset: Int64, _ more: String) -> DeltaOutcome {
+        if offset > length { return .gap }
+        if offset < base {
+            // Starts before the window the client holds: everything held is
+            // after it, so the delta replaces it.
+            self = Held(base: offset, text: more)
+            return .rewound
+        }
+        // Nearly every delta continues the text. Only one that does not has
+        // its place counted from the start.
+        let rewinds = offset < length
+        if rewinds {
+            scalars = Int(offset - base)
+            let cut = text.unicodeScalars.index(text.startIndex, offsetBy: scalars)
             text.unicodeScalars.removeSubrange(cut...)
-            scalars = keep
         }
         text += more
         scalars += more.unicodeScalars.count
-        return rewound
+        return rewinds ? .rewound : .appended
     }
 }
 
@@ -171,23 +174,21 @@ public struct ThreadLog: Sendable {
 
     /// An `event`.
     public mutating func onEvent(_ event: Event) -> EventOutcome {
-        guard let last = lastApplied else { return .ignored }
-        let outcome: EventOutcome
-        if event.seq <= last {
-            outcome = .duplicate
-        } else if event.seq == last + 1 {
-            outcome = .applied
-        } else if phase == .subscribing || phase == .idle {
-            // Left over from the subscription being replaced; the new one
-            // replays from `last`.
-            outcome = .ignored
-        } else {
-            outcome = .gap(expected: last + 1, got: event.seq)
-        }
-        if outcome == .applied {
-            append(event)
-        }
+        let outcome = outcome(of: event)
+        if outcome == .applied { append(event) }
         return outcome
+    }
+
+    /// What ``onEvent(_:)`` would make of an event, with nothing applied: a
+    /// client that keeps its log on disk stores an event before applying it.
+    public func outcome(of event: Event) -> EventOutcome {
+        guard let last = lastApplied else { return .ignored }
+        if event.seq <= last { return .duplicate }
+        if event.seq == last + 1 { return .applied }
+        // Left over from the subscription being replaced; the new one
+        // replays from `last`.
+        if phase == .subscribing || phase == .idle { return .ignored }
+        return .gap(expected: last + 1, got: event.seq)
     }
 
     /// `caught_up`: the snapshot of open items. Returns a gap when the
@@ -213,18 +214,10 @@ public struct ThreadLog: Sendable {
     /// A `delta` (events.md, guarantee 10).
     public mutating func onDelta(_ delta: Delta) -> DeltaOutcome {
         if phase != .live || completedItemIDs.contains(delta.itemID) { return .ignored }
-        let key = HeldKey(itemID: delta.itemID, kind: delta.kind)
-        var held = open[key] ?? Held()
-        defer { open[key] = held }
-        if delta.offset > held.length { return .gap }
-        if delta.offset < held.base {
-            // Starts before the window the client holds: everything held is
-            // after it, so the delta replaces it.
-            held.replace(base: delta.offset, text: delta.text)
-            return .rewound
-        }
-        let keep = Int(clamping: delta.offset - held.base)
-        return held.cutAndAppend(keep: keep, delta.text) ? .rewound : .appended
+        // In place: a copy of the held text for every delta would make a
+        // message cost its length squared.
+        return open[HeldKey(itemID: delta.itemID, kind: delta.kind), default: Held()]
+            .apply(offset: delta.offset, delta.text)
     }
 
     mutating func append(_ event: Event) {
@@ -427,18 +420,26 @@ extension ThreadLog {
     /// A page fetched with `after_seq`, in ascending order. Each event is
     /// applied by the same rule as ``onEvent(_:)``, whatever the phase; the
     /// first one past the next `seq` stops the page.
+    @discardableResult
     public mutating func applyPage(_ page: [Event]) -> PageResult {
+        let result = result(ofPage: page)
+        for event in result.applied { append(event) }
+        return result
+    }
+
+    /// What ``applyPage(_:)`` would make of a page, with nothing applied:
+    /// `applied` is then what to store first.
+    public func result(ofPage page: [Event]) -> PageResult {
         var result = PageResult()
-        guard lastApplied != nil else {
+        guard var last = lastApplied else {
             result.positionUnknown = !page.isEmpty
             return result
         }
         for event in page {
-            let last = lastApplied!
             if event.seq <= last {
                 result.duplicates += 1
             } else if event.seq == last + 1 {
-                append(event)
+                last = event.seq
                 result.applied.append(event)
             } else {
                 result.gap = SeqGap(expected: last + 1, got: event.seq)

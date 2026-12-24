@@ -22,6 +22,7 @@ struct Harness {
         api = APIClient(config: server.config, auth: auth, http: server.httpTransport, clock: clock)
         self.store = try store ?? Store()
         options.streamingInterval = .zero
+        options.readDelay = .zero
         configure(&options)
         try await auth.signIn(email: "dev@example.test", password: "pw-dev")
     }
@@ -101,6 +102,49 @@ struct Harness {
         #expect(report.storedRange == 1...10)
         // Every applied event reached the interface once, in order.
         #expect(updates.appended.map(\.seq) == Array(3...10))
+        await engine.stop()
+    }
+
+    @Test func aReplayIsStoredAndShownABatchAtATime() async throws {
+        let h = try await Harness { $0.replayBatch = 4 }
+        let tid = h.server.addThread(events: 12)
+        try h.storeFirst(2, of: tid)
+        let (engine, updates) = h.engine()
+        await engine.open(tid)
+        await engine.start()
+        try await h.waitLive(engine)
+        try await eventually("caught up") {
+            updates.all.contains { if case .live = $0 { true } else { false } }
+        }
+        let batches = updates.all.compactMap { update -> [Int64]? in
+            if case .eventsAppended(tid, let events) = update { events.map(\.seq) } else { nil }
+        }
+        #expect(batches == [[3, 4, 5, 6], [7, 8, 9, 10], [11, 12]])
+        #expect(try h.storedSeqs(tid) == Array(1...12))
+        await engine.stop()
+    }
+
+    /// Nothing is shown, or counted as applied, that the store did not take.
+    @Test func aBatchTheStoreRefusesIsReplayedAgain() async throws {
+        let h = try await Harness { $0.replayBatch = 4 }
+        let tid = h.server.addThread(events: 10)
+        try h.storeFirst(2, of: tid)
+        let (engine, updates) = h.engine()
+        await engine.open(tid)
+        h.store.failAfterEventInsert = true
+        await engine.start()
+        try await eventually("waiting to reconnect") {
+            if case .waiting = await engine.connectionState { true } else { false }
+        }
+        #expect(updates.appended.isEmpty)
+        #expect(await engine.snapshot(threadID: tid)?.lastApplied == 2)
+        #expect(try h.storedSeqs(tid) == [1, 2])
+        h.store.failAfterEventInsert = false
+        try await h.reconnect(engine)
+        try await h.waitLive(engine, tid)
+        #expect(h.server.subscribes(tid) == [2, 2])
+        try await eventually("shown once") { updates.appended.map(\.seq) == Array(3...10) }
+        #expect(try h.storedSeqs(tid) == Array(1...10))
         await engine.stop()
     }
 
@@ -205,7 +249,9 @@ struct Harness {
         // Caught up with nothing held: the newest page is fetched by itself.
         try await eventually("newest page") { try h.storedSeqs(tid) == Array(1...10) }
         #expect(await engine.snapshot(threadID: tid)?.events.map(\.seq) == Array(1...10))
-        #expect(updates.all.contains { if case .eventsPrepended(_, let e, false) = $0 { e.count == 10 } else { false } })
+        try await eventually("shown") {
+            updates.all.contains { if case .eventsPrepended(_, let e, false) = $0 { e.count == 10 } else { false } }
+        }
         #expect(try await engine.verify(tid).ok)
         await engine.stop()
     }
@@ -616,6 +662,25 @@ struct Harness {
         #expect(try h.storedSeqs(tid) == Array(1...12))
     }
 
+    /// The screen shows a spinner, and asks for nothing more, until the
+    /// engine says the page came or did not.
+    @Test func aFailedOlderPageIsSaidAndCanBeAskedAgain() async throws {
+        let h = try await Harness { $0.openEventsLimit = 3 }
+        let tid = h.server.addThread(events: 12)
+        try h.store.upsertThread(h.server.thread(tid)!)
+        try h.store.prepend(threadID: tid, events: Array(h.server.events(tid)[9...]), positionIfEmpty: 12)
+        let (engine, updates) = h.engine()
+        await engine.open(tid)
+        h.server.update { $0.eventsFailure = 400 }
+        await engine.loadOlder(tid)
+        try await eventually("the end of the failed page") { updates.all.contains(.olderEventsFailed(threadID: tid)) }
+        #expect(await engine.snapshot(threadID: tid)?.events.first?.seq == 10)
+        h.server.update { $0.eventsFailure = nil }
+        await engine.loadOlder(tid)
+        #expect(await engine.snapshot(threadID: tid)?.events.map(\.seq) == Array(1...12))
+        #expect(updates.all.filter { $0 == .olderEventsFailed(threadID: tid) }.count == 1)
+    }
+
     @Test func verifyReportsTheFirstDifference() async throws {
         let h = try await Harness()
         let tid = h.server.addThread(events: 4)
@@ -674,6 +739,32 @@ struct Harness {
         await engine.stop()
     }
 
+    @Test func textsThatGrowTogetherAreOneUpdate() async throws {
+        let h = try await Harness { $0.streamingInterval = .milliseconds(34) }
+        let tid = h.server.addThread(events: 1)
+        try h.storeFirst(1, of: tid)
+        let (engine, updates) = h.engine()
+        await engine.open(tid)
+        await engine.start()
+        try await h.waitLive(engine, tid)
+        h.server.itemStarted(tid, "it_1")
+        h.server.itemStarted(tid, "it_2")
+        h.server.delta(tid, "it_1", offset: 0, "a")
+        try await eventually("first") { updates.streaming.map(\.text) == ["a"] }
+        h.server.delta(tid, "it_2", offset: 0, "x")
+        h.server.delta(tid, "it_1", offset: 1, "b")
+        try await eventually("both held") { await engine.snapshot(threadID: tid)?.streaming.map(\.text) == ["ab", "x"] }
+        h.clock.advance(by: .milliseconds(34))
+        try await eventually("the second flush") { updates.streaming.count == 3 }
+        let last = updates.all.last { if case .streaming = $0 { true } else if case .streamingTexts = $0 { true } else { false } }
+        guard case .streamingTexts(tid, let texts) = last else {
+            Issue.record("two updates for one flush")
+            return
+        }
+        #expect(texts.map(\.itemID) == ["it_1", "it_2"] && texts.map(\.text) == ["ab", "x"])
+        await engine.stop()
+    }
+
     @Test func markReadIsCoalescedHighestWins() async throws {
         let h = try await Harness()
         let tid = h.server.addThread(events: 9)
@@ -681,19 +772,91 @@ struct Harness {
         await engine.start()
         try await h.waitLive(engine)
         for seq: Int64 in [3, 7, 5, 9, 2] { await engine.markRead(threadID: tid, seq: seq) }
-        try await eventually("read") {
-            h.server.httpTransport.requests.filter { $0.url?.path.hasSuffix("/read") == true }
-                .compactMap { $0.httpBody.flatMap { try? NanodeJSON.decode(MarkReadRequest.self, from: $0) }?.seq }
-                .last == 9
-        }
-        let seqs = h.server.httpTransport.requests.filter { $0.url?.path.hasSuffix("/read") == true }
-            .compactMap { $0.httpBody.flatMap { try? NanodeJSON.decode(MarkReadRequest.self, from: $0) }?.seq }
+        try await eventually("read") { h.server.reads.last == 9 }
+        let seqs = h.server.reads
         // Never backwards, never twice; a lower one after a higher is not sent.
         #expect(seqs == seqs.sorted() && Set(seqs).count == seqs.count)
         #expect(seqs.first == 3)
         await engine.markRead(threadID: tid, seq: 4)
         await settle()
-        #expect(h.server.httpTransport.requests.filter { $0.url?.path.hasSuffix("/read") == true }.count == seqs.count)
+        #expect(h.server.reads == seqs)
+        await engine.stop()
+    }
+
+    /// A turn of many events is one request a second, not one an event.
+    @Test func aReadPositionWaitsForAHigherOne() async throws {
+        let h = try await Harness { $0.readDelay = .seconds(1) }
+        let tid = h.server.addThread(events: 9)
+        let (engine, _) = h.engine()
+        await engine.start()
+        try await h.waitLive(engine)
+        for seq: Int64 in [3, 5, 7] { await engine.markRead(threadID: tid, seq: seq) }
+        try await eventually("the delay") { h.clock.deadlines.contains(.seconds(1)) }
+        await settle()
+        #expect(h.server.reads.isEmpty)
+        // The wait is not begun again by each one, or a busy thread would
+        // never be read.
+        h.clock.advance(by: .milliseconds(600))
+        await engine.markRead(threadID: tid, seq: 8)
+        h.clock.advance(by: .milliseconds(400))
+        try await eventually("the highest") { h.server.reads == [8] }
+        await engine.markRead(threadID: tid, seq: 9)
+        try await eventually("a second delay") { h.clock.deadlines.contains(.seconds(1)) }
+        #expect(h.server.reads == [8])
+        h.clock.advance(by: .seconds(1))
+        try await eventually("the last one") { h.server.reads == [8, 9] }
+        await engine.stop()
+    }
+
+    @Test func leavingSendsTheReadPositionAtOnce() async throws {
+        let h = try await Harness { $0.readDelay = .seconds(1) }
+        let closed = h.server.addThread(events: 4)
+        let open = h.server.addThread(events: 6)
+        let (engine, _) = h.engine()
+        await engine.open(closed)
+        await engine.start()
+        try await h.waitLive(engine, closed)
+        await engine.markRead(threadID: closed, seq: 4)
+        await engine.close(closed)
+        try await eventually("closing") { h.server.reads == [4] }
+        await engine.open(open)
+        await engine.markRead(threadID: open, seq: 6)
+        await engine.setForeground(false)
+        try await eventually("the background") { h.server.reads == [4, 6] }
+        await engine.stop()
+    }
+
+    /// With no way to the server, it goes with the next connection.
+    @Test func aReadPositionNotTakenGoesWithTheNextConnection() async throws {
+        let h = try await Harness { $0.readDelay = .seconds(1) }
+        let tid = h.server.addThread(events: 4)
+        h.server.update { $0.readFailures = 3 }
+        let (engine, _) = h.engine()
+        await engine.start()
+        try await h.waitLive(engine)
+        await engine.markRead(threadID: tid, seq: 4)
+        await engine.setForeground(false)
+        try await eventually("a first try") { h.server.reads == [4] }
+        await h.tick(3)
+        #expect(h.server.reads == [4, 4, 4])
+        await engine.setForeground(true)
+        try await eventually("taken") { h.server.reads == [4, 4, 4, 4] }
+        await engine.stop()
+    }
+
+    /// The list does not call a thread unread while its position waits.
+    @Test func aThreadReadHereIsReadInTheListAtOnce() async throws {
+        let h = try await Harness { $0.readDelay = .seconds(1) }
+        let tid = h.server.addThread(events: 4)
+        let (engine, updates) = h.engine()
+        await engine.start()
+        try await h.waitLive(engine)
+        #expect(await engine.currentThreads().first?.lastReadSeq == 0)
+        await engine.markRead(threadID: tid, seq: 4)
+        try await eventually("read") {
+            if case .threads(let list)? = updates.all.last { list.first?.lastReadSeq == 4 } else { false }
+        }
+        #expect(h.server.reads.isEmpty)
         await engine.stop()
     }
 }

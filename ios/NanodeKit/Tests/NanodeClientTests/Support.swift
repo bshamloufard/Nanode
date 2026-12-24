@@ -333,9 +333,12 @@ final class Collector: Sendable {
     }
 
     var streaming: [StreamingText] {
-        all.compactMap { u in
-            if case .streaming(_, let s) = u { return s }
-            return nil
+        all.flatMap { u -> [StreamingText] in
+            switch u {
+            case .streaming(_, let text): [text]
+            case .streamingTexts(_, let texts): texts
+            default: []
+            }
         }
     }
 }

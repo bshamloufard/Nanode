@@ -387,6 +387,40 @@ struct ThreadLogAdditionTests {
         #expect(log.onDelta(delta("it", 1, "Z")) == .rewound)
         #expect(log.held(itemID: "it", kind: .text)?.text == "🦀Z")
     }
+
+    /// Guarantee 10 of events.md against the plainest reading of it, a list
+    /// of scalars, over deltas that continue, repair, repeat, skip ahead and
+    /// start before a snapshot's `text_offset`. The pieces join into one
+    /// character across deltas (an accent, a skin tone, a flag).
+    @Test func anyDeltasLeaveTheTextTheirOffsetsSay() {
+        var random = SystemRandomNumberGenerator()
+        let pieces = ["a", "é", "e", "\u{301}", "👍", "\u{1F3FD}", "\u{1F1EB}", "\u{1F1F7}", "\r", "\n", "", "two words"]
+        for round in 0..<200 {
+            var log = live()
+            var base = Int64.random(in: 0...6, using: &random)
+            var text = Array("start".unicodeScalars)
+            #expect(log.onCaughtUp(caughtUp(0, [("it", "start", base)])) == .applied)
+            for _ in 0..<40 {
+                let piece = pieces.randomElement(using: &random)!
+                let end = base + Int64(text.count)
+                let offset = Bool.random(using: &random) ? end : Int64.random(in: 0...end + 2, using: &random)
+                let expected: DeltaOutcome
+                if offset > end {
+                    expected = .gap
+                } else if offset < base {
+                    expected = .rewound
+                    (base, text) = (offset, Array(piece.unicodeScalars))
+                } else {
+                    expected = offset < end ? .rewound : .appended
+                    text = text.prefix(Int(offset - base)) + Array(piece.unicodeScalars)
+                }
+                #expect(log.onDelta(delta("it", offset, piece)) == expected)
+                let held = log.held(itemID: "it", kind: .text)
+                #expect(held.map { Array($0.text.unicodeScalars) } == text, "round \(round)")
+                #expect(held?.base == base && held?.length == base + Int64(text.count))
+            }
+        }
+    }
 }
 
 // MARK: - Background tasks
