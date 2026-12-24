@@ -30,7 +30,7 @@ nonisolated struct ThreadInputs: Sendable {
     /// The engine's held text for open items: item id, then delta kind.
     var streaming: [String: [DeltaKind: String]]
     var pending: [PendingSend]
-    var connection: ConnectionState
+    var connection: ConnectionStatus
     var isLoadingOlder: Bool
     var hasOlder: Bool
     /// They were asked for and did not come.

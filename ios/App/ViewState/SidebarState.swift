@@ -36,7 +36,7 @@ nonisolated struct SidebarState: Sendable, Equatable {
     var spendText: String
     /// Spend as a fraction of the budget, when a budget is set; nil hides the bar.
     var budgetFraction: Double?
-    var connection: ConnectionState
+    var connection: ConnectionStatus
     /// Most recently pinned first. Activity updates leave this order alone.
     var pinnedIDs: [String] = []
 

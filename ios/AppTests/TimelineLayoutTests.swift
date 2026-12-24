@@ -5,28 +5,28 @@ import Testing
 
 private let live = ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: nil)
 
-private func message(_ id: String, _ fate: InputFate = .taken) -> TimelineEntry {
+private func message(_ id: String, _ fate: MessageFate = .taken) -> ThreadEntry {
     .userMessage(UserMessageState(id: id, text: "Hi", isSteer: false, fate: fate))
 }
 
-private func said(_ id: String) -> TimelineEntry {
+private func said(_ id: String) -> ThreadEntry {
     .agentText(AgentTextState(id: id, text: "So.", streaming: false))
 }
 
-private func work(_ id: String, isLive: Bool = false) -> TimelineEntry {
+private func work(_ id: String, isLive: Bool = false) -> ThreadEntry {
     .work(WorkState(
         id: id, parts: [.step(StepState(id: id, action: .shell(command: "ls", note: nil), status: .ok))], isLive: isLive))
 }
 
-private func ended(_ id: String) -> TimelineEntry {
+private func ended(_ id: String) -> ThreadEntry {
     .turnEnd(TurnEndState(id: id, outcome: .completed, detail: nil))
 }
 
-private func ids(_ entries: [TimelineEntry], _ status: ThreadStatusState? = live) -> [String] {
+private func ids(_ entries: [ThreadEntry], _ status: ThreadStatusState? = live) -> [String] {
     TimelineLayout.rows(entries, status: status).map(\.id)
 }
 
-private func gaps(_ entries: [TimelineEntry], _ status: ThreadStatusState? = nil) -> [CGFloat] {
+private func gaps(_ entries: [ThreadEntry], _ status: ThreadStatusState? = nil) -> [CGFloat] {
     TimelineLayout.rows(entries, status: status).map(\.gap)
 }
 
@@ -87,7 +87,7 @@ struct TimelineGapTests {
     }
 
     @Test func whatIsMadeTogetherIsSeenTogether() {
-        func made(_ id: String, _ kind: ArtifactKind, expired: Bool = false) -> TimelineEntry {
+        func made(_ id: String, _ kind: ArtifactCardKind, expired: Bool = false) -> ThreadEntry {
             .artifact(ArtifactState(id: id, kind: kind, title: id, expired: expired))
         }
         #expect(gaps([said("t"), made("1", .video), made("2", .file)]) == [16, 16, 8])
@@ -108,7 +108,7 @@ struct TimelineGapTests {
     }
 
     @Test func changesNotReadYetTakeNoRoom() {
-        let unread = TimelineEntry.unreadChanges(turnEndID: "9")
+        let unread = ThreadEntry.unreadChanges(turnEndID: "9")
         #expect(gaps([said("t"), unread, said("s")]) == [16, 0, 16])
     }
 }
@@ -128,7 +128,7 @@ struct ChangesPlaceTests {
     }
 
     private func changes(
-        _ read: [String: [RepoDiffState]], mayAsk: Bool = true, in entries: [TimelineEntry]? = nil
+        _ read: [String: [RepoDiffState]], mayAsk: Bool = true, in entries: [ThreadEntry]? = nil
     ) -> [String] {
         ThreadMapper.withChanges(entries ?? thread, read: read, mayAsk: mayAsk).map(\.id)
     }
@@ -164,13 +164,13 @@ struct ChangesPlaceTests {
 @Suite("A run folded into a sentence")
 struct RunFoldTests {
     /// What stands while every run is folded.
-    private func folded(_ entries: [TimelineEntry], _ status: ThreadStatusState? = nil, isCut: Bool = false) -> [String] {
+    private func folded(_ entries: [ThreadEntry], _ status: ThreadStatusState? = nil, isCut: Bool = false) -> [String] {
         TimelineLayout.rows(entries, status: status, isCut: isCut).flatMap { row in
             [row.summary?.id, row.folds ? nil : row.id].compactMap(\.self)
         }
     }
 
-    private func settled(_ id: String, _ resolution: ApprovalResolution) -> TimelineEntry {
+    private func settled(_ id: String, _ resolution: ApprovalAnswer) -> ThreadEntry {
         .approval(ApprovalState(id: id, kind: .deploy, summary: "Deploy", details: [], resolution: resolution, enforced: false))
     }
 

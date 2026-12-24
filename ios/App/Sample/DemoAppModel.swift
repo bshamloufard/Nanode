@@ -40,7 +40,7 @@ final class DemoAppModel: AppModel {
     @ObservationIgnored let background = DemoBackgroundStore()
 
     init(launchArguments: [String] = []) {
-        let demoServer = ServerConfig(
+        let demoServer = ServerAddresses(
             controlPlaneURL: SampleData.server,
             supabaseURL: "https://northwind.supabase.co",
             publishableKey: "sb_publishable_demo"
@@ -110,7 +110,7 @@ final class DemoAppModel: AppModel {
     }
 
     private static let request = "Retry the Safari checkout flake"
-    @ObservationIgnored private var demoServer: ServerConfig = .empty
+    @ObservationIgnored private var demoServer: ServerAddresses = .empty
     /// Who holds control when the panel first opens, and whether it was taken on this device.
     @ObservationIgnored private var demoControl: (holder: ControlState, here: Bool) = (.agent, false)
     private var demoPhase: LiveViewPhase {

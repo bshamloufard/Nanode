@@ -10,12 +10,12 @@ nonisolated enum SessionState: Sendable, Equatable {
 
 nonisolated struct SignInState: Sendable, Equatable {
     /// Prefilled in the "Server" disclosure.
-    var server: ServerConfig
+    var server: ServerAddresses
     var lastEmail: String?
 }
 
 /// Which Nanode to talk to.
-nonisolated struct ServerConfig: Sendable, Hashable {
+nonisolated struct ServerAddresses: Sendable, Hashable {
     var controlPlaneURL: String
     var supabaseURL: String
     var publishableKey: String
@@ -23,13 +23,13 @@ nonisolated struct ServerConfig: Sendable, Hashable {
     /// `scripts/dev-up.sh`: the control plane on 127.0.0.1:8080. The fake
     /// Supabase Auth listens on a random port with a key made at start, so
     /// those two are left for the user to paste from the script's output.
-    static let localStack = ServerConfig(
+    static let localStack = ServerAddresses(
         controlPlaneURL: "http://127.0.0.1:8080",
         supabaseURL: "http://127.0.0.1:",
         publishableKey: ""
     )
 
-    static let empty = ServerConfig(controlPlaneURL: "", supabaseURL: "", publishableKey: "")
+    static let empty = ServerAddresses(controlPlaneURL: "", supabaseURL: "", publishableKey: "")
 
     /// Both URLs are http(s) with a host, and there is a key.
     var isComplete: Bool {

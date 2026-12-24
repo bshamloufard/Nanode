@@ -49,7 +49,7 @@ struct AppActions {
     var archive: @MainActor (_ id: String) -> Void
     var delete: @MainActor (_ id: String) -> Void
     /// Throws an error whose `localizedDescription` is shown inline.
-    var signIn: @MainActor (_ email: String, _ password: String, _ server: ServerConfig) async throws -> Void
+    var signIn: @MainActor (_ email: String, _ password: String, _ server: ServerAddresses) async throws -> Void
     var signOut: @MainActor () -> Void
     /// The settings sheet opened (refresh what it shows).
     var openSettings: @MainActor () -> Void

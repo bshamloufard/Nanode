@@ -23,12 +23,12 @@ nonisolated struct ThreadStory {
     private let now: Date
     private let turnIsOpen: Bool
     /// What a message the agent has not heard is waiting for.
-    private let queued: InputFate
+    private let queued: MessageFate
     private let listed: [UUIDString: NanodeThread]
 
     // Runs and fan-outs are kept apart from the entries while they grow, so
     // a call is appended in place.
-    private enum Piece { case entry(TimelineEntry), work(Int), agents(Int) }
+    private enum Piece { case entry(ThreadEntry), work(Int), agents(Int) }
     private var pieces: [Piece] = []
     private var runs: [(id: String, parts: [WorkPart])] = []
     private var fanOuts: [(id: String, agents: [AgentState])] = []
@@ -41,12 +41,12 @@ nonisolated struct ThreadStory {
     private var lastTime: Date?
     /// Task lines met inside a run: they go after it, so a task ending while
     /// the agent works does not cut it in two.
-    private var heldLines: [TimelineEntry] = []
+    private var heldLines: [ThreadEntry] = []
     /// What was sent while a turn was open is told where the agent heard it:
     /// until then the work goes on as if it had not been said.
-    private var unheard: [(at: Int64, entry: TimelineEntry)] = []
+    private var unheard: [(at: Int64, entry: ThreadEntry)] = []
     /// Not heard yet: these come last.
-    private var waiting: [TimelineEntry] = []
+    private var waiting: [ThreadEntry] = []
 
     /// The subagents' calls, and where each subagent is.
     private let owners: Set<String>
@@ -91,8 +91,8 @@ nonisolated struct ThreadStory {
     }
 
     /// The entries, oldest first. `isLive`: the agent is at the last run now.
-    func entries(isLive: Bool) -> [TimelineEntry] {
-        var entries: [TimelineEntry] = pieces.compactMap { piece in
+    func entries(isLive: Bool) -> [ThreadEntry] {
+        var entries: [ThreadEntry] = pieces.compactMap { piece in
             switch piece {
             case .entry(let entry): return entry
             case .work(let i):
@@ -104,7 +104,7 @@ nonisolated struct ThreadStory {
         }
         // What the user sent that the log does not hold yet.
         for send in input.pending where !clientMsgIDs.contains(send.clientMsgID) {
-            let fate: InputFate = send.failure.map { .cancelled(reason: "Not sent: \($0)") } ?? queued
+            let fate: MessageFate = send.failure.map { .cancelled(reason: "Not sent: \($0)") } ?? queued
             entries.append(.userMessage(UserMessageState(
                 id: send.clientMsgID, text: send.text, isSteer: send.isSteer, fate: fate)))
         }
@@ -122,7 +122,7 @@ nonisolated struct ThreadStory {
         heldLines = []
     }
 
-    private mutating func add(_ entry: TimelineEntry) {
+    private mutating func add(_ entry: ThreadEntry) {
         endRun()
         pieces.append(.entry(entry))
     }
@@ -152,7 +152,7 @@ nonisolated struct ThreadStory {
         }
     }
 
-    private mutating func addLine(_ entry: TimelineEntry) {
+    private mutating func addLine(_ entry: ThreadEntry) {
         if openRun != nil || openFanOut != nil { heldLines.append(entry) } else { pieces.append(.entry(entry)) }
     }
 
@@ -160,7 +160,7 @@ nonisolated struct ThreadStory {
         add(.landmark(LandmarkState(id: String(entry.seq), kind: kind, step: step)))
     }
 
-    private mutating func addInput(_ entry: LogEntry, as row: TimelineEntry) {
+    private mutating func addInput(_ entry: LogEntry, as row: ThreadEntry) {
         if let heard = entry.heardSeq {
             unheard.append((heard, row))
         } else if entry.fate == .queued, turnIsOpen {

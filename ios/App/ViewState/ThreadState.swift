@@ -10,7 +10,7 @@ nonisolated struct ThreadScreenState: Identifiable, Sendable, Equatable {
     /// title, and the machine sheet it opens.
     var power: MachinePowerState
     /// The event log, oldest first.
-    var entries: [TimelineEntry]
+    var entries: [ThreadEntry]
     /// What the thread is doing, under its title; nil leaves the line to
     /// the machine's power.
     var status: ThreadStatusState?
@@ -18,7 +18,7 @@ nonisolated struct ThreadScreenState: Identifiable, Sendable, Equatable {
     var pendingApproval: ApprovalState?
     /// A turn is open: the composer offers Queue and Steer and says "Steer the agent".
     var turnOpen: Bool
-    var connection: ConnectionState
+    var connection: ConnectionStatus
     var isLoadingOlder: Bool
     /// Older events exist before `entries.first`.
     var hasOlder: Bool

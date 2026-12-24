@@ -17,7 +17,7 @@ nonisolated struct NewThreadState: Sendable, Equatable {
     var defaultModelID: String?
     /// Up to five recent threads to reopen; the section hides when empty.
     var recent: [ThreadRowState]
-    var connection: ConnectionState
+    var connection: ConnectionStatus
     /// Whether a GitHub account is linked (no repositories can be listed without one).
     var githubLinked: Bool
     var isLoadingRepos: Bool

@@ -165,7 +165,7 @@ extension ThreadLogBuilder {
     /// What the mapper is given for this log.
     func inputs(
         thread: NanodeThread? = ThreadLogBuilder.thread(), tasks: [BackgroundTask] = [],
-        samples: [String: TaskSample] = [:], threads: [NanodeThread]? = nil, connection: ConnectionState = .live,
+        samples: [String: TaskSample] = [:], threads: [NanodeThread]? = nil, connection: ConnectionStatus = .live,
         streaming: [String: [DeltaKind: String]] = [:]
     ) -> ThreadInputs {
         ThreadInputs(

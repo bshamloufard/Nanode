@@ -3,7 +3,7 @@ import Foundation
 /// One row of a thread's timeline. Ids must be stable across updates (an
 /// agent message keeps its id while its text grows) so only the changed row
 /// is laid out again.
-nonisolated enum TimelineEntry: Identifiable, Sendable, Equatable {
+nonisolated enum ThreadEntry: Identifiable, Sendable, Equatable {
     case userMessage(UserMessageState)
     case trigger(TriggerState)
     case agentText(AgentTextState)
@@ -47,7 +47,7 @@ nonisolated enum TimelineEntry: Identifiable, Sendable, Equatable {
 }
 
 /// What became of an input (a message or a trigger).
-nonisolated enum InputFate: Sendable, Hashable {
+nonisolated enum MessageFate: Sendable, Hashable {
     /// It started a turn or was taken into one.
     case taken
     /// On its way to a thread that is doing nothing else: what the thread
@@ -68,7 +68,7 @@ nonisolated struct UserMessageState: Identifiable, Sendable, Equatable {
     var text: String
     /// Sent as a steer: gets a small mark.
     var isSteer: Bool
-    var fate: InputFate
+    var fate: MessageFate
 }
 
 /// An input that did not come from the user (CI, a schedule, a webhook).
@@ -82,7 +82,7 @@ nonisolated struct TriggerState: Identifiable, Sendable, Equatable {
     var prompt: String?
     /// Opened only on an explicit tap, after showing it.
     var runURL: URL?
-    var fate: InputFate
+    var fate: MessageFate
 }
 
 /// The agent's own words, streamed. Rendered as Markdown.
@@ -101,7 +101,7 @@ nonisolated struct ApprovalState: Identifiable, Sendable, Equatable {
     /// Labelled rows. For a push to the default branch: repository, branch,
     /// old → new commit (shortened).
     var details: [ApprovalDetail]
-    var resolution: ApprovalResolution
+    var resolution: ApprovalAnswer
     /// Nanode checks this approval against what it lets through
     /// (only `pushDefaultBranch` today).
     var enforced: Bool
@@ -120,7 +120,7 @@ nonisolated struct ApprovalDetail: Sendable, Hashable {
     var mono: Bool
 }
 
-nonisolated enum ApprovalResolution: Sendable, Hashable {
+nonisolated enum ApprovalAnswer: Sendable, Hashable {
     case pending
     /// The user has answered and the server has not yet said so.
     case sending(approved: Bool)
@@ -132,7 +132,7 @@ nonisolated enum ApprovalResolution: Sendable, Hashable {
 
 nonisolated struct ArtifactState: Identifiable, Sendable, Equatable {
     var id: String
-    var kind: ArtifactKind
+    var kind: ArtifactCardKind
     var title: String
     /// "0:42 · 3.1 MB", a host ("github.com"), a size.
     var detail: String?
@@ -153,7 +153,7 @@ nonisolated struct ArtifactState: Identifiable, Sendable, Equatable {
     var isPicture: Bool { !expired && (kind == .screenshot || kind == .video) }
 }
 
-nonisolated enum ArtifactKind: Sendable, Hashable {
+nonisolated enum ArtifactCardKind: Sendable, Hashable {
     case video
     case screenshot
     case file
@@ -165,11 +165,11 @@ nonisolated enum ArtifactKind: Sendable, Hashable {
 
 nonisolated struct NoticeState: Identifiable, Sendable, Equatable {
     var id: String
-    var level: NoticeLevel
+    var level: NoticeSeverity
     var text: String
 }
 
-nonisolated enum NoticeLevel: Sendable, Hashable {
+nonisolated enum NoticeSeverity: Sendable, Hashable {
     case info
     case warning
     case error

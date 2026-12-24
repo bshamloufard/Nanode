@@ -41,7 +41,7 @@ nonisolated struct MachineWork: Sendable, Equatable {
 
     init() {}
 
-    init(_ entries: [TimelineEntry], status: ThreadStatusState?, words: (StepState) -> StepWords = { StepWords($0) }) {
+    init(_ entries: [ThreadEntry], status: ThreadStatusState?, words: (StepState) -> StepWords = { StepWords($0) }) {
         if case .part(.step(let step))? = status?.doing { take(step, words(step)) }
         collect(entries, words)
         reads.reverse()
@@ -52,7 +52,7 @@ nonisolated struct MachineWork: Sendable, Equatable {
 
     /// Reads back from the end. A run's end closes what has been filled:
     /// an earlier run adds nothing to it.
-    private mutating func collect(_ entries: [TimelineEntry], _ words: (StepState) -> StepWords) {
+    private mutating func collect(_ entries: [ThreadEntry], _ words: (StepState) -> StepWords) {
         var open = Set(MachineRow.allCases)
         for entry in entries.reversed() {
             switch entry {

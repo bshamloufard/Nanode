@@ -18,11 +18,11 @@ nonisolated enum WorkSort: CaseIterable, Sendable, Hashable {
 
 /// The last run of a thread: the one under way, or the one that ended last.
 nonisolated struct ThreadRun: Sendable, Equatable {
-    let entries: ArraySlice<TimelineEntry>
+    let entries: ArraySlice<ThreadEntry>
     /// Its beginning is not loaded.
     let isCut: Bool
 
-    init(lastOf entries: [TimelineEntry], hasOlder: Bool) {
+    init(lastOf entries: [ThreadEntry], hasOlder: Bool) {
         var end = entries.count
         if let last = entries.lastIndex(where: \.isTurnEnd), !entries[(last + 1)...].contains(where: \.beginsRun) { end = last }
         let before = entries[..<end].lastIndex(where: \.isTurnEnd)
@@ -36,7 +36,7 @@ nonisolated struct ThreadRun: Sendable, Equatable {
     }
 
     /// The rows that hold one sort of work, in order.
-    func rows(holding sort: WorkSort, words: (StepState) -> StepWords = { StepWords($0) }) -> [TimelineEntry] {
+    func rows(holding sort: WorkSort, words: (StepState) -> StepWords = { StepWords($0) }) -> [ThreadEntry] {
         entries.filter { entry in
             switch entry {
             case .work(let work):
@@ -128,7 +128,7 @@ nonisolated struct RunTally: Sendable, Equatable {
     }
 }
 
-private nonisolated extension TimelineEntry {
+private nonisolated extension ThreadEntry {
     var isTurnEnd: Bool {
         if case .turnEnd = self { true } else { false }
     }
@@ -148,7 +148,7 @@ nonisolated extension LandmarkState {
     }
 }
 
-private nonisolated extension ApprovalResolution {
+private nonisolated extension ApprovalAnswer {
     var answer: String {
         switch self {
         case .pending: "waiting for you"

@@ -24,7 +24,7 @@ struct DemoThread {
     var archived = false
     /// The name of the thread whose agent started it.
     var parent: String?
-    var connection = ConnectionState.live
+    var connection = ConnectionStatus.live
 
     private(set) var events: [Event] = []
     /// How many of its first events the phone has not loaded.

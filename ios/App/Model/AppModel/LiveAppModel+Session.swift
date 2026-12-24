@@ -5,7 +5,7 @@ import NanodeProto
 // The session: signing in and out, what comes with it, and how it ends.
 
 extension LiveAppModel {
-    func bootstrap(server: ServerConfig) async {
+    func bootstrap(server: ServerAddresses) async {
         guard let config = Self.clientConfig(server) else {
             fallToSignIn()
             return
@@ -30,7 +30,7 @@ extension LiveAppModel {
         fallToSignIn()
     }
 
-    func signIn(email: String, password: String, server: ServerConfig) async throws {
+    func signIn(email: String, password: String, server: ServerAddresses) async throws {
         guard let config = Self.clientConfig(server) else {
             throw ShownError("Check the server's addresses and key.")
         }
@@ -46,7 +46,7 @@ extension LiveAppModel {
         }
     }
 
-    func start(_ signedIn: NanodeSession.SignedIn, server: ServerConfig) async {
+    func start(_ signedIn: NanodeSession.SignedIn, server: ServerAddresses) async {
         self.signedIn = signedIn
         email = signedIn.user.email
         let serverURL = server.controlPlaneURL.trimmingCharacters(in: .whitespaces)
@@ -273,25 +273,25 @@ extension LiveAppModel {
         static let lastThread = "lastThread"
     }
 
-    static func storedServer(_ defaults: UserDefaults) -> ServerConfig {
+    static func storedServer(_ defaults: UserDefaults) -> ServerAddresses {
         let info = Bundle.main.infoDictionary
         func value(_ key: String, _ plist: String) -> String {
             if let saved = defaults.string(forKey: key), !saved.isEmpty { return saved }
             return (info?[plist] as? String) ?? ""
         }
-        return ServerConfig(
+        return ServerAddresses(
             controlPlaneURL: value(Keys.nanodeURL, "NanodeDefaultURL"),
             supabaseURL: value(Keys.supabaseURL, "NanodeDefaultSupabaseURL"),
             publishableKey: value(Keys.publishableKey, "NanodeDefaultPublishableKey"))
     }
 
-    private static func store(_ server: ServerConfig, in defaults: UserDefaults) {
+    private static func store(_ server: ServerAddresses, in defaults: UserDefaults) {
         defaults.set(server.controlPlaneURL.trimmingCharacters(in: .whitespaces), forKey: Keys.nanodeURL)
         defaults.set(server.supabaseURL.trimmingCharacters(in: .whitespaces), forKey: Keys.supabaseURL)
         defaults.set(server.publishableKey.trimmingCharacters(in: .whitespaces), forKey: Keys.publishableKey)
     }
 
-    private static func clientConfig(_ server: ServerConfig) -> NanodeClient.ServerConfig? {
+    private static func clientConfig(_ server: ServerAddresses) -> NanodeClient.ServerConfig? {
         guard server.isComplete,
               let nanode = URL(string: server.controlPlaneURL.trimmingCharacters(in: .whitespaces)),
               let supabase = URL(string: server.supabaseURL.trimmingCharacters(in: .whitespaces)) else { return nil }

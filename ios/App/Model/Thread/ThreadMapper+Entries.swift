@@ -65,7 +65,7 @@ nonisolated extension ThreadMapper {
         }
     }
 
-    static func fate(_ fate: NanodeSync.InputFate, queued: InputFate) -> InputFate {
+    static func fate(_ fate: NanodeSync.InputFate, queued: MessageFate) -> MessageFate {
         switch fate {
         case .queued: return queued
         case .startedTurn, .consumed: return .taken
@@ -105,7 +105,7 @@ nonisolated extension ThreadMapper {
                 ApprovalDetail(label: key, value: plain(request.details[key] ?? .null), mono: true)
             }
         }
-        let state: ApprovalResolution
+        let state: ApprovalAnswer
         if let resolved = resolution?.resolved {
             switch resolved.decision {
             case .approved: state = .approved
@@ -132,7 +132,7 @@ nonisolated extension ThreadMapper {
     }
 
     static func artifact(_ artifact: ArtifactCreated, now: Date) -> ArtifactState {
-        let kind: ArtifactKind
+        let kind: ArtifactCardKind
         switch artifact.kind {
         case .video: kind = .video
         case .screenshot: kind = .screenshot
@@ -193,7 +193,7 @@ nonisolated extension ThreadMapper {
         notice.code.words(notice.message)
     }
 
-    static func level(_ level: NanodeProto.NoticeLevel) -> NoticeLevel {
+    static func level(_ level: NanodeProto.NoticeLevel) -> NoticeSeverity {
         if level == .error { return .error }
         if level == .warning { return .warning }
         return .info

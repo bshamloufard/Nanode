@@ -32,7 +32,7 @@ struct TimelineHandlers {
 /// growing 20 times a second lays out only itself. It follows the bottom
 /// only while the user is already there.
 struct TimelineList: View, Equatable {
-    let entries: [TimelineEntry]
+    let entries: [ThreadEntry]
     /// What the thread is doing: a row of its own while it is under way.
     let status: ThreadStatusState?
     let hasOlder: Bool

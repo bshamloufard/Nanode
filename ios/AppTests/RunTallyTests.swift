@@ -17,19 +17,19 @@ private func test(_ id: String, _ output: String, _ status: StepStatus = .ok) ->
     step(id, .shell(command: "pnpm test", note: nil), status, output: output)
 }
 
-private func work(_ id: String, _ parts: WorkPart...) -> TimelineEntry { .work(WorkState(id: id, parts: parts)) }
+private func work(_ id: String, _ parts: WorkPart...) -> ThreadEntry { .work(WorkState(id: id, parts: parts)) }
 
-private func end(_ id: String) -> TimelineEntry { .turnEnd(TurnEndState(id: id, outcome: .completed)) }
+private func end(_ id: String) -> ThreadEntry { .turnEnd(TurnEndState(id: id, outcome: .completed)) }
 
-private func asked(_ id: String, _ resolution: ApprovalResolution) -> TimelineEntry {
+private func asked(_ id: String, _ resolution: ApprovalAnswer) -> ThreadEntry {
     .approval(ApprovalState(
         id: id, kind: .pushDefaultBranch, summary: "Push", details: [], resolution: resolution, enforced: true))
 }
 
-private let pushed = TimelineEntry.landmark(
+private let pushed = ThreadEntry.landmark(
     LandmarkState(id: "push", kind: .pushed(repo: "northwind/web", branch: "main", commits: "1 → 2")))
 
-private func tally(_ entries: TimelineEntry..., hasOlder: Bool = false) -> RunTally {
+private func tally(_ entries: ThreadEntry..., hasOlder: Bool = false) -> RunTally {
     RunTally(ThreadRun(lastOf: entries, hasOlder: hasOlder))
 }
 

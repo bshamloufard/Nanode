@@ -52,10 +52,10 @@ nonisolated enum ThreadMapper {
     /// empty when none came. The last turn's may still be asked for, if
     /// `mayAsk`: a marker stands in for it. A card stays when later turns
     /// end, and a turn that left the files as that card has them adds none.
-    static func withChanges(_ entries: [TimelineEntry], read: [String: [RepoDiffState]], mayAsk: Bool) -> [TimelineEntry] {
+    static func withChanges(_ entries: [ThreadEntry], read: [String: [RepoDiffState]], mayAsk: Bool) -> [ThreadEntry] {
         guard mayAsk || !read.isEmpty,
               let last = entries.lastIndex(where: { if case .turnEnd = $0 { true } else { false } }) else { return entries }
-        var result: [TimelineEntry] = []
+        var result: [ThreadEntry] = []
         result.reserveCapacity(entries.count + 1)
         var shown: [RepoDiffState] = []
         for (index, entry) in entries.enumerated() {

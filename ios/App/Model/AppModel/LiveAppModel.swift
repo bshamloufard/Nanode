@@ -30,7 +30,7 @@ final class LiveAppModel: AppModel {
     @ObservationIgnored var signedIn: NanodeSession.SignedIn?
     @ObservationIgnored var updatesTask: Task<Void, Never>?
     @ObservationIgnored var threads: [NanodeThread] = []
-    @ObservationIgnored var connection: ConnectionState = .connecting
+    @ObservationIgnored var connection: ConnectionStatus = .connecting
     @ObservationIgnored var open: OpenThread?
     /// What of the thread list `thread` was last drawn from.
     @ObservationIgnored var drawnFrom: ThreadsNearby?

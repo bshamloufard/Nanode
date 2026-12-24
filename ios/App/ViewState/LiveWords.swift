@@ -91,8 +91,8 @@ nonisolated extension NowState {
     }
 }
 
-nonisolated extension TimelineEntry {
-    func with(_ words: [String: String]) -> TimelineEntry {
+nonisolated extension ThreadEntry {
+    func with(_ words: [String: String]) -> ThreadEntry {
         switch self {
         case .agentText(let text): return .agentText(text.with(words))
         case .agents(var fanOut):

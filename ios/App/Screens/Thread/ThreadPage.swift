@@ -150,7 +150,7 @@ final class ThreadPage {
     /// Has read the steps of the runs that were looked at up here.
     @ObservationIgnored let reader = WorkReader()
     /// What the rows are made of.
-    @ObservationIgnored var entries: [TimelineEntry] = [] {
+    @ObservationIgnored var entries: [ThreadEntry] = [] {
         didSet { lookAgain() }
     }
     @ObservationIgnored let hold = ScrollHold()

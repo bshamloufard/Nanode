@@ -79,7 +79,7 @@ final class MachineController {
     /// The open thread changed, or something about it did. A different
     /// thread first leaves the old one.
     func update(threadID: UUIDString?, thread: NanodeThread?, desktop: DesktopInfo?,
-                connection: ConnectionState)
+                connection: ConnectionStatus)
     {
         if threadID != self.threadID {
             _ = leave()

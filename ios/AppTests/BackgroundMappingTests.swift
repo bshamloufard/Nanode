@@ -386,7 +386,7 @@ struct TaskRowsTests {
 
     @Test func tasksAreReachableOnlyOnAnActiveThreadOnline() {
         let log = Log()
-        func reach(_ state: ThreadState, _ connection: ConnectionState) -> TaskReach {
+        func reach(_ state: ThreadState, _ connection: ConnectionStatus) -> TaskReach {
             ThreadMapper.tasks(log.inputs(thread: Log.thread(state: state), connection: connection)).reach
         }
         #expect(reach(.active, .live) == .live)
@@ -613,7 +613,7 @@ struct NoBackgroundWorkTests {
             StepState(
                 id: "c2", action: .shell(command: "git diff", note: nil), status: .ok, durationMs: 200),
         ]
-        let expected: [TimelineEntry] = [
+        let expected: [ThreadEntry] = [
             .userMessage(UserMessageState(id: "msg-1", text: "Fix the test", isSteer: false, fate: .taken)),
             .work(WorkState(id: "item:r1", parts: [.thought(thought)])),
             .agentText(AgentTextState(id: "m1", text: "Let me look.", streaming: false)),
