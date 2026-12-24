@@ -6,7 +6,7 @@ import SwiftUI
 //
 // Every surface here is a grey. None takes a state's hue: a card that
 // needs the user says so with a mark and its words, not with a tint or a
-// coloured outline (`docs/ios-colour.md`).
+// coloured outline (`docs/ios/colour.md`).
 
 // MARK: - Content layer
 

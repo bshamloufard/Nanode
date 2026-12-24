@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Every colour the app uses, and the only file a colour is written in.
-/// The rules are in `docs/ios-colour.md`. In short:
+/// The rules are in `docs/ios/colour.md`. In short:
 ///
 /// - Grey is the material. Places and text are solid neutrals with no
 ///   chroma, written as an OKLCH lightness. Nearer is lighter.

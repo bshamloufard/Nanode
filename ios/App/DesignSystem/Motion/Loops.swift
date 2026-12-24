@@ -10,7 +10,7 @@ import UIKit
 // swipe then shares the main thread with them and drops frames. Here each
 // loop is handed to Core Animation once, as a repeating animation the
 // render server plays by itself: the main thread does nothing per frame.
-// See docs/ios-motion.md.
+// See docs/ios/motion.md.
 
 /// A view whose layers carry one repeating animation. It adds the loop
 /// when it is in a window and has a size, and again when its size changes;

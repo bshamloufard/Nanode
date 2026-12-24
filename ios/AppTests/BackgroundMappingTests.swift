@@ -3,7 +3,7 @@ import NanodeProto
 import NanodeSync
 import Testing
 
-// The mapping rules of docs/specs/ios-e-background-work.md, each from a log
+// The mapping rules of docs/ios/background-work.md, each from a log
 // of real events read by the package's reducer.
 
 typealias Log = ThreadLogBuilder

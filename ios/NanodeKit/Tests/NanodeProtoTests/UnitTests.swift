@@ -436,7 +436,7 @@ struct MessageTests {
     }
 }
 
-// MARK: - client/mod.rs: terminal frames
+// MARK: - frame.rs: terminal frames
 
 @Suite("Terminal frames")
 struct FrameTests {

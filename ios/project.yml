@@ -73,7 +73,7 @@ targets:
         UIStatusBarStyle: UIStatusBarStyleLightContent
         # ProMotion: without this an iPhone app's own animations (every
         # SwiftUI animation, the panels' settle) are held to 60 Hz while
-        # the system's scrolling runs at 120. See docs/ios-motion.md.
+        # the system's scrolling runs at 120. See docs/ios/motion.md.
         CADisableMinimumFrameDurationOnPhone: true
         # An agent at work tells something every few seconds (decision 0036).
         NSSupportsLiveActivities: true

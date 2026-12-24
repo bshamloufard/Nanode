@@ -2,7 +2,7 @@ import NanodeProto
 import SwiftUI
 
 /// A model provider's own mark, as its maker issues it, beside the
-/// provider's name (docs/ios-colour.md, exception 7). Claude's spark is
+/// provider's name (docs/ios/colour.md, exception 7). Claude's spark is
 /// in the one colour Anthropic issues it in; OpenAI's Blossom has no
 /// colour of its own, so it is drawn in the text's.
 ///

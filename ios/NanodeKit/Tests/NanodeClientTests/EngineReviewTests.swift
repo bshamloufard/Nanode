@@ -6,7 +6,7 @@ import Testing
 
 @testable import NanodeClient
 
-// One test (or more) per finding of docs/reports/ios-phase-a-b-review.md.
+// One test (or more) per finding of docs/history/reports/ios-phase-a-b-review.md.
 // "Frozen" windows let real time pass with the test clock stopped: anything
 // that retries without waiting on the clock shows up there as a burst.
 

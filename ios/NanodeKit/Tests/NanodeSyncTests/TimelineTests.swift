@@ -4,7 +4,7 @@ import Testing
 
 @testable import NanodeSync
 
-// The timeline reducer (docs/specs/ios-b-timeline.md): a scripted
+// The timeline reducer (docs/history/specs/ios-b-timeline.md): a scripted
 // conversation built from fixture events and hand-written ones.
 
 private let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

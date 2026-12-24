@@ -7,7 +7,7 @@
 // - NanodeSync: ThreadLog, a port of crates/nanode-cli/src/log.rs.
 // - NanodeClient: sign-in, the HTTP API, the socket, the on-device store
 //   (the system SQLite) and the SyncEngine that joins them
-//   (docs/specs/ios-b-client.md).
+//   (docs/history/specs/ios-b-client.md).
 
 import PackageDescription
 

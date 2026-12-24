@@ -3,7 +3,7 @@ import Foundation
 // Background work as the screens see it: the tasks a thread's machine
 // runs beside the agent, the subagents of one fan-out, and the threads an
 // agent started. The rules that build these are in
-// `docs/specs/ios-e-background-work.md`.
+// `docs/ios/background-work.md`.
 
 // MARK: - Tasks
 

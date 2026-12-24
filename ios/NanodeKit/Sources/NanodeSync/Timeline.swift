@@ -1,6 +1,6 @@
 import NanodeProto
 
-// The timeline reducer (docs/specs/ios-b-timeline.md): a thread's events in,
+// The timeline reducer (docs/history/specs/ios-b-timeline.md): a thread's events in,
 // what the thread screen shows out. Pure, no I/O, no clock; rebuilt from
 // stored events whenever the app wants and never stored itself. It is given
 // only events `ThreadLog` applied.
