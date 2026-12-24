@@ -256,13 +256,3 @@ nonisolated struct MachineRows: Sendable, Equatable {
         }
     }
 }
-
-/// A clear place in a pane of glass, right across it.
-nonisolated struct GlassHole: Sendable, Equatable {
-    var from: CGFloat
-    var to: CGFloat
-    /// 0 is as soft as the glass, 1 all clear.
-    var clear: CGFloat
-    /// How far its upper part goes soft, for lines that were read already.
-    var fades: CGFloat = 0
-}

@@ -209,6 +209,7 @@ targets:
       - path: App/DesignSystem/Motion/Motion.swift
       - path: App/DesignSystem/Tokens/Typography.swift
       - path: App/ViewState/MachineRows.swift
+      - path: App/ViewState/GlassHole.swift
       - path: App/ViewState/MachineWork.swift
       - path: App/ViewState/MachineStory.swift
       - path: App/ViewState/MachineViewState.swift
@@ -257,6 +258,7 @@ targets:
       - path: App/DesignSystem/StatusMark/StatusMarkStill.swift
       # Reading code, and the glass over it.
       - path: App/Model/CodeDocument.swift
+      - path: App/DesignSystem/Glass/Strip.swift
       # What moves by hand: the easing, and a frame at a time.
       - path: App/DesignSystem/Motion/Easing.swift
       - path: App/DesignSystem/Motion/Frames.swift

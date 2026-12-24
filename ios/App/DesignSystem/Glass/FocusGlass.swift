@@ -50,13 +50,13 @@ final class FocusGlass: UIView {
 
     private func draw() {
         guard bounds.height > 0 else { return }
-        let soft = { [focus, height = bounds.height] (y: CGFloat) in
-            max(focus.from - y * height, y * height - focus.to).ramp(0, 28)
-        }
-        blur.softness = Strip.image(length: Int(bounds.height), isUpright: true) { (0, soft($0)) }
-        veil.contents = Strip.image(length: Int(bounds.height), isUpright: true) { y in
-            let cover = 0.5 * soft(y)
-            return (Palette.glassGrey * cover, cover)
+        (blur.softness, veil.contents) = Strip.glass(
+            height: bounds.height, grey: Palette.glassGrey, density: Self.density) { [focus] y in
+            let soft = max(focus.from - y, y - focus.to).ramp(0, 28)
+            return (soft, soft)
         }
     }
+
+    /// How dense the grey is over what is not read.
+    private static let density: CGFloat = 0.5
 }
