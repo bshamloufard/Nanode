@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 /// The thread, with its threads on one side and its machine on the other.
-/// The two come over it in UIKit, under one gesture (`SidebarHost`).
+/// The two come over it in UIKit, under one gesture (`PanelHost`).
 struct PanelNavigator: View {
     let model: any AppModel
 
@@ -14,7 +14,7 @@ struct PanelNavigator: View {
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        SidebarHost(
+        PanelHost(
             state: model.sidebar,
             motion: motion,
             hasMachine: model.sidebar.selectedID != nil,

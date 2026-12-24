@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// The stationary glass row, faded as a unit by SidebarTransition.
+/// The stationary glass row, faded as a unit by PanelTransition.
 final class SidebarTools: UIView {
     let account = UIButton(type: .system)
     let search = UITextField()

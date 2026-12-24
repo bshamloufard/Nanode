@@ -193,7 +193,7 @@ targets:
     platform: iOS
     sources:
       - path: AppTests
-      - path: App/Screens/Root/Panels/SidebarMotion.swift
+      - path: App/Screens/Root/Panels/PanelSpring.swift
       - path: App/Model/Formats.swift
       - path: App/Model/TerminalOutputFilter.swift
       - path: App/Model/DisplayText.swift

@@ -1,7 +1,7 @@
 import Foundation
 
 /// One unit of travel opens the sidebar. Only the list can move beyond that point.
-struct SidebarMotion {
+struct PanelSpring {
     private(set) var position: CGFloat = 0
     private(set) var target: CGFloat = 0
     private(set) var isDragging = false

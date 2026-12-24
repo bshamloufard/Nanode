@@ -5,7 +5,7 @@ import UIKit
 /// of its own: the thread goes out of focus behind it, and what is on it
 /// stays sharp. Its threads come in from the left, its machine from the
 /// right.
-struct SidebarHost<Thread: View, Machine: View>: UIViewControllerRepresentable {
+struct PanelHost<Thread: View, Machine: View>: UIViewControllerRepresentable {
     let state: SidebarState
     let motion: PanelMotion
     /// There is a thread, and so a machine beside it.
@@ -40,7 +40,7 @@ struct SidebarHost<Thread: View, Machine: View>: UIViewControllerRepresentable {
         var hasMachine = false
         private let backdrop = BackdropView()
         private let motion: PanelMotion
-        private var transition: SidebarTransition?
+        private var transition: PanelTransition?
 
         /// Off while the keyboard is the search field's or the machine's:
         /// neither resizes the conversation behind it. Changed only as such
@@ -95,7 +95,7 @@ struct SidebarHost<Thread: View, Machine: View>: UIViewControllerRepresentable {
                 self?.motion.machineShown = false
                 self?.keyboardMovesThread = true
             }
-            let transition = SidebarTransition(host: view, thread: thread.view, places: [threads, machine])
+            let transition = PanelTransition(host: view, thread: thread.view, places: [threads, machine])
             self.transition = transition
             motion.showThreads = { [weak transition] in transition?.setOpen($0, threads) }
             motion.showMachine = { [weak transition] in transition?.setOpen($0, machine, animated: $1) }

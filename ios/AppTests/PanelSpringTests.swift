@@ -1,11 +1,11 @@
 import XCTest
 
-final class SidebarMotionTests: XCTestCase {
+final class PanelSpringTests: XCTestCase {
     private let width: CGFloat = 402
 
     func testDefocusPrecedesListAndFadesAreTimed() {
-        var m = SidebarMotion()
-        let travel = SidebarMotion.travel(width: width)
+        var m = PanelSpring()
+        let travel = PanelSpring.travel(width: width)
         m.begin()
         m.drag(translation: travel * 0.30, width: width)
         m.advance(by: 1)
@@ -21,7 +21,7 @@ final class SidebarMotionTests: XCTestCase {
     }
 
     func testClosingHidesToolsBeforeList() {
-        var m = SidebarMotion()
+        var m = PanelSpring()
         m.settle(open: true, animated: false)
         m.begin()
         m.drag(translation: -20, width: width)
@@ -38,7 +38,7 @@ final class SidebarMotionTests: XCTestCase {
     }
 
     func testFlickAndInterruptedSettle() {
-        var m = SidebarMotion()
+        var m = PanelSpring()
         m.begin()
         m.drag(translation: 40, width: width)
         m.end(velocityX: 1050, width: width, cancelled: false)
@@ -55,7 +55,7 @@ final class SidebarMotionTests: XCTestCase {
     }
 
     func testStretchOnlyAffectsListAndSpringIsFrameRateIndependent() {
-        var m = SidebarMotion()
+        var m = PanelSpring()
         m.begin()
         m.drag(translation: 350, width: width)
         XCTAssertGreaterThan(m.horizontalOffset(width: width), 0)
@@ -71,7 +71,7 @@ final class SidebarMotionTests: XCTestCase {
         XCTAssertEqual(m.horizontalOffset(width: width), 0)
     }
 
-    private func finish(_ m: inout SidebarMotion) {
+    private func finish(_ m: inout PanelSpring) {
         for _ in 0..<60 { m.advance(by: 1.0 / 60) }
         XCTAssertFalse(m.needsFrames)
     }

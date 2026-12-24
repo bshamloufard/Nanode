@@ -3,7 +3,7 @@ import SwiftUI
 /// The prototype's motion rules.
 ///
 /// - SwiftUI navigation uses cubic-bezier(.32,.72,0,1) over 500 ms.
-///   The thread list uses the interruptible spring in SidebarMotion.
+///   The thread list uses the interruptible spring in PanelSpring.
 /// - Things that ask for the user (the toast, a pill, the bar as it opens)
 ///   overshoot slightly: they are arriving, not navigating.
 /// - Every press scales to .88–.96 with a springy release.

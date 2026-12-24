@@ -8,7 +8,7 @@ final class SidePlace {
     fileprivate let way: CGFloat
     /// What it scrolls: the swipe comes before that.
     fileprivate let scrolls: UIView
-    fileprivate var motion = SidebarMotion()
+    fileprivate var motion = PanelSpring()
     /// Puts what is on it where the motion has it.
     fileprivate let apply: (Pose) -> Void
 
@@ -45,7 +45,7 @@ final class SidePlace {
 /// Goes from the thread to a place beside it and back, under one finger or
 /// by a button. A gesture goes one stop: from one place to the other, the
 /// thread is between.
-final class SidebarTransition: NSObject, UIGestureRecognizerDelegate {
+final class PanelTransition: NSObject, UIGestureRecognizerDelegate {
     /// How much the thread shrinks behind an open place.
     private static let recede: CGFloat = 0.05
 
