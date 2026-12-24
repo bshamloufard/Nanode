@@ -150,6 +150,7 @@ targets:
       - path: App/ViewState/WorkspaceState.swift
       - path: App/DesignSystem/Motion/Motion.swift
       - path: App/DesignSystem/Tokens/Palette.swift
+      - path: App/DesignSystem/Tokens/OKLCH.swift
       - path: App/DesignSystem/Tokens/Tokens.swift
       - path: App/DesignSystem/Tokens/Typography.swift
       - path: App/DesignSystem/StatusMark/LineActs.swift
@@ -258,6 +259,7 @@ targets:
       - path: App/DesignSystem/Motion/FrameRate.swift
       - path: App/DesignSystem/Motion/Loops.swift
       - path: App/DesignSystem/Tokens/Palette.swift
+      - path: App/DesignSystem/Tokens/OKLCH.swift
     dependencies:
       - package: NanodeKit
         product: NanodeProto
