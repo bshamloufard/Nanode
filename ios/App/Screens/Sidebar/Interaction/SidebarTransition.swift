@@ -55,8 +55,7 @@ final class SidebarTransition: NSObject, UIGestureRecognizerDelegate {
     private let pan = UIPanGestureRecognizer()
     /// The place that is open, or on its way.
     private var place: SidePlace?
-    private var displayLink: CADisplayLink?
-    private var previousTime: CFTimeInterval = 0
+    private var frames: Frames?
     private var lastSize: CGSize = .zero
 
     init(host: UIView, thread: UIView, places: [SidePlace]) {
@@ -167,24 +166,17 @@ final class SidebarTransition: NSObject, UIGestureRecognizerDelegate {
         thread.layer.sublayerTransform = CATransform3DMakeScale(scale, scale, 1)
 
         let needsFrames = place?.motion.needsFrames == true
-        if needsFrames && displayLink == nil {
-            let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
-            link.preferredFrameRateRange = .full
-            previousTime = CACurrentMediaTime()
-            link.add(to: .main, forMode: .common)
-            displayLink = link
+        if needsFrames, frames == nil {
+            frames = Frames(fromNow: true) { [weak self] seconds in
+                // The thread that was picked is built in the first frame,
+                // which takes as long as many. No step is longer than two
+                // frames of 60, so the list leaves after it, not during it.
+                self?.place?.motion.advance(by: seconds)
+                self?.render()
+            }
         } else if !needsFrames {
-            displayLink?.invalidate()
-            displayLink = nil
+            frames?.stop()
+            frames = nil
         }
-    }
-
-    @objc private func tick(_ link: CADisplayLink) {
-        let now = link.targetTimestamp
-        // The thread that was picked is built in the first frame, which
-        // takes as long as many. The list leaves after it, not during it.
-        place?.motion.advance(by: min(max(0, now - previousTime), 1 / 30))
-        previousTime = now
-        render()
     }
 }

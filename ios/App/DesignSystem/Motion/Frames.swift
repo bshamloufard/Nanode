@@ -37,15 +37,19 @@ nonisolated struct Damped: Sendable, Equatable {
     }
 }
 
-/// The display's frames, at its full rate, for as long as this is held.
+/// The display's frames, at its full rate, until it is stopped.
 @MainActor
 final class Frames {
     private var link: CADisplayLink?
     private var last: CFTimeInterval = 0
     private let step: (_ seconds: CGFloat) -> Void
 
-    init(_ step: @escaping (_ seconds: CGFloat) -> Void) {
+    /// - Parameter fromNow: the first step says how long it has been since
+    ///   now, for what already moves (a finger let go). Without it that step
+    ///   is one frame, however long the first one took to build.
+    init(fromNow: Bool = false, _ step: @escaping (_ seconds: CGFloat) -> Void) {
         self.step = step
+        if fromNow { last = CACurrentMediaTime() }
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
         link.preferredFrameRateRange = .full
         link.add(to: .main, forMode: .common)
@@ -58,7 +62,7 @@ final class Frames {
     }
 
     @objc private func tick(_ link: CADisplayLink) {
-        let seconds = last == 0 ? link.duration : min(link.targetTimestamp - last, 1 / 30)
+        let seconds = last == 0 ? link.duration : min(max(0, link.targetTimestamp - last), 1 / 30)
         last = link.targetTimestamp
         step(seconds)
     }
