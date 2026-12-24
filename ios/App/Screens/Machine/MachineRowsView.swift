@@ -77,12 +77,16 @@ private struct MachineRowLabel: View {
     let value: MachineValue?
     let motion: MachineMotion
 
+    /// As large as the name's own letters, in a column of its own.
+    private static let symbol: CGFloat = 17
+    private static let symbolColumn: CGFloat = 22
+
     var body: some View {
         let isOpen = motion.open == row
         HStack(spacing: 0) {
             Image(systemName: row.symbol)
-                .font(.system(size: 17, weight: .regular))
-                .frame(width: 22)
+                .font(.system(size: Self.symbol, weight: .regular))
+                .frame(width: Self.symbolColumn)
                 .modifier(Lead(row: row, motion: motion, growth: 0.15))
             Text(row.name)
                 .type(.headline, weight: isOpen ? .semibold : .regular)
@@ -128,15 +132,19 @@ private struct Lead: ViewModifier {
     }
 }
 
-private struct RowPlace: ViewModifier {
+/// Puts a row where the motion has it, and out of focus as it goes.
+struct RowPlace: ViewModifier {
     let row: MachineRow
     let motion: MachineMotion
+
+    /// The rows and the title over them go equally soft.
+    static let blur: CGFloat = 9
 
     func body(content: Content) -> some View {
         let place = motion.rows.place(of: row)
         content
             .frame(height: motion.rows.rowHeight)
-            .soft(1 - place.presence, blur: 9)
+            .soft(1 - place.presence, blur: Self.blur)
             .offset(y: place.y)
             .allowsHitTesting(place.presence > 0.6)
             .accessibilityHidden(place.presence < 0.5)
@@ -179,9 +187,12 @@ struct BehindRow: ViewModifier {
     let row: MachineRow
     let motion: MachineMotion
 
+    /// How far past the gap it goes on, under the glass's soft edge.
+    private static let reach: CGFloat = 14
+
     func body(content: Content) -> some View {
         let rows = motion.rows, gap = rows.gap(under: row), isSeen = rows.share(row) > 0.003
-        let band = Band(from: gap.lowerBound - 14, to: gap.upperBound + 14)
+        let band = Band(from: gap.lowerBound - Self.reach, to: gap.upperBound + Self.reach)
         ZStack(alignment: .topLeading) {
             Palette.pit
             Group {

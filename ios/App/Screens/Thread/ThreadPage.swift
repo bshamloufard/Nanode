@@ -44,6 +44,7 @@ final class ThreadPage {
     }
     /// It has had a moment to come into focus.
     private var hasCome = false
+    private static let timeToCome: Duration = .milliseconds(200)
     /// Deny and Approve stand where the composer was.
     var canAnswer: Bool { isAsking && hasCome }
 
@@ -52,7 +53,7 @@ final class ThreadPage {
     func waitForQuestion() async {
         hasCome = false
         guard isAsking else { return }
-        try? await Task.sleep(for: .milliseconds(200))
+        try? await Task.sleep(for: Self.timeToCome)
         hasCome = !Task.isCancelled
     }
     /// The rest is soft while the question is what the page is at. A reader

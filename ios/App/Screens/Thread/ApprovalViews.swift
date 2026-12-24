@@ -137,6 +137,10 @@ struct AnswerBar<Composer: View>: View {
     /// meant for one must never do the other.
     static var wordsAfter: Duration { .milliseconds(440) }
     static var takesTapsAfter: Duration { wordsAfter + Motion.guardDelay }
+    /// They come once the composer has made most of its way.
+    private static var words: Animation { .easeOut(duration: 0.24).delay(0.2) }
+    /// The composer takes no tap until the answers are back in it.
+    private static var wayBack: Duration { .milliseconds(450) }
 
     @State private var asked: (id: String, since: ContinuousClock.Instant)?
     /// The answers stand there, or are on their way back into the composer.
@@ -164,7 +168,7 @@ struct AnswerBar<Composer: View>: View {
         .animation(reduceMotion ? nil : .spring(Motion.answers), value: isAsking)
         .task(id: isAsking) {
             // A second tap on Approve must not stop what it let go on.
-            if !isAsking { try? await Task.sleep(for: .milliseconds(450)) }
+            if !isAsking { try? await Task.sleep(for: Self.wayBack) }
             if !Task.isCancelled { isCovered = isAsking }
         }
         .onChange(of: answers?.approvalID, initial: true) { _, id in
@@ -189,7 +193,7 @@ struct AnswerBar<Composer: View>: View {
         }
         .buttonStyle(.press())
         .transition(.asymmetric(
-            insertion: .focus.animation(.easeOut(duration: 0.24).delay(0.2)),
+            insertion: .focus.animation(Self.words),
             removal: .focus.animation(Motion.swapOut)))
     }
 }
@@ -199,7 +203,7 @@ private struct AnswerLayout: SwiftUI.Layout {
     /// 0 the composer … 1 the answers.
     var open: CGFloat
 
-    private static let gap: CGFloat = 10
+    private static let gap = Spacing.sm
     /// The composer's round button.
     private static let round: CGFloat = 39
 

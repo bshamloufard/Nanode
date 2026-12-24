@@ -181,6 +181,10 @@ struct StoryLine: View {
 struct WorkRail: View {
     /// How far in from the sentence what it opened to stands.
     static let inset: CGFloat = 20
+    /// The line's width, and how far in it is to stand under the sentence.
+    private static let line: (width: CGFloat, x: CGFloat) = (2, 1)
+    /// How soft a beat is that is not of the sort the reader asked for.
+    fileprivate static let hush: CGFloat = 3.1
 
     let beats: [WorkBeat]
     let folding: Folding
@@ -206,10 +210,10 @@ struct WorkRail: View {
             if !beats.isEmpty {
                 Capsule()
                     .fill(Palette.fillStrong)
-                    .frame(width: 2)
+                    .frame(width: Self.line.width)
                     .padding(.top, TimelineLayout.hold)
                     .padding(.bottom, goesOn ? 0 : TimelineLayout.hold)
-                    .padding(.leading, 1)
+                    .padding(.leading, Self.line.x)
                     .off(only != nil, blur: 0)
             }
         }
@@ -254,7 +258,7 @@ private struct BeatRows: View {
                 }
             }
         }
-        .off(only != nil && WorkSort(beat.kind) != only, blur: 3.1)
+        .off(only != nil && WorkSort(beat.kind) != only, blur: WorkRail.hush)
     }
 
     /// Nil where there is nothing more to see. One that started a task

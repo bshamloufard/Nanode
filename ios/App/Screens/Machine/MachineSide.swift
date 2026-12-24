@@ -181,8 +181,11 @@ struct MachineSide: View, Equatable {
         frameScreen(at: .rest)
     }
 
+    /// Less than this is a hardware keyboard's bar, and moves nothing.
+    private static let leastKeyboard: CGFloat = 100
+
     private func lift(_ keyboard: CGFloat) {
-        let height = keyboard > 100 ? keyboard : 0
+        let height = keyboard > Self.leastKeyboard ? keyboard : 0
         rows.change { $0.setLift(keyboard: height, still: $1) }
         frameScreen(at: nil)
     }
@@ -328,9 +331,11 @@ struct MachineSide: View, Equatable {
         }
     }
 
+    private static let backWidth: CGFloat = 22
+
     /// The thread's edge: the way back for who does not swipe.
     private var back: some View {
-        Button { motion.showMachine(false, true) } label: { Color.clear.frame(width: 22).contentShape(.rect) }
+        Button { motion.showMachine(false, true) } label: { Color.clear.frame(width: Self.backWidth).contentShape(.rect) }
             .accessibilityLabel("Back to thread")
             .disabled(isDriving || turned != nil)
             .accessibilitySortPriority(1)
@@ -431,11 +436,13 @@ struct WordsPlace: ViewModifier {
 private struct TitlePlace: ViewModifier {
     let motion: MachineMotion
 
+    private static let top: CGFloat = 25
+
     func body(content: Content) -> some View {
         let place = motion.rows.title
         content
-            .soft(1 - place.presence, blur: 9)
-            .offset(y: motion.rows.safeTop + 25 + place.y)
+            .soft(1 - place.presence, blur: RowPlace.blur)
+            .offset(y: motion.rows.safeTop + Self.top + place.y)
             .accessibilityHidden(place.presence < 0.5)
     }
 }
@@ -468,13 +475,17 @@ private struct TakeControlWarning: View {
 private struct WarningPlace: ViewModifier {
     let motion: MachineMotion
 
+    private static let blur: CGFloat = 12
+    /// Clear of the bar with Take control in it.
+    private static let bottom: CGFloat = 108
+
     func body(content: Content) -> some View {
         let place = motion.rows.warning
         content
             .frame(maxWidth: .infinity, alignment: .leading)
-            .soft(1 - place.presence, blur: 12)
+            .soft(1 - place.presence, blur: Self.blur)
             .offset(y: place.y)
-            .padding(.bottom, 108)
+            .padding(.bottom, Self.bottom)
             .frame(maxHeight: .infinity, alignment: .bottom)
     }
 }

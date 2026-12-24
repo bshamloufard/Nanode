@@ -31,6 +31,9 @@ struct TaskRow: View {
     @State private var problem: TaskProblem?
     @State private var stops = 0
 
+    /// Two lines, and room for a finger.
+    private static let height: CGFloat = 52
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: Spacing.s) {
@@ -45,7 +48,7 @@ struct TaskRow: View {
                     }
                     .lineLimit(1)
                     .padding(.vertical, Spacing.xs)
-                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                    .frame(maxWidth: .infinity, minHeight: Self.height, alignment: .leading)
                     .contentShape(.rect)
                 }
                 .buttonStyle(.press(.row))

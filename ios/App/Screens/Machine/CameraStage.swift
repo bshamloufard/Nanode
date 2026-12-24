@@ -87,13 +87,14 @@ private struct PointerMark: View {
 
     /// The room the tag takes right of and below the point.
     static let tagReach = CGSize(width: 56, height: 40)
+    private static let arrow = CGSize(width: 14, height: 18)
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             PointerArrow()
                 .fill(Tone.user.color)
                 .stroke(Palette.onPrimary, style: StrokeStyle(lineWidth: 1, lineJoin: .round))
-                .frame(width: 14, height: 18)
+                .frame(width: Self.arrow.width, height: Self.arrow.height)
             Text("You")
                 .type(.caption, weight: .semibold)
                 .foregroundStyle(Palette.onPrimary)
@@ -105,7 +106,7 @@ private struct PointerMark: View {
                 // works without knowing the tag's size.
                 .frame(width: 0, height: 0, alignment: Alignment(
                     horizontal: tagLeads ? .trailing : .leading, vertical: tagRises ? .bottom : .top))
-                .offset(x: tagLeads ? -Spacing.xxs : Spacing.m, y: tagRises ? -Spacing.xxs : 14)
+                .offset(x: tagLeads ? -Spacing.xxs : Spacing.m, y: tagRises ? -Spacing.xxs : Self.arrow.width)
         }
     }
 }

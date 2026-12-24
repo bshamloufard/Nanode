@@ -18,6 +18,9 @@ private struct AskBubble<Above: View, Below: View>: View {
 
     @State private var size = CGSize.zero
 
+    /// Its own words never reach the left side, where the agent's start.
+    private static var clear: CGFloat { 56 }
+
     var body: some View {
         let words = MessageBubble.Words(text: text, isUsers: isUsers, isDropped: isDropped, isOpen: isOpen)
         VStack(alignment: .trailing, spacing: Spacing.snug) {
@@ -28,7 +31,7 @@ private struct AskBubble<Above: View, Below: View>: View {
                 .accessibilityAction(named: "Copy") { UIPasteboard.general.string = text }
             below
         }
-        .padding(.leading, 56)
+        .padding(.leading, Self.clear)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }

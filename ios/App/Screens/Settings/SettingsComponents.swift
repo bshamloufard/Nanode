@@ -4,6 +4,18 @@ import SwiftUI
 // The settings pages' parts: groups of rows, which are words on glass, and
 // the inline editors for durations and money.
 
+/// The settings pages' own measures.
+enum SettingsLayout {
+    /// A provider's mark over its page, and the column it has in a row.
+    static let mark: CGFloat = 26
+    static let markColumn: CGFloat = 22
+    /// How tall a place stands while it has nothing to show: a line, a
+    /// page of rows, the month's spend.
+    static let waitingRow: CGFloat = 80
+    static let waitingPage: CGFloat = 120
+    static let waitingUsage: CGFloat = 160
+}
+
 /// What a page of settings is about, over its rows.
 struct SettingsHeading: View {
     let title: String
@@ -16,7 +28,7 @@ struct SettingsHeading: View {
 
     var body: some View {
         HStack(spacing: Spacing.m) {
-            if let provider { ProviderMark(provider: provider, size: 26) }
+            if let provider { ProviderMark(provider: provider, size: SettingsLayout.mark) }
             VStack(alignment: .leading, spacing: Spacing.xxs) {
                 Text(title)
                     .type(.headline, weight: .semibold)
@@ -106,7 +118,7 @@ struct SettingsLinkRow: View {
         Button { path.wrappedValue.append(page) } label: {
             HStack(spacing: Spacing.m) {
                 if let provider {
-                    ProviderMark(provider: provider).frame(width: 22)
+                    ProviderMark(provider: provider).frame(width: SettingsLayout.markColumn)
                 }
                 RowLabel(label, color: destructive ? Tone.failed.color : Palette.text)
                 Spacer(minLength: Spacing.m)

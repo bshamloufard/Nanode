@@ -152,16 +152,26 @@ struct HandsView: View {
     ]
 }
 
+/// How the pad and the keys come: once the rows are well on their way out,
+/// from a little below.
+private enum HandsPlace {
+    static let start: CGFloat = 0.3
+    static let rise: CGFloat = 28
+}
+
 /// The pad comes as the rows go, and makes way for the keyboard.
 private struct PadPlace: ViewModifier {
     let motion: MachineMotion
 
+    /// The keyboard has come this far when the pad is gone.
+    private static let keyboardTakes: CGFloat = 90
+
     func body(content: Content) -> some View {
         let rows = motion.rows, pad = rows.pad
-        let presence = rows.hands.value.smooth(0.3, 1) * (1 - rows.lift.value.ramp(0, 90))
+        let presence = rows.hands.value.smooth(HandsPlace.start, 1) * (1 - rows.lift.value.ramp(0, Self.keyboardTakes))
         content
             .frame(width: pad.width, height: max(0, pad.height))
-            .offset(x: pad.minX, y: pad.minY + 28 * (1 - presence))
+            .offset(x: pad.minX, y: pad.minY + HandsPlace.rise * (1 - presence))
             .opacity(presence)
     }
 }
@@ -170,10 +180,10 @@ private struct KeysPlace: ViewModifier {
     let motion: MachineMotion
 
     func body(content: Content) -> some View {
-        let rows = motion.rows, presence = rows.hands.value.smooth(0.3, 1)
+        let rows = motion.rows, presence = rows.hands.value.smooth(HandsPlace.start, 1)
         content
             .padding(.horizontal, Layout.edge)
-            .offset(y: rows.keysTop - rows.lift.value + 28 * (1 - presence))
+            .offset(y: rows.keysTop - rows.lift.value + HandsPlace.rise * (1 - presence))
             .opacity(presence)
     }
 }

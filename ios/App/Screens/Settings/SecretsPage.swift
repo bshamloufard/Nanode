@@ -45,7 +45,7 @@ struct SecretsPage: View {
     private var list: some View {
         if !state.loaded {
             if state.isLoading {
-                EmptyState(mark: .progress, title: "").frame(minHeight: 120)
+                EmptyState(mark: .progress, title: "").frame(minHeight: SettingsLayout.waitingPage)
             } else if let error = state.error {
                 note(error)
             }

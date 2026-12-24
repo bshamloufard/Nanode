@@ -123,20 +123,28 @@ private struct GrowingGlass<Content: View, Title: View>: View, Animatable {
 
     /// From the screen's edge to the glass, closed and open.
     private static var closed: CGFloat { Layout.edge + Layout.tapTarget + Spacing.s }
-    private static var opened: CGFloat { 10 }
+    private static var opened: CGFloat { Spacing.sm }
+    /// Open: its corners, how far in its line stands from the top, and how
+    /// much nearer the glass itself comes to it.
+    private static var openCorner: CGFloat { 36 }
+    private static var openLineTop: CGFloat { 20 }
+    private static var openLift: CGFloat { 5 }
+    /// How soft the panel's words and the header's are as they change over.
+    private static var panelBlur: CGFloat { 9 }
+    private static var titleBlur: CGFloat { 6 }
 
     var body: some View {
         let inset = CGFloat.mix(Self.closed, Self.opened, open)
         let width = max(0, room - 2 * inset), full = max(0, room - 2 * Self.opened)
         let line = CGFloat.mix(LineSize.header.box.width, LineSize.panel.box.width, open)
-        let shape = RoundedRectangle(cornerRadius: .mix(capHeight / 2, 36, open), style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: .mix(capHeight / 2, Self.openCorner, open), style: .continuous)
         ZStack(alignment: .topLeading) {
             if isOpen || open > 0.02 {
                 ScrollView { content }
                     .scrollBounceBehavior(.basedOnSize)
                     .scrollIndicators(.hidden)
                     .frame(width: full, height: height)
-                    .soft(1 - open.ramp(0.42, 0.95), blur: 9)
+                    .soft(1 - open.ramp(0.42, 0.95), blur: Self.panelBlur)
                     .offset(x: (width - full) / 2)
                     .allowsHitTesting(isOpen)
             }
@@ -148,20 +156,20 @@ private struct GrowingGlass<Content: View, Title: View>: View, Animatable {
                     .contentShape(.rect)
             }
             .buttonStyle(.press())
-            .soft(open.ramp(0, 0.4), blur: 6)
+            .soft(open.ramp(0, 0.4), blur: Self.titleBlur)
             .allowsHitTesting(!isOpen)
             // It stays for VoiceOver, to close the panel with.
             .accessibilityHint(hint)
             StatusMark(state: cap.mark, size: .panel, width: line, helpers: cap.helpers, owner: cap.threadID)
                 .offset(
                     x: .mix(Spacing.s, (width - line) / 2, open),
-                    y: .mix((capHeight - LineSize.header.box.height) / 2, 20, open))
+                    y: .mix((capHeight - LineSize.header.box.height) / 2, Self.openLineTop, open))
                 .allowsHitTesting(false)
         }
         .frame(width: width, height: .mix(capHeight, height, open), alignment: .topLeading)
         .clipShape(shape)
         .navGlass(in: shape, interactive: !isOpen)
-        .offset(y: .mix(Layout.edgeVertical, Layout.edgeVertical - 5, open))
+        .offset(y: .mix(Layout.edgeVertical, Layout.edgeVertical - Self.openLift, open))
     }
 }
 
@@ -257,6 +265,8 @@ private struct PanelContent: View {
 
     /// Where the words begin: under the line.
     private static let top: CGFloat = 156
+    /// A choice is seen before the panel closes on it.
+    private static let seen: Duration = .milliseconds(140)
 
     var body: some View {
         let run = ThreadRun(lastOf: state.entries, hasOlder: state.hasOlder)
@@ -347,7 +357,7 @@ private struct PanelContent: View {
         if page.only?.sort == sort { page.showAll(still: reduceMotion) } else { page.keepOnly(sort, still: reduceMotion) }
         // The tap is seen first.
         Task {
-            try? await Task.sleep(for: .milliseconds(140))
+            try? await Task.sleep(for: Self.seen)
             close()
         }
     }
@@ -360,6 +370,8 @@ private struct TallyRow: View {
     let none: String
     let isOn: Bool
     let action: () -> Void
+
+    private static let height: CGFloat = 46
 
     var body: some View {
         Button(action: action) {
@@ -377,7 +389,7 @@ private struct TallyRow: View {
             }
             .foregroundStyle(count == nil ? Palette.textFaint : Palette.text)
             .padding(.horizontal, Spacing.ml)
-            .frame(minHeight: 46)
+            .frame(minHeight: Self.height)
             .background(isOn ? Palette.fill : .clear, in: .rounded(Radius.sidebarRow))
             .contentShape(.rect)
         }
@@ -396,6 +408,9 @@ private struct LengthPicker: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let names = ["Summary", "Story", "Steps"]
+    /// The thumb's height, and the groove around it.
+    private static let height: CGFloat = 42
+    private static let groove: CGFloat = 3
 
     var body: some View {
         HStack(spacing: 0) {
@@ -407,7 +422,7 @@ private struct LengthPicker: View {
                         .foregroundStyle(isOn ? Palette.text : Palette.textSecondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
-                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .frame(maxWidth: .infinity, minHeight: Self.height)
                         .contentShape(.capsule)
                 }
                 .buttonStyle(.press(.row))
@@ -415,7 +430,7 @@ private struct LengthPicker: View {
             }
         }
         .background { Thumb(folding: page.folding, count: Self.names.count) }
-        .padding(3)
+        .padding(Self.groove)
         .background(Palette.trough, in: .capsule)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("How much to show")

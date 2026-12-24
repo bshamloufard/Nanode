@@ -74,6 +74,8 @@ nonisolated enum Layout {
     static let tapTarget: CGFloat = 44
     /// A chip, a key or a small button as drawn, inside its tap target.
     static let control: CGFloat = 36
+    /// The one large button at the bottom of a page or a sheet.
+    static let largeButton: CGFloat = 52
     /// The round and long buttons of the panels' bottom bars, history's and
     /// the machine's.
     static let barButton: CGFloat = 48

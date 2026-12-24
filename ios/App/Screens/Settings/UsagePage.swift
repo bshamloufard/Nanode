@@ -13,14 +13,14 @@ struct UsagePage: View {
             if let total = usage.total {
                 totalCard(total)
             } else if usage.isLoading {
-                EmptyState(mark: .progress, title: "").frame(minHeight: 160)
+                EmptyState(mark: .progress, title: "").frame(minHeight: SettingsLayout.waitingUsage)
             } else if usage.failed {
                 EmptyState(mark: .symbol("exclamationmark.triangle"), title: "Usage could not be read",
                            detail: "Pull to try again.")
-                    .frame(minHeight: 160)
+                    .frame(minHeight: SettingsLayout.waitingUsage)
             } else {
                 EmptyState(mark: .symbol("chart.bar"), title: "No usage this month")
-                    .frame(minHeight: 160)
+                    .frame(minHeight: SettingsLayout.waitingUsage)
             }
             if let values = state.values {
                 SettingsSection(

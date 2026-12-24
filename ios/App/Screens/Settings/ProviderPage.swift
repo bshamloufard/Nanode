@@ -39,7 +39,7 @@ struct ProviderPage: View {
                         .foregroundStyle(Palette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    EmptyState(mark: .progress, title: "").frame(minHeight: 120)
+                    EmptyState(mark: .progress, title: "").frame(minHeight: SettingsLayout.waitingPage)
                 }
             }
             .animation(Motion.disclose, value: accounts)

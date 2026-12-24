@@ -10,6 +10,9 @@ import UIKit
 /// A page of settings rows. Rows with an inline editor share `editing`, so
 /// one is open at a time, and its Save is scrolled above the keyboard.
 struct SettingsPageScroll<Content: View>: View {
+    /// How long the keyboard takes to come up, and a little more.
+    private static var keyboardRise: Duration { .milliseconds(450) }
+
     let title: String
     @ViewBuilder var content: (_ editing: Binding<SettingField?>) -> Content
     @State private var editing: SettingField?
@@ -29,7 +32,7 @@ struct SettingsPageScroll<Content: View>: View {
                 guard field != nil else { return }
                 Task {
                     // After the keyboard is up: the editor's Save above it.
-                    try? await Task.sleep(for: .milliseconds(450))
+                    try? await Task.sleep(for: Self.keyboardRise)
                     withAnimation(Motion.disclose) { proxy.scrollTo(SettingsEditorAnchor.id, anchor: .bottom) }
                 }
             }
@@ -62,7 +65,7 @@ struct SettingsLoading: View {
                 .type(.subtitle)
                 .foregroundStyle(Palette.textSecondary)
         }
-        .frame(maxWidth: .infinity, minHeight: 80)
+        .frame(maxWidth: .infinity, minHeight: SettingsLayout.waitingRow)
     }
 }
 

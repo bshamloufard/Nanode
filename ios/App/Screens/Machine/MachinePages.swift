@@ -54,6 +54,8 @@ private struct PlainRow: View {
     var value = ""
     var isQuiet = false
 
+    private static let height: CGFloat = 42
+
     var body: some View {
         HStack(spacing: Spacing.m) {
             Text(name).foregroundStyle(isQuiet ? Palette.textTertiary : Palette.text).truncationMode(.middle)
@@ -62,7 +64,7 @@ private struct PlainRow: View {
         }
         .type(.rowTitle, weight: .regular)
         .lineLimit(1)
-        .frame(minHeight: 42)
+        .frame(minHeight: Self.height)
         .contentShape(.rect)
     }
 }
@@ -267,6 +269,9 @@ struct ChangesPage: View {
         var attempt: Int
     }
 
+    /// What went wrong, over the changes that were read before.
+    private static let problemRoom: CGFloat = 96
+
     /// The thread has the whole diff only once a turn has ended.
     private var asks: Bool {
         motion.open == .changes && motion.isWhole && thread.isOn && thread.work.changes == nil && whole == nil
@@ -275,7 +280,7 @@ struct ChangesPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if asks, let problem {
-                Said(problem.text) { attempt += 1 }.frame(maxHeight: 96)
+                Said(problem.text) { attempt += 1 }.frame(maxHeight: Self.problemRoom)
             }
             if let document, !document.text.isEmpty {
                 RowCode(document: document, row: .changes, motion: motion)

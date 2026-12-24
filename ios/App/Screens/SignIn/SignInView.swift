@@ -15,6 +15,9 @@ struct SignInView: View {
     @FocusState private var field: Field?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// The title stands well under the top: there is nothing else up there.
+    private static let top: CGFloat = 72
+
     private enum Field { case email, password, controlPlane, supabase, key }
 
     /// What is being filled in is all that is in focus: who signs in, or where.
@@ -36,7 +39,7 @@ struct SignInView: View {
                         .type(.callout, weight: .regular)
                         .foregroundStyle(Palette.textSecondary)
                 }
-                .padding(.top, 72)
+                .padding(.top, Self.top)
                 .off(field != nil, takesTaps: true)
 
                 VStack(spacing: Spacing.s) {

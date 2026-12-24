@@ -50,6 +50,8 @@ private struct MarkdownBlock: View, Equatable {
     /// The room above it.
     let gap: CGFloat
 
+    private static let quoteBar: CGFloat = 2
+
     nonisolated static func == (a: MarkdownBlock, b: MarkdownBlock) -> Bool { a.block == b.block && a.gap == b.gap }
 
     var body: some View {
@@ -70,7 +72,7 @@ private struct MarkdownBlock: View, Equatable {
             MarkdownLine(text, color: Palette.textSecondary)
                 .padding(.leading, Spacing.l)
                 .overlay(alignment: .leading) {
-                    Capsule().fill(Palette.fillStrong).frame(width: 2)
+                    Capsule().fill(Palette.fillStrong).frame(width: Self.quoteBar)
                 }
         case .code(let code, let language):
             CodeBlock(code: code, language: language)
@@ -200,6 +202,8 @@ private struct CodeBlock: View {
 /// The copy glyph, a check for a moment after each copy.
 struct CopyGlyph: View {
     let copies: Int
+    /// How long the check stays.
+    private static let stays: Duration = .seconds(1.6)
     @State private var copied = false
 
     var body: some View {
@@ -210,7 +214,7 @@ struct CopyGlyph: View {
             .task(id: copies) {
                 guard copies > 0 else { return }
                 copied = true
-                try? await Task.sleep(for: .seconds(1.6))
+                try? await Task.sleep(for: Self.stays)
                 if !Task.isCancelled { copied = false }
             }
     }
@@ -223,6 +227,7 @@ struct CopyGlyph: View {
 private struct MarkdownTable: View {
     let rows: [[String]]
     let hasHeader: Bool
+    private static let widestCell: CGFloat = 220
     @ScaledMetric(relativeTo: .callout) private var codeSize = MarkdownBlocks.codeSize(in: .callout)
 
     private var columns: Int { rows.map(\.count).max() ?? 0 }
@@ -249,7 +254,7 @@ private struct MarkdownTable: View {
 
     private func cell(_ row: Int, _ column: Int) -> some View {
         let isHeader = hasHeader && row == 0
-        return AtMost(width: 220) {
+        return AtMost(width: Self.widestCell) {
             Text(MarkdownBlocks.inline(
                 rows[row].indices.contains(column) ? rows[row][column] : "",
                 code: .system(size: codeSize, design: .monospaced)))

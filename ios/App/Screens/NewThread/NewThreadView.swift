@@ -135,6 +135,9 @@ struct NewThreadView: View {
 
     // MARK: Header
 
+    /// How long "Connecting…" goes unsaid.
+    private static let patience: Duration = .seconds(2)
+
     private var header: some View {
         ScreenHeader(title: trouble) {
             IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
@@ -143,7 +146,7 @@ struct NewThreadView: View {
             // Being connected goes without saying, and so does a moment
             // without it: every launch begins with one.
             if state.connection == .connecting {
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                do { try await Task.sleep(for: Self.patience) } catch { return }
             }
             trouble = switch state.connection {
             case .live: nil
@@ -200,6 +203,9 @@ struct NewThreadView: View {
 
     // MARK: Recent
 
+    /// The recent threads land one after the other.
+    private static func landing(_ index: Int) -> Double { 0.05 + Double(index) * 0.07 }
+
     private var recentSection: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Recent threads")
@@ -212,7 +218,7 @@ struct NewThreadView: View {
                 Button { selectThread(row.id) } label: { RecentRow(row: row) }
                     .buttonStyle(.row())
                     .accessibilityLabel(row.accessibilityText)
-                    .riseOnAppear(delay: 0.05 + Double(index) * 0.07)
+                    .riseOnAppear(delay: Self.landing(index))
             }
         }
     }

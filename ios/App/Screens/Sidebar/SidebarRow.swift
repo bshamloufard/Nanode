@@ -15,6 +15,9 @@ final class SidebarRow: UIButton {
     private var softTitle: UIImageView?
     private var style: Style?
 
+    /// The dot of a thread with something unread.
+    private static let dot: CGFloat = 6
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         layer.cornerRadius = Radius.sidebarRow
@@ -25,7 +28,7 @@ final class SidebarRow: UIButton {
         addSubview(icon)
         unread.isHidden = true
         unread.backgroundColor = UIColor(Palette.text)
-        unread.layer.cornerRadius = 3
+        unread.layer.cornerRadius = Self.dot / 2
         unread.isUserInteractionEnabled = false
         addSubview(unread)
         isAccessibilityElement = true
@@ -130,7 +133,7 @@ final class SidebarRow: UIButton {
             titleView.frame = frame
             dropSoftTitle()
         }
-        unread.frame = CGRect(x: bounds.width - 20, y: bounds.midY - 3, width: 6, height: 6)
+        unread.frame = CGRect(x: bounds.width - 20, y: bounds.midY - Self.dot / 2, width: Self.dot, height: Self.dot)
     }
 
     /// Soften text at the status bar without blurring the status bar itself.

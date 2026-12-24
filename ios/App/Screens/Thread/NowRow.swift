@@ -89,13 +89,19 @@ struct NowRow: View {
             }
         }
 
+        /// Only the line under the words is another.
+        private static let sameWords = Pace(stay: .milliseconds(300))
+        /// Long enough to be read, and not for one that is over in a blink.
+        private static let afterWords = Pace(stay: .milliseconds(500), settle: .milliseconds(150))
+        private static let afterFiller = Pace(stay: .zero, settle: .milliseconds(150))
+
         /// A step's words leave the moment it is over, as it joins the
         /// work above. One that is over in a blink goes straight there and
         /// is never said here.
         static func pace(_ shown: Words, _ next: Words) -> Pace {
             if !next.isLive || next.text.isEmpty || next.isFiller { return .atOnce }
-            if next.text == shown.text { return Pace(stay: .milliseconds(300)) }
-            return Pace(stay: shown.isFiller ? .zero : .milliseconds(500), settle: .milliseconds(150))
+            if next.text == shown.text { return sameWords }
+            return shown.isFiller ? afterFiller : afterWords
         }
     }
 

@@ -23,6 +23,11 @@ struct ToastHost: ViewModifier {
     let toast: ToastState?
     var duration: Duration = .seconds(2.2)
     @State private var visible: ToastState?
+
+    /// Under the header's controls, so that both can be read.
+    private static let top: CGFloat = 52
+    /// What it is on its way in and out: a little smaller, a little higher.
+    private static let away = (scale: 0.9, rise: CGFloat(16))
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
@@ -33,14 +38,14 @@ struct ToastHost: ViewModifier {
                         ToastView(text: visible.text)
                             .transition(
                                 .asymmetric(
-                                    insertion: .opacity.combined(with: .scale(scale: 0.9)).combined(with: .offset(y: -16)),
-                                    removal: .opacity.combined(with: .scale(scale: 0.9)).combined(with: .offset(y: -16))
+                                    insertion: .opacity.combined(with: .scale(scale: Self.away.scale)).combined(with: .offset(y: -Self.away.rise)),
+                                    removal: .opacity.combined(with: .scale(scale: Self.away.scale)).combined(with: .offset(y: -Self.away.rise))
                                 )
                             )
                             .id(visible.id)
                     }
                 }
-                .padding(.top, 52)
+                .padding(.top, Self.top)
                 .allowsHitTesting(false)
             }
             .task(id: toast?.id) {
