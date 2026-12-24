@@ -10,14 +10,20 @@ import UIKit
 /// the thread routes to a confirmation that shows the URL first.
 ///
 /// A message grows twenty times a second while it streams, always at its
-/// end. Each block is a view of its own that reads its Markdown only when
-/// its text changes, so a word that arrives costs the paragraph it lands
-/// in and not the message.
+/// end. It is read on from there, and each block is a view of its own that
+/// reads its Markdown only when its text changes, so a word that arrives
+/// costs the paragraph it lands in and not the message.
 struct MarkdownText: View {
     let source: String
+    @State private var reading = Reading()
+
+    /// Where the reader is in the message, which goes with its view.
+    private final class Reading {
+        var reader = MarkdownReader()
+    }
 
     var body: some View {
-        let blocks = MarkdownBlocks.split(source)
+        let blocks = reading.reader.blocks(of: source)
         VStack(alignment: .leading, spacing: 0) {
             ForEach(blocks.indices, id: \.self) { i in
                 MarkdownBlock(block: blocks[i], gap: i == 0 ? 0 : Self.gap(between: blocks[i - 1], and: blocks[i]))

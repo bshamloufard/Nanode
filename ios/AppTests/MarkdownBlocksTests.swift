@@ -132,4 +132,60 @@ struct MarkdownBlocksTests {
         #expect(MarkdownBlocks.split("| a \\| b | `x|y` |\n|---|:-:|\n| 1 |") == [.table([["a | b", "`x|y`"], ["1"]], hasHeader: true)])
         #expect(MarkdownBlocks.split("| a | b") == [.table([["a", "b"]], hasHeader: false)])
     }
+
+    // MARK: A message that grows
+
+    /// Everything that a later line can change, or that ends late.
+    static let samples = [
+        "# One\n\nTwo is **bold** and `code`.\nstill two\n\n- a\n- b\n  - c\n\n  more of c\n\nThree\n---\nFour\n===\n",
+        "Here:\n```ts\nconst a = 1\n\n```\nand\n````md\n```\nin\n```\n````\n~~~\nopen to the end\n\n",
+        "- one\n\n  ```sh\n  make\n    test\n  ```\n- two\n1. three\n   four\n10) five\n\nsix",
+        "| a | b |\n|---|:-:|\n| `x|y` | \\| |\n| 1 |\nafter\n| c |\n\n| d |\n| e |\n|---|",
+        "> said\n>and more\nthen **two\n> again\n***\n** odd ** `span ** in` ``` not a fence ```\n",
+        "- [ ] to do\n- [x] done\n* * *\n+ plus\n\u{2022} dot\n\ttabbed\n\n\t- deep\n",
+        "é\u{301}\n\u{301}combining\n👩‍👩‍👧 family\n\u{2028}separate\n\n\n\n#\n##\n### x ###\n",
+        "one\r\ntwo\r\n\r\n- three\r\n```\r\ncode\r\n```\r\n",
+    ]
+
+    @Test(arguments: samples)
+    func readOnItSaysWhatReadAnewItWould(source: String) {
+        for step in [1, 2, 7, 40] {
+            var reader = MarkdownReader()
+            var scalars = String.UnicodeScalarView()
+            for (i, scalar) in source.unicodeScalars.enumerated() {
+                scalars.append(scalar)
+                guard (i + 1).isMultiple(of: step) || i + 1 == source.unicodeScalars.count else { continue }
+                let text = String(scalars)
+                #expect(reader.blocks(of: text) == MarkdownBlocks.split(text))
+                // What a row shows of it meanwhile is cut at its end.
+                let shown = MarkdownBlocks.arriving(text)
+                #expect(reader.blocks(of: shown) == MarkdownBlocks.split(shown))
+            }
+        }
+    }
+
+    @Test func anotherMessageIsReadAnew() {
+        var reader = MarkdownReader()
+        for source in Self.samples + Self.samples.reversed() {
+            #expect(reader.blocks(of: source) == MarkdownBlocks.split(source))
+            #expect(reader.blocks(of: source) == MarkdownBlocks.split(source))
+            // The same length, and another beginning.
+            let other = "x" + source.dropFirst()
+            #expect(reader.blocks(of: other) == MarkdownBlocks.split(other))
+            #expect(reader.blocks(of: "").isEmpty)
+        }
+    }
+
+    @Test func linesMayEndAsWindowsEndsThem() {
+        #expect(MarkdownBlocks.split("# One\r\n\r\ntwo\r\nthree\r\n") == [.heading("One", level: 1), .paragraph("two\nthree")])
+    }
+
+    @Test func aMarkerInCodeMarksNothing() {
+        #expect(MarkdownBlocks.closed("run `a ** b` now") == "run `a ** b` now")
+        #expect(MarkdownBlocks.closed("run `a ** b") == "run `a ** b`")
+        // Closed from the inside out.
+        #expect(MarkdownBlocks.closed("it is **bo `co") == "it is **bo `co`**")
+        #expect(MarkdownBlocks.closed("`a**` is **bo") == "`a**` is **bo**")
+        #expect(MarkdownBlocks.words("run `a ** b` now") == "run a ** b now")
+    }
 }

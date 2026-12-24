@@ -55,6 +55,15 @@ struct ThreadMeasurements {
         Self.measure("split 1,000 growing prefixes, to \(words.utf8.count) bytes", runs: 5) {
             for prefix in prefixes { #expect(!MarkdownBlocks.split(prefix).isEmpty) }
         }
+        Self.measure("read 1,000 growing prefixes on", runs: 5) {
+            var reader = MarkdownReader()
+            for prefix in prefixes { #expect(reader.blocks(of: prefix).count > 0) }
+        }
+        let growing = (1...100).map { String(long.prefix(long.count - 100 + $0)) }
+        Self.measure("read the last 100 letters of the long message on", runs: 5) {
+            var reader = MarkdownReader()
+            for text in growing { #expect(reader.blocks(of: text).count > 0) }
+        }
     }
 }
 
