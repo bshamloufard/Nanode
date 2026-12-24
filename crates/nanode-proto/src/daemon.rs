@@ -18,11 +18,12 @@ use crate::common::{
     ErrorInfo, Harness, MessageMode, ModelProvider, RepoRef, TaskInfo, TaskState, TerminalInfo,
 };
 use crate::events::{Event, EventData, TriggerSource, empty_object, object_or_empty};
-use crate::frame::{FrameError, FrameKind};
 use crate::json::encoded_len;
 use crate::macros::{Empty, null_default};
 use crate::secret::Secret;
 use crate::tagged::{Payload, TaggedUnion};
+
+pub use crate::frame::{DaemonFrame, DaemonFrameRef};
 
 /// WebSocket close codes the control plane uses on the daemon socket
 /// (daemon-protocol.md, Handshake).
@@ -1263,55 +1264,6 @@ impl ModelProxyError {
     }
 }
 
-/// A binary frame on the daemon socket.
-///
-/// ```text
-/// byte 0      kind: 1 = input (control plane to daemon), 2 = output (daemon to control plane)
-/// bytes 1-4   terminal number, u32 big-endian, from term.open's result
-/// bytes 5-    raw bytes
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DaemonFrame {
-    /// Input or output.
-    pub kind: FrameKind,
-    /// The terminal number.
-    pub number: u32,
-    /// Raw bytes; may be empty.
-    pub data: Vec<u8>,
-}
-
-impl DaemonFrame {
-    /// Header length.
-    pub const HEADER_LEN: usize = 5;
-
-    /// The frame's bytes.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(Self::HEADER_LEN + self.data.len());
-        out.push(self.kind as u8);
-        out.extend_from_slice(&self.number.to_be_bytes());
-        out.extend_from_slice(&self.data);
-        out
-    }
-
-    /// Read a frame, refusing one shorter than its header or of an unknown kind.
-    pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
-        let (&kind, rest) = bytes.split_first().ok_or(FrameError::TooShort {
-            len: 0,
-            min: Self::HEADER_LEN,
-        })?;
-        let kind = FrameKind::from_byte(kind)?;
-        let (number, data) = rest.split_first_chunk::<4>().ok_or(FrameError::TooShort {
-            len: bytes.len(),
-            min: Self::HEADER_LEN,
-        })?;
-        Ok(Self {
-            kind,
-            number: u32::from_be_bytes(*number),
-            data: data.to_vec(),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1327,32 +1279,6 @@ mod tests {
         let shown = format!("{result:?}");
         assert!(shown.contains("6080"), "{shown}");
         assert!(!shown.contains("0123456789abcdef"), "{shown}");
-    }
-
-    #[test]
-    fn daemon_frame_round_trip_and_rejections() {
-        let frame = DaemonFrame {
-            kind: FrameKind::Input,
-            number: 0x0102_0304,
-            data: vec![0x1b, b'['],
-        };
-        let bytes = frame.encode();
-        assert_eq!(bytes, [1, 1, 2, 3, 4, 0x1b, b'[']);
-        assert_eq!(DaemonFrame::decode(&bytes), Ok(frame));
-        assert_eq!(DaemonFrame::decode(&[2, 0, 0, 0, 7]).map(|f| f.data.len()), Ok(0));
-
-        assert_eq!(
-            DaemonFrame::decode(&[]),
-            Err(FrameError::TooShort { len: 0, min: 5 })
-        );
-        assert_eq!(
-            DaemonFrame::decode(&[2, 0, 0, 1]),
-            Err(FrameError::TooShort { len: 4, min: 5 })
-        );
-        assert_eq!(
-            DaemonFrame::decode(&[9, 0, 0, 0, 1]),
-            Err(FrameError::UnknownKind(9))
-        );
     }
 
     #[test]

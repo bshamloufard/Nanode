@@ -8,8 +8,8 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use nanode_proto::client::{EventMsg, ServerMsg, TermFrame};
-use nanode_proto::daemon::{DaemonDelta, DaemonEvent, DaemonFrame, DaemonToControl};
+use nanode_proto::client::{EventMsgRef, ServerMsg, TermFrameRef};
+use nanode_proto::daemon::{DaemonDelta, DaemonEvent, DaemonFrameRef, DaemonToControl};
 use nanode_proto::events::{
     Delta, Event, EventData, Item, ItemDetail, ItemEvent, TextItem, ToolCall, ToolChannel, ToolOutput,
     ToolStatus,
@@ -103,13 +103,8 @@ fn events(c: &mut Criterion, name: &str, data: &EventData) {
         b.iter(|| serde_json::from_str::<DaemonToControl>(black_box(&received)).expect("read"))
     });
     group.bench_function("parse", |b| b.iter(|| black_box(&stored).parse().expect("typed")));
-    // As the hub sends it: the event is only borrowed there.
     group.bench_function("client_encode", |b| {
-        b.iter(|| {
-            json(&ServerMsg::Event(EventMsg {
-                event: black_box(&stored).clone(),
-            }))
-        })
+        b.iter(|| json(&EventMsgRef::new(black_box(&stored))))
     });
     group.finish();
 }
@@ -126,26 +121,26 @@ fn large_event(c: &mut Criterion) {
 /// as the client's.
 fn terminal_frames(c: &mut Criterion) {
     let output = vec![b'x'; 16 * 1024];
-    let received = DaemonFrame {
+    let received = DaemonFrameRef {
         kind: FrameKind::Output,
-        number: 7,
-        data: output.clone(),
+        to: 7,
+        data: &output,
     }
     .encode();
 
     let mut group = c.benchmark_group("terminal_frame");
     group.bench_function("encode", |b| {
         b.iter(|| {
-            TermFrame {
+            TermFrameRef {
                 kind: FrameKind::Output,
-                channel: 3,
-                data: black_box(&output).clone(),
+                to: 3,
+                data: black_box(&output),
             }
             .encode()
         })
     });
     group.bench_function("decode", |b| {
-        b.iter(|| DaemonFrame::decode(black_box(&received)).expect("a frame"))
+        b.iter(|| DaemonFrameRef::decode(black_box(&received)).expect("a frame"))
     });
     group.finish();
 }

@@ -228,6 +228,21 @@ pub struct EventMsg {
     pub event: Event,
 }
 
+/// `event` for sending a borrowed event: writes what [`ServerMsg::Event`]
+/// writes, without a copy of the event to own.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct EventMsgRef<'a> {
+    op: &'static str,
+    event: &'a Event,
+}
+
+impl<'a> EventMsgRef<'a> {
+    /// The message for `event`.
+    pub fn new(event: &'a Event) -> Self {
+        Self { op: "event", event }
+    }
+}
+
 /// `caught_up`: the snapshot taken at `seq`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaughtUp {
@@ -364,6 +379,18 @@ mod tests {
         let op: ClientOp = serde_json::from_value(raw.clone()).unwrap();
         assert!(matches!(&op, ClientOp::Unknown { tag, .. } if tag == "typing"));
         assert_eq!(serde_json::to_value(&op).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_borrowed_event_is_written_as_the_owned_message() {
+        let event: Event = serde_json::from_value(json!({
+            "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01", "seq": 7,
+            "ts": "2026-12-03T01:02:03.123Z", "type": "plan.updated", "data": {"n": 1}
+        }))
+        .unwrap();
+        let borrowed = serde_json::to_string(&EventMsgRef::new(&event)).unwrap();
+        let owned = serde_json::to_string(&ServerMsg::Event(EventMsg { event })).unwrap();
+        assert_eq!(borrowed, owned);
     }
 
     #[test]
