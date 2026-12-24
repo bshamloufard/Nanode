@@ -9,6 +9,11 @@ use crate::macros::null_default;
 
 /// The manifest schema this build writes and the highest it reads.
 pub const MANIFEST_SCHEMA: u32 = 1;
+/// The largest blob of a capsule, unless `welcome.config.limits` says
+/// otherwise with `capsule_blob_cap` (daemon-protocol.md, Handshake).
+pub const DEFAULT_BLOB_CAP_BYTES: u64 = 512 * 1024 * 1024;
+/// The largest capsule, unless `capsule_total_cap` says otherwise.
+pub const DEFAULT_TOTAL_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// A malformed digest or blob reference.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

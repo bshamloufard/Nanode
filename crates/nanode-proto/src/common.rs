@@ -2,6 +2,8 @@
 //! approval kinds and decisions, message modes, background tasks, the error
 //! body, usage, and the README's size limits and identifier rules.
 
+use std::ops::RangeInclusive;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -312,6 +314,15 @@ string_enum! {
 
 /// The id of the terminal the agent's shell commands run in.
 pub const AGENT_TERMINAL_ID: &str = "agent";
+/// The widths a terminal may have, in columns (client-protocol.md, Client to server).
+pub const TERMINAL_COLS: RangeInclusive<u16> = 2..=500;
+/// The heights a terminal may have, in rows.
+pub const TERMINAL_ROWS: RangeInclusive<u16> = 1..=200;
+
+/// Whether a terminal may have this size.
+pub fn is_valid_terminal_size(cols: u16, rows: u16) -> bool {
+    TERMINAL_COLS.contains(&cols) && TERMINAL_ROWS.contains(&rows)
+}
 
 /// A thread's repository: `repo` in `POST /v1/threads`, `Thread`,
 /// `thread.created` and the daemon's `welcome.config`.
@@ -369,6 +380,11 @@ string_enum! {
     }
 }
 
+/// The most background tasks that run at once in a thread
+/// (daemon-protocol.md, Background tasks).
+pub const MAX_RUNNING_TASKS: usize = 8;
+/// The most ended background tasks a thread remembers.
+pub const MAX_ENDED_TASKS: usize = 32;
 /// The default `limit` of a task output read, in bytes.
 pub const TASK_READ_DEFAULT_BYTES: u64 = 64 * 1024;
 /// The largest `limit` of a task output read, in bytes.
@@ -523,6 +539,16 @@ mod tests {
         assert!(!is_valid_opaque_id(&"a".repeat(65)));
         assert!(!is_valid_opaque_id(""));
         assert!(!is_valid_opaque_id("é"));
+    }
+
+    #[test]
+    fn terminal_sizes() {
+        for (cols, rows) in [(2, 1), (80, 24), (500, 200)] {
+            assert!(is_valid_terminal_size(cols, rows), "{cols}x{rows}");
+        }
+        for (cols, rows) in [(1, 24), (501, 24), (80, 0), (80, 201)] {
+            assert!(!is_valid_terminal_size(cols, rows), "{cols}x{rows}");
+        }
     }
 
     #[test]

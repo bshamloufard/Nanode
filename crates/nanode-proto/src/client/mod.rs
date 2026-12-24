@@ -21,6 +21,8 @@ pub mod close {
     pub const NORMAL: u16 = 1000;
     /// Normal (going away).
     pub const GOING_AWAY: u16 = 1001;
+    /// A frame over its limit: fix the client, reconnect.
+    pub const TOO_BIG: u16 = 1009;
     /// Server restarting: reconnect with backoff.
     pub const SERVER_RESTART: u16 = 1012;
     /// Missing or malformed `device_id`: fix the request.

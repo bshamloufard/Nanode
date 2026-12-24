@@ -28,6 +28,8 @@ pub use crate::frame::{DaemonFrame, DaemonFrameRef};
 /// WebSocket close codes the control plane uses on the daemon socket
 /// (daemon-protocol.md, Handshake).
 pub mod close {
+    /// The machine was paused: reconnect at once when it resumes.
+    pub const GOING_AWAY: u16 = 1001;
     /// A message broke this protocol: log, reconnect with backoff.
     pub const PROTOCOL_VIOLATION: u16 = 4400;
     /// Token missing, invalid or expired: read the boot file again, reconnect.
@@ -41,6 +43,12 @@ pub mod close {
     /// Over the event rate: reconnect with backoff and resend.
     pub const RATE_LIMITED: u16 = 4429;
 }
+
+/// The path of the daemon's WebSocket.
+pub const SOCKET_PATH: &str = "/v1/daemon/ws";
+/// The username of the git proxy's HTTP Basic; the password is the git token
+/// (daemon-protocol.md, Git).
+pub const GIT_USERNAME: &str = "x-nanode";
 
 /// Seconds after which a request without an answer has failed.
 pub const REQUEST_TIMEOUT_SECS: u64 = 60;
@@ -893,6 +901,12 @@ pub struct SecretValue {
     pub value: Secret,
 }
 
+/// The longest `prompt` of `thread.start`, in bytes (daemon-protocol.md,
+/// Starting a thread).
+pub const MAX_THREAD_START_PROMPT_BYTES: usize = 32 * 1024;
+/// The longest `title` of `thread.start`, in characters; a longer one is cut.
+pub const MAX_THREAD_START_TITLE_CHARS: usize = 200;
+
 /// `thread.start` params: a new thread for the same user, repository, model
 /// and effort, whose first input is `prompt`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1203,6 +1217,17 @@ pub fn check_result(method: &str, result: &Value) -> Result<Value, serde_json::E
         _ => Ok(result.clone()),
     }
 }
+
+/// The path of the model proxy's Anthropic messages route
+/// (daemon-protocol.md, Model proxy).
+pub const ANTHROPIC_MESSAGES_PATH: &str = "/v1/proxy/anthropic/v1/messages";
+/// The path of its Anthropic token count route.
+pub const ANTHROPIC_COUNT_TOKENS_PATH: &str = "/v1/proxy/anthropic/v1/messages/count_tokens";
+/// The path of its OpenAI route.
+pub const OPENAI_RESPONSES_PATH: &str = "/v1/proxy/openai/v1/responses";
+/// The header that names the open turn a model call belongs to
+/// (daemon-protocol.md, Forwarder).
+pub const TURN_HEADER: &str = "x-nanode-turn";
 
 /// The body of an error the model proxy makes itself (daemon-protocol.md,
 /// Codes): the model provider's error envelope with Nanode's code added, so

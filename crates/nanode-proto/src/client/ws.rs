@@ -18,6 +18,12 @@ use super::http::Thread;
 pub const MAX_REPLAY_EVENTS: i64 = 2000;
 /// The most scrollback a terminal attach replays, in bytes.
 pub const MAX_SCROLLBACK_BYTES: usize = 256 * 1024;
+/// The most terminal bytes in one input frame; a longer one closes
+/// the socket with [`close::TOO_BIG`](super::close::TOO_BIG).
+pub const MAX_TERMINAL_INPUT_BYTES: usize = 64 * 1024;
+/// The most terminal bytes in one output frame; a longer read arrives as
+/// several frames.
+pub const MAX_TERMINAL_OUTPUT_BYTES: usize = 64 * 1024;
 
 tagged_union! {
     /// A text frame from the client to the server.
