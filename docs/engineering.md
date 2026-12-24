@@ -6,10 +6,11 @@ For everyone, human or agent, who changes this repository.
 
 - **Read the [design language](design-language.md).** How code, files and screens
   are written here.
-- **Read the spec.** Every task has a short spec in `docs/history/specs/`. It says
-  what the change does, how we will know it works, and what it must not
-  break. If the spec is wrong, say so and stop; do not quietly build
-  something else.
+- **Read the spec**, when the task has one. It says what the change does,
+  how we will know it works, and what it must not break. If it is wrong,
+  say so and stop; do not quietly build something else. Once the work is
+  done the spec is history (`docs/history/specs/`): what has to last goes
+  into a contract, a decision or a guide.
 - **Read the contract.** Wire formats and guarantees are in
   `docs/contracts/`. Code follows the contract. If the contract cannot be
   implemented as written, report it; do not improvise a different wire
@@ -20,8 +21,14 @@ For everyone, human or agent, who changes this repository.
 
 ## Code
 
-- Rust for the control plane, the daemon, the client and the fakes.
-  TypeScript only for harness extensions.
+- Rust for the control plane, the daemon, the command-line client and the
+  fakes. Swift and SwiftUI for the iOS app. TypeScript only for harness
+  extensions.
+- Swift follows the same [design language](design-language.md): section 6
+  for concurrency, section 10 for screens. A screen's colour is in
+  [ios/colour.md](ios/colour.md) and its motion in
+  [ios/motion.md](ios/motion.md); how the app is put together is decision
+  [0022](decisions/0022-ios-app-architecture.md).
 - Dependencies are declared once in the root `Cargo.toml` under
   `[workspace.dependencies]` and used with `workspace = true`. Prefer few,
   well-known crates. TLS is rustls, never OpenSSL.
@@ -38,7 +45,9 @@ For everyone, human or agent, who changes this repository.
 - Time, randomness and ids that tests need to control are passed in, not
   read from globals deep in the code.
 - Comments say why, not what. Public items have a doc comment.
-- `cargo fmt` and `cargo clippy --all-targets -- -D warnings` are clean.
+- `scripts/check.sh` is clean: it runs what CI's lint job runs (`cargo
+  fmt`, `clippy` with warnings as errors, the extension's types, the
+  documents' links, the scripts' own tests).
 
 ## Tests
 
@@ -51,6 +60,11 @@ For everyone, human or agent, who changes this repository.
   leave nothing behind.
 - No sleeping for a fixed time to wait for something. Poll with a deadline.
 - A test that only passes against a fake says so in its name or doc.
+- Swift: `swift test --package-path ios/NanodeKit` needs no simulator;
+  `NanodeAppTests` covers the app's pure parts
+  ([getting-started.md](getting-started.md), The iOS app).
+- CI runs every Rust test program, as root, in three jobs side by side, and
+  fails when a program was in none of them or a test skipped itself.
 
 ## Secrets
 

@@ -326,14 +326,11 @@ build without it. The phone needs iOS 26 or later.
 | `harness/` | The pinned agent harness (Pi) |
 | `images/` | The sandbox image (and the control plane's) |
 | `supabase/` | The migrations, and a stand-in `auth` schema for plain Postgres |
-| `scripts/` | `setup.sh`, `dev-up.sh` (the fake stack), `dev-db.sh` (throwaway Postgres), `demo.sh`, image builds, `check-readme.sh` (runs this README's "Try it" blocks) |
+| `scripts/` | `setup.sh`, `dev-up.sh` (the fake stack), `dev-db.sh` (throwaway Postgres), `demo.sh`, image builds, `check.sh` (run it before you commit), `check-readme.sh` (runs the "Try it" blocks of this page) |
+| `ios/` | The iPhone app: `NanodeKit` (no interface), `App`, `Widget`, their tests |
+| `docs/` | [What is law, what is a guide, what is history](README.md) |
 
-Where things are written down:
-[architecture.md](architecture.md) (how it fits together; start
-here), [contracts/](contracts/) (the protocols, events and data
-model: the law), [decisions/](decisions/) (why, with dates),
-[specs/](history/specs/) (each task's spec),
-[reports/](history/reports/) (each phase's report, reviews and demo),
-[research/](research/) (vendor facts, each marked confirmed or
-not), [plan/build-plan.md](history/plan/build-plan.md) (the plan),
-[engineering.md](engineering.md) (the engineering rules).
+To understand it, start with [architecture.md](architecture.md); to change
+it, with [design-language.md](design-language.md) and
+[engineering.md](engineering.md). [The index of the documents](README.md)
+lists the rest.

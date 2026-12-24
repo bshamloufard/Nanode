@@ -12,6 +12,7 @@ Rust types and their tests win and the document is fixed.
 | Client protocol | Phone or command-line client and the control plane | [client-protocol.md](client-protocol.md) |
 | Daemon protocol | In-VM daemon and the control plane | [daemon-protocol.md](daemon-protocol.md) |
 | Harness mapping (Pi) | The daemon and the Pi harness | [harness-pi.md](harness-pi.md) |
+| Harness mapping (Claude Code) | The daemon and Claude Code, for Anthropic's models | [harness-claude-code.md](harness-claude-code.md) |
 | Sandbox provider | Control plane and a sandbox vendor | [sandbox-provider.md](sandbox-provider.md) |
 | Capsule | Daemon, object storage and any future VM | [capsule.md](capsule.md) |
 | Data model and lifecycle | Control plane and Postgres | [data-model.md](data-model.md) |
@@ -74,11 +75,13 @@ Rust types and their tests win and the document is fixed.
   Fan-out to sockets is an in-memory queue per thread, and a thread's daemon
   and clients all connect to that process. Running more than one instance
   needs a design change and is out of scope for these contracts.
-- **Secrets.** No model key and no GitHub token ever enters a sandbox. No
-  component puts a model key, a GitHub token, a Nanode token or the value of
-  a user secret into an event, a delta or a capsule part. The credentials
-  that do cross into the sandbox (Nanode's own short-lived tokens and the
-  user's secrets for the harness environment) are listed in
+- **Secrets.** No model provider's API key, no ChatGPT token and no GitHub
+  token ever enters a sandbox. No component puts one of these, a Claude
+  plan's token, a Nanode token or the value of a user secret into an event,
+  a delta or a capsule part. The credentials that do cross into the sandbox
+  are Nanode's own short-lived tokens, the user's secrets for the harness
+  environment, and, in a Claude Code thread of a user who connected their
+  Claude plan, that plan's token (decision 0032). They are listed in
   [daemon-protocol.md](daemon-protocol.md). Text the agent produces can still
   contain a secret it has read; the daemon redacts known secret values from
   what it sends out, and that is best effort only (daemon-protocol.md,

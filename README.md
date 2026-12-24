@@ -20,7 +20,7 @@ when you need to, and get back a pull request and a video of the change.
 - **Watch or take over.** See the agent's screen live, or open a terminal on its machine.
 - **Shows its work.** Pull requests on GitHub, plus screen recordings of what changed.
 - **Sleeps when idle.** A quiet thread pauses to save money. A message or a failing CI run wakes it.
-- **Your keys stay safe.** The model key and GitHub tokens never enter the agent's machine.
+- **Your keys stay out.** Model API keys and GitHub tokens never enter the agent's machine. A Claude plan you connect is the exception: its token goes to Claude Code on your own threads' machines ([Security](docs/security.md)).
 
 ## How it works
 

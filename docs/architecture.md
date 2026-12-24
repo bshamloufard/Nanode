@@ -4,9 +4,9 @@ How the parts fit and why, for an engineer new to the repository and for
 the owner checking the build against [the plan](history/plan/build-plan.md). The
 wire formats are in [`contracts/`](contracts/README.md), which win where
 these notes differ; [decisions](decisions/README.md) are provisional
-until the owner confirms them. The notes describe the code as of
-2026-12-03, with phase 7 (the last backend phase) built, reviewed and
-its review fixes joined.
+until the owner confirms them. Most of it was written on 2026-12-03,
+when the backend was finished; the app is described in decision
+[0022](decisions/0022-ios-app-architecture.md) and in [ios/](ios/client.md).
 
 ## 1. What Nanode is
 
@@ -19,16 +19,17 @@ paused, then destroyed, and the thread lives on as a stored capsule that
 can rebuild it in a fresh machine on any provider. The plan's six
 principles (idle costs almost nothing, fast where the user feels it,
 isolated parallel threads, portable state, swappable parts, few
-languages) are the test for every choice below. The iOS app is not built
-here (decision [0001](decisions/0001-backend-only-in-the-cloud.md)): the
-`nanode` command-line client speaks the same protocol and stands in for
-it, and [`ios/client.md`](ios/client.md) lists what the app must build.
-[`background-work-handoff.md`](history/background-work-handoff.md) adds what it
-needs for background tasks, subagents and threads an agent starts
-(decision [0026](decisions/0026-background-work.md)).
+languages) are the test for every choice below. The iOS app is the
+client people use; the `nanode` command-line client speaks the same
+protocol and came first (decision
+[0001](decisions/0001-backend-only-in-the-cloud.md)). What a client must
+do is in [ios/client.md](ios/client.md), and for background tasks,
+subagents and threads an agent starts (decision
+[0026](decisions/0026-background-work.md)) in
+[ios/background-work.md](ios/background-work.md).
 
 ```
-  iOS app (later)                     nanode CLI (crates/nanode-cli)
+  iOS app (ios/)                      nanode CLI (crates/nanode-cli)
         \                                   /
          \  HTTPS JSON /v1/...  +  one WebSocket /v1/ws
           v                                 v
@@ -75,7 +76,7 @@ except the vendor's own control channel, which only the adapter uses.
 
 | Path | Owns | Must not know |
 |---|---|---|
-| `crates/nanode-proto` | The wire contracts as Rust types, with hand-written JSON fixtures that every type round-trips (`fixtures/`). The fixtures are the test vectors for the iOS app. | Any transport, database or vendor. |
+| `crates/nanode-proto` | The wire contracts as Rust types, with hand-written JSON fixtures that every type round-trips (`fixtures/`). The iOS app decodes the same fixtures in its tests. | Any transport, database or vendor. |
 | `crates/nanode-control` | The one service: REST API (`api.rs`), client socket (`client_ws.rs`), fan-out (`hub.rs`), daemon gateway (`daemon_ws.rs`), lifecycle and reaper (`lifecycle.rs`, `store/lifecycle.rs`), model proxy, git proxy, capsule and artifact services, meters and budgets, push, terminal relay, secrets. | A vendor's API shape (only `nanode-sandbox` adapters name a vendor), Pi's protocol, the bytes of a terminal or a capsule. It never takes a thread from a daemon message, only from the token. |
 | `crates/nanode-sandbox` | The `SandboxProvider` trait and its adapters: `daytona` (v0) and `local`. | Threads, events, Postgres. An adapter holds configuration and an HTTP client, no hidden state. |
 | `crates/nanode-daemon` | `nanoded`: connection and reconnect, the outbox, the harness (Pi, or Claude Code for Anthropic's models) as a child process, the mapping of its events to Nanode's (harness-pi.md, harness-claude-code.md), Nanode's tools as an MCP server for Claude Code (HTTP on loopback, for the running `claude` alone), the forwarder, the local socket, capsule write and restore, the desktop and screen tools, terminals and the shared shell, the metadata firewall, file reads and diffs, secrets, redaction. | Postgres, any model key, any GitHub token, any other thread. It is the only place Pi's and Claude Code's protocols are known. |
@@ -85,10 +86,13 @@ except the vendor's own control channel, which only the adapter uses.
 | `crates/nanode-cli` | `nanode`, the reference client of the client protocol: thread log with the `seq`, delta and `rev` rules, reconnects, sign-in, terminals (`term.rs`), secrets, GitHub linking, files and diff. | Anything not in the client protocol. |
 | `crates/nanode-e2e` | Starts a whole system inside one test: fresh database, fakes, control plane, real `nanoded`, real Pi, real `nanode` binary. | |
 | `crates/nanode-provider-check` | The thirteen-step check any provider must pass ([sandbox-provider.md](contracts/sandbox-provider.md), The provider check). | |
-| `supabase/migrations/` | The schema. [data-model.md](contracts/data-model.md) is the intent; the migrations are the fact. | |
+| `ios/` | The iPhone app: `NanodeKit` (a Swift package with no interface: wire types, the event log, sign-in, the API, the socket, the on-device store), `App` (SwiftUI screens over it), `Widget` (the Live Activity), their tests, and `EndToEnd` (the app against the local stack). | Anything not in the client protocol. |
+| `supabase/migrations/` | The schema. [data-model.md](contracts/data-model.md) is the intent; the migrations are the fact. `supabase/local/` is a stand-in `auth` schema for plain Postgres. | |
+| `images/control/Dockerfile` | The control plane's image: the binary on a distroless base, nothing else. | |
+| `images/dev/Dockerfile` | The Linux container in which a Mac runs the whole stack (`scripts/mac-dev-up.sh`). | |
 | `images/sandbox/Dockerfile` | The machine image: Ubuntu 24.04, toolchains, Node, the pinned Pi, the extension, the pinned Claude Code (`images/sandbox/claude-code/`), `nanoded`, the desktop programs, Chromium, ffmpeg, nftables; the users `daytona` (may sudo) and `agent` (may not). | |
-| `scripts/` | `dev-db.sh` (throwaway Postgres), `dev-up.sh` (the whole stack on one machine, every vendor a fake), `build-sandbox-image.sh` (build and check the image), `check-extension.sh` (type-check the extension). | |
-| `docs/` | Contracts, decisions, the plan snapshot, per-task specs, phase reports, research notes, [engineering rules](engineering.md). | |
+| `scripts/` | To run it: `setup.sh`, `dev-up.sh` (the whole stack on one machine, every vendor a fake), `mac-dev-up.sh` and `mac-dev-env.sh` (the same on a Mac), `dev-db.sh` (throwaway Postgres), `demo.sh`, `record-demo.sh`. To check it: `check.sh` (what CI's lint job runs), which calls `check-extension.sh`, `check-links.py` and `test-scripts.sh`; `check-readme.sh` (runs the blocks of getting-started.md); `ci/`. To deploy it: `build-control-image.sh`, `build-sandbox-image.sh`, `daytona-snapshot.sh`, `install-cron.sh`. What they share is in `lib/`. | |
+| `docs/` | [The index](README.md) says what is law, what is a guide and what is history. | |
 
 ## 3. The life of a thread
 
@@ -132,7 +136,7 @@ reaper re-drives it from the step the database records (decision
    the authoritative `usage` from its ledger. The daemon then writes a
    capsule. A push goes out per the user's settings.
 7. **Sleep.** With no turn open and no input for `idle_to_warm_secs`
-   (default 600), `pausing`: a capsule with reason `pause` (the daemon
+   (default 300), `pausing`: a capsule with reason `pause` (the daemon
    ends the desktop first), the provider pauses the machine, `warm`.
    After `warm_to_cold_secs` (three days), `archiving`: every blob of the
    latest capsule is verified, the machine destroyed, `cold`.
@@ -263,7 +267,11 @@ after 120 and closes the turn itself.
 
 The sandbox runs untrusted code and is treated as hostile. Three rules
 from the plan are fixed points: model keys never enter a sandbox, there
-are no inbound ports, and git credentials are short-lived. Decision
+are no inbound ports, and git credentials are short-lived. One thing
+bends the first: a user who connects their Claude plan has its token,
+which is no API key but is a credential, handed to Claude Code inside
+their own threads' machines (decision
+[0032](decisions/0032-claude-plan-through-claude-code.md)). Decision
 [0004](decisions/0004-model-calls-through-a-local-forwarder.md) and
 items 15 and 20 of decision
 [0013](decisions/0013-contract-review-outcomes.md) set the shape.
@@ -649,7 +657,8 @@ user in Supabase's dashboard takes the same path through a trigger on
 the account back.
 
 **What is enforced and what is the agent's word.** The control plane
-enforces: no model key in the sandbox; a thread's tokens reach only its
+enforces: no API key of a model provider in the sandbox (a connected
+Claude plan's token is there, section 6); a thread's tokens reach only its
 own thread; pushes go only to branches of the thread's repository, and
 the default branch moves only against an approval with the same
 repository, ref and commits, once; every accepted push is recorded by
@@ -679,7 +688,7 @@ it and starts against the real services.
 
 ## 12. What is fake and what is real
 
-Until the owner supplies keys, every vendor has a fake in
+Every vendor has a fake in
 `crates/nanode-fakes` that speaks the vendor's wire protocol on a local
 port, so the production code path is the one under test (decision
 [0006](decisions/0006-fakes-and-the-local-provider.md)).
@@ -701,18 +710,20 @@ control plane refuses it unless `NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1`.
 
 Which tests run only against fakes:
 
-- Every end-to-end test (`crates/nanode-e2e/tests/phase1.rs` to
-  `phase6.rs`): fakes for every vendor and the local provider.
+- Every end-to-end test (`crates/nanode-e2e/tests/`): fakes for every vendor and the local provider.
 - The provider check: against the local provider and, through the
   Daytona adapter, against the fake Daytona with `--simulated`.
 - The control plane's and daemon's integration tests, against fakes or an
   in-memory object store.
 
-Nothing in this repository has yet run against the real model provider,
-a real Daytona account, real Supabase (Auth, its Postgres or Storage),
-real GitHub or real APNs. Each phase report says so for its exit tests,
-and lists what a real account must confirm; the phase 0 report alone
-lists 34 guesses the fake Daytona encodes.
+Since 2026-12-04 the service has also run on real Supabase, Railway,
+Daytona (container sandboxes) and Anthropic accounts. That was by hand,
+not in a test: [the report](history/reports/real-services-2026-12-04.md)
+says what ran, what it found and what had not run yet. One test drives a
+real Daytona account and is ignored by default
+(`crates/nanode-sandbox/tests/daytona_real.rs`). Each phase report lists
+what a real account must confirm; the phase 0 report alone lists 34
+guesses the fake Daytona encodes.
 
 What a deployer must supply is in
 [NEEDS_FROM_OWNER.md](../NEEDS_FROM_OWNER.md) (accounts, keys, the
@@ -732,7 +743,8 @@ with `scripts/install-cron.sh`. The control plane's image is
 
 From the phase reports and decisions; none hides a failing test.
 
-**Not yet verified against real services**
+**Not yet verified against real services** (as of phase 7; the report of
+2026-12-04 above settles some of these)
 
 - Pi's request shapes against the real model API, and the proxy's
   thinking-parameter step (decision 0010; harness-pi.md, Not yet
