@@ -21,19 +21,21 @@
 //! harness stops, and when the daemon exits; `ffmpeg` dies with the daemon
 //! besides.
 
+mod job;
+mod mp4;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nanode_proto::daemon::ArtifactBegin;
-use nanode_proto::{ArtifactKind, ErrorInfo};
+use nanode_proto::ErrorInfo;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use self::job::{Ending, Job, Outcome, describe, keep_errors, read_progress};
 use crate::desktop::Screen;
 use crate::process::Running;
 use crate::publish::{ControlFn, RunFn};
@@ -52,9 +54,6 @@ pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const FRAME_RATE: u32 = 10;
 /// The largest frame recorded; a larger display is scaled down.
 const MAX_FRAME: (u32, u32) = (1280, 800);
-/// A recording's media type, named in `artifact.begin` and sent with the
-/// upload.
-const MIME: &str = "video/mp4";
 /// The title when the agent gives none.
 const DEFAULT_TITLE: &str = "Screen recording";
 /// The longest title kept.
@@ -93,19 +92,6 @@ pub struct Published {
     pub bytes: u64,
     /// The commit was answered. If not, it may or may not have been made.
     pub confirmed: bool,
-}
-
-/// How a recording ended.
-#[derive(Debug)]
-struct Outcome {
-    result: Result<Published, String>,
-    /// It stopped at the cap, not when asked.
-    at_cap: bool,
-}
-
-enum Ending {
-    Publish(String),
-    Discard,
 }
 
 struct Active {
@@ -405,284 +391,6 @@ impl Recorder {
     }
 }
 
-/// One recording from `ffmpeg`'s start to its publication or discard.
-struct Job {
-    ffmpeg: Running,
-    stdin: tokio::process::ChildStdin,
-    path: PathBuf,
-    started: Instant,
-    out_time_us: Arc<AtomicU64>,
-    errors: Arc<Mutex<String>>,
-    title: String,
-    /// The run it belongs to.
-    run: Uuid,
-    open_run: RunFn,
-    note: Arc<Mutex<Option<String>>>,
-    config: RecorderConfig,
-    control: ControlFn,
-}
-
-impl Job {
-    async fn run(mut self, ending: oneshot::Receiver<Ending>) -> Outcome {
-        let (title, at_cap) = tokio::select! {
-            status = self.ffmpeg.wait() => {
-                // It stopped by itself: at the cap, or it failed.
-                let ok = status.as_ref().is_ok_and(std::process::ExitStatus::success);
-                if !ok {
-                    let why = format!("the recorder stopped ({}): {}", describe_status(&status), lock(&self.errors).trim());
-                    self.remove();
-                    return Outcome { result: Err(why), at_cap: false };
-                }
-                // Its run ended before the run's end could discard it.
-                if (self.open_run)() != Some(self.run) {
-                    self.remove();
-                    tracing::info!("a recording that reached its cap after its run ended was discarded");
-                    let why = "it reached its cap after its run ended and was discarded".to_owned();
-                    return Outcome { result: Err(why), at_cap: true };
-                }
-                (self.title.clone(), true)
-            }
-            asked = ending => match asked {
-                Ok(Ending::Publish(title)) => {
-                    if let Err(why) = self.finish().await {
-                        self.remove();
-                        return Outcome { result: Err(why), at_cap: false };
-                    }
-                    (if title.is_empty() { self.title.clone() } else { title }, false)
-                }
-                Ok(Ending::Discard) | Err(_) => {
-                    self.ffmpeg.kill();
-                    let _ = self.ffmpeg.wait().await;
-                    self.remove();
-                    tracing::info!("recording discarded");
-                    return Outcome { result: Err("the recording was discarded".to_owned()), at_cap: false };
-                }
-            }
-        };
-        let result = self.publish(&title).await;
-        self.remove();
-        match &result {
-            Ok(p) => tracing::info!(artifact_id = %p.artifact_id, bytes = p.bytes, "recording published"),
-            Err(e) => tracing::warn!(error = %e, "a recording could not be published"),
-        }
-        let outcome = Outcome { result, at_cap };
-        // The agent hears of it in the next answer of its run, whatever tool.
-        if at_cap && (self.open_run)() == Some(self.run) {
-            *lock(&self.note) = Some(format!(
-                "{} Call record_screen with action start to record again.",
-                describe(&outcome)
-            ));
-        }
-        outcome
-    }
-
-    /// Asks `ffmpeg` to stop (`q`), which writes the index and moves it to
-    /// the front; an interrupt if it does not, then a kill.
-    async fn finish(&mut self) -> Result<(), String> {
-        let _ = self.stdin.write_all(b"q").await;
-        let _ = self.stdin.flush().await;
-        if let Ok(status) = tokio::time::timeout(Duration::from_secs(10), self.ffmpeg.wait()).await {
-            return self.stopped(status, false);
-        }
-        if let Some(pid) = self.ffmpeg.child.id().and_then(|p| i32::try_from(p).ok()) {
-            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGINT);
-        }
-        if let Ok(status) = tokio::time::timeout(Duration::from_secs(10), self.ffmpeg.wait()).await {
-            return self.stopped(status, true);
-        }
-        self.ffmpeg.kill();
-        let _ = self.ffmpeg.wait().await;
-        Err("the recorder did not stop when asked and was killed; nothing was published".to_owned())
-    }
-
-    /// Whether `ffmpeg` ended cleanly when asked to stop.
-    fn stopped(
-        &self,
-        status: std::io::Result<std::process::ExitStatus>,
-        interrupted: bool,
-    ) -> Result<(), String> {
-        match status {
-            Ok(status) if stopped_cleanly(status, interrupted) => Ok(()),
-            status => Err(format!(
-                "the recorder failed as it stopped ({}): {}",
-                describe_status(&status),
-                lock(&self.errors).trim()
-            )),
-        }
-    }
-
-    async fn publish(&self, title: &str) -> Result<Published, String> {
-        let meta =
-            std::fs::symlink_metadata(&self.path).map_err(|e| format!("the recording is missing: {e}"))?;
-        if !meta.file_type().is_file() {
-            return Err("the recording is not a regular file".to_owned());
-        }
-        // Root's again, so the agent's processes can no longer open it (one
-        // that has it open already still can write it).
-        if self.config.runner.user().is_some() {
-            std::os::unix::fs::lchown(
-                &self.path,
-                Some(nix::unistd::Uid::effective().as_raw()),
-                Some(nix::unistd::Gid::effective().as_raw()),
-            )
-            .map_err(|e| format!("taking the recording back: {e}"))?;
-        }
-        // Whatever ffmpeg said, the file is the agent's to write: only an MP4
-        // with its index is published.
-        let bytes = check_mp4(&self.path)?;
-        if bytes > self.config.max_bytes + self.config.max_bytes / 8 {
-            return Err(format!("the recording is {bytes} bytes, over its cap"));
-        }
-        let measured = self.out_time_us.load(Ordering::Relaxed) / 1000;
-        let duration_ms = if measured > 0 {
-            measured
-        } else {
-            self.started.elapsed().as_millis() as u64
-        };
-        let begin = ArtifactBegin {
-            kind: ArtifactKind::Video,
-            title: title.to_owned(),
-            mime: MIME.to_owned(),
-            bytes,
-            duration_ms: Some(duration_ms),
-        };
-        // One deadline for the whole publish; the core keeps the requests
-        // across reconnects until then.
-        let deadline = Instant::now() + PUBLISH_WAIT;
-        let published = crate::publish::publish(
-            &self.control,
-            &self.config.http,
-            begin,
-            crate::publish::Bytes::File(&self.path),
-            deadline,
-        )
-        .await?;
-        Ok(Published {
-            artifact_id: published.artifact_id,
-            duration_ms,
-            bytes,
-            confirmed: published.confirmed,
-        })
-    }
-
-    fn remove(&self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// Whether an exit of `ffmpeg` asked to stop is a clean one: 0, or 255
-/// after an interrupt (how it ends on `SIGINT` once the file is finished).
-fn stopped_cleanly(status: std::process::ExitStatus, interrupted: bool) -> bool {
-    status.success() || (interrupted && status.code() == Some(255))
-}
-
-/// The most top-level boxes an MP4 is read for.
-const MAX_BOXES: usize = 10_000;
-
-/// Checks, without decoding, that `path` holds an MP4 with its index: a
-/// run of top-level boxes whose sizes add up to the file's length, an
-/// `ftyp` box first and a `moov` box among them. Returns its length.
-pub fn check_mp4(path: &Path) -> Result<u64, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let unreadable = |e: std::io::Error| format!("the recording cannot be read: {e}");
-    let not_mp4 = |why: String| format!("the recording is not an MP4 with its index: {why}");
-    let mut file = std::fs::File::open(path).map_err(unreadable)?;
-    let len = file.metadata().map_err(unreadable)?.len();
-    if len == 0 {
-        return Err("the recording is empty".to_owned());
-    }
-    let (mut at, mut boxes, mut moov) = (0u64, 0usize, false);
-    while at < len {
-        boxes += 1;
-        if boxes > MAX_BOXES {
-            return Err(not_mp4(format!("more than {MAX_BOXES} boxes")));
-        }
-        if len - at < 8 {
-            return Err(not_mp4(format!("a box header cut short at byte {at}")));
-        }
-        let mut head = [0u8; 16];
-        file.seek(SeekFrom::Start(at))
-            .and_then(|_| file.read_exact(&mut head[..8]))
-            .map_err(unreadable)?;
-        let kind = [head[4], head[5], head[6], head[7]];
-        if !kind.iter().all(|b| b.is_ascii_alphanumeric() || *b == b' ') {
-            return Err(not_mp4(format!("no box type at byte {at}")));
-        }
-        let size = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
-            // The last box, to the end of the file.
-            0 => len - at,
-            1 => {
-                if len - at < 16 {
-                    return Err(not_mp4(format!("a box header cut short at byte {at}")));
-                }
-                file.read_exact(&mut head[8..16]).map_err(unreadable)?;
-                let mut large = [0u8; 8];
-                large.copy_from_slice(&head[8..16]);
-                match u64::from_be_bytes(large) {
-                    size if size < 16 => {
-                        return Err(not_mp4(format!("a box of {size} bytes at byte {at}")));
-                    }
-                    size => size,
-                }
-            }
-            n if n < 8 => return Err(not_mp4(format!("a box of {n} bytes at byte {at}"))),
-            n => u64::from(n),
-        };
-        if size > len - at {
-            return Err(not_mp4(format!(
-                "the box at byte {at} runs {} bytes past the end",
-                size - (len - at)
-            )));
-        }
-        if at == 0 && &kind != b"ftyp" {
-            return Err(not_mp4("it does not start with an ftyp box".to_owned()));
-        }
-        if &kind == b"moov" {
-            if size <= 8 {
-                return Err(not_mp4("its moov box is empty".to_owned()));
-            }
-            moov = true;
-        }
-        at += size;
-    }
-    if !moov {
-        return Err(not_mp4("it has no moov box".to_owned()));
-    }
-    Ok(len)
-}
-
-/// What the agent is told about a recording that ended.
-fn describe(outcome: &Outcome) -> String {
-    let cap = if outcome.at_cap {
-        "The recording reached its cap (length or size) and was stopped there. "
-    } else {
-        ""
-    };
-    match &outcome.result {
-        Ok(p) if p.confirmed => format!(
-            "{cap}Published the recording ({:.1} s, {} bytes) as artifact {}.",
-            p.duration_ms as f64 / 1000.0,
-            p.bytes,
-            p.artifact_id
-        ),
-        Ok(p) => format!(
-            "{cap}Uploaded the recording ({:.1} s, {} bytes) as artifact {}, but no answer came \
-             to its commit: it may have been published.",
-            p.duration_ms as f64 / 1000.0,
-            p.bytes,
-            p.artifact_id
-        ),
-        Err(e) => format!("{cap}The recording was not published: {e}"),
-    }
-}
-
-fn describe_status(status: &std::io::Result<std::process::ExitStatus>) -> String {
-    match status {
-        Ok(s) => s.to_string(),
-        Err(e) => e.to_string(),
-    }
-}
-
 fn clean_title(title: Option<&str>) -> String {
     let title = title
         .map(str::trim)
@@ -693,116 +401,4 @@ fn clean_title(title: Option<&str>) -> String {
         .filter(|c| !c.is_control())
         .take(MAX_TITLE)
         .collect()
-}
-
-/// Reads `ffmpeg -progress` lines and keeps the last `out_time_us`.
-async fn read_progress(from: tokio::process::ChildStdout, out_time_us: Arc<AtomicU64>) {
-    let mut lines = BufReader::new(from.take(64 * 1024 * 1024)).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if let Some(us) = line
-            .strip_prefix("out_time_us=")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-        {
-            out_time_us.store(us, Ordering::Relaxed);
-        }
-    }
-}
-
-/// Keeps the first 4 KiB `ffmpeg` says on standard error, and drains the
-/// rest.
-async fn keep_errors(mut from: tokio::process::ChildStderr, errors: Arc<Mutex<String>>) {
-    let mut buf = [0u8; 4096];
-    loop {
-        match from.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => {
-                let mut errors = lock(&errors);
-                if errors.len() < 4096 {
-                    errors.push_str(&String::from_utf8_lossy(&buf[..n]));
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::os::unix::process::ExitStatusExt;
-
-    use super::*;
-
-    fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut b = u32::try_from(body.len() + 8)
-            .expect("small")
-            .to_be_bytes()
-            .to_vec();
-        b.extend(kind);
-        b.extend(body);
-        b
-    }
-
-    fn mp4(boxes: &[Vec<u8>]) -> tempfile::NamedTempFile {
-        let file = tempfile::NamedTempFile::new().expect("tmp");
-        std::fs::write(file.path(), boxes.concat()).expect("write");
-        file
-    }
-
-    #[test]
-    fn an_mp4_needs_ftyp_first_a_moov_and_sizes_that_add_up() {
-        let ftyp = mp4_box(b"ftyp", b"isomiso2");
-        let moov = mp4_box(b"moov", &[0; 40]);
-        let mdat = mp4_box(b"mdat", &[7; 100]);
-        let good = mp4(&[ftyp.clone(), moov.clone(), mdat.clone()]);
-        assert_eq!(check_mp4(good.path()), Ok(16 + 48 + 108));
-        // A last box that runs to the end (size 0), and a 64-bit size.
-        let mut open_ended = mdat.clone();
-        open_ended[..4].copy_from_slice(&0u32.to_be_bytes());
-        assert!(check_mp4(mp4(&[ftyp.clone(), moov.clone(), open_ended]).path()).is_ok());
-        let mut large = 1u32.to_be_bytes().to_vec();
-        large.extend(b"free");
-        large.extend(24u64.to_be_bytes());
-        large.extend([0; 8]);
-        assert!(check_mp4(mp4(&[ftyp.clone(), large, moov.clone()]).path()).is_ok());
-
-        for (bad, why) in [
-            (mp4(&[]), "empty"),
-            (mp4(&[moov.clone(), ftyp.clone()]), "ftyp"),
-            (mp4(&[ftyp.clone(), mdat.clone()]), "no moov"),
-            (mp4(&[ftyp.clone(), mp4_box(b"moov", b"")]), "moov box is empty"),
-            // Cut short, as a recording killed before it wrote its index.
-            (
-                mp4(&[ftyp.clone(), moov.clone(), mdat[..50].to_vec()]),
-                "past the end",
-            ),
-            (mp4(&[ftyp.clone(), moov.clone(), vec![0, 0, 0]]), "cut short"),
-            (
-                mp4(&[
-                    ftyp.clone(),
-                    moov.clone(),
-                    vec![0, 0, 0, 4, b'f', b'r', b'e', b'e'],
-                ]),
-                "4 bytes",
-            ),
-            (mp4(&[ftyp.clone(), moov.clone(), vec![0; 64]]), "no box type"),
-            (
-                mp4(&[b"<html><body>not a video</body></html>".to_vec()]),
-                "no box type",
-            ),
-        ] {
-            let e = check_mp4(bad.path()).expect_err(why);
-            assert!(e.contains(why), "{why}: {e}");
-        }
-    }
-
-    #[test]
-    fn ffmpeg_stopped_cleanly_only_with_a_clean_exit() {
-        let exit = |code: i32| std::process::ExitStatus::from_raw(code << 8);
-        assert!(stopped_cleanly(exit(0), false));
-        assert!(!stopped_cleanly(exit(1), false));
-        assert!(!stopped_cleanly(exit(255), false));
-        assert!(stopped_cleanly(exit(255), true));
-        assert!(!stopped_cleanly(exit(1), true));
-        // Killed by a signal.
-        assert!(!stopped_cleanly(std::process::ExitStatus::from_raw(9), true));
-    }
 }
