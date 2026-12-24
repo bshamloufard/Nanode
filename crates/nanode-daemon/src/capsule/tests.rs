@@ -73,6 +73,7 @@ impl Cloud {
         let store: Shared = Arc::default();
         let app = axum::Router::new()
             .route("/blob/{key}", axum::routing::put(put_blob).get(get_blob))
+            .layer(axum::extract::DefaultBodyLimit::disable())
             .with_state(store.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");

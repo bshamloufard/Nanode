@@ -72,9 +72,15 @@ fn workspace() -> World {
             bin.display()
         ),
     );
-    let mut session = format!("{{\"type\":\"session\",\"version\":3,\"id\":\"{}\",\"cwd\":\"/w\"}}\n", world.ctx.thread_id);
+    let mut session = format!(
+        "{{\"type\":\"session\",\"version\":3,\"id\":\"{}\",\"cwd\":\"/w\"}}\n",
+        world.ctx.thread_id
+    );
     while session.len() < 20_000_000 {
-        session.push_str(&format!("{{\"type\":\"message\",\"n\":{},\"text\":\"some words of a thread\"}}\n", session.len()));
+        session.push_str(&format!(
+            "{{\"type\":\"message\",\"n\":{},\"text\":\"some words of a thread\"}}\n",
+            session.len()
+        ));
     }
     let name = format!("2026-01-01_{}.jsonl", world.ctx.thread_id);
     std::fs::write(world.ctx.sessions_dir.join(name), session).expect("session");
@@ -96,14 +102,20 @@ async fn a_capsule_unchanged_changed_and_restored() {
     let started = Instant::now();
     let (written, mut last) = world.write(Last::default(), &cloud).await;
     written.expect("the first capsule");
-    println!("capsule: the first takes {:.0} ms", started.elapsed().as_secs_f64() * 1e3);
+    println!(
+        "capsule: the first takes {:.0} ms",
+        started.elapsed().as_secs_f64() * 1e3
+    );
 
     let mut unchanged = Vec::new();
     for _ in 0..ROUNDS {
         let started = Instant::now();
         let (written, now) = world.write(last, &cloud).await;
         unchanged.push(started.elapsed());
-        assert!(matches!(written, Ok(super::Written::Skipped { .. })), "{written:?}");
+        assert!(
+            matches!(written, Ok(super::Written::Skipped { .. })),
+            "{written:?}"
+        );
         last = now;
     }
     println!("capsule: unchanged takes {:.0} ms", median(unchanged));
