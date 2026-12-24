@@ -1,7 +1,11 @@
 //! Unit tests of the terminals' bookkeeping. Shells, attaches, marks and
 //! `bash.run` against the real daemon are in `tests/terminals.rs`.
 
+use nanode_proto::daemon::{ControlCall, ControlRequest, DaemonToControl, TermDetach, TermOpen};
+
+use super::terminal::MAX_QUEUED_INPUT;
 use super::*;
+use crate::sync::Budget;
 
 #[tokio::test]
 async fn the_budget_waits_for_room_and_an_ended_connection_never_blocks() {
@@ -179,7 +183,7 @@ fn agent_terminals(test: &str) -> Option<(tempfile::TempDir, Terminals)> {
 /// than a minute.
 async fn run(terms: &Terminals, command: &str, timeout_secs: Option<f64>) -> agent::RunResult {
     // Nobody reads the deltas, so nobody holds the command up.
-    let (deltas, _) = agent::deltas();
+    let (deltas, _) = agent::output::deltas();
     let (_cancel, cancel) = tokio::sync::watch::channel(false);
     let params = agent::RunParams {
         command: command.to_owned(),
