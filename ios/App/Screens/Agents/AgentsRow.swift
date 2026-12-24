@@ -106,12 +106,15 @@ private struct AgentRow: View {
         }
     }
 
+    /// Long enough to be read.
+    private static let pace = Pace(stay: .milliseconds(500))
+
     /// While it works, what it is doing now; once it has ended, the start
     /// of what it said.
     @ViewBuilder
     private var latest: some View {
         if agent.status == .running {
-            Paced(value: doing, pace: { _, _ in Pace(stay: .milliseconds(500)) }) { words in
+            Paced(value: doing, pace: { _, _ in Self.pace }) { words in
                 RollingLine(key: words) {
                     Text(words)
                         .type(.subtitle)

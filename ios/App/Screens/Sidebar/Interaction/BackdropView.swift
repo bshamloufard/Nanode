@@ -40,7 +40,7 @@ final class BackdropView: UIView {
         }
         if look == .rising { veil.contents = Self.shade }
         if look != .leading {
-            dimmer.backgroundColor = UIColor(white: 0.2, alpha: 1).cgColor
+            dimmer.backgroundColor = UIColor(white: Self.dim, alpha: 1).cgColor
             dimmer.compositingFilter = "darkenBlendMode"
             layer.addSublayer(dimmer)
         }
@@ -66,13 +66,21 @@ final class BackdropView: UIView {
             blur.radius = progress * bounds.width * Self.softness
             veil.contents = Veil.image(progress)
         case .even:
-            blur.radius = progress * 8
-            veil.backgroundColor = UIColor(white: Palette.glassGrey, alpha: 0.44 * progress).cgColor
+            blur.radius = progress * Self.evenBlur
+            veil.backgroundColor = UIColor(white: Palette.glassGrey, alpha: Self.evenVeil * progress).cgColor
         case .rising:
-            blur.radius = progress * 11
+            blur.radius = progress * Self.risingBlur
             veil.opacity = Float(progress)
         }
     }
+
+    /// Behind words: the radius, how dense the grey over it is, and the
+    /// brightest anything may be.
+    private static let evenBlur: CGFloat = 8
+    private static let evenVeil: CGFloat = 0.44
+    private static let dim: CGFloat = 0.2
+    /// Behind something to choose from.
+    private static let risingBlur: CGFloat = 11
 
     /// The blur's radius at the left edge, as a share of the width.
     private static let softness: CGFloat = 50 / 664
