@@ -41,7 +41,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -293,7 +292,10 @@ fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
             firewall::Agent::of(&users),
         )
         .await;
-        let (stop_tx, stop_rx) = watch::channel(false);
+        // `stop` asks the daemon to stop; `close` then closes its
+        // connection, once the core has stopped and said how.
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let (close_tx, close_rx) = watch::channel(false);
         let mut term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
         let mut int = signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
         let signalled = stop_tx.clone();
@@ -336,17 +338,37 @@ fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
             home,
             boot_id,
             conn::Timing::default(),
-            stop_rx,
+            close_rx,
             core_tx.clone(),
             terminals,
         )
         .await;
-        let exit = daemon.run().await;
+        let stop_core = async {
+            let (done_tx, done_rx) = oneshot::channel();
+            if core_tx.send(core::Msg::Stop(done_tx)).is_ok()
+                && tokio::time::timeout(core::STOP_BUDGET, done_rx).await.is_err()
+            {
+                tracing::warn!("the core did not stop in time");
+            }
+            let _ = close_tx.send(true);
+        };
+        let connection = daemon.run();
+        tokio::pin!(connection);
+        let gone = tokio::select! {
+            exit = &mut connection => Some(exit),
+            _ = stop_rx.wait_for(|stop| *stop) => None,
+        };
+        let exit = match gone {
+            // Closed for good by the control plane: nobody is left to tell.
+            Some(exit) => {
+                stop_core.await;
+                exit
+            }
+            // The connection stays open while the core stops, so that what
+            // the core says on its way out (how its tasks ended) is sent.
+            None => tokio::join!(connection, stop_core).0,
+        };
         tracing::info!(?exit, "nanoded exiting");
-        let (done_tx, done_rx) = oneshot::channel();
-        if core_tx.send(core::Msg::Stop(done_tx)).is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(10), done_rx).await;
-        }
         drop(core_task);
         Ok(())
     })

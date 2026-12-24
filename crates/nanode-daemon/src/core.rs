@@ -201,6 +201,20 @@ const PI_OUTPUT_QUEUE: usize = 64;
 /// and the control plane sends new ones when a third of that is left.
 const GIT_TOKEN_LIFE: chrono::TimeDelta = chrono::TimeDelta::minutes(14);
 
+/// How long the harness has at each step of its stop (its input closed,
+/// `SIGTERM`, `SIGKILL`) when the daemon exits.
+const HARNESS_STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// How long the browser and a recording have to end when the daemon exits.
+const TOOLS_STOP_WAIT: Duration = Duration::from_secs(20);
+
+/// How long the core has to stop. Longer than the longest `shut_down` waits
+/// for: the subagents (9 s), then the harness (three times
+/// [`HARNESS_STOP_GRACE`]), then the longest of the screen, the terminals
+/// and the background tasks (30 s). Cut short, it would leave the agent's
+/// processes running and their ends unsaid.
+pub const STOP_BUDGET: Duration = Duration::from_secs(60);
+
 /// The user name the git proxy expects.
 const GIT_USERNAME: &str = "x-nanode";
 
@@ -3657,23 +3671,24 @@ impl Core {
         // Before the harness: its `run_subagent` calls then end at once.
         self.agents.shutdown().await;
         if let Some(pi) = self.pi.take() {
-            pi.stop(Duration::from_secs(5)).await;
+            pi.stop(HARNESS_STOP_GRACE).await;
         }
-        // After the harness, so no tool call starts them again.
-        if tokio::time::timeout(Duration::from_secs(20), self.tools.stop())
-            .await
-            .is_err()
-        {
-            tracing::warn!("the screen tools did not stop in time");
-        }
-        // Nothing starts it again on the way out.
-        self.desktop.hold();
-        self.desktop.stop("shutdown").await;
-        // After the harness, so no command starts one again.
-        self.terms.shutdown().await;
-        // After the harness too, for the same reason; their ends are
-        // reported by the run loop's caller (`drain_task_reports`).
-        self.tasks.shutdown().await;
+        // All after the harness, so that no tool call or command starts one
+        // again; none of the three needs another.
+        let screen = async {
+            if tokio::time::timeout(TOOLS_STOP_WAIT, self.tools.stop())
+                .await
+                .is_err()
+            {
+                tracing::warn!("the screen tools did not stop in time");
+            }
+            // Nothing starts it again on the way out.
+            self.desktop.hold();
+            self.desktop.stop("shutdown").await;
+        };
+        // The tasks' ends are reported by the run loop's caller
+        // (`drain_task_reports`).
+        tokio::join!(screen, self.terms.shutdown(), self.tasks.shutdown());
     }
 
     /// The task reports made while the core shut down, as events: the
