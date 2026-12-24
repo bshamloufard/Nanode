@@ -47,6 +47,7 @@ use crate::secrets::{self, Asking, Secrets};
 use crate::settings::Settings;
 use crate::socket::{self, LocalReply};
 use crate::state::{InputMark, Outcome};
+use crate::uplink::Uplink;
 use crate::users::{Resolution, Runner};
 
 mod claude_code;
@@ -61,7 +62,7 @@ pub enum Msg {
     /// this connection go to `link`.
     Connected {
         welcome: Box<Welcome>,
-        link: mpsc::UnboundedSender<DaemonToControl>,
+        link: Uplink,
         control_url: Url,
         /// The token the connection opened with, kept out of events.
         opened_with: String,
@@ -731,7 +732,7 @@ struct Core {
     local_tx: mpsc::UnboundedSender<socket::Incoming>,
     internal_tx: mpsc::UnboundedSender<Internal>,
 
-    link: Option<mpsc::UnboundedSender<DaemonToControl>>,
+    link: Option<Uplink>,
     /// Events may be sent on `link` (false while a `welcome` is acted on).
     link_ready: bool,
     disconnected_since: Option<Instant>,
@@ -837,6 +838,11 @@ impl Core {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            // The harness's output is not read while the outbox is full, or
+            // while the connection is far behind: the harness stalls until
+            // the control plane takes events again, or the connection text.
+            let behind = self.link.as_ref().filter(|link| !link.has_room()).cloned();
+            let read_harness = behind.is_none() && !self.outbox.is_full();
             tokio::select! {
                 msg = inbox.connection.recv() => match msg {
                     Some(Msg::Stop(done)) => {
@@ -855,11 +861,17 @@ impl Core {
                         return;
                     }
                 },
-                // Pi's output is not read while the outbox is full: Pi
-                // stalls until the control plane takes events again.
-                Some((generation, output)) = inbox.harness.recv(), if !self.outbox.is_full() => {
+                Some((generation, output)) = inbox.harness.recv(), if read_harness => {
+                    let only_text = output.only_adds_text();
                     self.on_pi(generation, output);
+                    self.check_outbox();
+                    if only_text {
+                        // Nothing below looks at streamed text, and text
+                        // comes many times faster than anything else.
+                        continue;
+                    }
                 }
+                () = room(behind.as_ref()), if behind.is_some() => {}
                 Some(incoming) = inbox.socket.recv() => self.on_local(incoming),
                 Some(internal) = inbox.internal.recv() => self.on_internal(internal),
                 Some((call, reply)) = inbox.capsules.recv() => {
@@ -937,13 +949,7 @@ impl Core {
         }
     }
 
-    fn on_welcome(
-        &mut self,
-        welcome: Welcome,
-        link: mpsc::UnboundedSender<DaemonToControl>,
-        control_url: Url,
-        opened_with: &str,
-    ) {
+    fn on_welcome(&mut self, welcome: Welcome, link: Uplink, control_url: Url, opened_with: &str) {
         self.link = Some(link);
         self.link_ready = false;
         self.disconnected_since = None;
@@ -3807,6 +3813,14 @@ fn open_run(target: watch::Receiver<Target>) -> crate::publish::RunFn {
     std::sync::Arc::new(move || target.borrow().turn_id)
 }
 
+/// Waits until the connection has room for more text; for ever without one.
+async fn room(link: Option<&Uplink>) {
+    match link {
+        Some(link) => link.room().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The text Pi is given: a leading `/` gets a space before it, so Pi does
 /// not run it as a command (verified against Pi 1.7.0).
 fn prompt_text(text: &str) -> String {
@@ -4326,7 +4340,7 @@ mod tests {
             }
         }))
         .expect("welcome");
-        let (link, mut out) = mpsc::unbounded_channel();
+        let (link, mut out) = crate::uplink::uplink();
         core.send(Msg::Connected {
             welcome: Box::new(welcome),
             link,
@@ -4347,7 +4361,7 @@ mod tests {
                 std::hint::spin_loop();
             }
             let mut answered = false;
-            while let Ok(msg) = out.try_recv() {
+            while let Some(msg) = out.try_recv() {
                 answered |= matches!(msg, DaemonToControl::Res(res) if res.id == id);
             }
             assert!(answered, "shutdown {id}: the stop came before its answer");
@@ -4439,7 +4453,7 @@ mod tests {
             }
         }))
         .expect("welcome");
-        let (link, mut out) = mpsc::unbounded_channel();
+        let (link, mut out) = crate::uplink::uplink();
         core.send(Msg::Connected {
             welcome: Box::new(welcome),
             link,

@@ -35,6 +35,7 @@ mod sync;
 mod tasks;
 mod term;
 mod tools;
+mod uplink;
 mod users;
 mod workspace;
 

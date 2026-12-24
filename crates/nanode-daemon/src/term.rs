@@ -38,7 +38,7 @@ use pty_process::Size;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 
-use crate::sync::lock;
+use crate::sync::{Budget, lock};
 use crate::users::Runner;
 
 pub use agent::{METHOD as BASH_RUN, serve as serve_bash_run};
@@ -238,59 +238,6 @@ impl Term {
     }
 }
 
-/// The bound on unsent output ([`MAX_UNSENT`]), for one connection or one
-/// `bash.run`.
-struct Budget {
-    used: Mutex<usize>,
-    closed: AtomicBool,
-    room: Notify,
-}
-
-impl Budget {
-    fn new() -> Self {
-        Self {
-            used: Mutex::new(0),
-            closed: AtomicBool::new(false),
-            room: Notify::new(),
-        }
-    }
-
-    /// Waits until `n` more bytes fit, then counts them. Returns at once
-    /// for a connection that has ended.
-    async fn reserve(&self, n: usize) {
-        loop {
-            let notified = self.room.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let mut used = lock(&self.used);
-                if self.closed.load(Ordering::SeqCst) || *used == 0 || *used + n <= MAX_UNSENT {
-                    *used += n;
-                    return;
-                }
-            }
-            notified.await;
-        }
-    }
-
-    fn add(&self, n: usize) {
-        *lock(&self.used) += n;
-    }
-
-    fn release(&self, n: usize) {
-        {
-            let mut used = lock(&self.used);
-            *used = used.saturating_sub(n);
-        }
-        self.room.notify_waiters();
-    }
-
-    fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.room.notify_waiters();
-    }
-}
-
 /// Whether a request is one of the terminals'.
 pub fn handles(call: &ControlCall) -> bool {
     matches!(
@@ -393,7 +340,7 @@ impl Terminals {
     /// connection's attaches end.
     pub fn connect(&self) -> Link {
         let (out, rx) = mpsc::unbounded_channel();
-        let budget = Arc::new(Budget::new());
+        let budget = Arc::new(Budget::new(MAX_UNSENT));
         let id = {
             let mut st = lock(&self.inner.state);
             let id = st.next_conn;

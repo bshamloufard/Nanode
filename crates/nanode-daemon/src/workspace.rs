@@ -28,12 +28,13 @@ use nanode_proto::codes;
 use nanode_proto::daemon::{ControlCall, ControlRequest, DaemonToControl, RequestId, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 
 use crate::capsule::agentop::Op;
 use crate::capsule::git::{self, Git};
 use crate::capsule::{self, Ctx};
 use crate::process::{Capture, Stdout};
+use crate::uplink::Uplink;
 
 /// `max_bytes` when none is given, and the most it may be.
 pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024;
@@ -59,7 +60,7 @@ static AT_ONCE: Semaphore = Semaphore::const_new(4);
 
 /// Answers `fs.read` or `git.diff` in a task of its own, on the connection
 /// it came on. Results are scrubbed of every secret before they leave.
-pub fn serve(ctx: Option<Ctx>, req: ControlRequest, link: Option<mpsc::UnboundedSender<DaemonToControl>>) {
+pub fn serve(ctx: Option<Ctx>, req: ControlRequest, link: Option<Uplink>) {
     let id = req.id;
     tokio::spawn(async move {
         let res = match ctx {

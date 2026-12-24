@@ -72,6 +72,8 @@ struct OpenText {
     started: bool,
     /// What was streamed, redacted.
     text: String,
+    /// Its length in characters.
+    sent_chars: u64,
     /// The end of what Pi streamed, unredacted, held back: it could be the
     /// start of a secret's value.
     held: String,
@@ -198,6 +200,7 @@ impl Items {
                         kind,
                         started: false,
                         text: String::new(),
+                        sent_chars: 0,
                         held: String::new(),
                     },
                 );
@@ -456,13 +459,15 @@ impl OpenText {
         if text.is_empty() {
             return;
         }
+        self.text.push_str(&text);
+        let offset = self.sent_chars;
+        self.sent_chars += char_len(&text) as u64;
         out.push(Out::Delta(DaemonDelta {
             item_id: self.id.clone(),
             kind: self.kind.delta(),
-            offset: char_len(&self.text) as u64,
-            text: text.clone(),
+            offset,
+            text,
         }));
-        self.text.push_str(&text);
     }
 }
 

@@ -5,7 +5,7 @@ use super::*;
 
 #[tokio::test]
 async fn the_budget_waits_for_room_and_an_ended_connection_never_blocks() {
-    let budget = Arc::new(Budget::new());
+    let budget = Arc::new(Budget::new(MAX_UNSENT));
     budget.reserve(MAX_UNSENT - 10).await;
     // Room for 10 more: this one fits.
     budget.reserve(10).await;

@@ -17,12 +17,13 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 use url::Url;
 use uuid::Uuid;
 
-use nanode_proto::daemon::{ControlToDaemon, DaemonToControl, StartKind, close};
+use nanode_proto::daemon::{ControlToDaemon, StartKind, close};
 
 use crate::core::Msg;
 use crate::files;
 use crate::messages::{self, Incoming};
 use crate::term::{self, LinkOut, Terminals};
+use crate::uplink::{self, Outgoing};
 
 /// Timing of the connection. The contract fixes the defaults.
 #[derive(Debug, Clone)]
@@ -248,7 +249,9 @@ impl Daemon {
         };
         let connected = tokio::time::timeout(
             self.timing.connect_timeout,
-            tokio_tungstenite::connect_async(request),
+            // Without Nagle's algorithm: it holds a delta back until the one
+            // before it is acknowledged.
+            tokio_tungstenite::connect_async_with_config(request, None, true),
         );
         let mut ws = tokio::select! {
             r = connected => match r {
@@ -328,10 +331,10 @@ impl Daemon {
 
         // The core sends the `status` that confirms the save, then whatever
         // it holds for the control plane.
-        let (link_tx, link_rx) = mpsc::unbounded_channel();
+        let (link, outgoing) = uplink::uplink();
         let connected = Msg::Connected {
             welcome,
-            link: link_tx,
+            link,
             control_url: url.clone(),
             opened_with: token.to_owned(),
         };
@@ -341,19 +344,14 @@ impl Daemon {
         }
         // The terminals' attaches last as long as this connection.
         let mut terminals = self.terms.connect();
-        let ended = self.serve(&mut ws, link_rx, &mut terminals).await;
+        let ended = self.serve(&mut ws, outgoing, &mut terminals).await;
         drop(terminals);
         let _ = self.core.send(Msg::Disconnected);
         ended
     }
 
     /// Carries messages both ways until the connection ends.
-    async fn serve(
-        &mut self,
-        ws: &mut Ws,
-        mut link: mpsc::UnboundedReceiver<DaemonToControl>,
-        terminals: &mut term::Link,
-    ) -> Ended {
+    async fn serve(&mut self, ws: &mut Ws, mut outgoing: Outgoing, terminals: &mut term::Link) -> Ended {
         let mut ping = tokio::time::interval_at(Instant::now() + self.timing.ping, self.timing.ping);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut unanswered_pings = 0u32;
@@ -382,7 +380,7 @@ impl Daemon {
                     Some(Err(e)) => return Ended::Failed(format!("reading: {e}")),
                     None => return Ended::Closed(None),
                 },
-                out = link.recv() => match out {
+                out = outgoing.recv() => match out {
                     Some(out) => {
                         if let Err(e) = send_json(ws, &out, self.timing.send_timeout).await {
                             return closed_or_failed(ws, format!("sending: {e}")).await;
@@ -420,8 +418,9 @@ impl Daemon {
                 _ = self.shutdown.wait_for(|stop| *stop) => {
                     // What the core queued (such as how its tasks ended)
                     // goes out first.
+                    outgoing.close();
                     let last_words = async {
-                        while let Ok(out) = link.try_recv() {
+                        while let Some(out) = outgoing.recv().await {
                             send_json(ws, &out, LAST_WORDS_TIMEOUT).await?;
                         }
                         Ok::<_, String>(())
@@ -555,6 +554,8 @@ impl Backoff {
 
 #[cfg(test)]
 mod tests {
+    use nanode_proto::daemon::DaemonToControl;
+
     use super::*;
 
     #[test]

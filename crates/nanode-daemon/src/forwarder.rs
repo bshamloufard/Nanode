@@ -27,8 +27,10 @@ use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use axum::serve::{ListenerExt, TapIo};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use nanode_proto::Secret;
+use tokio::net::TcpStream;
 use tokio::sync::watch;
 use url::Url;
 use uuid::Uuid;
@@ -109,7 +111,7 @@ async fn start_with(
     let listener = bind_loopback(avoid).await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
+        if let Err(e) = axum::serve(without_nagle(listener), app).await {
             tracing::error!(error = %e, "the forwarder stopped");
         }
     });
@@ -132,6 +134,19 @@ pub(crate) async fn bind_loopback(avoid: &[u16]) -> std::io::Result<tokio::net::
         }
         refused.push(listener);
     }
+}
+
+/// `listener` with Nagle's algorithm off on each connection it takes: a
+/// streamed answer is many small writes, and Nagle holds each back until
+/// the one before it is acknowledged.
+pub(crate) fn without_nagle(
+    listener: tokio::net::TcpListener,
+) -> TapIo<tokio::net::TcpListener, impl FnMut(&mut TcpStream) + Send + 'static> {
+    listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(%error, "could not set TCP_NODELAY");
+        }
+    })
 }
 
 async fn not_found() -> Response {

@@ -557,7 +557,7 @@ impl Server {
             .fallback(not_found)
             .with_state((server.clone(), socket));
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, app).await {
+            if let Err(e) = axum::serve(crate::forwarder::without_nagle(listener), app).await {
                 tracing::error!(error = %e, "the MCP server stopped");
             }
         });

@@ -60,6 +60,22 @@ pub enum Output {
     Exited(String),
 }
 
+impl Output {
+    /// Whether this only adds streamed text to items: nothing but the items
+    /// changes with it. Most records are of this kind.
+    pub fn only_adds_text(&self) -> bool {
+        let Self::Record(record) = self else {
+            return false;
+        };
+        match record["type"].as_str() {
+            Some("message_update" | "tool_execution_update") => true,
+            // Claude Code's own records.
+            Some("stream_event") => record["event"]["type"] == "content_block_delta",
+            _ => false,
+        }
+    }
+}
+
 /// A running harness process.
 pub struct Process {
     stdin: mpsc::UnboundedSender<String>,
@@ -340,9 +356,12 @@ pub fn version(program: &std::path::Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::os::unix::process::CommandExt;
     use std::os::unix::process::ExitStatusExt;
+
+    use serde_json::json;
+
+    use super::*;
 
     fn group_leader() -> std::process::Child {
         std::process::Command::new("sleep")
@@ -427,9 +446,34 @@ mod tests {
             }
         };
         assert_eq!(how, "exit status: 0");
-        assert_eq!(
-            records,
-            vec![serde_json::json!({"fd": 3}), serde_json::json!({"fd": 4})]
-        );
+        assert_eq!(records, vec![json!({"fd": 3}), json!({"fd": 4})]);
+    }
+
+    #[test]
+    fn a_record_that_only_streams_text_is_told_from_the_others() {
+        for (record, only_text) in [
+            (
+                json!({"type": "message_update", "assistantMessageEvent": {}}),
+                true,
+            ),
+            (json!({"type": "tool_execution_update", "toolCallId": "t"}), true),
+            (
+                json!({"type": "stream_event", "event": {"type": "content_block_delta"}}),
+                true,
+            ),
+            (
+                json!({"type": "stream_event", "event": {"type": "message_stop"}}),
+                false,
+            ),
+            (json!({"type": "agent_start"}), false),
+            (json!({"type": "response", "id": "1"}), false),
+        ] {
+            assert_eq!(
+                Output::Record(record.clone()).only_adds_text(),
+                only_text,
+                "{record}"
+            );
+        }
+        assert!(!Output::Exited("exit status: 0".to_owned()).only_adds_text());
     }
 }

@@ -13,8 +13,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 use super::marks::{Mark, Parser, Piece, Tail, Utf8};
-use super::{Budget, Term, Terminals};
-use crate::sync::lock;
+use super::{MAX_UNSENT, Term, Terminals};
+use crate::sync::{Budget, lock};
 
 /// The socket method.
 pub const METHOD: &str = "bash.run";
@@ -126,7 +126,7 @@ impl Capture {
 }
 
 /// A command's output on its way to whoever asked for it. The queue holds
-/// as much unsent as a connection's terminals may ([`super::MAX_UNSENT`]);
+/// as much unsent as a connection's terminals may ([`MAX_UNSENT`]);
 /// past that the terminal is not read, so the command stops at a full pipe
 /// until its output is taken.
 #[derive(Clone)]
@@ -144,7 +144,7 @@ pub struct DeltaReader {
 /// A new queue for one command's output.
 pub fn deltas() -> (Deltas, DeltaReader) {
     let (tx, rx) = mpsc::unbounded_channel();
-    let unsent = Arc::new(Budget::new());
+    let unsent = Arc::new(Budget::new(MAX_UNSENT));
     (
         Deltas {
             queue: tx,
