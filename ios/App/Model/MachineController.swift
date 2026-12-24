@@ -299,17 +299,24 @@ final class MachineController {
     }
 
     private func evaluate() {
+        if shouldAsk(), requestTask == nil { request() }
+    }
+
+    /// Brings the screen area to what the thread says now. Whether there is
+    /// a page to ask for, and nothing in the way.
+    private func shouldAsk() -> Bool {
         let resting = restingPhase
         guard wanted else {
             if case .showing = state.phase {} else { state.phase = resting }
-            return
+            return false
         }
-        if resting != .loading { return dropPage(resting) }
+        if resting != .loading {
+            dropPage(resting)
+            return false
+        }
         // Active.
-        if case .showing = state.phase { return }
-        if parked || requestTask != nil { return }
-        if state.offline { return }
-        request()
+        if case .showing = state.phase { return false }
+        return !parked && !state.offline
     }
 
     /// The thread left `active`: its URL is revoked by the server, so the
@@ -326,36 +333,55 @@ final class MachineController {
         state.phase = phase
     }
 
+    /// Asks for the page, and again where that may help, all in one task:
+    /// there is never a second request while one is on its way or waits.
     private func request() {
         guard let api, let threadID else { return }
         let generation = self.generation
-        if case .showing = state.phase {} else { state.phase = .loading }
+        showLoading()
         requestTask = Task {
-            defer { if generation == self.generation { self.requestTask = nil } }
-            do {
-                let view = try await api.liveView(threadID)
-                guard generation == self.generation, self.wanted else { return }
-                guard view.kind == .novncPage, let url = URL(string: view.url.value),
-                      let page = LiveViewPage(url: url) else {
-                    self.parked = true
-                    self.state.phase = .error("This machine's screen can't be shown in this version of Nanode.")
-                    return
-                }
-                self.shownPage = true
-                self.state.phase = .showing(page)
-                self.scheduleRefresh(before: view.expiresAt.date, generation: generation)
-            } catch {
-                guard generation == self.generation, !Task.isCancelled else { return }
-                await self.failed(error, generation: generation)
+            while let wait = await self.ask(api, threadID, generation: generation) {
+                try? await Task.sleep(for: wait)
+                guard generation == self.generation, self.shouldAsk() else { break }
+                self.showLoading()
             }
+            if generation == self.generation { self.requestTask = nil }
         }
     }
 
-    private func failed(_ error: any Error, generation: Int) async {
+    private func showLoading() {
+        if case .showing = state.phase {} else { state.phase = .loading }
+    }
+
+    /// One request. Returns how long to wait before the next, if it failed
+    /// in a way that passes by itself.
+    private func ask(_ api: APIClient, _ threadID: UUIDString, generation: Int) async -> Duration? {
+        do {
+            let view = try await api.liveView(threadID)
+            guard generation == self.generation, wanted else { return nil }
+            guard view.kind == .novncPage, let url = URL(string: view.url.value),
+                  let page = LiveViewPage(url: url) else {
+                parked = true
+                state.phase = .error("This machine's screen can't be shown in this version of Nanode.")
+                return nil
+            }
+            shownPage = true
+            state.phase = .showing(page)
+            scheduleRefresh(before: view.expiresAt.date, generation: generation)
+            return nil
+        } catch {
+            guard generation == self.generation, !Task.isCancelled else { return nil }
+            return failed(error)
+        }
+    }
+
+    /// Says what went wrong, and waits for the user or the thread; or
+    /// returns how long to wait before asking again.
+    private func failed(_ error: any Error) -> Duration? {
         guard let api = error as? APIError else {
             parked = true
             state.phase = .error("The machine's screen could not be opened.")
-            return
+            return nil
         }
         switch api.code.rawValue {
         case "thread_not_active":
@@ -366,23 +392,14 @@ final class MachineController {
             state.phase = .unavailable
         case "rate_limited":
             // Six a minute per user: wait as told, and show nothing alarming.
-            let wait = api.retryAfter ?? .seconds(10)
-            try? await Task.sleep(for: wait)
-            guard generation == self.generation, wanted else { return }
-            requestTask = nil
-            evaluate()
+            return api.retryAfter ?? .seconds(10)
         default:
-            if api.isNetwork {
-                // The connection pill says so; try again once it is back.
-                try? await Task.sleep(for: .seconds(5))
-                guard generation == self.generation, wanted else { return }
-                requestTask = nil
-                evaluate()
-            } else {
-                parked = true
-                state.phase = .error(api.message.isEmpty ? api.code.rawValue : api.message)
-            }
+            // The connection pill says so; try again once it is back.
+            if api.isNetwork { return .seconds(5) }
+            parked = true
+            state.phase = .error(api.message.isEmpty ? api.code.rawValue : api.message)
         }
+        return nil
     }
 
     /// Asks again a minute before the URL expires while the panel stays open.

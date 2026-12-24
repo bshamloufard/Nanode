@@ -212,6 +212,7 @@ targets:
       - path: App/ViewState/MachineWork.swift
       - path: App/ViewState/MachineStory.swift
       - path: App/ViewState/MachineViewState.swift
+      - path: App/Model/MachineController.swift
       # The thread mapper and the view state it draws (background work).
       - path: App/Model/ThreadMapper.swift
       - path: App/Model/TaskSampler.swift
