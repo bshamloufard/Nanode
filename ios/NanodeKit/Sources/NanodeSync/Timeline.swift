@@ -301,16 +301,8 @@ public struct ThreadTimeline: Sendable, Equatable {
     /// Background tasks by id: their start when held, and which have ended.
     private var taskStarts: [String: TaskStarted] = [:]
     private var endedTasks: Set<String> = []
-    /// Every event held, parsed once, so an older page can be put in front
-    /// by replaying without reading JSON again.
-    private var records: [Record] = []
-
-    private struct Record: Sendable, Equatable {
-        var seq: Int64
-        var ts: Timestamp
-        var turnID: UUIDString?
-        var body: EventBody
-    }
+    /// Every event held, so an older page can be put in front by replaying.
+    private var events: [Event] = []
 
     public init() {}
 
@@ -319,14 +311,14 @@ public struct ThreadTimeline: Sendable, Equatable {
         self.init()
         var seen = Set<Int64>()
         for event in events.sorted(by: { $0.seq < $1.seq }) where seen.insert(event.seq).inserted {
-            reduce(Record(seq: event.seq, ts: event.ts, turnID: event.turnID, body: event.body))
+            reduce(event)
         }
     }
 
     /// The next event. One at or below ``highSeq`` is ignored.
     public mutating func apply(_ event: Event) {
         if let high = highSeq, event.seq <= high { return }
-        reduce(Record(seq: event.seq, ts: event.ts, turnID: event.turnID, body: event.body))
+        reduce(event)
     }
 
     /// The next events, in order.
@@ -337,18 +329,17 @@ public struct ThreadTimeline: Sendable, Equatable {
     /// An older page, put in front. Events at or above ``lowSeq`` are
     /// ignored. Fates, joins and interrupted items come out as if every
     /// event had been applied in order.
-    public mutating func prepend(_ events: [Event]) {
+    public mutating func prepend(_ page: [Event]) {
         var seen = Set<Int64>()
         let older =
-            events
+            page
             .filter { event in lowSeq.map { event.seq < $0 } ?? true }
             .sorted { $0.seq < $1.seq }
             .filter { seen.insert($0.seq).inserted }
-            .map { Record(seq: $0.seq, ts: $0.ts, turnID: $0.turnID, body: $0.body) }
         guard !older.isEmpty else { return }
-        let all = older + records
+        let all = older + events
         self = ThreadTimeline()
-        for record in all { reduce(record) }
+        for event in all { reduce(event) }
     }
 
     // MARK: Queries
@@ -398,8 +389,8 @@ public struct ThreadTimeline: Sendable, Equatable {
 
     // MARK: Reduction
 
-    private mutating func reduce(_ r: Record) {
-        records.append(r)
+    private mutating func reduce(_ r: Event) {
+        events.append(r)
         highSeq = max(highSeq ?? r.seq, r.seq)
         lowSeq = min(lowSeq ?? r.seq, r.seq)
         noteTurn(of: r)
@@ -479,7 +470,7 @@ public struct ThreadTimeline: Sendable, Equatable {
     /// What the agent does names the turn that is open and no other
     /// (events.md, What the daemon may write), so the turn is known even
     /// when its start is not held.
-    private mutating func noteTurn(of r: Record) {
+    private mutating func noteTurn(of r: Event) {
         guard openTurn == nil, let turn = r.turnID else { return }
         switch r.body {
         case .itemStarted, .itemCompleted, .contextCompacted, .inputConsumed:
@@ -488,11 +479,11 @@ public struct ThreadTimeline: Sendable, Equatable {
         }
     }
 
-    private mutating func add(_ r: Record, id: String? = nil, _ kind: TimelineEntryKind) {
+    private mutating func add(_ r: Event, id: String? = nil, _ kind: TimelineEntryKind) {
         entries.append(TimelineEntry(id: id ?? "event:\(r.seq)", seq: r.seq, ts: r.ts, turnID: r.turnID, kind: kind))
     }
 
-    private mutating func addInput(_ r: Record, _ kind: TimelineEntryKind) {
+    private mutating func addInput(_ r: Event, _ kind: TimelineEntryKind) {
         inputIndex[r.seq] = entries.count
         if openTurn != nil { sentMidTurn.insert(r.seq) }
         add(r, kind)
@@ -511,7 +502,7 @@ public struct ThreadTimeline: Sendable, Equatable {
         }
     }
 
-    private mutating func startItem(_ r: Record, _ item: Item) {
+    private mutating func startItem(_ r: Event, _ item: Item) {
         // `item.started` never replaces what is held for the item.
         guard itemIndex[item.id] == nil else { return }
         itemIndex[item.id] = entries.count
@@ -520,7 +511,7 @@ public struct ThreadTimeline: Sendable, Equatable {
         openItemsByTurn[r.turnID, default: []].append(item.id)
     }
 
-    private mutating func completeItem(_ r: Record, _ item: Item) {
+    private mutating func completeItem(_ r: Event, _ item: Item) {
         guard let i = itemIndex[item.id] else {
             // Its start is not held: the completed item is the row.
             itemIndex[item.id] = entries.count
@@ -539,7 +530,7 @@ public struct ThreadTimeline: Sendable, Equatable {
         if wasOpen { closeOpenItem(item.id, turn: held.turnID) }
     }
 
-    private mutating func endTurn(_ r: Record, _ t: TurnCompleted) {
+    private mutating func endTurn(_ r: Event, _ t: TurnCompleted) {
         // Items of this turn with no `item.completed` never get one.
         for id in openItemsByTurn.removeValue(forKey: r.turnID) ?? [] {
             guard let i = itemIndex[id], case .item(var held) = entries[i].kind, held.state == .open else { continue }
