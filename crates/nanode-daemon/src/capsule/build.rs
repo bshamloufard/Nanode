@@ -1,238 +1,37 @@
-//! The capsule writer and restorer (`docs/contracts/capsule.md`).
-//!
-//! Writing builds every part into a file of root's under
-//! `$NANODE_HOME/capsule/`, hashes it, asks the control plane which blobs it
-//! lacks, uploads those to the signed URLs it gets, and commits the
-//! manifest. Whatever reads or writes the agent's files does so as the
-//! agent user (`agentop`, `git`); root only handles its own copies.
-
-pub mod agentop;
-pub mod archive;
-mod blob;
-pub mod git;
-pub mod recipe;
-pub mod restore;
-pub mod schedule;
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod timing;
-pub mod transfer;
+//! Building a capsule (capsule.md, Writing steps 1 and 2): every blob of it
+//! into a file of root's, and the manifest that names them.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use nanode_proto::ErrorInfo;
 use nanode_proto::capsule::{
     BlobFormat, BlobPart, BlobRef, EnvPart, FilesPart, HarnessPart, MANIFEST_SCHEMA, Manifest, Omitted,
     OmittedReason, RepoPart,
 };
-use nanode_proto::daemon::{
-    BlobSize, CapsuleBegin, CapsuleBeginResult, CapsuleCommit, CapsuleCommitResult, DaemonCall,
-};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
-use uuid::Uuid;
 
-use self::agentop::{Input, Op, Output};
-use self::archive::{PackReport, PackRequest, Select};
-use self::blob::{Digested, HashedFile};
-use crate::redact::Redactor;
+use super::agentop::{self, Input, Op, Output};
+use super::archive::{self, PackReport, PackRequest, Select};
+use super::blob::{self, Digested};
+use super::session::{MAX_SESSION_BYTES, pack_session};
+use super::{Ctx, KeptBundle, Last, Marks, capture, ensure_dirs, git, is_under, recipe};
 
-/// `untracked_file_cap` unless `config.limits` gives one.
-pub const DEFAULT_FILE_CAP: u64 = 5 * 1024 * 1024;
-/// `untracked_total_cap` unless `config.limits` gives one.
-pub const DEFAULT_TOTAL_CAP: u64 = 50 * 1024 * 1024;
-/// The per-blob cap (daemon-protocol.md, Quotas) unless `config.limits`
-/// gives `capsule_blob_cap`.
-pub const DEFAULT_BLOB_CAP: u64 = 512 * 1024 * 1024;
-/// The per-capsule cap unless `config.limits` gives `capsule_total_cap`.
-pub const DEFAULT_CAPSULE_CAP: u64 = 2048 * 1024 * 1024;
-/// The largest session log and notes file captured.
-const MAX_SESSION_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_NOTES_BYTES: u64 = 16 * 1024 * 1024;
+
 /// The most repositories captured: with two blobs each, a capsule stays
 /// well under the 2,048 blobs `capsule.begin` takes.
 const MAX_REPOS: usize = 256;
+
 /// The most `omitted` entries listed, and their most path and detail
 /// bytes in all; one `not_listed` entry counts the rest.
 const MAX_OMITTED: usize = 1000;
 const MAX_OMITTED_BYTES: usize = 1024 * 1024;
 
-/// What the writer and restorer work with.
-#[derive(Clone)]
-pub struct Ctx {
-    pub home: PathBuf,
-    pub workspace: PathBuf,
-    /// Where the harness keeps its session: Pi's session directory, or
-    /// Claude Code's `projects` directory (one directory per working
-    /// directory, the transcript `<thread>.jsonl` in it).
-    pub sessions_dir: PathBuf,
-    /// The harness whose session the capsule carries.
-    pub harness: nanode_proto::Harness,
-    pub notes: PathBuf,
-    pub git: git::Git,
-    pub thread_id: Uuid,
-    pub harness_version: String,
-    pub redactor: Redactor,
-    pub file_cap: u64,
-    pub total_cap: u64,
-    /// The caps storage enforces: what would pass them is left out and
-    /// listed, so an agent cannot make every write fail.
-    pub blob_cap: u64,
-    pub capsule_cap: u64,
-    /// The thread's own repository.
-    pub thread_repo: Option<ThreadRepo>,
-    /// The image's base lists ([`recipe::BASE_DIR`] except in tests).
-    pub base_dir: PathBuf,
-}
-
-/// The thread's own repository (`welcome.config.repo`).
-#[derive(Clone, Debug)]
-pub struct ThreadRepo {
-    /// Its directory in the workspace.
-    pub path: String,
-    pub base_branch: Option<String>,
-    /// Its canonical remote: the only remote a fresh machine is known to
-    /// reach (through the git proxy), so the only one a restore clones.
-    pub remote: String,
-}
-
-impl Ctx {
-    /// Root's directory for capsule files.
-    pub fn dir(&self) -> PathBuf {
-        self.home.join("capsule")
-    }
-
-    fn keep_dir(&self) -> PathBuf {
-        self.dir().join("keep")
-    }
-
-    fn work_dir(&self) -> PathBuf {
-        self.dir().join("work")
-    }
-}
-
-/// The caps `config.limits` sets, else the contract's defaults.
-pub fn caps(limits: &serde_json::Map<String, Value>) -> (u64, u64) {
-    let get = |name: &str, default: u64| limits.get(name).and_then(Value::as_u64).unwrap_or(default);
-    (
-        get("untracked_file_cap", DEFAULT_FILE_CAP),
-        get("untracked_total_cap", DEFAULT_TOTAL_CAP),
-    )
-}
-
-/// The per-blob and per-capsule caps `config.limits` sets, else the
-/// contract's defaults.
-pub fn quota_caps(limits: &serde_json::Map<String, Value>) -> (u64, u64) {
-    let get = |name: &str, default: u64| limits.get(name).and_then(Value::as_u64).unwrap_or(default);
-    (
-        get("capsule_blob_cap", DEFAULT_BLOB_CAP),
-        get("capsule_total_cap", DEFAULT_CAPSULE_CAP),
-    )
-}
-
-/// An `omitted` entry for something left out whole.
-fn not_captured(path: &str, bytes: Option<u64>, detail: String) -> Omitted {
-    Omitted {
-        path: path.to_owned(),
-        reason: OmittedReason::NotCaptured,
-        bytes,
-        detail: Some(detail),
-    }
-}
-
-/// `omitted` cut to [`MAX_OMITTED`] entries and [`MAX_OMITTED_BYTES`],
-/// with one entry counting the rest, so the manifest stays small however
-/// many files an agent makes. What was left out whole is listed first.
-fn bound_omitted(mut omitted: Vec<Omitted>) -> Vec<Omitted> {
-    let size = |o: &Omitted| o.path.len() + o.detail.as_ref().map_or(0, String::len);
-    if omitted.len() > MAX_OMITTED || omitted.iter().map(size).sum::<usize>() > MAX_OMITTED_BYTES {
-        omitted.sort_by_key(|o| !matches!(o.reason, OmittedReason::NotCaptured | OmittedReason::NestedRepo));
-    }
-    let mut used = 0;
-    let keep = omitted
-        .iter()
-        .position(|o| {
-            used += size(o);
-            used > MAX_OMITTED_BYTES
-        })
-        .unwrap_or(omitted.len())
-        .min(MAX_OMITTED);
-    if keep < omitted.len() {
-        let rest = omitted.len() - keep;
-        omitted.truncate(keep);
-        omitted.push(Omitted {
-            path: ".".to_owned(),
-            reason: OmittedReason::NotListed,
-            bytes: None,
-            detail: Some(format!("{rest} more entries")),
-        });
-    }
-    omitted
-}
-
-/// Makes root's capsule directories, mode 0700. `$NANODE_HOME` is root's,
-/// so nothing the agent can change is on the way.
-pub fn ensure_dirs(ctx: &Ctx) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    for dir in [ctx.dir(), ctx.keep_dir(), ctx.work_dir()] {
-        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-/// The marks a capsule records, taken from the core when a write starts.
-#[derive(Clone, Debug, Default)]
-pub struct Marks {
-    pub at_seq: i64,
-    pub last_input_seq: i64,
-    pub consumed_input_seqs: Vec<i64>,
-    pub steps: Vec<String>,
-    /// The background tasks running, scrubbed of secrets.
-    pub running_tasks: Vec<nanode_proto::capsule::RunningTask>,
-}
-
-/// What is remembered of the last capsule: its number, what it held (to
-/// skip a write when nothing changed), and its bundles (to reuse them).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Last {
-    pub n: Option<i64>,
-    pub fingerprint: Option<String>,
-    #[serde(default)]
-    pub bundles: Vec<KeptBundle>,
-}
-
-/// A bundle of the last capsule, kept at `keep/<digest>`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeptBundle {
-    pub key: String,
-    pub blob: BlobRef,
-    pub bytes: u64,
-}
-
-impl Last {
-    /// Reads `capsule/last.json`; nothing when it is missing or unreadable.
-    pub fn load(ctx_dir: &Path) -> Self {
-        std::fs::read(ctx_dir.join("last.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
-    }
-
-    fn save(&self, ctx_dir: &Path) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
-        crate::files::write_atomic(&ctx_dir.join("last.json"), &bytes, 0o600)
-    }
-}
+/// How long all repositories of one capsule may take together. One that
+/// has not started by then is left out and listed: many slow ones must not
+/// take the write past what the control plane waits for (5 minutes).
+const REPOS_BUDGET: Duration = Duration::from_secs(180);
 
 /// A capsule built and ready to send.
 pub struct Built {
@@ -242,120 +41,6 @@ pub struct Built {
     pub fingerprint: String,
     pub bundles: Vec<KeptBundle>,
 }
-
-/// How a write ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Written {
-    /// Nothing changed since the last capsule.
-    Skipped {
-        n: Option<i64>,
-    },
-    Committed {
-        n: i64,
-        uploaded: usize,
-    },
-}
-
-/// Asks the control plane, through the core.
-#[derive(Clone)]
-pub struct Caller {
-    pub tx: mpsc::UnboundedSender<(DaemonCall, oneshot::Sender<Result<Value, ErrorInfo>>)>,
-}
-
-impl Caller {
-    async fn call(&self, call: DaemonCall) -> Result<Value, String> {
-        let (reply, answer) = oneshot::channel();
-        self.tx
-            .send((call, reply))
-            .map_err(|_| "the daemon is stopping".to_owned())?;
-        match answer.await {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => Err(format!("{}: {}", e.code, e.message)),
-            Err(_) => Err("the daemon is stopping".to_owned()),
-        }
-    }
-}
-
-/// Moves a built file to `dir/<digest>` and returns its reference.
-fn finish_blob(tmp: &Path, built: Digested, dir: &Path) -> Result<(BlobRef, u64, PathBuf), String> {
-    let path = dir.join(built.sha256.as_str());
-    std::fs::rename(tmp, &path).map_err(|e| format!("keeping {}: {e}", path.display()))?;
-    Ok((BlobRef::from_digest(built.sha256), built.bytes, path))
-}
-
-/// What an [`Op::Pack`] into a file reported and wrote.
-fn pack_result(done: agentop::Done) -> Result<(PackReport, Digested), String> {
-    let report = serde_json::from_value(done.answer).map_err(|e| format!("a pack report: {e}"))?;
-    let built = done.written.ok_or("a pack wrote no file")?;
-    Ok((report, built))
-}
-
-/// Writes a zstd-compressed tar archive holding one file to `out`.
-fn single_file_archive(name: &str, data: &[u8], out: &Path) -> std::io::Result<Digested> {
-    let encoder = zstd::stream::Encoder::new(HashedFile::create(out)?, 3)?;
-    let mut builder = tar::Builder::new(encoder);
-    let mut header = tar::Header::new_gnu();
-    header.set_entry_type(tar::EntryType::Regular);
-    header.set_size(data.len() as u64);
-    header.set_mode(0o600);
-    header.set_mtime(0);
-    builder.append_data(&mut header, name, data)?;
-    let mut file = builder.into_inner()?.finish()?;
-    file.flush()?;
-    Ok(file.finish())
-}
-
-/// The session log as a capsule holds it.
-struct PackedSession {
-    archive: Digested,
-    /// The length of the log in it.
-    len: usize,
-    /// It was cut to fit the cap.
-    cut: bool,
-}
-
-/// Packs `log` into `out`: to its last complete line, redacted, and at most
-/// `cap` bytes. Blocking, and long for a long thread.
-fn pack_session(
-    name: &str,
-    log: &[u8],
-    cap: u64,
-    redactor: &Redactor,
-    out: &Path,
-) -> std::io::Result<PackedSession> {
-    let text = String::from_utf8_lossy(to_last_line(log));
-    let mut redacted = redactor.text(&text);
-    let cap = usize::try_from(cap).unwrap_or(usize::MAX);
-    let cut = redacted.len() > cap;
-    if cut {
-        // Redaction, or bytes that are not UTF-8, made it longer.
-        let end = to_last_line(&redacted.as_bytes()[..cap]).len();
-        redacted.truncate(end);
-    }
-    Ok(PackedSession {
-        archive: single_file_archive(name, redacted.as_bytes(), out)?,
-        len: redacted.len(),
-        cut,
-    })
-}
-
-/// Whether the relative path `path` lies inside the directory `dir`.
-pub(crate) fn is_under(path: &str, dir: &str) -> bool {
-    path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
-}
-
-/// `bytes` cut after its last newline.
-fn to_last_line(bytes: &[u8]) -> &[u8] {
-    match bytes.iter().rposition(|b| *b == b'\n') {
-        Some(i) => &bytes[..=i],
-        None => &[],
-    }
-}
-
-/// How long all repositories of one capsule may take together. One that
-/// has not started by then is left out and listed: many slow ones must not
-/// take the write past what the control plane waits for (5 minutes).
-const REPOS_BUDGET: Duration = Duration::from_secs(180);
 
 /// A capsule's blobs, built, and what the manifest says of them.
 struct Parts {
@@ -514,7 +199,7 @@ async fn build_parts(ctx: &Ctx, last: &Last, repair: bool) -> Result<Parts, Stri
             .filter(|t| t.path == *path)
             .and_then(|t| t.base_branch.as_deref());
         let reachable = own.map(|t| t.remote.as_str());
-        let c = match git::capture(&git, &ctx.workspace, path, reachable, base).await {
+        let c = match capture::capture(&git, &ctx.workspace, path, reachable, base).await {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(repo = %path, error = %e, "a repository is not captured");
@@ -542,7 +227,7 @@ async fn build_parts(ctx: &Ctx, last: &Last, repair: bool) -> Result<Parts, Stri
             Some(kept) => kept.clone(),
             None => {
                 let out = tmp("bundle");
-                if let Err(e) = git::bundle(&git, &ctx.workspace, &c, &out).await {
+                if let Err(e) = capture::bundle(&git, &ctx.workspace, &c, &out).await {
                     tracing::warn!(repo = %path, error = %e, "a repository is not captured");
                     omitted.push(not_captured(path, None, e));
                     continue;
@@ -822,94 +507,56 @@ async fn build_parts(ctx: &Ctx, last: &Last, repair: bool) -> Result<Parts, Stri
     })
 }
 
-/// Writes a capsule (Writing steps 1 to 5). Returns how it ended, and what
-/// to remember of it. A `repair` write is never skipped: the stored capsule
-/// is known to be bad, so it asks for what storage lacks and commits even
-/// when nothing changed (daemon-protocol.md, `capsule.write`).
-pub async fn write(
-    ctx: &Ctx,
-    marks: &Marks,
-    last: Last,
-    repair: bool,
-    caller: &Caller,
-    client: &reqwest::Client,
-) -> (Result<Written, String>, Last) {
-    let built = match build(ctx, marks, &last, repair).await {
-        Ok(built) => built,
-        Err(e) => return (Err(e), last),
-    };
-    if !repair && last.n.is_some() && last.fingerprint.as_deref() == Some(built.fingerprint.as_str()) {
-        let _ = std::fs::remove_dir_all(ctx.work_dir());
-        return (Ok(Written::Skipped { n: last.n }), last);
-    }
-    let result = send(&built, caller, client).await;
-    let _ = std::fs::remove_dir_all(ctx.work_dir());
-    match result {
-        Ok((n, uploaded)) => {
-            // Only the new capsule's bundles are kept.
-            for old in &last.bundles {
-                if !built.bundles.iter().any(|b| b.blob == old.blob) {
-                    let _ = std::fs::remove_file(ctx.keep_dir().join(old.blob.digest().as_str()));
-                }
-            }
-            let now = Last {
-                n: Some(n),
-                fingerprint: Some(built.fingerprint),
-                bundles: built.bundles,
-            };
-            if let Err(e) = now.save(&ctx.dir()) {
-                tracing::warn!(error = %e, "cannot save capsule/last.json");
-            }
-            (Ok(Written::Committed { n, uploaded }), now)
-        }
-        Err(e) => {
-            // New bundles that no capsule refers to go.
-            for b in &built.bundles {
-                if !last.bundles.iter().any(|old| old.blob == b.blob) {
-                    let _ = std::fs::remove_file(ctx.keep_dir().join(b.blob.digest().as_str()));
-                }
-            }
-            (Err(e), last)
-        }
+/// Moves a built file to `dir/<digest>` and returns its reference.
+fn finish_blob(tmp: &Path, built: Digested, dir: &Path) -> Result<(BlobRef, u64, PathBuf), String> {
+    let path = dir.join(built.sha256.as_str());
+    std::fs::rename(tmp, &path).map_err(|e| format!("keeping {}: {e}", path.display()))?;
+    Ok((BlobRef::from_digest(built.sha256), built.bytes, path))
+}
+
+/// What an [`Op::Pack`] into a file reported and wrote.
+fn pack_result(done: agentop::Done) -> Result<(PackReport, Digested), String> {
+    let report = serde_json::from_value(done.answer).map_err(|e| format!("a pack report: {e}"))?;
+    let built = done.written.ok_or("a pack wrote no file")?;
+    Ok((report, built))
+}
+
+/// An `omitted` entry for something left out whole.
+fn not_captured(path: &str, bytes: Option<u64>, detail: String) -> Omitted {
+    Omitted {
+        path: path.to_owned(),
+        reason: OmittedReason::NotCaptured,
+        bytes,
+        detail: Some(detail),
     }
 }
 
-/// `capsule.begin`, the uploads, `capsule.commit` (Writing steps 3 to 5).
-async fn send(built: &Built, caller: &Caller, client: &reqwest::Client) -> Result<(i64, usize), String> {
-    let blobs = built
-        .files
+/// `omitted` cut to [`MAX_OMITTED`] entries and [`MAX_OMITTED_BYTES`],
+/// with one entry counting the rest, so the manifest stays small however
+/// many files an agent makes. What was left out whole is listed first.
+fn bound_omitted(mut omitted: Vec<Omitted>) -> Vec<Omitted> {
+    let size = |o: &Omitted| o.path.len() + o.detail.as_ref().map_or(0, String::len);
+    if omitted.len() > MAX_OMITTED || omitted.iter().map(size).sum::<usize>() > MAX_OMITTED_BYTES {
+        omitted.sort_by_key(|o| !matches!(o.reason, OmittedReason::NotCaptured | OmittedReason::NestedRepo));
+    }
+    let mut used = 0;
+    let keep = omitted
         .iter()
-        .map(|(blob, (_, bytes))| BlobSize {
-            sha256: blob.digest().clone(),
-            bytes: *bytes,
+        .position(|o| {
+            used += size(o);
+            used > MAX_OMITTED_BYTES
         })
-        .collect();
-    let answer = caller
-        .call(DaemonCall::CapsuleBegin(CapsuleBegin { blobs }))
-        .await
-        .map_err(|e| format!("capsule.begin: {e}"))?;
-    let begun: CapsuleBeginResult =
-        serde_json::from_value(answer).map_err(|e| format!("a malformed capsule.begin result: {e}"))?;
-    let uploads = begun.missing.iter().map(|missing| async {
-        let blob = BlobRef::from_digest(missing.sha256.clone());
-        let Some((file, bytes)) = built.files.get(&blob) else {
-            return Err(format!(
-                "capsule.begin asked for {blob}, which is not in this capsule"
-            ));
-        };
-        transfer::upload(client, missing.put_url.expose(), file, *bytes)
-            .await
-            .map_err(|e| format!("uploading {blob}: {e}"))
-    });
-    transfer::a_few_at_once(uploads).await?;
-    let uploaded = begun.missing.len();
-    let answer = caller
-        .call(DaemonCall::CapsuleCommit(CapsuleCommit {
-            manifest: built.manifest.clone(),
-        }))
-        .await
-        .map_err(|e| format!("capsule.commit: {e}"))?;
-    let committed: CapsuleCommitResult =
-        serde_json::from_value(answer).map_err(|e| format!("a malformed capsule.commit result: {e}"))?;
-    Ok((committed.capsule_n, uploaded))
+        .unwrap_or(omitted.len())
+        .min(MAX_OMITTED);
+    if keep < omitted.len() {
+        let rest = omitted.len() - keep;
+        omitted.truncate(keep);
+        omitted.push(Omitted {
+            path: ".".to_owned(),
+            reason: OmittedReason::NotListed,
+            bytes: None,
+            detail: Some(format!("{rest} more entries")),
+        });
+    }
+    omitted
 }

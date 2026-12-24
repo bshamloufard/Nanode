@@ -4,7 +4,6 @@
 //! user. Input marks, `restore.done` and the recipe are the core's.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use nanode_proto::Secret;
@@ -12,10 +11,8 @@ use nanode_proto::capsule::{BlobRef, Manifest, OmittedReason};
 
 use super::agentop::{Input, Op, Output};
 use super::archive::{UnpackReport, UnpackRequest};
-use super::{Ctx, git, transfer};
-
-/// The largest session file taken from a capsule.
-const MAX_SESSION_BYTES: u64 = 512 * 1024 * 1024;
+use super::session::{rewrite_cwd, session_from};
+use super::{Ctx, git, rebuild, transfer};
 
 /// What a restore brought back, and what it could not.
 #[derive(Clone, Debug, Default)]
@@ -152,7 +149,7 @@ async fn restore_in(
     let mut repos: Vec<_> = manifest.repos.iter().collect();
     repos.sort_by(|a, b| a.path.cmp(&b.path));
     for repo in repos {
-        let to = git::ToRestore {
+        let to = rebuild::ToRestore {
             path: repo.path.clone(),
             remote: repo.remote.clone(),
             base_commit: repo.base_commit.clone(),
@@ -162,7 +159,7 @@ async fn restore_in(
             wip_worktree_commit: repo.wip_worktree_commit.clone(),
         };
         let reachable = ctx.thread_repo.as_ref().map(|t| t.remote.as_str());
-        let repo_dir = git::restore(&ctx.git, &ctx.workspace, &to, &file(&repo.bundle.blob), reachable)
+        let repo_dir = rebuild::restore(&ctx.git, &ctx.workspace, &to, &file(&repo.bundle.blob), reachable)
             .await
             .map_err(|e| format!("restoring {}: {e}", repo.path))?;
         for w in &repo.warnings {
@@ -262,74 +259,4 @@ async fn restore_in(
         .map(|o| o.path.clone())
         .collect();
     Ok(restored)
-}
-
-/// The session file in a session blob: its name and bytes. The blob is
-/// root's own download; nothing of it is written anywhere by root. Blocking.
-pub fn session_from(path: &Path) -> Result<(String, Vec<u8>), String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("opening the session blob: {e}"))?;
-    let decoder = zstd::stream::Decoder::new(file).map_err(|e| format!("the session blob: {e}"))?;
-    let mut archive = tar::Archive::new(decoder);
-    let entries = archive.entries().map_err(|e| format!("the session blob: {e}"))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|e| format!("the session blob: {e}"))?;
-        if entry.header().entry_type() != tar::EntryType::Regular {
-            continue;
-        }
-        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-        let plain =
-            !name.is_empty() && !name.contains('/') && !name.starts_with('.') && name.ends_with(".jsonl");
-        if !plain {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        (&mut entry)
-            .take(MAX_SESSION_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("the session blob: {e}"))?;
-        if bytes.len() as u64 > MAX_SESSION_BYTES {
-            return Err("the session is too large".to_owned());
-        }
-        return Ok((name, bytes));
-    }
-    Err("the session blob holds no session file".to_owned())
-}
-
-/// The session with its header's `cwd` set to `cwd` (harness-pi.md,
-/// Launch): Pi resumes only a session whose header names the directory it
-/// starts in. An empty log stays empty.
-pub fn rewrite_cwd(log: &[u8], cwd: &Path) -> Result<Vec<u8>, String> {
-    if log.is_empty() {
-        return Ok(Vec::new());
-    }
-    let end = log.iter().position(|b| *b == b'\n').unwrap_or(log.len());
-    let mut header: serde_json::Value =
-        serde_json::from_slice(&log[..end]).map_err(|e| format!("the session header does not parse: {e}"))?;
-    if header["type"] != "session" {
-        return Err("the session has no header".to_owned());
-    }
-    header["cwd"] = serde_json::Value::String(cwd.to_string_lossy().into_owned());
-    let mut out = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
-    out.extend_from_slice(&log[end..]);
-    Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_header_cwd_is_rewritten_and_the_rest_kept() {
-        let log =
-            b"{\"type\":\"session\",\"version\":3,\"id\":\"t\",\"cwd\":\"/old\"}\n{\"type\":\"message\"}\n";
-        let out = rewrite_cwd(log, Path::new("/new/place")).expect("rewrite");
-        let text = String::from_utf8(out).expect("utf-8");
-        let mut lines = text.lines();
-        let header: serde_json::Value = serde_json::from_str(lines.next().expect("header")).expect("json");
-        assert_eq!(header["cwd"], "/new/place");
-        assert_eq!(header["id"], "t");
-        assert_eq!(lines.next(), Some("{\"type\":\"message\"}"));
-        assert!(text.ends_with('\n'));
-        assert!(rewrite_cwd(b"{\"type\":\"message\"}\n", Path::new("/x")).is_err());
-    }
 }
