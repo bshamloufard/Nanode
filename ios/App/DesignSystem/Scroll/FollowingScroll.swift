@@ -58,7 +58,7 @@ struct FollowingScroll<Row, ID: Hashable & Sendable, Content: View>: View {
     /// scroll view whose content grows shorter than that moves back to its
     /// new end.
     @State private var leastHeight: CGFloat = 0
-    @State private var page = Page()
+    @State private var page = ScrollPage()
     @State private var glide = Glide()
     @State private var isGliding = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -124,7 +124,7 @@ struct FollowingScroll<Row, ID: Hashable & Sendable, Content: View>: View {
             .onAppear {
                 hold?.attach(page) {
                     stopGliding()
-                    leastHeight = Page.tallest
+                    leastHeight = ScrollPage.tallest
                 } scroll: {
                     position.scrollTo(y: $0)
                 } end: {
@@ -183,7 +183,7 @@ struct FollowingScroll<Row, ID: Hashable & Sendable, Content: View>: View {
     ) {
         // On its way the page can go as far down as it must, whatever the
         // stack takes the height of its rows for.
-        leastHeight = Page.tallest
+        leastHeight = ScrollPage.tallest
         scroll.scrollTo(row, anchor: page.place.point(for: height, at: edge()))
         page.putting?.cancel()
         page.putting = Task {

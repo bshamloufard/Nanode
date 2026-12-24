@@ -3,7 +3,7 @@ import SwiftUI
 /// What a ``FollowingScroll`` knows of its page. Not the view's state: it
 /// changes with every frame of a scroll, and nothing is drawn from it.
 @MainActor
-final class Page {
+final class ScrollPage {
     struct Place {
         /// How far into the content the page's upper edge is.
         var top: CGFloat = 0
@@ -133,5 +133,5 @@ private struct ScrollRow: ViewModifier {
 }
 
 extension EnvironmentValues {
-    @Entry var scrollPage: Page?
+    @Entry var scrollPage: ScrollPage?
 }

@@ -1,8 +1,8 @@
 import NanodeProto
 import SwiftUI
 
-// The settings pages' parts: groups of rows, which are words on glass, and
-// the inline editors for durations and money.
+// The settings pages' parts: groups of rows, which are words on glass. The
+// inline editors for durations and money are in SettingsEditors.
 
 /// The settings pages' own measures.
 enum SettingsLayout {

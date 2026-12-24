@@ -1,9 +1,5 @@
 import SwiftUI
 
-// The pages of Settings that hold the account's settings: machines,
-// notifications, password and security. A model provider
-// (ProviderPage) and usage (UsagePage) have files of their own.
-
 /// A page of settings rows. Rows with an inline editor share `editing`, so
 /// one is open at a time, and its Save is scrolled above the keyboard.
 struct SettingsPageScroll<Content: View>: View {

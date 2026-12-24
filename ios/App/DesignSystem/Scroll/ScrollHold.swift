@@ -6,7 +6,7 @@ import SwiftUI
 /// would show.
 @MainActor
 final class ScrollHold {
-    private var page: Page?
+    private var page: ScrollPage?
     private var begin: () -> Void = {}
     private var scroll: (_ top: CGFloat) -> Void = { _ in }
     private var end: () -> Void = {}
@@ -17,7 +17,7 @@ final class ScrollHold {
     private var walk: Frames?
 
     func attach(
-        _ page: Page, begin: @escaping () -> Void, scroll: @escaping (_ top: CGFloat) -> Void, end: @escaping () -> Void
+        _ page: ScrollPage, begin: @escaping () -> Void, scroll: @escaping (_ top: CGFloat) -> Void, end: @escaping () -> Void
     ) {
         self.page = page
         self.begin = begin
@@ -49,7 +49,7 @@ final class ScrollHold {
         walk = nil
     }
 
-    private func take(_ page: Page) {
+    private func take(_ page: ScrollPage) {
         stopWalking()
         page.look()
         if !page.isHeld { begin() }

@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// The same for SwiftUI, which may animate how far it has come.
+/// ``BackdropView`` for SwiftUI, which may animate how far it has come.
 struct Mist: View, Animatable {
     var open: CGFloat
     var look = BackdropView.Look.even

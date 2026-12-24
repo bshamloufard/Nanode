@@ -1,8 +1,5 @@
 import SwiftUI
 
-// The small controls: icon buttons, the header's glass pill, chips, key
-// caps and the send button. Each is drawn in one place, here.
-
 /// What a round control sits on, which decides how it is drawn.
 enum ControlSurface {
     /// On the navigation layer, over content: a 44 pt glass circle.

@@ -10,7 +10,7 @@ import SwiftUI
 /// speed.
 @MainActor
 final class Glide {
-    private var page: Page?
+    private var page: ScrollPage?
     private var room: CGFloat = 0
     private var move: (_ top: CGFloat, _ goal: CGFloat) -> Void = { _, _ in }
     private var arrived: () -> Void = {}
@@ -31,7 +31,7 @@ final class Glide {
     private static let longest: CFTimeInterval = 3 * Motion.glideResponse
 
     func start(
-        page: Page, from start: CGFloat, room: CGFloat, atOnce: Bool,
+        page: ScrollPage, from start: CGFloat, room: CGFloat, atOnce: Bool,
         move: @escaping (_ top: CGFloat, _ goal: CGFloat) -> Void, arrived: @escaping () -> Void
     ) {
         stop()
