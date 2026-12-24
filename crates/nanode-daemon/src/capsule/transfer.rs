@@ -6,12 +6,18 @@
 use std::path::Path;
 use std::time::Duration;
 
+use futures_util::{StreamExt, TryStreamExt};
 use nanode_proto::capsule::Sha256Hex;
-use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
+
+use super::blob::{BUFFER, Hashing};
 
 /// A failed transfer is retried this many times.
 pub const RETRIES: u32 = 3;
+
+/// How many blobs are sent or fetched at a time: storage takes a while to
+/// answer each one, and a few at once share that wait.
+const AT_ONCE: usize = 4;
 
 /// The longest one transfer may take.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -26,32 +32,17 @@ pub fn client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
-/// The SHA-256 and size of a file.
-pub async fn hash_file(path: &Path) -> std::io::Result<(Sha256Hex, u64)> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        use std::io::Read;
-        let mut file = std::fs::File::open(path)?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut bytes = 0u64;
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            bytes += n as u64;
-        }
-        Ok((digest_hex(hasher), bytes))
-    })
-    .await
-    .map_err(std::io::Error::other)?
-}
-
-fn digest_hex(hasher: Sha256) -> Sha256Hex {
-    let hex = hex::encode(hasher.finalize());
-    Sha256Hex::parse(&hex).unwrap_or_else(|_| unreachable!("a SHA-256 digest is 64 hex digits"))
+/// Runs `transfers`, [`AT_ONCE`] at a time. The first that fails ends the
+/// others.
+pub async fn a_few_at_once<T>(transfers: impl IntoIterator<Item = T>) -> Result<(), String>
+where
+    T: Future<Output = Result<(), String>>,
+{
+    let transfers: Vec<T> = transfers.into_iter().collect();
+    futures_util::stream::iter(transfers)
+        .buffer_unordered(AT_ONCE)
+        .try_collect()
+        .await
 }
 
 async fn pause(attempt: u32) {
@@ -83,10 +74,20 @@ pub async fn upload_as(
     put(client, url, bytes, content_type, || async {
         tokio::fs::File::open(file)
             .await
-            .map(reqwest::Body::from)
+            .map(file_body)
             .map_err(|e| format!("opening {}: {e}", file.display()))
     })
     .await
+}
+
+/// A file as a body, read in pieces of [`BUFFER`] (`reqwest`'s own reads
+/// 4 KiB at a time, each a trip to a blocking thread).
+fn file_body(file: tokio::fs::File) -> reqwest::Body {
+    reqwest::Body::wrap_stream(futures_util::stream::try_unfold(file, |mut file| async move {
+        let mut piece = Vec::with_capacity(BUFFER);
+        let read = file.read_buf(&mut piece).await?;
+        Ok::<_, std::io::Error>((read > 0).then_some((piece, file)))
+    }))
 }
 
 /// [`upload_as`] from bytes in memory.
@@ -185,21 +186,20 @@ async fn download_once(
         let status = res.status();
         return Err((format!("the download was answered {status}"), retryable(status)));
     }
-    let mut file = tokio::fs::File::create(out)
+    let file = tokio::fs::File::create(out)
         .await
         .map_err(|e| (format!("creating {}: {e}", out.display()), false))?;
-    let mut hasher = Sha256::new();
-    let mut got: u64 = 0;
+    let mut file = BufWriter::with_capacity(BUFFER, file);
+    let mut hashing = Hashing::default();
     while let Some(chunk) = res
         .chunk()
         .await
         .map_err(|e| (format!("the download broke off: {}", without_url(&e)), true))?
     {
-        got += chunk.len() as u64;
-        if got > bytes {
+        if hashing.bytes() + chunk.len() as u64 > bytes {
             return Err((format!("the blob is longer than its {bytes} bytes"), true));
         }
-        hasher.update(&chunk);
+        hashing.update(&chunk);
         file.write_all(&chunk)
             .await
             .map_err(|e| (format!("writing {}: {e}", out.display()), false))?;
@@ -207,12 +207,15 @@ async fn download_once(
     file.flush()
         .await
         .map_err(|e| (format!("writing {}: {e}", out.display()), false))?;
-    if got != bytes {
-        return Err((format!("the blob has {got} bytes, not {bytes}"), true));
+    let got = hashing.finish();
+    if got.bytes != bytes {
+        return Err((format!("the blob has {} bytes, not {bytes}", got.bytes), true));
     }
-    let digest = digest_hex(hasher);
-    if digest != *sha256 {
-        return Err((format!("the blob's checksum is {digest}, not {sha256}"), true));
+    if got.sha256 != *sha256 {
+        return Err((
+            format!("the blob's checksum is {}, not {sha256}", got.sha256),
+            true,
+        ));
     }
     Ok(())
 }

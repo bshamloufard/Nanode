@@ -133,20 +133,16 @@ async fn restore_in(
     if let Some(l) = &manifest.loose_files {
         sizes.insert(l.blob.clone(), l.bytes);
     }
-    for (blob, bytes) in &sizes {
+    let downloads = sizes.iter().map(|(blob, bytes)| async move {
         let url = urls
             .get(blob)
             .ok_or_else(|| format!("no download URL for {blob}"))?;
-        transfer::download(
-            client,
-            url.expose(),
-            &dir.join(blob.digest().as_str()),
-            blob.digest(),
-            *bytes,
-        )
-        .await
-        .map_err(|e| format!("downloading {blob}: {e}"))?;
-    }
+        let out = dir.join(blob.digest().as_str());
+        transfer::download(client, url.expose(), &out, blob.digest(), *bytes)
+            .await
+            .map_err(|e| format!("downloading {blob}: {e}"))
+    });
+    transfer::a_few_at_once(downloads).await?;
     let file = |blob: &BlobRef| dir.join(blob.digest().as_str());
     let op = |op: Op, input: Input| ctx.git.op(op, input, Output::Bytes(0));
     let mut restored = Restored::default();
@@ -219,7 +215,10 @@ async fn restore_in(
         .await
         .map_err(|e| format!("restoring the notes: {e:#}"))?;
     }
-    let (name, log) = session_from(&file(&manifest.harness.session.blob))?;
+    let blob = file(&manifest.harness.session.blob);
+    let (name, log) = tokio::task::spawn_blocking(move || session_from(&blob))
+        .await
+        .map_err(|e| format!("the session blob: {e}"))??;
     let cwd = pi_cwd();
     let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
     let (path, log) = if ctx.harness == nanode_proto::Harness::ClaudeCode {
@@ -266,7 +265,7 @@ async fn restore_in(
 }
 
 /// The session file in a session blob: its name and bytes. The blob is
-/// root's own download; nothing of it is written anywhere by root.
+/// root's own download; nothing of it is written anywhere by root. Blocking.
 pub fn session_from(path: &Path) -> Result<(String, Vec<u8>), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("opening the session blob: {e}"))?;
     let decoder = zstd::stream::Decoder::new(file).map_err(|e| format!("the session blob: {e}"))?;

@@ -292,7 +292,41 @@ pub async fn capture(
         .ok()
         .filter(|r| !r.is_empty());
 
-    let can_clone = c
+    // The remote is asked while the local work is done: neither looks at
+    // what the other changes (a remote-tracking ref; a copy of the index).
+    let head = c.clone();
+    let (base, local) = tokio::join!(
+        remote_state(git, &dir, &head, reachable, default_base),
+        local_state(git, &dir, &mut c),
+    );
+    local?;
+    c.base_branch = base.branch;
+    c.base_commit = base.commit;
+    c.pushed = base.pushed;
+    Ok(c)
+}
+
+/// What the remote has of a repository.
+#[derive(Default)]
+struct RemoteState {
+    /// The base branch and the merge base with it: both or neither.
+    branch: Option<String>,
+    commit: Option<String>,
+    pushed: bool,
+}
+
+/// Fetches the base branch of a repository whose remote a restore can count
+/// on, and finds where the work left it (Writing step 1.1). `head` has the
+/// repository's head, branch and remote.
+async fn remote_state(
+    git: &Git,
+    dir: &Path,
+    head: &Captured,
+    reachable: Option<&str>,
+    default_base: Option<&str>,
+) -> RemoteState {
+    let mut state = RemoteState::default();
+    let can_clone = head
         .remote
         .as_deref()
         .zip(reachable)
@@ -302,7 +336,7 @@ pub async fn capture(
             Some(base) => Some(base.to_owned()),
             None => git
                 .text(
-                    &dir,
+                    dir,
                     &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
                 )
                 .await
@@ -315,7 +349,7 @@ pub async fn capture(
             let refspec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
             let fetched = git
                 .run(
-                    &dir,
+                    dir,
                     &[
                         "fetch",
                         "--quiet",
@@ -328,35 +362,41 @@ pub async fn capture(
                     Some(FETCH_TIMEOUT),
                 )
                 .await;
-            if let Some(head) = &c.head_commit
+            if let Some(commit) = &head.head_commit
                 && fetched.ok
             {
                 let tracking = format!("refs/remotes/origin/{base}");
-                if let Ok(mb) = git.text(&dir, &["merge-base", head, &tracking]).await
+                if let Ok(mb) = git.text(dir, &["merge-base", commit, &tracking]).await
                     && !mb.is_empty()
                 {
-                    c.base_commit = Some(mb);
-                    c.base_branch = Some(base);
+                    state.commit = Some(mb);
+                    state.branch = Some(base);
                 }
             }
         }
     }
-    if c.remote.is_some()
-        && let (Some(branch), Some(head)) = (&c.branch, &c.head_commit)
+    if head.remote.is_some()
+        && let (Some(branch), Some(commit)) = (&head.branch, &head.head_commit)
     {
         let tracking = format!("refs/remotes/origin/{branch}");
-        c.pushed = git
-            .text(&dir, &["rev-parse", "--verify", "--quiet", &tracking])
+        state.pushed = git
+            .text(dir, &["rev-parse", "--verify", "--quiet", &tracking])
             .await
-            .is_ok_and(|t| t == *head);
+            .is_ok_and(|t| t == *commit);
     }
+    state
+}
 
+/// Writes the work-in-progress commits of a repository and lists what they
+/// do not hold (Writing steps 1.2 to 1.4), into `c`.
+async fn local_state(git: &Git, dir: &Path, c: &mut Captured) -> Result<(), String> {
+    let path = c.path.clone();
     // The date of both commits: the committer date of the head, so an
     // unchanged workspace gives the same ids.
     let date = match &c.head_commit {
         Some(head) => format!(
             "@{} +0000",
-            git.text(&dir, &["log", "-1", "--format=%ct", head]).await?
+            git.text(dir, &["log", "-1", "--format=%ct", head]).await?
         ),
         None => "@0 +0000".to_owned(),
     };
@@ -364,7 +404,7 @@ pub async fn capture(
     // may rewrite the index it reads (its cached trees).
     let index = PathBuf::from(
         git.text(
-            &dir,
+            dir,
             &["rev-parse", "--path-format=absolute", "--git-path", "index"],
         )
         .await?,
@@ -384,16 +424,11 @@ pub async fn capture(
             let _ = git.ask(Op::Remove { path: copy.clone() }).await;
         }
         let with_copy = [("GIT_INDEX_FILE", copy_str.as_str())];
-        let index_tree = git.text_env(&dir, &["write-tree"], &with_copy).await;
+        let index_tree = git.text_env(dir, &["write-tree"], &with_copy).await;
         // Files marked assume-unchanged are looked at too. Its exit status
         // only says some files need updating, which `add` does next.
         let refreshed = git
-            .run(
-                &dir,
-                &["update-index", "-q", "--really-refresh"],
-                &with_copy,
-                None,
-            )
+            .run(dir, &["update-index", "-q", "--really-refresh"], &with_copy, None)
             .await;
         if refreshed.timed_out {
             // `add` would wait for the same thing.
@@ -403,8 +438,8 @@ pub async fn capture(
         // repository that has no tracked file yet ("pathspec '.' did not
         // match any file(s) known to git"), and the repository would not
         // be captured. Without one, `--update` takes the whole work tree.
-        git.text_env(&dir, &["add", "--update"], &with_copy).await?;
-        let worktree_tree = git.text_env(&dir, &["write-tree"], &with_copy).await?;
+        git.text_env(dir, &["add", "--update"], &with_copy).await?;
+        let worktree_tree = git.text_env(dir, &["write-tree"], &with_copy).await?;
         Ok::<_, String>((index_tree, worktree_tree))
     }
     .await;
@@ -421,7 +456,7 @@ pub async fn capture(
     let parent = c.head_commit.clone();
     c.wip_index_commit = commit_tree(
         git,
-        &dir,
+        dir,
         &date,
         &index_tree,
         parent.as_deref(),
@@ -431,7 +466,7 @@ pub async fn capture(
     let parent = c.wip_index_commit.clone();
     c.wip_worktree_commit = commit_tree(
         git,
-        &dir,
+        dir,
         &date,
         &worktree_tree,
         Some(&parent),
@@ -443,7 +478,7 @@ pub async fn capture(
     let prefix = |p: &str| format!("{path}/{p}");
     let ran = git
         .run(
-            &dir,
+            dir,
             &[
                 "status",
                 "--ignored=traditional",
@@ -467,7 +502,7 @@ pub async fn capture(
             }
         }
     }
-    if let Ok(list) = git.text(&dir, &["stash", "list", "--format=%gd: %gs"]).await {
+    if let Ok(list) = git.text(dir, &["stash", "list", "--format=%gd: %gs"]).await {
         for stash in list.lines().filter(|l| !l.is_empty()) {
             c.omitted.push(omitted(
                 path.to_owned(),
@@ -477,10 +512,7 @@ pub async fn capture(
         }
     }
     if let Ok(list) = git
-        .text(
-            &dir,
-            &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
-        )
+        .text(dir, &["for-each-ref", "--format=%(refname:short)", "refs/heads/"])
         .await
     {
         for branch in list.lines().filter(|b| !b.is_empty()) {
@@ -493,7 +525,7 @@ pub async fn capture(
             }
         }
     }
-    let ran = git.run(&dir, &["ls-files", "--stage", "-z"], &[], None).await;
+    let ran = git.run(dir, &["ls-files", "--stage", "-z"], &[], None).await;
     if ran.ok {
         for entry in ran.stdout.split(|b| *b == 0) {
             let entry = String::from_utf8_lossy(entry);
@@ -505,7 +537,7 @@ pub async fn capture(
         }
     }
     let ran = git
-        .run(&dir, &["ls-files", "-z", "--", ":(attr:filter=lfs)"], &[], None)
+        .run(dir, &["ls-files", "-z", "--", ":(attr:filter=lfs)"], &[], None)
         .await;
     if ran.ok {
         let count = ran.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).count();
@@ -519,7 +551,7 @@ pub async fn capture(
     }
     let ran = git
         .run(
-            &dir,
+            dir,
             &["ls-files", "--others", "--exclude-standard", "-z"],
             &[],
             None,
@@ -542,7 +574,7 @@ pub async fn capture(
             },
         }
     }
-    Ok(c)
+    Ok(())
 }
 
 /// What a repository tracks at or under `rel`.

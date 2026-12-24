@@ -201,7 +201,7 @@ Steps:
       could not count on that commit either). Only the
       thread's own repository (`welcome.config.repo`) is a remote a restore
       can count on: for any other `origin`, `base_commit` is omitted, so
-      the bundle is complete.
+      the bundle is complete. The remote is asked while steps 2 to 4 run.
    2. `wip_index_commit`: `git write-tree`, then `git commit-tree` with
       parent `head_commit`. An index with unmerged entries (a merge, rebase
       or cherry-pick stopped on conflicts) has no tree: the daemon then uses
@@ -223,9 +223,10 @@ Steps:
    6. Archive the untracked files and record `omitted`.
 2. Copy the harness session log up to its last complete line, redacting
    secret values.
+   The package lists of `env.installed` are read while steps 1 and 2 run.
 3. Ask the control plane which blobs it lacks (`capsule.begin`); receive a
    short-lived upload URL for each missing one, valid for that one key.
-4. Upload the missing blobs.
+4. Upload the missing blobs, up to four at a time.
 5. Send the manifest (`capsule.commit`). The control plane validates it
    (below), assigns `n`, stores the manifest, moves the thread's `capsule_n`
    forward, clears `capsule_stale`, mirrors `last_input_seq`, and appends
@@ -268,8 +269,8 @@ that has just connected (`welcome.restore`):
 0. Record "restore of n in progress" before writing anything. A daemon
    that finds an unfinished restore from an earlier run clears the
    workspace and the session directory and starts over.
-1. Download every blob and verify its checksum and size, retrying a failed
-   download up to three times.
+1. Download every blob, up to four at a time, and verify its checksum and
+   size, retrying a failed download up to three times.
 2. For each repository, with the agent's git configuration already in place
    (daemon-protocol.md, Git):
    1. With a `remote` and a `base_commit`:

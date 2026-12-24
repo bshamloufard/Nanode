@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use super::archive::{self, PackRequest, UnpackRequest};
+use super::blob::{self, BUFFER, Digested, HashedFile};
 use super::git::Git;
 use crate::files;
 use crate::process::Running;
@@ -104,11 +105,14 @@ pub enum Output {
     File(PathBuf),
 }
 
-/// An op's answer and, with [`Output::Bytes`], its output.
+/// An op's answer and its output.
 #[derive(Debug, Default)]
 pub struct Done {
     pub answer: Value,
+    /// The output, with [`Output::Bytes`].
     pub bytes: Vec<u8>,
+    /// What the file holds, with [`Output::File`].
+    pub written: Option<Digested>,
 }
 
 /// Runs `op` as the agent user (in this process when the daemon does not
@@ -157,8 +161,9 @@ async fn run_as_agent(
             Input::None => {}
             Input::Bytes(bytes) => stdin.write_all(&bytes).await?,
             Input::File(path) => {
-                let mut file = tokio::fs::File::open(&path).await?;
-                tokio::io::copy(&mut file, &mut stdin).await?;
+                let file = tokio::fs::File::open(&path).await?;
+                let mut file = tokio::io::BufReader::with_capacity(BUFFER, file);
+                tokio::io::copy_buf(&mut file, &mut stdin).await?;
             }
         }
         stdin.shutdown().await?;
@@ -173,6 +178,7 @@ async fn run_as_agent(
             return Err(io::Error::other("the answer is too long"));
         }
         let mut bytes = Vec::new();
+        let mut written = None;
         match &output {
             Output::Bytes(max) => {
                 let mut limited = reader.take(max.saturating_add(1));
@@ -181,13 +187,9 @@ async fn run_as_agent(
                     return Err(io::Error::other("the output is too long"));
                 }
             }
-            Output::File(path) => {
-                let mut file = tokio::fs::File::create(path).await?;
-                tokio::io::copy(&mut reader, &mut file).await?;
-                file.flush().await?;
-            }
+            Output::File(path) => written = Some(blob::copy_into(reader, path).await?),
         }
-        Ok::<_, io::Error>((first, bytes))
+        Ok::<_, io::Error>((first, bytes, written))
     };
     let errors = async move {
         let mut text = Vec::new();
@@ -202,9 +204,13 @@ async fn run_as_agent(
     }
     // A child that stopped reading early has said why on stderr.
     fed.map_err(|e| anyhow::anyhow!("agent-op input: {e} {errors}"))?;
-    let (first, bytes) = read.map_err(|e| anyhow::anyhow!("agent-op output: {e}"))?;
+    let (first, bytes, written) = read.map_err(|e| anyhow::anyhow!("agent-op output: {e}"))?;
     let answer = serde_json::from_slice(&first).map_err(|e| anyhow::anyhow!("agent-op answer: {e}"))?;
-    Ok(Done { answer, bytes })
+    Ok(Done {
+        answer,
+        bytes,
+        written,
+    })
 }
 
 fn run_in_process(op: &Op, input: Input, output: Output) -> anyhow::Result<Done> {
@@ -213,16 +219,14 @@ fn run_in_process(op: &Op, input: Input, output: Output) -> anyhow::Result<Done>
         Input::Bytes(bytes) => Box::new(io::Cursor::new(bytes)),
         Input::File(path) => Box::new(File::open(path)?),
     };
-    let rest: Box<dyn Write> = match &output {
-        Output::Bytes(_) => Box::new(Vec::new()),
-        Output::File(path) => Box::new(File::create(path)?),
-    };
     let mut split = Split {
         line: Vec::new(),
         line_done: false,
-        rest,
         kept: Vec::new(),
-        keep: matches!(output, Output::Bytes(_)),
+        file: match &output {
+            Output::Bytes(_) => None,
+            Output::File(path) => Some(HashedFile::create(path)?),
+        },
     };
     perform(op, &mut reader, &mut split).map_err(|e| anyhow::anyhow!("{e}"))?;
     split.flush()?;
@@ -235,6 +239,7 @@ fn run_in_process(op: &Op, input: Input, output: Output) -> anyhow::Result<Done>
     Ok(Done {
         answer,
         bytes: split.kept,
+        written: split.file.map(HashedFile::finish),
     })
 }
 
@@ -242,9 +247,9 @@ fn run_in_process(op: &Op, input: Input, output: Output) -> anyhow::Result<Done>
 struct Split {
     line: Vec<u8>,
     line_done: bool,
-    rest: Box<dyn Write>,
     kept: Vec<u8>,
-    keep: bool,
+    /// Where the output goes; kept in memory without one.
+    file: Option<HashedFile>,
 }
 
 impl Write for Split {
@@ -264,16 +269,18 @@ impl Write for Split {
                 }
             }
         }
-        if self.keep {
-            self.kept.extend_from_slice(buf);
-        } else {
-            self.rest.write_all(buf)?;
+        match &mut self.file {
+            Some(file) => file.write_all(buf)?,
+            None => self.kept.extend_from_slice(buf),
         }
         Ok(total)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.rest.flush()
+        match &mut self.file {
+            Some(file) => file.flush(),
+            None => Ok(()),
+        }
     }
 }
 

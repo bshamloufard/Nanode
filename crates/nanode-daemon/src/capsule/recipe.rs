@@ -91,6 +91,9 @@ pub fn npm_packages(json: &str) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+/// Reads the packages out of what a package manager printed.
+type Read = fn(&str) -> BTreeSet<String>;
+
 /// What was installed since the base image, with `steps`. Without the
 /// base lists (the local provider) the three lists are empty.
 pub async fn installed(
@@ -99,41 +102,46 @@ pub async fn installed(
     base: &Path,
     steps: Vec<String>,
 ) -> Installed {
-    let mut out = Installed {
-        steps,
-        ..Installed::default()
+    let known = |name: &str| std::fs::read_to_string(base.join(name)).ok();
+    // What was added to the list `known` holds, as `read` reads what
+    // `program` prints now.
+    let added = async |known: Option<String>, program: &str, args: &[&str], read: Read| {
+        let known = known?;
+        let now = listing(runner, env, Path::new("/"), program, args).await?;
+        Some(read(&now).difference(&lines(&known)).cloned().collect())
     };
-    let cwd = Path::new("/");
-    let read = |name: &str| std::fs::read_to_string(base.join(name)).ok();
-    if let Some(known) = read("apt.txt")
-        && let Some(now) = listing(runner, env, cwd, "dpkg-query", &["-W", "-f=${binary:Package}\\n"]).await
-    {
-        out.apt = lines(&now).difference(&lines(&known)).cloned().collect();
-    }
-    if let Some(known) = read("npm-global.txt")
-        && let Some(now) = listing(runner, env, cwd, "npm", &["ls", "-g", "--depth=0", "--json"]).await
-    {
-        out.npm_global = npm_packages(&now).difference(&lines(&known)).cloned().collect();
-    }
-    if let Some(known) = read("pip.txt")
-        && let Some(now) = listing(
-            runner,
-            env,
-            cwd,
+    let (apt, npm_global, pip) = tokio::join!(
+        added(
+            known("apt.txt"),
+            "dpkg-query",
+            &["-W", "-f=${binary:Package}\\n"],
+            lines
+        ),
+        added(
+            known("npm-global.txt"),
+            "npm",
+            &["ls", "-g", "--depth=0", "--json"],
+            npm_packages
+        ),
+        added(
+            known("pip.txt"),
             "python3",
             &[
                 "-m",
                 "pip",
                 "list",
                 "--format=freeze",
-                "--disable-pip-version-check",
+                "--disable-pip-version-check"
             ],
-        )
-        .await
-    {
-        out.pip = lines(&now).difference(&lines(&known)).cloned().collect();
+            lines,
+        ),
+    );
+    Installed {
+        apt: apt.unwrap_or_default(),
+        npm_global: npm_global.unwrap_or_default(),
+        pip: pip.unwrap_or_default(),
+        steps,
     }
-    out
 }
 
 /// One step of a recipe as it is run.
