@@ -8,7 +8,8 @@
 # prints). Each runs in a copy of the repository under a temporary
 # directory, with stand-ins for cargo, psql, curl, the dev database, the
 # fakes, the stack and Daytona's API, so nothing here builds, starts a
-# database, reaches a vendor or touches this checkout. Takes a few seconds.
+# database, reaches a vendor or touches this checkout. At the end it checks
+# that the versions several files name agree. Takes a few seconds.
 #
 # Usage: scripts/test-scripts.sh   exits non-zero when a check fails
 # The checks that need a directory owned by another user run only as root
@@ -662,6 +663,46 @@ snap -- ghcr.io/o/nanode-sandbox:refused
 check "a refused create: it stops non-zero" failed_quickly
 check "  with Daytona's answer" has "$d/out" "HTTP 400"
 check "  and its message" has "$d/out" "stub: imageName refused"
+
+# ---- versions several files name ---------------------------------------
+
+# Each of these is written in more than one place because no file can read
+# another there; what is wrong is one of them moved without the rest.
+
+rust="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$REPO/rust-toolchain.toml")"
+check "rust-toolchain.toml names a full version" grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' <<<"$rust"
+check "  Cargo.toml's rust-version is its minor" has "$REPO/Cargo.toml" "rust-version = \"${rust%.*}\""
+# only <expected> <extended regex of the whole line, one group> <file>...:
+# every file has such a line and the group is the expected text in each.
+only() {
+  local expected="$1" line="$2" file found
+  shift 2
+  [ -n "$expected" ] || return 1
+  for file in "$@"; do
+    found="$(sed -nE "s#$line#\\1#p" "$REPO/$file" | sort -u)"
+    [ "$found" = "$expected" ] || { echo "     $file: '$found', not '$expected'"; return 1; }
+  done
+}
+check "  CI installs it" only "$rust" '^ *toolchain: (.*)$' .github/workflows/ci.yml
+check "  the images build with it" only "${rust%.*}" '^FROM rust:([0-9]+\.[0-9]+)(\.[0-9]+)?-.*$' \
+  images/control/Dockerfile images/sandbox/Dockerfile images/dev/Dockerfile
+node="$(sed -n 's/^ARG NODE_VERSION=//p' "$REPO/images/sandbox/Dockerfile")"
+check "the dev image has the sandbox's Node" only "$node" '^ARG NODE_VERSION=(.*)$' images/dev/Dockerfile
+check "  and CI its major version" only "${node%%.*}" '^ *node-version: (.*)$' .github/workflows/ci.yml
+# The sandbox image is built again only for the paths its workflow lists.
+# daemon_crates <crate>: it and every crate of ours it is built from.
+daemon_crates() {
+  local crate="$1" next
+  echo "$crate"
+  for next in $(sed -nE '/^\[dev-dependencies\]/,/^\[/d; s/^(nanode-[a-z]+)(\.workspace)? *=.*/\1/p' \
+    "$REPO/crates/$crate/Cargo.toml"); do
+    daemon_crates "$next"
+  done
+}
+for crate in $(daemon_crates nanode-daemon | sort -u); do
+  check "the sandbox image is built again when $crate changes" \
+    has "$REPO/.github/workflows/sandbox-image.yml" "- crates/$crate/**"
+done
 
 echo
 echo "$passes passed, $fails failed"

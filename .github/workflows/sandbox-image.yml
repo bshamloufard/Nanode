@@ -10,7 +10,8 @@ name: Sandbox image
 #
 # It runs on a push to main that changes a file the image is built from
 # (the Dockerfile's COPY lines, the build script, the build context's
-# ignore file, and this file), and by hand (workflow_dispatch). It never
+# ignore file, and this file; of the crates, the daemon and those it is
+# built from, which scripts/test-scripts.sh checks), and by hand (workflow_dispatch). It never
 # runs for a pull request, so code from a fork never runs with the
 # package-write token.
 
@@ -23,7 +24,8 @@ on:
       - Cargo.lock
       - rust-toolchain.toml
       - rustfmt.toml
-      - crates/**
+      - crates/nanode-daemon/**
+      - crates/nanode-proto/**
       - harness/package.json
       - harness/package-lock.json
       - extensions/nanode/**
