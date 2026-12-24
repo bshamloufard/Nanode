@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
@@ -19,7 +20,7 @@ use super::*;
 use crate::users::Runner;
 
 #[derive(Default)]
-struct Store {
+pub(super) struct Store {
     blobs: BTreeMap<String, Vec<u8>>,
     puts: Vec<String>,
     fail_puts: bool,
@@ -27,11 +28,15 @@ struct Store {
     corrupt: Option<String>,
     /// Served cut in half.
     truncate: Option<String>,
+    /// Waited before each answer.
+    pub(super) wait: Duration,
 }
 
-type Shared = Arc<Mutex<Store>>;
+pub(super) type Shared = Arc<Mutex<Store>>;
 
 async fn put_blob(State(s): State<Shared>, UrlPath(key): UrlPath<String>, body: Bytes) -> StatusCode {
+    let wait = s.lock().expect("lock").wait;
+    tokio::time::sleep(wait).await;
     let mut s = s.lock().expect("lock");
     if s.fail_puts {
         return StatusCode::INTERNAL_SERVER_ERROR;
@@ -42,6 +47,8 @@ async fn put_blob(State(s): State<Shared>, UrlPath(key): UrlPath<String>, body: 
 }
 
 async fn get_blob(State(s): State<Shared>, UrlPath(key): UrlPath<String>) -> Result<Vec<u8>, StatusCode> {
+    let wait = s.lock().expect("lock").wait;
+    tokio::time::sleep(wait).await;
     let s = s.lock().expect("lock");
     let mut bytes = s.blobs.get(&key).cloned().ok_or(StatusCode::NOT_FOUND)?;
     if s.corrupt.as_deref() == Some(key.as_str()) {
@@ -54,18 +61,19 @@ async fn get_blob(State(s): State<Shared>, UrlPath(key): UrlPath<String>) -> Res
 }
 
 /// The object server and a control plane that hands out its URLs.
-struct Cloud {
-    store: Shared,
+pub(super) struct Cloud {
+    pub(super) store: Shared,
     addr: SocketAddr,
     manifests: Arc<Mutex<Vec<Manifest>>>,
     caller: Caller,
 }
 
 impl Cloud {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let store: Shared = Arc::default();
         let app = axum::Router::new()
             .route("/blob/{key}", axum::routing::put(put_blob).get(get_blob))
+            .layer(axum::extract::DefaultBodyLimit::disable())
             .with_state(store.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -151,16 +159,16 @@ impl Cloud {
 
 /// A workspace, a daemon home and an agent git environment, all under one
 /// temporary directory.
-struct World {
+pub(super) struct World {
     _tmp: tempfile::TempDir,
-    root: PathBuf,
-    ctx: Ctx,
+    pub(super) root: PathBuf,
+    pub(super) ctx: Ctx,
 }
 
 const THREAD: &str = "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01";
 
 impl World {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tmp");
         let root = std::fs::canonicalize(tmp.path()).expect("canonical");
         for d in ["ws", "home/pi-sessions", "agent-home", "base"] {
@@ -195,6 +203,7 @@ impl World {
                 runner: Runner::new(None),
                 env,
                 exe: PathBuf::from("/nonexistent/nanoded"),
+                limit: git::COMMAND_LIMIT,
             },
             thread_id: THREAD.parse().expect("uuid"),
             harness_version: "1.7.0".into(),
@@ -221,7 +230,7 @@ impl World {
 
     /// Runs a shell command in `dir` (relative to the root) with the git
     /// environment; its stdout.
-    fn sh(&self, dir: &str, cmd: &str) -> String {
+    pub(super) fn sh(&self, dir: &str, cmd: &str) -> String {
         let out = std::process::Command::new("bash")
             .arg("-c")
             .arg(cmd)
@@ -238,7 +247,7 @@ impl World {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    async fn write(&self, last: Last, cloud: &Cloud) -> (Result<Written, String>, Last) {
+    pub(super) async fn write(&self, last: Last, cloud: &Cloud) -> (Result<Written, String>, Last) {
         self.write_as(last, cloud, false).await
     }
 
@@ -267,7 +276,7 @@ impl World {
         .await
     }
 
-    async fn restore_from(&self, cloud: &Cloud) -> Result<restore::Restored, String> {
+    pub(super) async fn restore_from(&self, cloud: &Cloud) -> Result<restore::Restored, String> {
         self.restore_cleared(cloud, false).await
     }
 
@@ -1112,4 +1121,85 @@ async fn a_file_whose_name_is_not_utf8_is_listed() {
     );
     assert_eq!(manifest.repos[0].untracked.as_ref().map(|u| u.files), Some(1));
     assert_eq!(manifest.loose_files.as_ref().map(|l| l.files), Some(1));
+}
+
+/// The entry of `omitted` for something left out whole at `path`.
+fn left_out<'a>(manifest: &'a Manifest, path: &str) -> &'a Omitted {
+    manifest
+        .omitted
+        .iter()
+        .find(|o| o.path == path && o.reason == OmittedReason::NotCaptured)
+        .unwrap_or_else(|| panic!("{path} is not listed: {:?}", manifest.omitted))
+}
+
+/// Two repositories with a commit each: `good` and `stuck`.
+fn build_a_good_and_a_stuck_repository(world: &World) {
+    world.sh(
+        "ws",
+        "for r in good stuck; do mkdir $r; (cd $r; git init -q; echo a > a.txt; git add -A; git commit -qm a); done",
+    );
+}
+
+#[tokio::test]
+async fn a_clean_filter_that_never_ends_costs_its_repository_and_not_the_capsule() {
+    let cloud = Cloud::start().await;
+    let mut world = World::new();
+    world.ctx.git.limit = Duration::from_secs(3);
+    build_a_good_and_a_stuck_repository(&world);
+    world.sh(
+        "ws/stuck",
+        "git config filter.hang.clean 'sleep 4170101'; echo '*.txt filter=hang' > .gitattributes; echo b >> a.txt",
+    );
+
+    let write = tokio::time::timeout(Duration::from_secs(30), world.write(Last::default(), &cloud));
+    let (written, _) = write.await.expect("the write ends");
+
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let paths: Vec<&str> = manifest.repos.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["good"]);
+    let detail = left_out(&manifest, "stuck").detail.clone().unwrap_or_default();
+    assert!(detail.contains("longer than"), "{detail}");
+    // The filter went with the git that started it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while runs("4170101") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the filter outlived its git"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether a process runs with `argument` in its command line. A process
+/// that was killed and not yet reaped has none.
+fn runs(argument: &str) -> bool {
+    let processes = std::fs::read_dir("/proc").expect("/proc").flatten();
+    processes
+        .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
+        .any(|line| String::from_utf8_lossy(&line).contains(argument))
+}
+
+#[tokio::test]
+async fn an_index_that_is_a_pipe_costs_its_repository_and_not_the_capsule() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    build_a_good_and_a_stuck_repository(&world);
+    world.sh("ws/stuck", "rm .git/index; mkfifo .git/index");
+
+    let write = tokio::time::timeout(Duration::from_secs(30), world.write(Last::default(), &cloud));
+    let ended = write.await;
+    // Lets a reader still blocked on the pipe go, so that a failure here
+    // does not also hang the test's runtime.
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+        .open(world.ws().join("stuck/.git/index"));
+    let (written, _) = ended.expect("the write ends");
+
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let paths: Vec<&str> = manifest.repos.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["good"]);
+    left_out(&manifest, "stuck");
 }

@@ -13,7 +13,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 use super::marks::{Mark, Parser, Piece, Tail, Utf8};
-use super::{Term, Terminals};
+use super::{MAX_UNSENT, Term, Terminals};
+use crate::sync::{Budget, lock};
 
 /// The socket method.
 pub const METHOD: &str = "bash.run";
@@ -87,7 +88,7 @@ struct Capture {
     utf8: Utf8,
     notices: Notices,
     tail: Tail,
-    deltas: mpsc::UnboundedSender<String>,
+    deltas: Deltas,
 }
 
 impl Capture {
@@ -110,7 +111,7 @@ impl Capture {
             return;
         }
         self.tail.push(&s);
-        let _ = self.deltas.send(s);
+        self.deltas.send(s);
     }
 
     /// The shell is back at its prompt without the command's end mark.
@@ -121,6 +122,78 @@ impl Capture {
         }
         self.emit(UNKNOWN_STATUS.to_owned());
         self.status = Some(0);
+    }
+}
+
+/// A command's output on its way to whoever asked for it. The queue holds
+/// as much unsent as a connection's terminals may ([`MAX_UNSENT`]);
+/// past that the terminal is not read, so the command stops at a full pipe
+/// until its output is taken.
+#[derive(Clone)]
+pub struct Deltas {
+    queue: mpsc::UnboundedSender<String>,
+    unsent: Arc<Budget>,
+}
+
+/// The other end of [`Deltas`]. Dropped, it holds the command up no more.
+pub struct DeltaReader {
+    queue: mpsc::UnboundedReceiver<String>,
+    unsent: Arc<Budget>,
+}
+
+/// A new queue for one command's output.
+pub fn deltas() -> (Deltas, DeltaReader) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let unsent = Arc::new(Budget::new(MAX_UNSENT));
+    (
+        Deltas {
+            queue: tx,
+            unsent: unsent.clone(),
+        },
+        DeltaReader { queue: rx, unsent },
+    )
+}
+
+impl Deltas {
+    fn send(&self, text: String) {
+        self.unsent.add(text.len());
+        let _ = self.queue.send(text);
+    }
+
+    /// Waits until the queue is within its bound, or nobody reads it.
+    async fn room(&self) {
+        tokio::select! {
+            () = self.unsent.reserve(0) => {}
+            () = self.queue.closed() => {}
+        }
+    }
+
+    /// Lifts the bound: a command being stopped must be read to its end.
+    fn unbind(&self) {
+        self.unsent.close();
+    }
+}
+
+impl DeltaReader {
+    /// The output that has come, once there is any.
+    async fn next(&mut self) -> Option<String> {
+        let mut text = self.queue.recv().await?;
+        text.push_str(&self.rest());
+        Some(text)
+    }
+
+    /// The output that is there now.
+    fn rest(&mut self) -> String {
+        let mut text = String::new();
+        while let Ok(more) = self.queue.try_recv() {
+            text.push_str(&more);
+        }
+        text
+    }
+
+    /// `n` bytes of it went out.
+    fn sent(&self, n: usize) {
+        self.unsent.release(n);
     }
 }
 
@@ -252,7 +325,7 @@ impl Shell {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, St> {
-        self.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.st)
     }
 
     fn bump(&self) {
@@ -270,6 +343,14 @@ impl Shell {
             }
         }
         self.bump();
+    }
+
+    /// Waits while too much of the running command's output is unsent.
+    pub async fn room(&self) {
+        let deltas = self.lock().capture.as_ref().map(|c| c.deltas.clone());
+        if let Some(deltas) = deltas {
+            deltas.room().await;
+        }
     }
 
     /// The shell has exited.
@@ -467,7 +548,7 @@ impl Terminals {
     pub async fn run(
         &self,
         params: RunParams,
-        deltas: mpsc::UnboundedSender<String>,
+        deltas: Deltas,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<RunResult, ErrorInfo> {
         if params.command.contains('\0') {
@@ -669,6 +750,10 @@ impl Terminals {
     /// of it, then gives the shell up. The command's status when the shell
     /// came back to its prompt; `None` when the terminal was ended.
     async fn interrupt(&self, term: &Arc<Term>, shell: &Shell, before: &BTreeSet<(i32, u64)>) -> Option<i32> {
+        // Its prompt comes after whatever output is still on the way.
+        if let Some(c) = shell.lock().capture.as_ref() {
+            c.deltas.unbind();
+        }
         let (_keep, mut never) = watch::channel(false);
         let status = |st: &mut St| {
             if st.phase == Phase::Gone {
@@ -720,7 +805,7 @@ where
             return write.shutdown().await;
         }
     };
-    let (delta_tx, mut deltas) = mpsc::unbounded_channel();
+    let (delta_tx, mut output) = deltas();
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let runner = terms.clone();
     let mut run = tokio::spawn(async move { runner.run(params, delta_tx, cancel_rx).await });
@@ -728,21 +813,15 @@ where
     loop {
         tokio::select! {
             biased;
-            Some(first) = deltas.recv() => {
-                let mut text = first;
-                while let Ok(more) = deltas.try_recv() {
-                    text.push_str(&more);
-                }
+            Some(text) = output.next() => {
                 if write_line(&mut write, &json!({"delta": text})).await.is_err() {
                     let _ = cancel_tx.send(true);
                     return Ok(());
                 }
+                output.sent(text.len());
             }
             result = &mut run => {
-                let mut text = String::new();
-                while let Ok(more) = deltas.try_recv() {
-                    text.push_str(&more);
-                }
+                let text = output.rest();
                 if !text.is_empty() {
                     write_line(&mut write, &json!({"delta": text})).await?;
                 }
@@ -774,9 +853,9 @@ async fn write_line<W: AsyncWrite + Unpin>(write: &mut W, value: &Value) -> std:
 mod tests {
     use super::*;
 
-    fn shell_with_capture() -> (Shell, mpsc::UnboundedReceiver<String>) {
+    fn shell_with_capture() -> (Shell, DeltaReader) {
         let shell = Shell::new();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = deltas();
         shell.lock().capture = Some(Capture {
             id: 3,
             nonce: "n3".to_owned(),
@@ -816,10 +895,7 @@ mod tests {
         assert_eq!(c.status, Some(1));
         assert_eq!(st.phase, Phase::Ready);
         drop(st);
-        let mut got = String::new();
-        while let Ok(d) = rx.try_recv() {
-            got.push_str(&d);
-        }
+        let got = rx.rest();
         assert_eq!(got, format!("hi\n]6973;{};p;3;n3;9\n", shell.token));
     }
 
@@ -830,10 +906,7 @@ mod tests {
         shell.feed(b"$ if then\r\nbash: syntax error near unexpected token `then'\r\n");
         shell.feed(&mark(&shell, "p;3;n3;2"));
         assert_eq!(shell.lock().capture.as_ref().and_then(|c| c.status), Some(2));
-        assert_eq!(
-            rx.try_recv().ok().as_deref(),
-            Some("bash: syntax error near `then'\n")
-        );
+        assert_eq!(rx.rest(), "bash: syntax error near `then'\n");
     }
 
     #[test]
@@ -867,10 +940,7 @@ mod tests {
         }
         shell.feed(&mark(&shell, "p;3;n3;5"));
         assert_eq!(shell.lock().capture.as_ref().and_then(|c| c.status), Some(5));
-        let mut got = String::new();
-        while let Ok(d) = rx.try_recv() {
-            got.push_str(&d);
-        }
+        let got = rx.rest();
         assert_eq!(got, "one\ntwo\n");
     }
 

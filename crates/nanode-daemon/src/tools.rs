@@ -514,16 +514,6 @@ impl Tools {
     }
 }
 
-/// Deletes the record of a process group made with
-/// [`crate::harness::record_group`], if it still names `pgid`.
-pub fn forget_group(path: &std::path::Path, pgid: i32) {
-    let names_it = std::fs::read_to_string(path)
-        .is_ok_and(|text| text.split_whitespace().next() == Some(pgid.to_string().as_str()));
-    if names_it {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
 fn desktop_error(e: DesktopError) -> ErrorInfo {
     let code = match e {
         DesktopError::Unavailable(_) => codes::DESKTOP_UNAVAILABLE,

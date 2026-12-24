@@ -608,3 +608,35 @@ async fn as_root_the_capsule_is_written_and_restored_as_the_agent_user() {
     })
     .await;
 }
+
+/// The paths of these files are over 20 MiB together: more than one line of
+/// the daemon's exchange with its child holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_with_very_many_untracked_files_is_captured() {
+    const FILES: usize = 6_000;
+    let name = "a_repository_with_very_many_untracked_files_is_captured";
+    let pi = pi_or_skip!(name);
+    if !nix::unistd::Uid::effective().is_root() {
+        eprintln!("SKIPPED {name}: the test process is not root");
+        return;
+    }
+    if !matches!(nix::unistd::User::from_name("nobody"), Ok(Some(_))) {
+        eprintln!("SKIPPED {name}: there is no user nobody");
+        return;
+    }
+    let s = Setup::start(pi, true, &[("NANODE_AGENT_USER", "nobody")]).await;
+    s.cp.wait_status(|s| s.harness == HarnessStatus::Running).await;
+    // Fourteen directories of 250 characters: a path of about 3,500.
+    let deep = (0..14).fold(s.sb.workspace.join("r/many"), |dir, _| dir.join("d".repeat(250)));
+    std::fs::create_dir_all(&deep).expect("directories");
+    for i in 0..FILES {
+        std::fs::write(deep.join(format!("{i:05}")), "").expect("a file");
+    }
+
+    written(&s.cp, s.cp.capsule_write()).await;
+
+    let manifest = s.cp.manifests().last().cloned().expect("a manifest");
+    let repo = manifest.repos.iter().find(|r| r.path == "r").expect("r");
+    let untracked = repo.untracked.as_ref().map(|u| u.files);
+    assert_eq!(untracked, Some(FILES as _), "{:?}", manifest.omitted);
+}

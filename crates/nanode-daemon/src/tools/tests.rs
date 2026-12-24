@@ -26,6 +26,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::*;
+use crate::sync::lock;
 use crate::users::AgentUser;
 
 // ---- Programs -----------------------------------------------------------
@@ -227,9 +228,7 @@ impl StandIn {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Artifacts> {
-        self.artifacts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.artifacts)
     }
 
     /// Answers like the control plane would: a signed PUT for one size,
@@ -273,9 +272,7 @@ async fn upload(
     headers: HeaderMap,
     body: Bytes,
 ) -> StatusCode {
-    let mut a = artifacts
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut a = lock(&artifacts);
     let Some(begun) = a.begun.get(&id) else {
         return StatusCode::FORBIDDEN;
     };
@@ -316,7 +313,7 @@ struct Rig {
 /// The open run as [`crate::publish::RunFn`] reads it.
 fn run_fn(run: &Arc<Mutex<Option<Uuid>>>) -> crate::publish::RunFn {
     let run = run.clone();
-    Arc::new(move || *run.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    Arc::new(move || *lock(&run))
 }
 
 /// Tools on `display`, as `user` when given (else as this process's user),
@@ -590,8 +587,8 @@ async fn new_tools_end_what_a_previous_daemon_left() {
     std::fs::create_dir_all(run.join("record")).unwrap();
     let mut browser = group_leader();
     let mut recorder = group_leader();
-    crate::harness::record_group(&run.join("browser.pid"), browser.id() as i32).unwrap();
-    crate::harness::record_group(&run.join("recorder.pid"), recorder.id() as i32).unwrap();
+    crate::process::table::record_group(&run.join("browser.pid"), browser.id() as i32).unwrap();
+    crate::process::table::record_group(&run.join("recorder.pid"), recorder.id() as i32).unwrap();
     // Recordings that daemons killed while recording left.
     std::fs::write(run.join("record/recording-1-1.mp4"), b"left").unwrap();
     std::fs::write(run.join("record/recording-2-1.mp4"), b"left").unwrap();

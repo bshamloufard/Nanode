@@ -53,7 +53,6 @@ mod session;
 mod setup;
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,6 +63,8 @@ use tokio::sync::watch;
 pub use bridge::command as bridge_command;
 pub use setup::{Setup, find_program};
 
+use crate::process::{self, Capture, SMALL_OUTPUT, Stdout};
+use crate::sync::lock;
 use crate::users::Runner;
 use session::Session;
 
@@ -79,6 +80,10 @@ pub const MAX_SIZE: (u32, u32) = (3840, 2160);
 /// paused and runs again, or the pause gave way without a word to the
 /// daemon.
 pub const PAUSE_HOLD: Duration = Duration::from_secs(600);
+
+/// How long one input may take: `xdotool` types 80 characters a second, so
+/// this is a text of 48,000.
+const INPUT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Why a start is refused while the desktop is held.
 const PAUSING: &str = "the machine is pausing; the desktop can start again once it runs";
@@ -240,7 +245,7 @@ impl Desktop {
     pub fn with_setup(runner: Runner, cwd: &Path, setup: Result<Setup, String>) -> Self {
         let desktop = Self::build(runner, cwd, setup.map(Arc::new));
         if let Ok(setup) = &desktop.inner.setup {
-            if crate::harness::end_recorded_group(&setup.pid_file()) {
+            if crate::process::table::end_recorded_group(&setup.pid_file()) {
                 tracing::warn!("ended the desktop a previous daemon left running");
             }
             desktop.write_env(None);
@@ -271,11 +276,7 @@ impl Desktop {
 
     /// Where every start, stop and change of hands is reported.
     pub fn report_to(&self, reporter: impl Fn(DesktopState) + Send + Sync + 'static) {
-        *self
-            .inner
-            .reporter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(reporter));
+        *lock(&self.inner.reporter) = Some(Box::new(reporter));
     }
 
     /// Why this machine cannot run a desktop; `None` when it can.
@@ -472,22 +473,19 @@ impl Desktop {
         let mut cmd = self.inner.runner.command(&program, &self.inner.cwd);
         cmd.env("DISPLAY", &screen.display)
             .env("PATH", setup::CHILD_PATH)
-            .args(xdotool_args(&input))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let out = cmd
-            .output()
+            .args(xdotool_args(&input));
+        let how = Capture {
+            limit: INPUT_TIMEOUT,
+            input: None,
+            stdout: Stdout::Discard,
+        };
+        let out = process::capture(&mut cmd, how)
             .await
             .map_err(|e| DesktopError::Failed(format!("input failed: xdotool: {e}")))?;
-        if out.status.success() {
+        if out.ok() {
             Ok(())
         } else {
-            Err(DesktopError::Failed(format!(
-                "input failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )))
+            Err(DesktopError::Failed(format!("input failed: {}", out.stderr)))
         }
     }
 
@@ -508,15 +506,10 @@ impl Desktop {
         let mut cmd = self.inner.runner.command(&program, Path::new("/"));
         cmd.env("DISPLAY", &screen.display)
             .env("PATH", setup::CHILD_PATH)
-            .args(["-root", "_NET_CLIENT_LIST"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
-            Ok(Ok(out)) if out.status.success() => lists_no_window(&String::from_utf8_lossy(&out.stdout)),
-            _ => false,
-        }
+            .args(["-root", "_NET_CLIENT_LIST"]);
+        let how = Capture::reading(SMALL_OUTPUT, Duration::from_secs(5));
+        let out = process::capture(&mut cmd, how).await;
+        out.is_ok_and(|out| out.ok() && lists_no_window(&out.text()))
     }
 
     /// The running desktop's screen, if any.
@@ -552,11 +545,7 @@ impl Desktop {
     /// reports come in the order of the changes and the last one says what
     /// is true.
     fn report(&self, state: &State, reason: &str) {
-        let reporter = self
-            .inner
-            .reporter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reporter = lock(&self.inner.reporter);
         if let Some(report) = reporter.as_ref() {
             report(DesktopState {
                 running: state.running(),
@@ -575,10 +564,7 @@ impl Desktop {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.inner.state)
     }
 }
 

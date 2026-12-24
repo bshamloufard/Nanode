@@ -5,7 +5,7 @@ use super::*;
 
 #[tokio::test]
 async fn the_budget_waits_for_room_and_an_ended_connection_never_blocks() {
-    let budget = Arc::new(Budget::new());
+    let budget = Arc::new(Budget::new(MAX_UNSENT));
     budget.reserve(MAX_UNSENT - 10).await;
     // Room for 10 more: this one fits.
     budget.reserve(10).await;
@@ -178,7 +178,8 @@ fn agent_terminals(test: &str) -> Option<(tempfile::TempDir, Terminals)> {
 /// Runs `command` as `bash.run` would; fails the test when it takes more
 /// than a minute.
 async fn run(terms: &Terminals, command: &str, timeout_secs: Option<f64>) -> agent::RunResult {
-    let (deltas, _seen) = mpsc::unbounded_channel();
+    // Nobody reads the deltas, so nobody holds the command up.
+    let (deltas, _) = agent::deltas();
     let (_cancel, cancel) = tokio::sync::watch::channel(false);
     let params = agent::RunParams {
         command: command.to_owned(),
@@ -199,7 +200,7 @@ fn running(needle: &str) -> Vec<i32> {
         };
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-        if cmdline.contains(needle) && procs::stat(pid).is_some_and(|p| p.state != 'Z') {
+        if cmdline.contains(needle) && crate::process::table::stat(pid).is_some_and(|p| p.state != 'Z') {
             found.push(pid);
         }
     }
@@ -523,4 +524,47 @@ async fn binary_output_and_an_escape_cut_short_leave_the_end_mark_whole() {
     assert!(r.output.ends_with("done\n"), "{r:?}");
     assert_eq!(run(&terms, "echo next", None).await.output, "next\n");
     terms.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_command_waits_while_nobody_reads_its_output() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    const BYTES: usize = 32 * 1024 * 1024;
+    let Some((dir, terms)) = agent_terminals("a_command_waits_while_nobody_reads_its_output") else {
+        return;
+    };
+    let done = dir.path().join("workspace/done");
+    let command = format!("head -c {BYTES} /dev/zero | tr '\\0' x; : > done");
+    let (client, server) = tokio::io::duplex(4096);
+    let (read, write) = tokio::io::split(server);
+    let params = serde_json::json!({ "command": command });
+    let serving = tokio::spawn(async move { agent::serve(&terms, params, read, write).await });
+
+    // Nothing is read: the command must stop at a full pipe, not run on
+    // into the daemon's memory.
+    let ran_on = async {
+        while !done.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let ran_on = tokio::time::timeout(Duration::from_secs(8), ran_on).await;
+    assert!(ran_on.is_err(), "the command ran to its end with nothing read");
+
+    // Read, it goes on, and nothing is lost.
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let mut lines = tokio::io::BufReader::new(client_read).lines();
+    let mut got = 0;
+    let result = loop {
+        let line = lines.next_line().await.expect("a line").expect("the result");
+        let message: serde_json::Value = serde_json::from_str(&line).expect("json");
+        match message["delta"].as_str() {
+            Some(text) => got += text.matches('x').count(),
+            None => break message,
+        }
+    };
+    assert_eq!(result["result"]["exit_code"], 0, "{result}");
+    assert_eq!(got, BYTES);
+    let _ = client_write.shutdown().await;
+    serving.await.expect("the server").expect("served");
 }

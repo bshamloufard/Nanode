@@ -178,7 +178,7 @@ async fn serve(listener: std::net::TcpListener, bridge: Bridge) -> std::io::Resu
         writeln!(out, "{READY_LINE}")?;
         out.flush()?;
     }
-    axum::serve(listener, app).await
+    axum::serve(crate::forwarder::without_nagle(listener), app).await
 }
 
 fn router(bridge: Arc<Bridge>) -> Router {
@@ -220,6 +220,9 @@ async fn relay(socket: WebSocket, bridge: &Bridge) -> Result<(), String> {
     let mut server = tokio::net::TcpStream::connect(bridge.vnc)
         .await
         .map_err(|e| format!("connecting to the VNC server: {e}"))?;
+    // A viewer's pointer moves are small writes, and must not wait for one
+    // another.
+    let _ = server.set_nodelay(true);
     let (mut viewer, stream) = tokio::io::duplex(256 * 1024);
     let pump = pump(socket, stream);
     let rfb = super::rfb::relay(&mut viewer, &mut server, &bridge.password);

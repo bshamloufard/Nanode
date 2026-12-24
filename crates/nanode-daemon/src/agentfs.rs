@@ -11,15 +11,19 @@
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
 
+use crate::files;
+use crate::process::{self, Capture, Failure, Stdout};
 use crate::users::Runner;
 
 /// The most bytes `write-files` reads from its standard input.
 pub const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How long `write-files` may take: a few small files.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Files to write under one directory, as `write-files` reads them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,24 +55,7 @@ pub fn write_here(request: &WriteFiles) -> std::io::Result<()> {
         let path = request.dir.join(&file.path);
         let parent = path.parent().unwrap_or(&request.dir);
         std::fs::create_dir_all(parent)?;
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let tmp = parent.join(format!(".{name}.{}", uuid::Uuid::new_v4()));
-        let result = (|| {
-            let mut out = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            out.write_all(file.text.as_bytes())?;
-            out.sync_all()?;
-            std::fs::rename(&tmp, &path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            result?;
-        }
+        files::replace(&path, 0o666, |out| out.write_all(file.text.as_bytes()))?;
     }
     Ok(())
 }
@@ -84,25 +71,25 @@ pub async fn write_as_agent(runner: &Runner, exe: &Path, request: WriteFiles) ->
             .map_err(|e| anyhow::anyhow!("writing files: {e}"));
     }
     let body = serde_json::to_vec(&request)?;
-    let mut child = runner
-        .command(exe, &request.dir)
-        .arg("write-files")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("starting {} write-files: {e}", exe.display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&body).await?;
-    }
-    let out = child.wait_with_output().await?;
-    if out.status.success() {
+    let mut command = runner.command(exe, &request.dir);
+    command.arg("write-files");
+    let how = Capture {
+        limit: WRITE_TIMEOUT,
+        input: Some(&body),
+        stdout: Stdout::Discard,
+    };
+    let out = match process::capture(&mut command, how).await {
+        Ok(out) => out,
+        Err(Failure::Start(e)) => anyhow::bail!("starting {} write-files: {e}", exe.display()),
+        Err(e) => anyhow::bail!("writing files as the agent user: {e}"),
+    };
+    if out.ok() {
         Ok(())
     } else {
         Err(anyhow::anyhow!(
             "writing files as the agent user failed ({}): {}",
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            out.stderr
         ))
     }
 }

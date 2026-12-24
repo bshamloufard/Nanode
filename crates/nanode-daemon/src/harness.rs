@@ -19,6 +19,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+use crate::process::table;
 use crate::users::Runner;
 
 /// How to start the harness.
@@ -57,6 +58,22 @@ pub enum Output {
     Record(Value),
     /// The process exited; how.
     Exited(String),
+}
+
+impl Output {
+    /// Whether this only adds streamed text to items: nothing but the items
+    /// changes with it. Most records are of this kind.
+    pub fn only_adds_text(&self) -> bool {
+        let Self::Record(record) = self else {
+            return false;
+        };
+        match record["type"].as_str() {
+            Some("message_update" | "tool_execution_update") => true,
+            // Claude Code's own records.
+            Some("stream_event") => record["event"]["type"] == "content_block_delta",
+            _ => false,
+        }
+    }
 }
 
 /// A running harness process.
@@ -298,115 +315,17 @@ pub fn pid_file(home: &Path) -> PathBuf {
 
 /// Records Pi's process group in [`pid_file`].
 pub fn record(home: &Path, pgid: i32) {
-    if let Err(e) = record_group(&pid_file(home), pgid) {
+    if let Err(e) = table::record_group(&pid_file(home), pgid) {
         tracing::warn!(error = %e, "cannot record the harness's process group");
     }
 }
 
-/// Records a process group and its leader's start time in `path`, a file
-/// in root's `run/`, for [`end_recorded_group`].
-pub fn record_group(path: &Path, pgid: i32) -> std::io::Result<()> {
-    let Some(start) = start_time(pgid) else {
-        return Ok(());
-    };
-    crate::files::write_atomic(path, format!("{pgid} {start}\n").as_bytes(), 0o600)
-}
-
-/// Ends the process group a previous daemon recorded, if it is still that
-/// group: its leader runs with the recorded start time, or the leader is
-/// gone and members are left (a group id is not reused while it has
-/// members). A leader with another start time is someone else's process.
-/// The leader's descendants go too: Pi starts its tools in sessions of
-/// their own.
+/// Ends the harness a previous daemon left running; see
+/// [`table::end_recorded_group`].
 pub fn end_leftover(home: &Path) {
-    if end_recorded_group(&pid_file(home)) {
+    if table::end_recorded_group(&pid_file(home)) {
         tracing::warn!("ended the harness a previous daemon left running");
     }
-}
-
-/// Ends the process group recorded in `path` by [`record_group`], by the
-/// rules of [`end_leftover`], and deletes the record. `true` when something
-/// was ended.
-pub fn end_recorded_group(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let _ = std::fs::remove_file(path);
-    let mut parts = text.split_whitespace().map(str::parse::<u64>);
-    let (Some(Ok(pgid)), Some(Ok(start))) = (parts.next(), parts.next()) else {
-        return false;
-    };
-    let Ok(pgid) = i32::try_from(pgid) else {
-        return false;
-    };
-    if pgid <= 1 {
-        return false;
-    }
-    let leader_runs = match start_time(pgid) {
-        Some(now) if now != start => return false,
-        Some(_) => true,
-        None => false,
-    };
-    // Found before anything is killed, while they are still the leader's.
-    let below = if leader_runs {
-        descendants(pgid)
-    } else {
-        Vec::new()
-    };
-    let mut ended = killpg(Pid::from_raw(pgid), Signal::SIGKILL).is_ok();
-    for pid in below {
-        ended |= killpg(Pid::from_raw(pid), Signal::SIGKILL).is_ok();
-        ended |= nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL).is_ok();
-    }
-    ended
-}
-
-/// The fields of `/proc/<pid>/stat` from field 3 (the state) on, or `None`
-/// when there is no such process.
-fn stat_fields(pid: i32) -> Option<Vec<String>> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name may hold spaces and parentheses; fields resume after
-    // the last `)`.
-    let rest = &stat[stat.rfind(')')? + 1..];
-    Some(rest.split_whitespace().map(str::to_owned).collect())
-}
-
-/// A process's start time in clock ticks since boot (field 22), or `None`
-/// when it does not exist or is a zombie.
-fn start_time(pid: i32) -> Option<u64> {
-    let fields = stat_fields(pid)?;
-    if fields.first().map(String::as_str) == Some("Z") {
-        return None;
-    }
-    fields.get(22 - 3)?.parse().ok()
-}
-
-/// Every process below `root`, by parent pid.
-fn descendants(root: i32) -> Vec<i32> {
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let mut children: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
-    for pid in dir
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
-    {
-        // Field 4: the parent.
-        if let Some(ppid) = stat_fields(pid).and_then(|f| f.get(1)?.parse::<i32>().ok()) {
-            children.entry(ppid).or_default().push(pid);
-        }
-    }
-    let mut out = Vec::new();
-    let mut todo = vec![root];
-    while let Some(pid) = todo.pop() {
-        for &child in children.get(&pid).into_iter().flatten() {
-            if !out.contains(&child) {
-                out.push(child);
-                todo.push(child);
-            }
-        }
-    }
-    out
 }
 
 /// The harness's version, from the `package.json` of the package its
@@ -437,9 +356,12 @@ pub fn version(program: &std::path::Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::os::unix::process::CommandExt;
     use std::os::unix::process::ExitStatusExt;
+
+    use serde_json::json;
+
+    use super::*;
 
     fn group_leader() -> std::process::Child {
         std::process::Command::new("sleep")
@@ -524,9 +446,34 @@ mod tests {
             }
         };
         assert_eq!(how, "exit status: 0");
-        assert_eq!(
-            records,
-            vec![serde_json::json!({"fd": 3}), serde_json::json!({"fd": 4})]
-        );
+        assert_eq!(records, vec![json!({"fd": 3}), json!({"fd": 4})]);
+    }
+
+    #[test]
+    fn a_record_that_only_streams_text_is_told_from_the_others() {
+        for (record, only_text) in [
+            (
+                json!({"type": "message_update", "assistantMessageEvent": {}}),
+                true,
+            ),
+            (json!({"type": "tool_execution_update", "toolCallId": "t"}), true),
+            (
+                json!({"type": "stream_event", "event": {"type": "content_block_delta"}}),
+                true,
+            ),
+            (
+                json!({"type": "stream_event", "event": {"type": "message_stop"}}),
+                false,
+            ),
+            (json!({"type": "agent_start"}), false),
+            (json!({"type": "response", "id": "1"}), false),
+        ] {
+            assert_eq!(
+                Output::Record(record.clone()).only_adds_text(),
+                only_text,
+                "{record}"
+            );
+        }
+        assert!(!Output::Exited("exit status: 0".to_owned()).only_adds_text());
     }
 }

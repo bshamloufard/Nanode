@@ -6,14 +6,18 @@
 //! configuration, without a shell, with hooks and the file-system monitor
 //! turned off, and, while capturing, without taking optional locks, so the
 //! user's index is never rewritten.
+//!
+//! None of them may run without end: a command of the user's own (a clean
+//! filter, a credential helper) can hang, and one that did would stop every
+//! later capsule.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use nanode_proto::capsule::{Omitted, OmittedReason, RepoWarning};
 
 use super::agentop::{self, Input, Op, Output};
+use crate::process::{self, Capture, Failure, Stdout};
 use crate::users::Runner;
 
 /// The three refs the bundle carries.
@@ -31,6 +35,19 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a clone or fetch on restore may take.
 const RESTORE_NET_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// How long one local git command, or one `agent-op`, may take: far more
+/// than the largest workspace a capsule holds needs, and well inside the
+/// control plane's wait for a `capsule.write` (5 minutes).
+pub const COMMAND_LIMIT: Duration = Duration::from_secs(120);
+
+/// The same on a restore, where a whole repository is unpacked and checked
+/// out and nothing else waits.
+pub const RESTORE_COMMAND_LIMIT: Duration = Duration::from_secs(600);
+
+/// The most one git command may list. More than any listing of a workspace
+/// that fits a capsule.
+const MAX_LISTING: usize = 256 * 1024 * 1024;
+
 /// Git for the capsule: the agent's git with the options above.
 #[derive(Clone)]
 pub struct Git {
@@ -40,11 +57,17 @@ pub struct Git {
     pub env: Vec<(String, String)>,
     /// The daemon's binary, for `agent-op`.
     pub exe: PathBuf,
+    /// How long one local command or `agent-op` may take.
+    pub limit: Duration,
 }
 
 /// The result of a git command.
 pub struct Ran {
     pub ok: bool,
+    /// It was stopped because its time was over.
+    pub timed_out: bool,
+    /// It was stopped because it printed too much; `stdout` is the start.
+    pub cut: bool,
     pub stdout: Vec<u8>,
     pub stderr: String,
 }
@@ -56,8 +79,8 @@ impl Ran {
 }
 
 impl Git {
-    /// Git with the options above; also `git.diff`'s (`workspace.rs`).
-    pub(crate) fn command(&self, cwd: &Path, env: &[(&str, &str)]) -> tokio::process::Command {
+    /// Git with the options above.
+    fn command(&self, cwd: &Path, env: &[(&str, &str)]) -> tokio::process::Command {
         let mut cmd = self.runner.command("git", cwd);
         cmd.envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .envs(env.iter().copied())
@@ -71,13 +94,20 @@ impl Git {
                 "protocol.ext.allow=never",
                 "-c",
                 "gc.auto=0",
-            ])
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
+            ]);
         cmd
     }
 
-    /// Runs git and waits, within `timeout` when one is given.
+    /// The same git, with at most `limit` for each command.
+    pub fn within(&self, limit: Duration) -> Self {
+        Self {
+            limit: self.limit.min(limit),
+            ..self.clone()
+        }
+    }
+
+    /// Runs git and waits, for `timeout` when one is given (the network's)
+    /// and otherwise for as long as a local command may take.
     pub async fn run(
         &self,
         cwd: &Path,
@@ -85,36 +115,36 @@ impl Git {
         env: &[(&str, &str)],
         timeout: Option<Duration>,
     ) -> Ran {
-        let mut cmd = self.command(cwd, env);
-        cmd.args(args);
-        let out = match timeout {
-            Some(t) => match tokio::time::timeout(t, cmd.output()).await {
-                Ok(out) => out,
-                Err(_) => {
-                    return Ran {
-                        ok: false,
-                        stdout: Vec::new(),
-                        stderr: format!(
-                            "git {} took longer than {}s",
-                            args.first().unwrap_or(&""),
-                            t.as_secs()
-                        ),
-                    };
-                }
-            },
-            None => cmd.output().await,
+        let limit = timeout.unwrap_or(self.limit);
+        self.capture(cwd, args, env, Capture::reading(MAX_LISTING, limit))
+            .await
+    }
+
+    /// Runs git with its input, output and limit as `how` says.
+    pub async fn capture(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)], how: Capture<'_>) -> Ran {
+        let failed = |stderr: String, timed_out: bool| Ran {
+            ok: false,
+            timed_out,
+            cut: false,
+            stdout: Vec::new(),
+            stderr,
         };
-        match out {
+        let name = args.first().unwrap_or(&"");
+        match process::capture(self.command(cwd, env).args(args), how).await {
             Ok(out) => Ran {
-                ok: out.status.success(),
+                ok: out.ok(),
+                timed_out: false,
+                cut: out.cut,
+                stderr: match out.cut {
+                    true => format!("git {name} printed too much"),
+                    false => out.stderr,
+                },
                 stdout: out.stdout,
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
             },
-            Err(e) => Ran {
-                ok: false,
-                stdout: Vec::new(),
-                stderr: format!("running git: {e}"),
-            },
+            Err(Failure::TimedOut(limit)) => {
+                failed(format!("git {name} took longer than {}s", limit.as_secs()), true)
+            }
+            Err(Failure::Start(e) | Failure::Io(e)) => failed(format!("running git: {e}"), false),
         }
     }
 
@@ -140,28 +170,27 @@ impl Git {
     /// Runs git with its standard output going to a file of root's.
     async fn to_file(&self, cwd: &Path, args: &[&str], out: &Path) -> Result<(), String> {
         let file = std::fs::File::create(out).map_err(|e| format!("creating {}: {e}", out.display()))?;
-        let mut cmd = self.command(cwd, &[]);
-        cmd.args(args).stdout(file).stderr(Stdio::piped());
-        let child = cmd.spawn().map_err(|e| format!("running git: {e}"))?;
-        let out = child
-            .wait_with_output()
-            .await
-            .map_err(|e| format!("running git: {e}"))?;
-        if out.status.success() {
+        let how = Capture {
+            limit: self.limit,
+            input: None,
+            stdout: Stdout::File(file),
+        };
+        let ran = self.capture(cwd, args, &[], how).await;
+        if ran.ok {
             Ok(())
         } else {
-            Err(format!(
-                "git {}: {}",
-                args.join(" "),
-                first_line(&String::from_utf8_lossy(&out.stderr))
-            ))
+            Err(format!("git {}: {}", args.join(" "), first_line(&ran.stderr)))
         }
     }
 
-    async fn op(&self, op: Op, input: Input, output: Output) -> Result<agentop::Done, String> {
-        agentop::run(&self.runner, &self.exe, op, input, output)
-            .await
-            .map_err(|e| format!("{e:#}"))
+    /// Runs a file operation as the agent user, within the limit.
+    pub async fn op(&self, op: Op, input: Input, output: Output) -> anyhow::Result<agentop::Done> {
+        agentop::run(self, op, input, output).await
+    }
+
+    /// Runs an operation that is only its answer: nothing goes in or out.
+    pub async fn ask(&self, op: Op) -> anyhow::Result<agentop::Done> {
+        self.op(op, Input::None, Output::Bytes(0)).await
     }
 }
 
@@ -263,7 +292,41 @@ pub async fn capture(
         .ok()
         .filter(|r| !r.is_empty());
 
-    let can_clone = c
+    // The remote is asked while the local work is done: neither looks at
+    // what the other changes (a remote-tracking ref; a copy of the index).
+    let head = c.clone();
+    let (base, local) = tokio::join!(
+        remote_state(git, &dir, &head, reachable, default_base),
+        local_state(git, &dir, &mut c),
+    );
+    local?;
+    c.base_branch = base.branch;
+    c.base_commit = base.commit;
+    c.pushed = base.pushed;
+    Ok(c)
+}
+
+/// What the remote has of a repository.
+#[derive(Default)]
+struct RemoteState {
+    /// The base branch and the merge base with it: both or neither.
+    branch: Option<String>,
+    commit: Option<String>,
+    pushed: bool,
+}
+
+/// Fetches the base branch of a repository whose remote a restore can count
+/// on, and finds where the work left it (Writing step 1.1). `head` has the
+/// repository's head, branch and remote.
+async fn remote_state(
+    git: &Git,
+    dir: &Path,
+    head: &Captured,
+    reachable: Option<&str>,
+    default_base: Option<&str>,
+) -> RemoteState {
+    let mut state = RemoteState::default();
+    let can_clone = head
         .remote
         .as_deref()
         .zip(reachable)
@@ -273,7 +336,7 @@ pub async fn capture(
             Some(base) => Some(base.to_owned()),
             None => git
                 .text(
-                    &dir,
+                    dir,
                     &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
                 )
                 .await
@@ -286,7 +349,7 @@ pub async fn capture(
             let refspec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
             let fetched = git
                 .run(
-                    &dir,
+                    dir,
                     &[
                         "fetch",
                         "--quiet",
@@ -299,35 +362,41 @@ pub async fn capture(
                     Some(FETCH_TIMEOUT),
                 )
                 .await;
-            if let Some(head) = &c.head_commit
+            if let Some(commit) = &head.head_commit
                 && fetched.ok
             {
                 let tracking = format!("refs/remotes/origin/{base}");
-                if let Ok(mb) = git.text(&dir, &["merge-base", head, &tracking]).await
+                if let Ok(mb) = git.text(dir, &["merge-base", commit, &tracking]).await
                     && !mb.is_empty()
                 {
-                    c.base_commit = Some(mb);
-                    c.base_branch = Some(base);
+                    state.commit = Some(mb);
+                    state.branch = Some(base);
                 }
             }
         }
     }
-    if c.remote.is_some()
-        && let (Some(branch), Some(head)) = (&c.branch, &c.head_commit)
+    if head.remote.is_some()
+        && let (Some(branch), Some(commit)) = (&head.branch, &head.head_commit)
     {
         let tracking = format!("refs/remotes/origin/{branch}");
-        c.pushed = git
-            .text(&dir, &["rev-parse", "--verify", "--quiet", &tracking])
+        state.pushed = git
+            .text(dir, &["rev-parse", "--verify", "--quiet", &tracking])
             .await
-            .is_ok_and(|t| t == *head);
+            .is_ok_and(|t| t == *commit);
     }
+    state
+}
 
+/// Writes the work-in-progress commits of a repository and lists what they
+/// do not hold (Writing steps 1.2 to 1.4), into `c`.
+async fn local_state(git: &Git, dir: &Path, c: &mut Captured) -> Result<(), String> {
+    let path = c.path.clone();
     // The date of both commits: the committer date of the head, so an
     // unchanged workspace gives the same ids.
     let date = match &c.head_commit {
         Some(head) => format!(
             "@{} +0000",
-            git.text(&dir, &["log", "-1", "--format=%ct", head]).await?
+            git.text(dir, &["log", "-1", "--format=%ct", head]).await?
         ),
         None => "@0 +0000".to_owned(),
     };
@@ -335,7 +404,7 @@ pub async fn capture(
     // may rewrite the index it reads (its cached trees).
     let index = PathBuf::from(
         git.text(
-            &dir,
+            dir,
             &["rev-parse", "--path-format=absolute", "--git-path", "index"],
         )
         .await?,
@@ -344,45 +413,37 @@ pub async fn capture(
     let copy_str = copy.to_string_lossy().into_owned();
     let trees = async {
         let copied = git
-            .op(
-                Op::Copy {
-                    from: index.clone(),
-                    to: copy.clone(),
-                },
-                Input::None,
-                Output::Bytes(0),
-            )
-            .await?;
+            .ask(Op::Copy {
+                from: index.clone(),
+                to: copy.clone(),
+            })
+            .await
+            .map_err(|e| format!("copying the index: {e:#}"))?;
         if copied.answer["copied"] != true {
             // No index yet: an empty one is used.
-            let _ = git
-                .op(Op::Remove { path: copy.clone() }, Input::None, Output::Bytes(0))
-                .await;
+            let _ = git.ask(Op::Remove { path: copy.clone() }).await;
         }
         let with_copy = [("GIT_INDEX_FILE", copy_str.as_str())];
-        let index_tree = git.text_env(&dir, &["write-tree"], &with_copy).await;
+        let index_tree = git.text_env(dir, &["write-tree"], &with_copy).await;
         // Files marked assume-unchanged are looked at too. Its exit status
         // only says some files need updating, which `add` does next.
-        let _ = git
-            .run(
-                &dir,
-                &["update-index", "-q", "--really-refresh"],
-                &with_copy,
-                None,
-            )
+        let refreshed = git
+            .run(dir, &["update-index", "-q", "--really-refresh"], &with_copy, None)
             .await;
+        if refreshed.timed_out {
+            // `add` would wait for the same thing.
+            return Err(refreshed.stderr);
+        }
         // No pathspec: with one, a newer git (seen with 2.56) fails a
         // repository that has no tracked file yet ("pathspec '.' did not
         // match any file(s) known to git"), and the repository would not
         // be captured. Without one, `--update` takes the whole work tree.
-        git.text_env(&dir, &["add", "--update"], &with_copy).await?;
-        let worktree_tree = git.text_env(&dir, &["write-tree"], &with_copy).await?;
+        git.text_env(dir, &["add", "--update"], &with_copy).await?;
+        let worktree_tree = git.text_env(dir, &["write-tree"], &with_copy).await?;
         Ok::<_, String>((index_tree, worktree_tree))
     }
     .await;
-    let _ = git
-        .op(Op::Remove { path: copy.clone() }, Input::None, Output::Bytes(0))
-        .await;
+    let _ = git.ask(Op::Remove { path: copy.clone() }).await;
     let (index_tree, worktree_tree) = trees?;
     let index_tree = match index_tree {
         Ok(tree) => tree,
@@ -395,7 +456,7 @@ pub async fn capture(
     let parent = c.head_commit.clone();
     c.wip_index_commit = commit_tree(
         git,
-        &dir,
+        dir,
         &date,
         &index_tree,
         parent.as_deref(),
@@ -405,7 +466,7 @@ pub async fn capture(
     let parent = c.wip_index_commit.clone();
     c.wip_worktree_commit = commit_tree(
         git,
-        &dir,
+        dir,
         &date,
         &worktree_tree,
         Some(&parent),
@@ -417,7 +478,7 @@ pub async fn capture(
     let prefix = |p: &str| format!("{path}/{p}");
     let ran = git
         .run(
-            &dir,
+            dir,
             &[
                 "status",
                 "--ignored=traditional",
@@ -441,7 +502,7 @@ pub async fn capture(
             }
         }
     }
-    if let Ok(list) = git.text(&dir, &["stash", "list", "--format=%gd: %gs"]).await {
+    if let Ok(list) = git.text(dir, &["stash", "list", "--format=%gd: %gs"]).await {
         for stash in list.lines().filter(|l| !l.is_empty()) {
             c.omitted.push(omitted(
                 path.to_owned(),
@@ -451,10 +512,7 @@ pub async fn capture(
         }
     }
     if let Ok(list) = git
-        .text(
-            &dir,
-            &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
-        )
+        .text(dir, &["for-each-ref", "--format=%(refname:short)", "refs/heads/"])
         .await
     {
         for branch in list.lines().filter(|b| !b.is_empty()) {
@@ -467,7 +525,7 @@ pub async fn capture(
             }
         }
     }
-    let ran = git.run(&dir, &["ls-files", "--stage", "-z"], &[], None).await;
+    let ran = git.run(dir, &["ls-files", "--stage", "-z"], &[], None).await;
     if ran.ok {
         for entry in ran.stdout.split(|b| *b == 0) {
             let entry = String::from_utf8_lossy(entry);
@@ -479,7 +537,7 @@ pub async fn capture(
         }
     }
     let ran = git
-        .run(&dir, &["ls-files", "-z", "--", ":(attr:filter=lfs)"], &[], None)
+        .run(dir, &["ls-files", "-z", "--", ":(attr:filter=lfs)"], &[], None)
         .await;
     if ran.ok {
         let count = ran.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).count();
@@ -493,7 +551,7 @@ pub async fn capture(
     }
     let ran = git
         .run(
-            &dir,
+            dir,
             &["ls-files", "--others", "--exclude-standard", "-z"],
             &[],
             None,
@@ -516,7 +574,7 @@ pub async fn capture(
             },
         }
     }
-    Ok(c)
+    Ok(())
 }
 
 /// What a repository tracks at or under `rel`.
@@ -725,15 +783,12 @@ pub async fn restore(
                 "the clone failed; the repository is taken from its bundle alone"
             );
             // A clone stopped by its timeout may have left files.
-            git.op(
-                Op::Clear {
-                    dir: dir.clone(),
-                    keep: Vec::new(),
-                },
-                Input::None,
-                Output::Bytes(0),
-            )
-            .await?;
+            git.ask(Op::Clear {
+                dir: dir.clone(),
+                keep: Vec::new(),
+            })
+            .await
+            .map_err(|e| format!("{e:#}"))?;
         }
     }
     if cloned {
@@ -788,7 +843,8 @@ pub async fn restore(
         Input::File(bundle_file.to_path_buf()),
         Output::Bytes(0),
     )
-    .await?;
+    .await
+    .map_err(|e| format!("{e:#}"))?;
     let result = async {
         git.text(&dir, &["bundle", "verify", "--quiet", &in_repo_str])
             .await?;
@@ -844,8 +900,6 @@ pub async fn restore(
     }
     .await;
     delete_refs(git, &dir).await;
-    let _ = git
-        .op(Op::Remove { path: in_repo }, Input::None, Output::Bytes(0))
-        .await;
+    let _ = git.ask(Op::Remove { path: in_repo }).await;
     result.map(|()| dir)
 }

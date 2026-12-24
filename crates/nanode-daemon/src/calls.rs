@@ -27,6 +27,8 @@ use nanode_proto::{ErrorInfo, codes};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::sync::lock;
+
 /// How long a request waits for its tool call to be seen running. Pi writes
 /// `tool_execution_start` before the tool runs, but the core reads Pi's
 /// output on its own path, so the request can arrive first; the wait is
@@ -59,10 +61,6 @@ enum Refused {
     Unknown,
     WrongTool(String),
     Used,
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Calls {

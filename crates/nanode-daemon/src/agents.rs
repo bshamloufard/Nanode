@@ -56,6 +56,7 @@ use uuid::Uuid;
 
 use crate::calls::{Calls, SEEN_WAIT};
 use crate::harness::Launch;
+use crate::sync::lock;
 use crate::term::procs::{self, Target};
 use crate::users::Runner;
 
@@ -239,10 +240,6 @@ struct TurnSlot {
     started: usize,
     /// Raised when the turn ends: its children end, its waits too.
     cancel: watch::Sender<bool>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Agents {
@@ -630,7 +627,7 @@ impl Agents {
                     // It answered and settled, and does not exit.
                     tracing::info!(agent_id, "a subagent did not exit after it settled");
                     ending = true;
-                    signal(target.clone(), Signal::SIGTERM).await;
+                    procs::signal(target.clone(), Signal::SIGTERM).await;
                     kill_at = Some(Instant::now() + limits.grace);
                 }
                 () = sleep_until(kill_at) => {
@@ -641,7 +638,7 @@ impl Agents {
             if why.is_some() && !ending {
                 tracing::info!(agent_id, why = ?why, "ending a subagent");
                 ending = true;
-                signal(target.clone(), Signal::SIGTERM).await;
+                procs::signal(target.clone(), Signal::SIGTERM).await;
                 kill_at = Some(Instant::now() + limits.grace);
             }
         };
@@ -650,7 +647,7 @@ impl Agents {
         // grace an end gave it.
         let marked = Target::task(None, mark.to_owned());
         if let Some(at) = kill_at {
-            wait_gone(marked.clone(), at).await;
+            procs::wait_gone(marked.clone(), at).await;
         }
         procs::end(marked).await;
         let drain_until = Instant::now() + DRAIN;
@@ -1132,25 +1129,6 @@ fn human(d: Duration) -> String {
         "1 minute".to_owned()
     } else {
         format!("{} minutes", s / 60)
-    }
-}
-
-/// Sends `signal` once to every process of the target, off the runtime.
-async fn signal(target: Target, signal: Signal) {
-    let _ = tokio::task::spawn_blocking(move || procs::signal_all(&target, signal)).await;
-}
-
-/// Waits until the target has no process, or `until`.
-async fn wait_gone(target: Target, until: Instant) {
-    loop {
-        let t = target.clone();
-        let left = tokio::task::spawn_blocking(move || procs::count(&t))
-            .await
-            .unwrap_or(0);
-        if left == 0 || Instant::now() >= until {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

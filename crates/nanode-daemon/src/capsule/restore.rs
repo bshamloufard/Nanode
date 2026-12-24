@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use nanode_proto::Secret;
 use nanode_proto::capsule::{BlobRef, Manifest, OmittedReason};
 
-use super::agentop::{self, Input, Op, Output};
+use super::agentop::{Input, Op, Output};
 use super::archive::{UnpackReport, UnpackRequest};
 use super::{Ctx, git, transfer};
 
@@ -57,6 +57,14 @@ pub async fn restore(
     if manifest.thread_id != ctx.thread_id {
         return Err("the manifest is of another thread".to_owned());
     }
+    // Unpacking and checking out a whole workspace is given longer.
+    let ctx = &Ctx {
+        git: git::Git {
+            limit: git::RESTORE_COMMAND_LIMIT,
+            ..ctx.git.clone()
+        },
+        ..ctx.clone()
+    };
     super::ensure_dirs(ctx).map_err(|e| format!("preparing {}: {e}", ctx.dir().display()))?;
     if clear {
         clear_leftovers(ctx).await?;
@@ -74,28 +82,27 @@ pub async fn restore(
 /// inside), the session directory's, and the notes.
 async fn clear_leftovers(ctx: &Ctx) -> Result<(), String> {
     tracing::warn!("an earlier restore did not finish; clearing what it left");
-    let op = |op: Op, input: Input| agentop::run(&ctx.git.runner, &ctx.git.exe, op, input, Output::Bytes(0));
     for dir in [&ctx.workspace, &ctx.sessions_dir] {
-        op(
-            Op::Clear {
+        ctx.git
+            .ask(Op::Clear {
                 dir: dir.clone(),
                 keep: vec![ctx.home.clone()],
+            })
+            .await
+            .map_err(|e| format!("clearing {}: {e:#}", dir.display()))?;
+    }
+    ctx.git
+        .op(
+            Op::Write {
+                path: ctx.notes.clone(),
+                mode: 0o600,
+                in_place: true,
             },
-            Input::None,
+            Input::Bytes(Vec::new()),
+            Output::Bytes(0),
         )
         .await
-        .map_err(|e| format!("clearing {}: {e:#}", dir.display()))?;
-    }
-    op(
-        Op::Write {
-            path: ctx.notes.clone(),
-            mode: 0o600,
-            in_place: true,
-        },
-        Input::Bytes(Vec::new()),
-    )
-    .await
-    .map_err(|e| format!("clearing the notes: {e:#}"))?;
+        .map_err(|e| format!("clearing the notes: {e:#}"))?;
     Ok(())
 }
 
@@ -126,22 +133,18 @@ async fn restore_in(
     if let Some(l) = &manifest.loose_files {
         sizes.insert(l.blob.clone(), l.bytes);
     }
-    for (blob, bytes) in &sizes {
+    let downloads = sizes.iter().map(|(blob, bytes)| async move {
         let url = urls
             .get(blob)
             .ok_or_else(|| format!("no download URL for {blob}"))?;
-        transfer::download(
-            client,
-            url.expose(),
-            &dir.join(blob.digest().as_str()),
-            blob.digest(),
-            *bytes,
-        )
-        .await
-        .map_err(|e| format!("downloading {blob}: {e}"))?;
-    }
+        let out = dir.join(blob.digest().as_str());
+        transfer::download(client, url.expose(), &out, blob.digest(), *bytes)
+            .await
+            .map_err(|e| format!("downloading {blob}: {e}"))
+    });
+    transfer::a_few_at_once(downloads).await?;
     let file = |blob: &BlobRef| dir.join(blob.digest().as_str());
-    let op = |op: Op, input: Input| agentop::run(&ctx.git.runner, &ctx.git.exe, op, input, Output::Bytes(0));
+    let op = |op: Op, input: Input| ctx.git.op(op, input, Output::Bytes(0));
     let mut restored = Restored::default();
 
     // 2. The repositories, each before those inside it.
@@ -212,7 +215,10 @@ async fn restore_in(
         .await
         .map_err(|e| format!("restoring the notes: {e:#}"))?;
     }
-    let (name, log) = session_from(&file(&manifest.harness.session.blob))?;
+    let blob = file(&manifest.harness.session.blob);
+    let (name, log) = tokio::task::spawn_blocking(move || session_from(&blob))
+        .await
+        .map_err(|e| format!("the session blob: {e}"))??;
     let cwd = pi_cwd();
     let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
     let (path, log) = if ctx.harness == nanode_proto::Harness::ClaudeCode {
@@ -259,7 +265,7 @@ async fn restore_in(
 }
 
 /// The session file in a session blob: its name and bytes. The blob is
-/// root's own download; nothing of it is written anywhere by root.
+/// root's own download; nothing of it is written anywhere by root. Blocking.
 pub fn session_from(path: &Path) -> Result<(String, Vec<u8>), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("opening the session blob: {e}"))?;
     let decoder = zstd::stream::Decoder::new(file).map_err(|e| format!("the session blob: {e}"))?;

@@ -38,6 +38,7 @@ use pty_process::Size;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 
+use crate::sync::{Budget, lock};
 use crate::users::Runner;
 
 pub use agent::{METHOD as BASH_RUN, serve as serve_bash_run};
@@ -237,62 +238,6 @@ impl Term {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// The bound on unsent output, for one connection.
-struct Budget {
-    used: Mutex<usize>,
-    closed: AtomicBool,
-    room: Notify,
-}
-
-impl Budget {
-    fn new() -> Self {
-        Self {
-            used: Mutex::new(0),
-            closed: AtomicBool::new(false),
-            room: Notify::new(),
-        }
-    }
-
-    /// Waits until `n` more bytes fit, then counts them. Returns at once
-    /// for a connection that has ended.
-    async fn reserve(&self, n: usize) {
-        loop {
-            let notified = self.room.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let mut used = lock(&self.used);
-                if self.closed.load(Ordering::SeqCst) || *used == 0 || *used + n <= MAX_UNSENT {
-                    *used += n;
-                    return;
-                }
-            }
-            notified.await;
-        }
-    }
-
-    fn add(&self, n: usize) {
-        *lock(&self.used) += n;
-    }
-
-    fn release(&self, n: usize) {
-        {
-            let mut used = lock(&self.used);
-            *used = used.saturating_sub(n);
-        }
-        self.room.notify_waiters();
-    }
-
-    fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.room.notify_waiters();
-    }
-}
-
 /// Whether a request is one of the terminals'.
 pub fn handles(call: &ControlCall) -> bool {
     matches!(
@@ -395,7 +340,7 @@ impl Terminals {
     /// connection's attaches end.
     pub fn connect(&self) -> Link {
         let (out, rx) = mpsc::unbounded_channel();
-        let budget = Arc::new(Budget::new());
+        let budget = Arc::new(Budget::new(MAX_UNSENT));
         let id = {
             let mut st = lock(&self.inner.state);
             let id = st.next_conn;
@@ -761,7 +706,8 @@ impl Terminals {
     }
 
     /// What a terminal printed: to its marks, its scrollback and its
-    /// attaches. Waits while the connection holds too much unsent.
+    /// attaches. Waits while the connection, or the reader of the agent's
+    /// command, holds too much unsent.
     async fn output(&self, term: &Term, bytes: &[u8]) {
         if let Some(shell) = &term.agent {
             shell.feed(bytes);
@@ -778,6 +724,16 @@ impl Terminals {
         {
             budget.reserve(bytes.len() * count).await;
         }
+        self.deliver(term, bytes, budget, count);
+        if let Some(shell) = &term.agent {
+            shell.room().await;
+        }
+    }
+
+    /// Puts `bytes` in the terminal's scrollback and sends them to its
+    /// attaches. `reserved` is the room taken for them before, for `count`
+    /// attaches: attaches may have come and gone since.
+    fn deliver(&self, term: &Term, bytes: &[u8], reserved: Option<Arc<Budget>>, count: usize) {
         let mut st = lock(&self.inner.state);
         {
             let mut data = lock(&term.data);
@@ -796,15 +752,15 @@ impl Terminals {
                 let _ = c.out.send(LinkOut::Frame(frame.encode(), bytes.len()));
                 sent += 1;
             }
-            let reserved = if budget.as_ref().is_some_and(|b| Arc::ptr_eq(b, &c.budget)) {
+            let expected = if reserved.as_ref().is_some_and(|b| Arc::ptr_eq(b, &c.budget)) {
                 count
             } else {
                 0
             };
-            if sent > reserved {
-                c.budget.add((sent - reserved) * bytes.len());
-            } else if reserved > sent {
-                c.budget.release((reserved - sent) * bytes.len());
+            if sent > expected {
+                c.budget.add((sent - expected) * bytes.len());
+            } else if expected > sent {
+                c.budget.release((expected - sent) * bytes.len());
             }
         }
         if sent > 0 {

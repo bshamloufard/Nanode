@@ -8,17 +8,21 @@
 
 pub mod agentop;
 pub mod archive;
+mod blob;
 pub mod git;
 pub mod recipe;
 pub mod restore;
 pub mod schedule;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timing;
 pub mod transfer;
 
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use nanode_proto::ErrorInfo;
@@ -36,6 +40,7 @@ use uuid::Uuid;
 
 use self::agentop::{Input, Op, Output};
 use self::archive::{PackReport, PackRequest, Select};
+use self::blob::{Digested, HashedFile};
 use crate::redact::Redactor;
 
 /// `untracked_file_cap` unless `config.limits` gives one.
@@ -272,30 +277,66 @@ impl Caller {
 }
 
 /// Moves a built file to `dir/<digest>` and returns its reference.
-async fn finish_blob(tmp: &Path, dir: &Path) -> Result<(BlobRef, u64, PathBuf), String> {
-    let (digest, bytes) = transfer::hash_file(tmp)
-        .await
-        .map_err(|e| format!("hashing {}: {e}", tmp.display()))?;
-    let path = dir.join(digest.as_str());
+fn finish_blob(tmp: &Path, built: Digested, dir: &Path) -> Result<(BlobRef, u64, PathBuf), String> {
+    let path = dir.join(built.sha256.as_str());
     std::fs::rename(tmp, &path).map_err(|e| format!("keeping {}: {e}", path.display()))?;
-    Ok((BlobRef::from_digest(digest), bytes, path))
+    Ok((BlobRef::from_digest(built.sha256), built.bytes, path))
 }
 
-/// The bytes of a zstd-compressed tar archive holding one file.
-fn single_file_archive(name: &str, data: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    {
-        let encoder = zstd::stream::Encoder::new(&mut out, 3)?;
-        let mut builder = tar::Builder::new(encoder);
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Regular);
-        header.set_size(data.len() as u64);
-        header.set_mode(0o600);
-        header.set_mtime(0);
-        builder.append_data(&mut header, name, data)?;
-        builder.into_inner()?.finish()?.flush()?;
+/// What an [`Op::Pack`] into a file reported and wrote.
+fn pack_result(done: agentop::Done) -> Result<(PackReport, Digested), String> {
+    let report = serde_json::from_value(done.answer).map_err(|e| format!("a pack report: {e}"))?;
+    let built = done.written.ok_or("a pack wrote no file")?;
+    Ok((report, built))
+}
+
+/// Writes a zstd-compressed tar archive holding one file to `out`.
+fn single_file_archive(name: &str, data: &[u8], out: &Path) -> std::io::Result<Digested> {
+    let encoder = zstd::stream::Encoder::new(HashedFile::create(out)?, 3)?;
+    let mut builder = tar::Builder::new(encoder);
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(data.len() as u64);
+    header.set_mode(0o600);
+    header.set_mtime(0);
+    builder.append_data(&mut header, name, data)?;
+    let mut file = builder.into_inner()?.finish()?;
+    file.flush()?;
+    Ok(file.finish())
+}
+
+/// The session log as a capsule holds it.
+struct PackedSession {
+    archive: Digested,
+    /// The length of the log in it.
+    len: usize,
+    /// It was cut to fit the cap.
+    cut: bool,
+}
+
+/// Packs `log` into `out`: to its last complete line, redacted, and at most
+/// `cap` bytes. Blocking, and long for a long thread.
+fn pack_session(
+    name: &str,
+    log: &[u8],
+    cap: u64,
+    redactor: &Redactor,
+    out: &Path,
+) -> std::io::Result<PackedSession> {
+    let text = String::from_utf8_lossy(to_last_line(log));
+    let mut redacted = redactor.text(&text);
+    let cap = usize::try_from(cap).unwrap_or(usize::MAX);
+    let cut = redacted.len() > cap;
+    if cut {
+        // Redaction, or bytes that are not UTF-8, made it longer.
+        let end = to_last_line(&redacted.as_bytes()[..cap]).len();
+        redacted.truncate(end);
     }
-    Ok(out)
+    Ok(PackedSession {
+        archive: single_file_archive(name, redacted.as_bytes(), out)?,
+        len: redacted.len(),
+        cut,
+    })
 }
 
 /// Whether the relative path `path` lies inside the directory `dir`.
@@ -311,10 +352,86 @@ fn to_last_line(bytes: &[u8]) -> &[u8] {
     }
 }
 
-/// Builds every part of a capsule (Writing steps 1 and 2). With `repair`,
-/// a bundle kept from the last capsule is reused only when its bytes still
-/// hash to its name.
+/// How long all repositories of one capsule may take together. One that
+/// has not started by then is left out and listed: many slow ones must not
+/// take the write past what the control plane waits for (5 minutes).
+const REPOS_BUDGET: Duration = Duration::from_secs(180);
+
+/// A capsule's blobs, built, and what the manifest says of them.
+struct Parts {
+    repos: Vec<RepoPart>,
+    loose_files: Option<FilesPart>,
+    session: BlobPart,
+    notes: Option<BlobPart>,
+    omitted: Vec<Omitted>,
+    /// Each blob's file and size.
+    files: BTreeMap<BlobRef, (PathBuf, u64)>,
+    bundles: Vec<KeptBundle>,
+}
+
+/// Builds a capsule (Writing steps 1 and 2). With `repair`, a bundle kept
+/// from the last capsule is reused only when its bytes still hash to its
+/// name.
 pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Result<Built, String> {
+    // The package managers take long to answer and look at nothing the parts
+    // are made of, so they are asked meanwhile.
+    let installed = recipe::installed(&ctx.git.runner, &ctx.git.env, &ctx.base_dir, marks.steps.clone());
+    let (parts, installed) = tokio::try_join!(build_parts(ctx, last, repair), async { Ok(installed.await) })?;
+    let Parts {
+        repos,
+        loose_files,
+        session,
+        notes,
+        omitted,
+        files,
+        bundles,
+    } = parts;
+    let env = EnvPart {
+        base_image: recipe::base_image(&ctx.base_dir),
+        setup_script: None,
+        installed,
+    };
+
+    let mut manifest = Manifest {
+        schema: MANIFEST_SCHEMA,
+        thread_id: ctx.thread_id,
+        n: None,
+        created_at: chrono::DateTime::UNIX_EPOCH,
+        at_seq: 0,
+        last_input_seq: marks.last_input_seq,
+        consumed_input_seqs: marks.consumed_input_seqs.clone(),
+        daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+        harness: HarnessPart {
+            name: ctx.harness.as_str().to_owned(),
+            version: ctx.harness_version.clone(),
+            session,
+            session_id: ctx.thread_id.to_string(),
+        },
+        repos,
+        loose_files,
+        env,
+        notes,
+        omitted,
+        total_bytes: files.values().map(|(_, bytes)| *bytes).sum(),
+        running_tasks: marks.running_tasks.clone(),
+    };
+    // What is compared to skip a write: everything but the time and the
+    // event mark. Kept in `last.json` as a hash: the manifest may hold what
+    // the agent wrote (a remote's URL).
+    let fingerprint = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+    let fingerprint = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&fingerprint));
+    manifest.created_at = Utc::now();
+    manifest.at_seq = marks.at_seq;
+    Ok(Built {
+        manifest,
+        files,
+        fingerprint,
+        bundles,
+    })
+}
+
+/// Builds every blob of a capsule.
+async fn build_parts(ctx: &Ctx, last: &Last, repair: bool) -> Result<Parts, String> {
     ensure_dirs(ctx).map_err(|e| format!("preparing {}: {e}", ctx.dir().display()))?;
     let work = ctx.work_dir();
     let _ = std::fs::remove_dir_all(&work);
@@ -323,20 +440,17 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
     let mut omitted: Vec<Omitted> = Vec::new();
     let mut remaining = ctx.total_cap;
     let tmp = |name: &str| work.join(format!("tmp-{name}"));
-    let op =
-        |op: Op, input: Input, output: Output| agentop::run(&ctx.git.runner, &ctx.git.exe, op, input, output);
+    let op = |op: Op, input: Input, output: Output| ctx.git.op(op, input, output);
 
     // 1. The repositories.
-    let found = op(
-        Op::FindRepos {
+    let found = ctx
+        .git
+        .ask(Op::FindRepos {
             root: ctx.workspace.clone(),
             skip_abs: vec![ctx.home.clone()],
-        },
-        Input::None,
-        Output::Bytes(0),
-    )
-    .await
-    .map_err(|e| format!("finding the repositories: {e:#}"))?;
+        })
+        .await
+        .map_err(|e| format!("finding the repositories: {e:#}"))?;
     let paths: Vec<String> = serde_json::from_value(found.answer["repos"].clone()).unwrap_or_default();
     let mut repos = Vec::new();
     let mut bundles = Vec::new();
@@ -347,6 +461,7 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
     let mut captured: Vec<&str> = Vec::new();
     let mut submodules: Vec<&str> = Vec::new();
     let mut nested: Vec<String> = Vec::new();
+    let started = Instant::now();
     for path in &paths {
         if submodules.iter().any(|s| is_under(path, s)) {
             continue;
@@ -384,12 +499,22 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
             ));
             continue;
         }
+        let left = REPOS_BUDGET.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            omitted.push(not_captured(
+                path,
+                None,
+                "the repositories before it took all the time there is".to_owned(),
+            ));
+            continue;
+        }
+        let git = ctx.git.within(left);
         let own = ctx.thread_repo.as_ref();
         let base = own
             .filter(|t| t.path == *path)
             .and_then(|t| t.base_branch.as_deref());
         let reachable = own.map(|t| t.remote.as_str());
-        let c = match git::capture(&ctx.git, &ctx.workspace, path, reachable, base).await {
+        let c = match git::capture(&git, &ctx.workspace, path, reachable, base).await {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(repo = %path, error = %e, "a repository is not captured");
@@ -405,9 +530,9 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
             .filter(|b| ctx.keep_dir().join(b.blob.digest().as_str()).is_file());
         if repair && let Some(kept) = reused {
             let file = ctx.keep_dir().join(kept.blob.digest().as_str());
-            let intact = transfer::hash_file(&file)
+            let intact = blob::digest_of(&file)
                 .await
-                .is_ok_and(|(digest, bytes)| digest == *kept.blob.digest() && bytes == kept.bytes);
+                .is_ok_and(|found| found.sha256 == *kept.blob.digest() && found.bytes == kept.bytes);
             if !intact {
                 tracing::warn!(blob = %kept.blob, "a kept bundle does not match its name; it is built again");
                 reused = None;
@@ -417,12 +542,16 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
             Some(kept) => kept.clone(),
             None => {
                 let out = tmp("bundle");
-                if let Err(e) = git::bundle(&ctx.git, &ctx.workspace, &c, &out).await {
+                if let Err(e) = git::bundle(&git, &ctx.workspace, &c, &out).await {
                     tracing::warn!(repo = %path, error = %e, "a repository is not captured");
                     omitted.push(not_captured(path, None, e));
                     continue;
                 }
-                let (blob, bytes, _) = finish_blob(&out, &ctx.keep_dir()).await?;
+                // Git wrote it itself, straight into the file.
+                let built = blob::digest_of(&out)
+                    .await
+                    .map_err(|e| format!("hashing {}: {e}", out.display()))?;
+                let (blob, bytes, _) = finish_blob(&out, built, &ctx.keep_dir())?;
                 KeptBundle { key, blob, bytes }
             }
         };
@@ -447,36 +576,40 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
             None
         } else {
             let out = tmp("untracked");
-            let done = op(
-                Op::Pack(PackRequest {
-                    root: ctx.workspace.join(path),
-                    select: Select::Paths {
-                        paths: c.untracked.clone(),
-                    },
-                    file_cap: ctx.file_cap,
-                    total_cap: remaining,
-                    prefix: format!("{path}/"),
-                }),
-                Input::None,
-                Output::File(out.clone()),
-            )
-            .await
-            .map_err(|e| format!("packing the untracked files of {path}: {e:#}"))?;
-            let report: PackReport =
-                serde_json::from_value(done.answer).map_err(|e| format!("a pack report: {e}"))?;
-            remaining = remaining.saturating_sub(report.bytes);
-            omitted.extend(report.omitted);
-            if report.files == 0 {
-                None
-            } else {
-                let (blob, bytes, file) = finish_blob(&out, &work).await?;
-                files.insert(blob.clone(), (file, bytes));
-                Some(FilesPart {
-                    blob,
-                    bytes,
-                    format: BlobFormat::TarZstd,
-                    files: report.files,
-                })
+            let request = PackRequest {
+                root: ctx.workspace.join(path),
+                select: Select::Listed,
+                file_cap: ctx.file_cap,
+                total_cap: remaining,
+                prefix: format!("{path}/"),
+            };
+            let listed = Input::Bytes(archive::path_list(&c.untracked));
+            let packed = git.op(Op::Pack(request), listed, Output::File(out.clone())).await;
+            match packed {
+                Ok(done) => {
+                    let (report, built) = pack_result(done)?;
+                    remaining = remaining.saturating_sub(report.bytes);
+                    omitted.extend(report.omitted);
+                    if report.files == 0 {
+                        None
+                    } else {
+                        let (blob, bytes, file) = finish_blob(&out, built, &work)?;
+                        files.insert(blob.clone(), (file, bytes));
+                        Some(FilesPart {
+                            blob,
+                            bytes,
+                            format: BlobFormat::TarZstd,
+                            files: report.files,
+                        })
+                    }
+                }
+                // The repository goes without them, and says so.
+                Err(e) => {
+                    let e = format!("its untracked files: {e:#}");
+                    tracing::warn!(repo = %path, error = %e, "untracked files are not captured");
+                    omitted.push(not_captured(path, None, e));
+                    None
+                }
             }
         };
         omitted.extend(c.omitted.iter().cloned());
@@ -532,13 +665,12 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
     )
     .await
     .map_err(|e| format!("packing the loose files: {e:#}"))?;
-    let report: PackReport =
-        serde_json::from_value(done.answer).map_err(|e| format!("a pack report: {e}"))?;
+    let (report, built) = pack_result(done)?;
     omitted.extend(report.omitted);
     let loose_files = if report.files == 0 {
         None
     } else {
-        let (blob, bytes, file) = finish_blob(&out, &work).await?;
+        let (blob, bytes, file) = finish_blob(&out, built, &work)?;
         files.insert(blob.clone(), (file, bytes));
         Some(FilesPart {
             blob,
@@ -588,28 +720,22 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
         // No session yet (no turn has run): an empty log.
         None => (format!("{thread}.jsonl"), Vec::new(), None),
     };
-    let text = String::from_utf8_lossy(to_last_line(&log));
-    let mut redacted = ctx.redactor.text(&text);
-    let mut cut = len.is_some_and(|len| len > cap);
-    let cap_usize = usize::try_from(cap).unwrap_or(usize::MAX);
-    if redacted.len() > cap_usize {
-        // Redaction, or bytes that are not UTF-8, made it longer.
-        let end = to_last_line(&redacted.as_bytes()[..cap_usize]).len();
-        redacted.truncate(end);
-        cut = true;
-    }
-    if cut {
+    let out = tmp("session");
+    let packed = {
+        let (name, redactor, out) = (name.clone(), ctx.redactor.clone(), out.clone());
+        tokio::task::spawn_blocking(move || pack_session(&name, &log, cap, &redactor, &out))
+            .await
+            .map_err(|e| format!("packing the session: {e}"))?
+            .map_err(|e| format!("packing the session: {e}"))?
+    };
+    if packed.cut || len.is_some_and(|len| len > cap) {
         omitted.push(not_captured(
             &name,
             len,
-            format!("the session log past its first {} bytes", redacted.len()),
+            format!("the session log past its first {} bytes", packed.len),
         ));
     }
-    let archive =
-        single_file_archive(&name, redacted.as_bytes()).map_err(|e| format!("packing the session: {e}"))?;
-    let out = tmp("session");
-    std::fs::write(&out, archive).map_err(|e| format!("writing {}: {e}", out.display()))?;
-    let (blob, bytes, file) = finish_blob(&out, &work).await?;
+    let (blob, bytes, file) = finish_blob(&out, packed.archive, &work)?;
     files.insert(blob.clone(), (file, bytes));
     let session = BlobPart {
         blob,
@@ -631,8 +757,10 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
     let notes = match read {
         Ok(done) if !done.bytes.is_empty() => {
             let out = tmp("notes");
-            std::fs::write(&out, &done.bytes).map_err(|e| format!("writing {}: {e}", out.display()))?;
-            let (blob, bytes, file) = finish_blob(&out, &work).await?;
+            let built = blob::copy_into(done.bytes.as_slice(), &out)
+                .await
+                .map_err(|e| format!("writing {}: {e}", out.display()))?;
+            let (blob, bytes, file) = finish_blob(&out, built, &work)?;
             files.insert(blob.clone(), (file, bytes));
             Some(BlobPart {
                 blob,
@@ -683,51 +811,13 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
         });
         total_bytes = files.values().map(|(_, b)| *b).sum();
     }
-    let omitted = bound_omitted(omitted);
-
-    // The environment recipe.
-    let installed =
-        recipe::installed(&ctx.git.runner, &ctx.git.env, &ctx.base_dir, marks.steps.clone()).await;
-    let env = EnvPart {
-        base_image: recipe::base_image(&ctx.base_dir),
-        setup_script: None,
-        installed,
-    };
-
-    let mut manifest = Manifest {
-        schema: MANIFEST_SCHEMA,
-        thread_id: ctx.thread_id,
-        n: None,
-        created_at: chrono::DateTime::UNIX_EPOCH,
-        at_seq: 0,
-        last_input_seq: marks.last_input_seq,
-        consumed_input_seqs: marks.consumed_input_seqs.clone(),
-        daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
-        harness: HarnessPart {
-            name: ctx.harness.as_str().to_owned(),
-            version: ctx.harness_version.clone(),
-            session,
-            session_id: thread,
-        },
+    Ok(Parts {
         repos,
         loose_files,
-        env,
+        session,
         notes,
-        omitted,
-        total_bytes,
-        running_tasks: marks.running_tasks.clone(),
-    };
-    // What is compared to skip a write: everything but the time and the
-    // event mark. Kept in `last.json` as a hash: the manifest may hold what
-    // the agent wrote (a remote's URL).
-    let fingerprint = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
-    let fingerprint = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&fingerprint));
-    manifest.created_at = Utc::now();
-    manifest.at_seq = marks.at_seq;
-    Ok(Built {
-        manifest,
+        omitted: bound_omitted(omitted),
         files,
-        fingerprint,
         bundles,
     })
 }
@@ -800,8 +890,7 @@ async fn send(built: &Built, caller: &Caller, client: &reqwest::Client) -> Resul
         .map_err(|e| format!("capsule.begin: {e}"))?;
     let begun: CapsuleBeginResult =
         serde_json::from_value(answer).map_err(|e| format!("a malformed capsule.begin result: {e}"))?;
-    let mut uploaded = 0;
-    for missing in &begun.missing {
+    let uploads = begun.missing.iter().map(|missing| async {
         let blob = BlobRef::from_digest(missing.sha256.clone());
         let Some((file, bytes)) = built.files.get(&blob) else {
             return Err(format!(
@@ -810,9 +899,10 @@ async fn send(built: &Built, caller: &Caller, client: &reqwest::Client) -> Resul
         };
         transfer::upload(client, missing.put_url.expose(), file, *bytes)
             .await
-            .map_err(|e| format!("uploading {blob}: {e}"))?;
-        uploaded += 1;
-    }
+            .map_err(|e| format!("uploading {blob}: {e}"))
+    });
+    transfer::a_few_at_once(uploads).await?;
+    let uploaded = begun.missing.len();
     let answer = caller
         .call(DaemonCall::CapsuleCommit(CapsuleCommit {
             manifest: built.manifest.clone(),

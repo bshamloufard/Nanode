@@ -784,6 +784,31 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_task_ended_by_a_shutdown_is_reported_before_the_connection_closes() {
+    let pi = pi_or_skip!("a_task_ended_by_a_shutdown_is_reported_before_the_connection_closes");
+    let mut s = Setup::start(pi, false, &[ROOT_AGENT]).await;
+    s.cp.push_replies([
+        tool("task_start", json!({"command": "sleep 4170023", "notify": false})),
+        say("Started it."),
+    ]);
+    s.cp.input(1, MessageMode::Queue, "start it");
+    let started = s.cp.wait_event("task.started", |_| true).await;
+    let task_id = started.data["task_id"].as_str().expect("id").to_owned();
+    completed(&s.cp, started.turn_id.expect("in the turn")).await;
+
+    s.cp.request(ControlCall::Shutdown(nanode_proto::daemon::Shutdown {
+        reason: "test".to_owned(),
+    }));
+    tokio::time::timeout(common::DEADLINE, s.daemon.child.wait())
+        .await
+        .expect("the daemon exits")
+        .expect("its status");
+
+    let ended = s.cp.wait("the task's end", |cp| task_ended(cp, &task_id)).await;
+    assert_eq!(ended.data["status"], "stopped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_secret_in_a_tasks_command_does_not_leave_the_machine() {
     const VALUE: &str = "nanode-dummy-task-secret-value";
     let pi = pi_or_skip!("a_secret_in_a_tasks_command_does_not_leave_the_machine");

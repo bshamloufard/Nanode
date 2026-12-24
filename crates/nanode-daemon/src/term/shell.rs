@@ -228,7 +228,7 @@ pub fn spawn(
         .id()
         .and_then(|p| i32::try_from(p).ok())
         .ok_or_else(|| anyhow::anyhow!("the shell exited at once"))?;
-    let start = super::procs::stat(pid).map_or(0, |p| p.start);
+    let start = crate::process::table::stat(pid).map_or(0, |p| p.start);
     let (reader, writer) = pty.into_split();
     Ok(Spawned {
         child,

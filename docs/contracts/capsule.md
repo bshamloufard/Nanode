@@ -28,7 +28,7 @@ say what is missing:
 | Submodule contents (the submodule commit recorded in the parent is kept) | `submodule` |
 | Git LFS objects (the pointer files are kept) | `lfs` |
 | A repository inside another that its parent tracks files in, or that lies in a skipped directory such as `node_modules` | `nested_repo` |
-| What could not be carried: a repository that failed to capture or would pass a size cap, the end of a session log past the blob cap, notes that cannot be read, a file whose name is not UTF-8. `detail` says why. | `not_captured` |
+| What could not be carried: a repository that failed to capture, took too long or would pass a size cap, a repository's untracked files when packing them failed, the end of a session log past the blob cap, notes that cannot be read, a file whose name is not UTF-8. `detail` says why. | `not_captured` |
 | Entries past 1,000, or past 1 MiB of entries: one entry at path `.` whose `detail` counts them | `not_listed` |
 
 A capsule with a `not_captured` entry is **incomplete**: it restores, but
@@ -197,11 +197,11 @@ Steps:
 
 1. Build each part into a temporary file and hash it. For each repository:
    1. Record `head_commit` and `branch`; fetch `base_branch` from the remote
-      and compute `base_commit` (if the fetch fails, use the remote-tracking
-      ref already there; if there is none, omit `base_commit`). Only the
+      and compute `base_commit` (if the fetch fails, omit it: a restore
+      could not count on that commit either). Only the
       thread's own repository (`welcome.config.repo`) is a remote a restore
       can count on: for any other `origin`, `base_commit` is omitted, so
-      the bundle is complete.
+      the bundle is complete. The remote is asked while steps 2 to 4 run.
    2. `wip_index_commit`: `git write-tree`, then `git commit-tree` with
       parent `head_commit`. An index with unmerged entries (a merge, rebase
       or cherry-pick stopped on conflicts) has no tree: the daemon then uses
@@ -223,9 +223,10 @@ Steps:
    6. Archive the untracked files and record `omitted`.
 2. Copy the harness session log up to its last complete line, redacting
    secret values.
+   The package lists of `env.installed` are read while steps 1 and 2 run.
 3. Ask the control plane which blobs it lacks (`capsule.begin`); receive a
    short-lived upload URL for each missing one, valid for that one key.
-4. Upload the missing blobs.
+4. Upload the missing blobs, up to four at a time.
 5. Send the manifest (`capsule.commit`). The control plane validates it
    (below), assigns `n`, stores the manifest, moves the thread's `capsule_n`
    forward, clears `capsule_stale`, mirrors `last_input_seq`, and appends
@@ -239,7 +240,12 @@ except a write asked for with reason `repair`, which is never skipped.
 A write degrades before it fails. What would pass the per-blob or
 per-capsule cap is left out whole and listed as `not_captured` (the
 largest repositories first; a session log keeps its beginning, cut at a
-line), so that one oversized file cannot stop every later capsule.
+line), so that one oversized file cannot stop every later capsule. Time is
+bounded the same way: each local git command and each file operation has 2
+minutes (the fetch of the base branch 1 minute), and all repositories
+together 3. A repository that passes its time (a clean filter that hangs)
+or that comes after the 3 minutes is listed as `not_captured`, with the
+reason in `detail`, and the rest is captured.
 
 **Validation on commit.** The control plane checks that the daemon's
 generation is still the thread's and that the thread is `active`,
@@ -263,8 +269,8 @@ that has just connected (`welcome.restore`):
 0. Record "restore of n in progress" before writing anything. A daemon
    that finds an unfinished restore from an earlier run clears the
    workspace and the session directory and starts over.
-1. Download every blob and verify its checksum and size, retrying a failed
-   download up to three times.
+1. Download every blob, up to four at a time, and verify its checksum and
+   size, retrying a failed download up to three times.
 2. For each repository, with the agent's git configuration already in place
    (daemon-protocol.md, Git):
    1. With a `remote` and a `base_commit`:

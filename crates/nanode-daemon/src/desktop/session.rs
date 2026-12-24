@@ -47,6 +47,8 @@ use tokio::sync::{oneshot, watch};
 use super::Screen;
 use super::bridge::{PASSWORD_VAR, READY_LINE, WEB_PATH_VAR};
 use super::setup::{CHILD_PATH, Setup};
+use crate::process::{self, Capture, Failure, SMALL_OUTPUT};
+use crate::sync::lock;
 use crate::users::Runner;
 
 /// How long a part may take to say it is ready.
@@ -194,11 +196,7 @@ impl Session {
 
     /// The screen now.
     pub fn screen(&self) -> Screen {
-        self.shared
-            .screen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock(&self.shared.screen).clone()
     }
 
     pub fn web_port(&self) -> u16 {
@@ -403,10 +401,7 @@ async fn supervise(
         if part == Part::Display {
             shared.pgid.store(stack.pgid, Ordering::SeqCst);
             let moved = {
-                let mut screen = shared
-                    .screen
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut screen = lock(&shared.screen);
                 let moved = screen.display != display;
                 screen.display.clone_from(&display);
                 moved
@@ -549,7 +544,7 @@ fn pid_of(child: &Child) -> i32 {
 }
 
 fn record(ctx: &Ctx, pgid: i32) {
-    if let Err(e) = crate::harness::record_group(&ctx.setup.pid_file(), pgid) {
+    if let Err(e) = crate::process::table::record_group(&ctx.setup.pid_file(), pgid) {
         tracing::warn!(error = %e, "cannot record the desktop's process group");
     }
 }
@@ -816,20 +811,13 @@ async fn set_view_only(ctx: &Ctx, display: &str, view_only: bool) -> Result<(), 
             command_name,
             "-query",
             "viewonly",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
-        .await
-        .map_err(|_| "x11vnc -remote did not answer".to_owned())?
-        .map_err(|e| format!("running x11vnc -remote: {e}"))?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+        ]);
+    let how = Capture::reading(SMALL_OUTPUT, Duration::from_secs(10));
+    let out = process::capture(&mut cmd, how).await.map_err(|e| match e {
+        Failure::TimedOut(_) => "x11vnc -remote did not answer".to_owned(),
+        e => format!("running x11vnc -remote: {e}"),
+    })?;
+    let text = format!("{}\n{}", out.text(), out.stderr);
     let want = format!("ans=viewonly:{}", u8::from(view_only));
     if text.lines().any(|l| l.trim() == want) {
         Ok(())
