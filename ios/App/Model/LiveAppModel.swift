@@ -30,6 +30,8 @@ final class LiveAppModel: AppModel {
     @ObservationIgnored private var threads: [NanodeThread] = []
     @ObservationIgnored private var connection: ConnectionState = .connecting
     @ObservationIgnored private var open: OpenThread?
+    /// What of the thread list `thread` was last drawn from.
+    @ObservationIgnored private var drawnFrom: ThreadsNearby?
     /// Threads known, from their own log on this device, to have an
     /// approval waiting.
     @ObservationIgnored private var needsDecision: Set<String> = []
@@ -474,7 +476,9 @@ final class LiveAppModel: AppModel {
             openAwaited()
             restoreLastThread()
             rebuildLists()
-            if open != nil { redrawThread() }
+            if let current = open {
+                if nearby(current) == drawnFrom { tellMachine(of: current) } else { redrawThread() }
+            }
 
         case .threadOpened(let snapshot):
             guard take(update) else { return }
@@ -751,9 +755,24 @@ final class LiveAppModel: AppModel {
         }
     }
 
+    private func nearby(_ current: OpenThread) -> ThreadsNearby {
+        ThreadsNearby(current.id, timeline: current.timeline, in: threads, answersPick: current.modelChange != nil)
+    }
+
+    /// The panels of the open thread's machine, as the list has the thread.
+    private func tellMachine(of current: OpenThread) {
+        let listed = self.listed(current.id)
+        terminals.update(threadID: current.id, terminals: nil, thread: listed)
+        machine.update(threadID: current.id, thread: listed, desktop: current.desktop, connection: connection)
+    }
+
+    /// Draws the open thread from all there is of it. Words that grow do not
+    /// come here (`liveWords`), and neither does a thread list that says
+    /// nothing new of it.
     private func redrawThread() {
         // The screen is drawn with all the words there are.
         liveWords?.show([:])
+        drawnFrom = open.map(nearby)
         guard let current = open else {
             thread = nil
             machine.update(threadID: nil, thread: nil, desktop: nil, connection: connection)
@@ -763,7 +782,6 @@ final class LiveAppModel: AppModel {
             return
         }
         let listed = self.listed(current.id)
-        terminals.update(threadID: current.id, terminals: nil, thread: listed)
         if let api = nano?.api {
             thumbnails.want(api: api, threadID: current.id, artifacts: current.timeline.artifacts)
         }
@@ -793,7 +811,7 @@ final class LiveAppModel: AppModel {
         next.entries = ThreadMapper.withChanges(next.entries, read: current.changes, mayAsk: awake && !next.turnOpen)
         next.arrival = arrival(in: next)
         if thread != next { thread = next }
-        machine.update(threadID: current.id, thread: listed, desktop: current.desktop, connection: connection)
+        tellMachine(of: current)
         scheduleRedraw(at: ThreadMapper.nextChange(inputs, now: now))
         // Last: stopping the watcher redraws again, without its samples.
         taskWatcher.update(
