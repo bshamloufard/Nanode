@@ -243,6 +243,7 @@ private struct ReadingPage: View {
     let startsAtEnd: Bool
 
     @State private var following = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if startsAtEnd {
@@ -257,7 +258,7 @@ private struct ReadingPage: View {
                             .transition(.opacity.combined(with: .offset(y: Spacing.s)))
                     }
                 }
-                .animation(Motion.pop(), value: following)
+                .animation(Motion.pop(reduced: reduceMotion), value: following)
         } else {
             ScrollView { page(Color.clear.frame(height: Spacing.l)) }
         }

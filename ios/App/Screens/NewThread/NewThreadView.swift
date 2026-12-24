@@ -25,6 +25,7 @@ struct NewThreadView: View {
     /// What is wrong with the connection, once it is worth a word.
     @State private var trouble: String?
     @Environment(PanelMotion.self) private var motion
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Choosing: Identifiable {
         case repo, model
@@ -87,7 +88,7 @@ struct NewThreadView: View {
         .safeAreaBar(edge: .bottom, spacing: 0) {
             composer
                 .floatingBarInset(onKeyboard: writing)
-                .animation(Motion.pop(), value: writing)
+                .animation(Motion.pop(reduced: reduceMotion), value: writing)
         }
         .onAppear(perform: chooseDefaultRepo)
         .onChange(of: motion.mainPanelDisplaced) { _, away in

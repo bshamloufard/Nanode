@@ -155,6 +155,7 @@ private struct ThreadBottomBar: View, Equatable {
     let stop: () -> Void
     let changeModel: (String, String?) -> Void
     let decide: (_ approvalID: String, _ approve: Bool) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// `page` is watched by itself.
     nonisolated static func == (a: ThreadBottomBar, b: ThreadBottomBar) -> Bool {
@@ -177,7 +178,7 @@ private struct ThreadBottomBar: View, Equatable {
             }
         }
         .floatingBarInset(onKeyboard: page.writing)
-        .animation(Motion.pop(), value: page.writing)
+        .animation(Motion.pop(reduced: reduceMotion), value: page.writing)
     }
 
     private var answers: Answers? {

@@ -28,7 +28,7 @@ enum Motion {
     }
 
     /// A smaller arrival: the toast.
-    static func pop(reduced: Bool = false) -> Animation {
+    static func pop(reduced: Bool) -> Animation {
         reduced ? .easeOut(duration: reducedDuration) : .spring(duration: 0.5, bounce: 0.3)
     }
 

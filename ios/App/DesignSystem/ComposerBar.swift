@@ -32,6 +32,7 @@ struct ComposerBar<Accessories: View>: View {
     @State private var draft = ""
     @Namespace private var bar
     @Environment(\.composerCover) private var cover
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var open: Bool { writing }
     private var text: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -67,7 +68,7 @@ struct ComposerBar<Accessories: View>: View {
         .allowsHitTesting(cover == .none)
         .padding(Layout.barInset)
         .floatingBar()
-        .animation(Motion.pop(), value: open)
+        .animation(Motion.pop(reduced: reduceMotion), value: open)
     }
 
     private var field: some View {
