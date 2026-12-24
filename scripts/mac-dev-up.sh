@@ -36,6 +36,7 @@
 #   NANODE_DEV_CONTAINER  the container's name (default nanode-dev)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. scripts/lib/common.sh
 REPO="$PWD"
 NAME="${NANODE_DEV_CONTAINER:-nanode-dev}"
 IMAGE=nanode-dev:local
@@ -44,7 +45,7 @@ STATE="$REPO/.nanode-dev"
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ]; }
 
 case "${1:-}" in
-  -h | --help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h | --help) print_help; exit 0 ;;
   --stop)
     running || { echo "$NAME is not running" >&2; exit 1; }
     docker stop -t 60 "$NAME" >/dev/null

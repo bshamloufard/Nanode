@@ -40,6 +40,8 @@
 #                       target/debug/nanode-control, built here)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. scripts/lib/common.sh
+. scripts/lib/dotenv.sh
 
 PORT="${NANODE_DEV_PORT:-8080}"
 RUN="${NANODE_DEV_RUN:-${TMPDIR:-/tmp}/nanode-dev}"
@@ -52,7 +54,7 @@ while [ $# -gt 0 ]; do
     --start) start=1 ;;
     --port) PORT="${2:?--port needs a number}"; shift ;;
     --port=*) PORT="${1#--port=}" ;;
-    -h | --help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) print_help; exit 0 ;;
     *) echo "unknown argument: $1 (see scripts/setup.sh --help)" >&2; exit 2 ;;
   esac
   shift
@@ -166,76 +168,6 @@ check_fake_stack() {
 
 # ---- With a .env: check it, and start the control plane only on --start --
 
-# dotenv_read <file>: reads <file> as the comment at the top says, into
-# DOTENV_NAMES and DOTENV_VALUES. Fails when a line is not NAME=value,
-# naming each such line by its number and the kind of thing wrong with it,
-# never by its content; DOTENV_BAD is how many there are.
-# (scripts/install-cron.sh has a copy of this function, word for word.)
-dotenv_read() {
-  local line n=0 name value why
-  local re_line='^([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
-  local re_double='^"([^"]*)"$'
-  local re_single="^'([^']*)'\$"
-  local re_quote="[\"']"
-  local re_quote_first="^[\"']"
-  local re_space_first='^[[:space:]]'
-  local re_space_last='[[:space:]]$'
-  local re_export='^export[[:space:]]'
-  local re_space_or_hash='[[:space:]#]'
-  DOTENV_NAMES=()
-  DOTENV_VALUES=()
-  DOTENV_BAD=0
-  while IFS= read -r line || [ -n "$line" ]; do
-    n=$((n + 1))
-    line="${line%$'\r'}"
-    [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
-    why=""
-    if ! [[ "$line" =~ $re_line ]]; then
-      if [[ "$line" != *=* ]]; then
-        why="no = in it"
-      elif [[ "$line" =~ $re_export ]]; then
-        why="export before the name"
-      elif [[ "$line" =~ $re_space_first ]]; then
-        why="space before the name"
-      elif [[ "${line%%=*}" =~ $re_space_last ]]; then
-        why="space around the ="
-      else
-        why="the name is not letters, digits and _, not starting with a digit"
-      fi
-    else
-      name="${BASH_REMATCH[1]}"
-      value="${BASH_REMATCH[2]}"
-      if [[ "$value" =~ $re_double ]] || [[ "$value" =~ $re_single ]]; then
-        value="${BASH_REMATCH[1]}"
-      elif [[ "$value" =~ $re_space_first ]]; then
-        why="space around the ="
-      elif [[ "$value" =~ $re_quote_first ]]; then
-        why="unbalanced quotes"
-      elif [[ "$value" =~ $re_space_or_hash ]]; then
-        why="a space, tab or # in a value without quotes"
-      elif [[ "$value" =~ $re_quote ]]; then
-        why="a quote inside a value without quotes"
-      fi
-    fi
-    if [ -n "$why" ]; then
-      echo "line $n of $1: $why" >&2
-      DOTENV_BAD=$((DOTENV_BAD + 1))
-      continue
-    fi
-    DOTENV_NAMES+=("$name")
-    DOTENV_VALUES+=("$value")
-  done <"$1"
-  [ "$DOTENV_BAD" = 0 ]
-}
-
-# Exports what dotenv_read read.
-dotenv_export() {
-  local i
-  for i in "${!DOTENV_NAMES[@]}"; do
-    export "${DOTENV_NAMES[$i]}=${DOTENV_VALUES[$i]}"
-  done
-}
-
 env_file_path() { [ "$mode" != fake ] && [ -f .env ]; }
 
 # The NEEDS_FROM_OWNER.md item that supplies a variable.
@@ -243,7 +175,6 @@ owner_item() {
   case "$1" in
     DAYTONA_SNAPSHOTS) echo "3 (a VM snapshot in the Daytona account)" ;;
     DAYTONA_*) echo "1 (a Daytona account and API key)" ;;
-    ANTHROPIC_*) echo "4 (an Anthropic API key)" ;;
     SUPABASE_SECRET_KEY) echo "17 (Supabase's secret key, for deleting sign-ins)" ;;
     DATABASE_*|SUPABASE_*|S3_*) echo "7 (a Supabase project)" ;;
     PORT|PUBLIC_BASE_URL) echo "8 (a Railway project for the control plane)" ;;

@@ -12,6 +12,7 @@
 # (scripts/dev-db.sh starts it if it is not running).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. scripts/lib/image.sh
 
 TAG="${1:-nanode-control:dev}"
 DOCKERFILE=images/control/Dockerfile
@@ -31,8 +32,7 @@ grep -E '^FROM ' "$DOCKERFILE" | awk '{print $2}' | while read -r ref; do
   fi
 done
 
-args=(-f "$DOCKERFILE" -t "$TAG")
-[ -n "${NANODE_BUILD_NETWORK:-}" ] && args+=(--network "$NANODE_BUILD_NETWORK")
+build_args "$DOCKERFILE" "$TAG"
 # The Dockerfile uses no mounts (Railway's builder refuses them), so a CA
 # bundle reaches the build stage as a file in the build context, there only
 # while the image builds.
@@ -41,16 +41,8 @@ if [ -n "${NANODE_BUILD_CA_BUNDLE:-}" ]; then
   cp -- "$NANODE_BUILD_CA_BUNDLE" "$EXTRA_CA"
   trap 'rm -f "$EXTRA_CA"' EXIT
 fi
-for v in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy CARGO_BUILD_JOBS; do
-  [ -n "${!v:-}" ] && args+=(--build-arg "$v=${!v}")
-done
 DOCKER_BUILDKIT=1 docker build "${args[@]}" .
 rm -f "$EXTRA_CA"
-
-fail=0
-result() { # result <description> <0 or not>
-  if [ "$2" = 0 ]; then echo "ok    $1"; else echo "FAIL  $1"; fail=1; fi
-}
 
 # Everything this script makes is removed on exit.
 container="" db_name="" scratch="$(mktemp -d)" daytona_pid=""
@@ -65,8 +57,8 @@ trap cleanup EXIT
 
 # --- What the image is
 user="$(docker image inspect -f '{{.Config.User}}' "$TAG")"
-[ -n "$user" ] && [ "${user%%:*}" != 0 ] && [ "${user%%:*}" != root ]
-result "the image's user is not root ($user)" $?
+not_root() { case "${1%%:*}" in '' | 0 | root) return 1 ;; esac; }
+verify "the image's user is not root ($user)" not_root "$user"
 
 docker create --name "nanode-control-check-$$" "$TAG" >/dev/null
 container="nanode-control-check-$$"
@@ -148,15 +140,12 @@ result "the service starts on the dev database and answers /healthz" $healthy
 pid="$(docker inspect -f '{{.State.Pid}}' "$container")"
 uid="$(awk '/^Uid:/ {print $2}' "/proc/$pid/status" 2>/dev/null || true)"
 [ -n "$uid" ] || uid="$(docker top "$container" -o uid,comm 2>/dev/null | awk '$2 == "nanode-control" {print $1}' || true)"
-[ -n "$uid" ] && [ "$uid" != 0 ] && [ "$uid" != root ]
-result "it runs as uid ${uid:-?}, not root" $?
+verify "it runs as uid ${uid:-?}, not root" not_root "$uid"
 migrated="$(psql -X -At "$DB_URL" -c "select count(*) from _sqlx_migrations where success" 2>/dev/null || echo 0)"
-[ "$migrated" = "$(ls supabase/migrations/*.sql | wc -l)" ]
-result "it applied the migrations it carries ($migrated)" $?
+verify "it applied the migrations it carries ($migrated)" test "$migrated" -eq "$(ls supabase/migrations/*.sql | wc -l)"
 docker stop -t 10 "$container" >/dev/null
-[ "$(docker inspect -f '{{.State.ExitCode}}' "$container")" = 0 ]
-result "it stops cleanly on SIGTERM" $?
+verify "it stops cleanly on SIGTERM" test "$(docker inspect -f '{{.State.ExitCode}}' "$container")" = 0
 
 size="$(docker image inspect -f '{{.Size}}' "$TAG")"
 echo "size  $(( size / 1000000 )) MB ($size bytes)"
-[ "$fail" = 0 ] && echo "image $TAG is laid out as expected" || { echo "image $TAG failed its checks" >&2; exit 1; }
+finish_checks "$TAG"

@@ -16,33 +16,27 @@
 # emulation, which is slow.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. scripts/lib/image.sh
 
 TAG="${1:-nanode-sandbox:dev}"
 PLATFORM=linux/amd64
-args=(--platform "$PLATFORM" -f images/sandbox/Dockerfile -t "$TAG" --build-arg "NANODE_BASE_IMAGE=$TAG")
+build_args images/sandbox/Dockerfile "$TAG"
+args+=(--platform "$PLATFORM" --build-arg "NANODE_BASE_IMAGE=$TAG")
 [ -n "${NANODE_IMAGE_SOURCE:-}" ] && args+=(--label "org.opencontainers.image.source=$NANODE_IMAGE_SOURCE")
 [ -n "${NANODE_IMAGE_REVISION:-}" ] && args+=(--label "org.opencontainers.image.revision=$NANODE_IMAGE_REVISION")
-[ -n "${NANODE_BUILD_NETWORK:-}" ] && args+=(--network "$NANODE_BUILD_NETWORK")
 [ -n "${NANODE_BUILD_CA_BUNDLE:-}" ] && args+=(--secret "id=extra_ca,src=${NANODE_BUILD_CA_BUNDLE}")
-for v in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy CARGO_BUILD_JOBS; do
-  [ -n "${!v:-}" ] && args+=(--build-arg "$v=${!v}")
-done
 DOCKER_BUILDKIT=1 docker build "${args[@]}" .
 
-fail=0
 arch="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$TAG")"
-if [ "$arch" = "$PLATFORM" ]; then echo "ok    the image is for $PLATFORM"; else echo "FAIL  the image is for $arch, not $PLATFORM"; fail=1; fi
+if [ "$arch" = "$PLATFORM" ]; then result "the image is for $PLATFORM" 0; else result "the image is for $arch, not $PLATFORM" 1; fi
 if [ -n "${NANODE_IMAGE_SOURCE:-}" ]; then
   label="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.source"}}' "$TAG")"
-  if [ "$label" = "$NANODE_IMAGE_SOURCE" ]; then echo "ok    it names its source ($label)"; else echo "FAIL  its source label is \"$label\""; fail=1; fi
+  if [ "$label" = "$NANODE_IMAGE_SOURCE" ]; then result "it names its source ($label)" 0; else result "its source label is \"$label\"" 1; fi
 fi
 check() { # check <description> <command...>   passes when the command succeeds
-  local what="$1"; shift
-  if docker run --rm --platform "$PLATFORM" --network none --entrypoint /bin/bash "$TAG" -c "$*" >/dev/null 2>&1; then
-    echo "ok    $what"
-  else
-    echo "FAIL  $what"; fail=1
-  fi
+  local what="$1" status=0; shift
+  docker run --rm --platform "$PLATFORM" --network none --entrypoint /bin/bash "$TAG" -c "$*" >/dev/null 2>&1 || status=$?
+  result "$what" "$status"
 }
 check "the daemon runs"                       '/opt/nanode/bin/nanoded --version'
 check "the harness runs"                      '/opt/nanode/pi/node_modules/.bin/pi --version'
@@ -87,13 +81,10 @@ as_agent "Chromium runs on the display"       'chromium --no-sandbox --no-first-
 # is what the daemon does at start with NANODE_FIREWALL=metadata. These run
 # as root in a container with a network, most with NET_ADMIN.
 check_net() { # check_net <description> <docker run options> <command>
-  local what="$1" opts="$2"; shift 2
+  local what="$1" opts="$2" status=0; shift 2
   # shellcheck disable=SC2086
-  if docker run --rm --platform "$PLATFORM" $opts --user root --entrypoint /bin/bash "$TAG" -c "$*" >/dev/null 2>&1; then
-    echo "ok    $what"
-  else
-    echo "FAIL  $what"; fail=1
-  fi
+  docker run --rm --platform "$PLATFORM" $opts --user root --entrypoint /bin/bash "$TAG" -c "$*" >/dev/null 2>&1 || status=$?
+  result "$what" "$status"
 }
 # fw adds the rules; probe <host> <port> prints how a TCP connection ends
 # within two seconds: connected, or the error's name.
@@ -166,4 +157,4 @@ check_net "with the ports, applying twice leaves one set" '--cap-add NET_ADMIN' 
 check_net "the agent user cannot remove the ports rule" '--cap-add NET_ADMIN' "$ports"' listen 2280 && fwp && ! sudo -n -u agent nft delete table inet nanode && ! sudo -n -u agent nft flush ruleset && test "$(as agent 127.0.0.1 2280)" = ConnectionRefusedError'
 check_net "ports with no agent user fail and say why" '--cap-add NET_ADMIN' "$ports"' mv /etc/nanode/agent-user /etc/nanode/agent-user.off && out=$(fwp 2>&1); test $? -ne 0 && echo "$out" | grep -q "no agent user"'
 check "no setuid file beyond the stock ones" 'test -z "$(find / -xdev -perm -4000 -type f 2>/dev/null | grep -Ev "^/usr/(bin/(su|sudo|mount|umount|passwd|chsh|chfn|gpasswd|newgrp)|lib/openssh/ssh-keysign|lib/dbus-1.0/dbus-daemon-launch-helper)$")"'
-[ "$fail" = 0 ] && echo "image $TAG is laid out as expected" || { echo "image $TAG failed its checks" >&2; exit 1; }
+finish_checks "$TAG"

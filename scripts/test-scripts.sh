@@ -53,6 +53,13 @@ alive() {
   [ -n "$state" ] && [ "${state#Z}" = "$state" ]
 }
 dead() { ! alive "$1"; }
+# copy_script <directory> <name>: puts scripts/<name> and what the scripts
+# share (scripts/lib) into a stand-in repository.
+copy_script() {
+  mkdir -p "$1/scripts"
+  cp -R "$REPO/scripts/lib" "$1/scripts/"
+  cp "$REPO/scripts/$2" "$1/scripts/$2"
+}
 
 # ---- dev-up.sh -------------------------------------------------------
 
@@ -63,7 +70,7 @@ dead() { ! alive "$1"; }
 devtree() {
   local d="$1"
   mkdir -p "$d/scripts" "$d/harness/node_modules/.bin" "$d/supabase/local" "$d/target/debug" "$d/stubs" "$d/log"
-  cp "$REPO/scripts/dev-up.sh" "$d/scripts/dev-up.sh"
+  copy_script "$d" dev-up.sh
   : >"$d/supabase/local/auth.sql"
   printf '#!/bin/sh\nexit 0\n' >"$d/harness/node_modules/.bin/pi"
   printf '#!/bin/sh\nexit 0\n' >"$d/stubs/cargo"
@@ -187,7 +194,7 @@ runtree() {
 }
 d="$TMP/s1"
 mkdir -p "$d/scripts"
-cp "$REPO/scripts/setup.sh" "$d/scripts/setup.sh"
+copy_script "$d" setup.sh
 setup_env() {
   status=0
   (cd "$d" && NANODE_DEV_RUN="$1" timeout 30 bash scripts/setup.sh env) >"$d/out" 2>&1 </dev/null || status=$?
@@ -222,7 +229,7 @@ echo "== setup.sh and .env"
 # toolchain and a control plane that prints what it was given.
 d="$TMP/s2"
 mkdir -p "$d/scripts" "$d/stubs"
-cp "$REPO/scripts/setup.sh" "$d/scripts/setup.sh"
+copy_script "$d" setup.sh
 cp "$REPO/rust-toolchain.toml" "$d/"
 echo .env >"$d/.gitignore"
 git -C "$d" init -q
@@ -333,7 +340,7 @@ echo "== install-cron.sh --env-file"
 # is given (arguments and standard input) goes to a log.
 d="$TMP/i1"
 mkdir -p "$d/scripts/cron" "$d/stubs"
-cp "$REPO/scripts/install-cron.sh" "$d/scripts/install-cron.sh"
+copy_script "$d" install-cron.sh
 : >"$d/scripts/cron/install.sql"
 cat >"$d/stubs/psql" <<EOF
 #!/bin/sh
@@ -384,10 +391,11 @@ check "  saying why" has "$d/out" "psql 16 or newer is needed"
 # each names the program.
 check "  in the shell's words" has "$d/out" "$d/stubs/psql: "
 mv "$d/psql.good" "$d/stubs/psql"
-# One reader: the copy in install-cron.sh is setup.sh's, word for word.
-reader() { awk '/^dotenv_read\(\) \{/,/^\}/' "$1"; }
+# One reader: both take it from scripts/lib/dotenv.sh, and nothing else
+# defines one.
 check "install-cron.sh reads a file as setup.sh does" \
-  test -n "$(reader "$REPO/scripts/setup.sh")" -a "$(reader "$REPO/scripts/setup.sh")" = "$(reader "$REPO/scripts/install-cron.sh")"
+  test "$(grep -lE '^dotenv_read\(\)' "$REPO"/scripts/*.sh "$REPO"/scripts/lib/*.sh)" = "$REPO/scripts/lib/dotenv.sh" \
+  -a "$(grep -lE '^\. .*scripts/lib/dotenv\.sh"?$' "$REPO"/scripts/*.sh | wc -l)" -eq 2
 
 # ---- demo.sh ------------------------------------------------------------
 
@@ -398,7 +406,7 @@ echo "== demo.sh"
 # so demo.sh waits for it.
 d="$TMP/m1"
 mkdir -p "$d/scripts" "$d/tmp"
-cp "$REPO/scripts/demo.sh" "$d/scripts/demo.sh"
+copy_script "$d" demo.sh
 cat >"$d/scripts/setup.sh" <<EOF
 #!/usr/bin/env bash
 [ "\${1:-}" = env ] && exit 1
@@ -458,7 +466,7 @@ echo "== check-readme.sh"
 # their own in the repository meanwhile, with awkward names.
 d="$TMP/c1"
 mkdir -p "$d/scripts"
-cp "$REPO/scripts/check-readme.sh" "$d/scripts/check-readme.sh"
+copy_script "$d" check-readme.sh
 cat >"$d/README.md" <<'EOF'
 # A repository
 
@@ -477,7 +485,7 @@ EOF
 : >"$d/a"
 : >"$d/b"
 git -C "$d" init -q
-git -C "$d" add README.md a b scripts/check-readme.sh
+git -C "$d" add README.md a b scripts
 git -C "$d" -c user.name=test -c user.email=test@example.invalid commit -q -m start
 : >"$d/untracked-before"
 cat >"$d/developer.sh" <<EOF
@@ -506,7 +514,7 @@ echo "== daytona-snapshot.sh"
 # arguments, then runs the real curl.
 d="$TMP/s1"
 mkdir -p "$d/scripts" "$d/stubs"
-cp "$REPO/scripts/daytona-snapshot.sh" "$d/scripts/daytona-snapshot.sh"
+copy_script "$d" daytona-snapshot.sh
 printf '#!/bin/sh\necho "$*" >>"%s/curl-args"\nexec %s "$@"\n' "$d" "$(command -v curl)" >"$d/stubs/curl"
 chmod 755 "$d/stubs/curl"
 cat >"$d/daytona.py" <<'EOF'
