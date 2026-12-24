@@ -37,6 +37,11 @@ pub struct Timing {
     pub connect_timeout: Duration,
     /// Deadline for `welcome` after `hello`.
     pub welcome_timeout: Duration,
+    /// Deadline for one message to go into the socket. While a send waits
+    /// nothing is read and no ping is counted, so a network that stalls
+    /// without breaking would otherwise hold the connection, and with it
+    /// the abort of a run nobody can reach, for as long as TCP retries.
+    pub send_timeout: Duration,
 }
 
 impl Default for Timing {
@@ -47,9 +52,13 @@ impl Default for Timing {
             backoff_max: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(20),
             welcome_timeout: Duration::from_secs(30),
+            send_timeout: Duration::from_secs(30),
         }
     }
 }
+
+/// How long what is still queued when the daemon stops may take to go out.
+const LAST_WORDS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How the daemon ends.
 #[derive(Debug, PartialEq, Eq)]
@@ -75,6 +84,8 @@ pub struct Daemon {
     had_session_file: bool,
     /// Whether this process has had a `welcome`.
     welcomed: bool,
+    /// Raised when the connection is to close for good: the core has
+    /// stopped, and what it had to say is queued.
     shutdown: watch::Receiver<bool>,
     /// The daemon's core, which owns everything but the socket.
     core: mpsc::UnboundedSender<Msg>,
@@ -253,10 +264,16 @@ impl Daemon {
         if self.core.send(Msg::Hello(state_tx)).is_err() {
             return Ended::Shutdown;
         }
-        let Ok(state) = state_rx.await else {
+        // A core that is stopping does not answer.
+        let state = tokio::select! {
+            state = state_rx => state,
+            _ = self.shutdown.wait_for(|stop| *stop) => return Ended::Shutdown,
+        };
+        let Ok(state) = state else {
             return Ended::Shutdown;
         };
-        if let Err(e) = send_json(&mut ws, &messages::hello(self.boot_id, start, state)).await {
+        let hello = messages::hello(self.boot_id, start, state);
+        if let Err(e) = send_json(&mut ws, &hello, self.timing.send_timeout).await {
             return Ended::Failed(format!("sending hello: {e}"));
         }
 
@@ -367,7 +384,7 @@ impl Daemon {
                 },
                 out = link.recv() => match out {
                     Some(out) => {
-                        if let Err(e) = send_json(ws, &out).await {
+                        if let Err(e) = send_json(ws, &out, self.timing.send_timeout).await {
                             return closed_or_failed(ws, format!("sending: {e}")).await;
                         }
                     }
@@ -378,12 +395,13 @@ impl Daemon {
                 },
                 Some(out) = terminals.recv() => match out {
                     LinkOut::Text(msg) => {
-                        if let Err(e) = send_json(ws, &msg).await {
+                        if let Err(e) = send_json(ws, &msg, self.timing.send_timeout).await {
                             return closed_or_failed(ws, format!("sending: {e}")).await;
                         }
                     }
                     LinkOut::Frame(frame, counted) => {
-                        let sent = ws.send(Message::Binary(Bytes::from(frame))).await;
+                        let sent =
+                            send(ws, Message::Binary(Bytes::from(frame)), self.timing.send_timeout).await;
                         terminals.sent(counted);
                         if let Err(e) = sent {
                             return closed_or_failed(ws, format!("sending a terminal frame: {e}")).await;
@@ -395,16 +413,20 @@ impl Daemon {
                         return Ended::Failed("two pings went unanswered".to_owned());
                     }
                     unanswered_pings += 1;
-                    if let Err(e) = ws.send(Message::Ping(Bytes::new())).await {
+                    if let Err(e) = send(ws, Message::Ping(Bytes::new()), self.timing.send_timeout).await {
                         return closed_or_failed(ws, format!("sending ping: {e}")).await;
                     }
                 }
                 _ = self.shutdown.wait_for(|stop| *stop) => {
-                    // What the core queued (such as the answer to
-                    // `shutdown`) goes out first.
-                    while let Ok(out) = link.try_recv() {
-                        let _ = send_json(ws, &out).await;
-                    }
+                    // What the core queued (such as how its tasks ended)
+                    // goes out first.
+                    let last_words = async {
+                        while let Ok(out) = link.try_recv() {
+                            send_json(ws, &out, LAST_WORDS_TIMEOUT).await?;
+                        }
+                        Ok::<_, String>(())
+                    };
+                    let _ = tokio::time::timeout(LAST_WORDS_TIMEOUT, last_words).await;
                     close_quietly(ws).await;
                     return Ended::Shutdown;
                 }
@@ -424,9 +446,18 @@ impl Credential {
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn send_json<T: serde::Serialize>(ws: &mut Ws, message: &T) -> Result<(), String> {
+async fn send_json<T: serde::Serialize>(ws: &mut Ws, message: &T, limit: Duration) -> Result<(), String> {
     let text = serde_json::to_string(message).map_err(|e| e.to_string())?;
-    ws.send(Message::text(text)).await.map_err(|e| e.to_string())
+    send(ws, Message::text(text), limit).await
+}
+
+/// Sends one message within `limit`. A message cut off by the limit may be
+/// partly on the wire: the connection is of no more use.
+async fn send(ws: &mut Ws, message: Message, limit: Duration) -> Result<(), String> {
+    match tokio::time::timeout(limit, ws.send(message)).await {
+        Ok(sent) => sent.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("nothing went out for {} s", limit.as_secs_f32())),
+    }
 }
 
 /// A send failed: the control plane may have closed the connection with a
@@ -544,6 +575,125 @@ mod tests {
         let request = ws_request(&url, "nanode-dummy-t").expect("request");
         assert!(!request.uri().to_string().contains("nanode-dummy-t"));
         assert_eq!(request.headers()[AUTHORIZATION], "Bearer nanode-dummy-t");
+    }
+
+    /// A control plane whose network stalls after `welcome`: it reads
+    /// nothing more and closes nothing.
+    async fn stalled_control_plane() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("a connection");
+            let mut ws = tokio_tungstenite::accept_async(stream).await.expect("handshake");
+            ws.next().await.expect("hello").expect("hello");
+            let welcome = serde_json::json!({
+                "t": "welcome",
+                "protocol": 1,
+                "thread_id": Uuid::new_v4(),
+                "session_token": "nanode-dummy-session",
+                "proxy_token": "nanode-dummy-proxy",
+                "git_token": "nanode-dummy-git",
+                "acked_event_n": 0,
+                "resolved_approvals": [],
+                "config": {
+                    "model": "nanode-test-model",
+                    "models": [],
+                    "limits": {},
+                    "git_user": {"name": "Nanode Test", "email": "agent@nanode.test"},
+                    "git_proxy_url": "http://127.0.0.1:1/",
+                },
+            });
+            ws.send(Message::text(welcome.to_string()))
+                .await
+                .expect("welcome");
+            std::future::pending::<()>().await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_takes_nothing_more_is_given_up() {
+        let addr = stalled_control_plane().await;
+        let home = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir(home.path().join("run")).expect("run");
+        let boot_file = home.path().join("boot.json");
+        let boot = serde_json::json!({
+            "control_url": format!("http://{addr}"),
+            "boot_token": "nanode-dummy-boot",
+            "thread_id": Uuid::new_v4(),
+        });
+        std::fs::write(&boot_file, boot.to_string()).expect("boot file");
+        let terms = Terminals::new(
+            crate::users::Runner::new(None),
+            home.path(),
+            home.path().to_path_buf(),
+            std::sync::Arc::new(Vec::new),
+            Duration::from_secs(1),
+        );
+        let (_stop, shutdown) = watch::channel(false);
+        let (core, mut to_core) = mpsc::unbounded_channel();
+        let daemon = Daemon::start(
+            boot_file,
+            home.path().to_path_buf(),
+            Uuid::new_v4(),
+            Timing {
+                send_timeout: Duration::from_millis(500),
+                ..Timing::default()
+            },
+            shutdown,
+            core,
+            terms,
+        )
+        .await;
+
+        let given_up = async {
+            let mut _link = None;
+            while let Some(msg) = to_core.recv().await {
+                match msg {
+                    Msg::Hello(reply) => {
+                        let _ = reply.send(hello_state());
+                    }
+                    Msg::Connected { link, .. } => {
+                        // Far more than the sockets' buffers take.
+                        for n in 0..64 {
+                            let _ = link.send(large_event(n));
+                        }
+                        _link = Some(link);
+                    }
+                    Msg::Disconnected => return,
+                    _ => {}
+                }
+            }
+        };
+        tokio::select! {
+            exit = daemon.run() => panic!("the daemon ended: {exit:?}"),
+            r = tokio::time::timeout(Duration::from_secs(20), given_up) => {
+                assert!(r.is_ok(), "the send never gave up");
+            }
+        }
+    }
+
+    fn hello_state() -> crate::messages::HelloState {
+        crate::messages::HelloState {
+            harness: nanode_proto::Harness::Pi,
+            harness_version: String::new(),
+            last_input_seq: 0,
+            next_event_n: 1,
+            turn_id: None,
+            open_approvals: Vec::new(),
+            capabilities: Vec::new(),
+        }
+    }
+
+    /// An event of about a megabyte.
+    fn large_event(n: i64) -> DaemonToControl {
+        DaemonToControl::Event(nanode_proto::daemon::DaemonEvent {
+            n,
+            turn_id: None,
+            event_type: "notice".to_owned(),
+            ts: chrono::Utc::now(),
+            data: serde_json::json!({ "message": "x".repeat(1024 * 1024) }),
+        })
     }
 
     #[test]
