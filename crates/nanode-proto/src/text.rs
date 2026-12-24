@@ -65,25 +65,17 @@ pub fn tail_bytes(s: &str, max_bytes: usize) -> &str {
     &s[s.ceil_char_boundary(start)..]
 }
 
-/// The last `max_chars` characters of `s` (all of it when shorter).
-pub fn tail_chars(s: &str, max_chars: usize) -> &str {
-    let total = char_len(s);
-    if total <= max_chars {
-        return s;
-    }
-    match s.char_indices().nth(total - max_chars) {
-        Some((start, _)) => &s[start..],
-        None => "",
-    }
+/// Drop the start of `text` so that it is what [`tail_bytes`] keeps of it.
+pub fn keep_tail(text: &mut String, max_bytes: usize) {
+    let dropped = text.len() - tail_bytes(text, max_bytes).len();
+    text.drain(..dropped);
 }
 
-/// The streaming window of an open `tool_output` item: the last
-/// [`STREAM_WINDOW_BYTES`] of `s`, cut on a character boundary, and the number
-/// of characters cut off before it (the snapshot's `text_offset`).
-pub fn stream_window(s: &str) -> (&str, u64) {
-    let window = tail_bytes(s, STREAM_WINDOW_BYTES);
-    let cut = &s[..s.len() - window.len()];
-    (window, char_len(cut) as u64)
+/// The first line of `s` that is not blank, cut to `max_chars` characters;
+/// empty when every line is blank. For a program's message in a log or notice.
+pub fn first_line(s: &str, max_chars: usize) -> &str {
+    let line = s.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+    cut_to_chars(line, max_chars)
 }
 
 /// The text of a tool output as an event carries it: all of it when it fits
@@ -148,22 +140,22 @@ mod tests {
         assert_eq!(cut_to_chars(s, 0), "");
         assert_eq!(cut_to_chars(s, 4), "aé日🦀");
         assert_eq!(cut_to_chars(s, 9), s);
-        assert_eq!(tail_chars(s, 2), "🦀b");
-        assert_eq!(tail_chars(s, 0), "");
-        assert_eq!(tail_chars(s, 9), s);
     }
 
     #[test]
-    fn stream_window_counts_cut_characters() {
-        // 40 000 two-byte characters: 80 000 bytes.
-        let s = "é".repeat(40_000);
-        let (window, offset) = stream_window(&s);
-        assert!(window.len() <= STREAM_WINDOW_BYTES);
-        assert_eq!(window.len(), STREAM_WINDOW_BYTES);
-        assert_eq!(offset as usize + char_len(window), 40_000);
+    fn a_kept_tail_is_cut_in_place() {
+        for max_bytes in 0..=12 {
+            let mut text = "aé日🦀b".to_owned();
+            keep_tail(&mut text, max_bytes);
+            assert_eq!(text, tail_bytes("aé日🦀b", max_bytes));
+        }
+    }
 
-        let short = "日本語";
-        assert_eq!(stream_window(short), (short, 0));
+    #[test]
+    fn the_first_line_is_one_with_words() {
+        assert_eq!(first_line("\n  \nfatal: no\nhint", 500), "fatal: no");
+        assert_eq!(first_line("日本語\n", 2), "日本");
+        assert_eq!(first_line(" \n\n", 5), "");
     }
 
     #[test]

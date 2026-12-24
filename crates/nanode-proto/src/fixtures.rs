@@ -27,23 +27,24 @@ use crate::events::{Event, EventData, ItemDetail};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures");
 
-fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Every file under `dir`, each of which must have this extension.
+fn files(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) {
     let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
     for entry in entries {
         let path = entry.expect("dir entry").path();
         if path.is_dir() {
-            files(&path, out);
-        } else if path.extension().is_some_and(|e| e == "json") {
+            files(&path, extension, out);
+        } else if path.extension().is_some_and(|e| e == extension) {
             out.push(path);
         } else {
-            panic!("not a fixture: {}", path.display());
+            panic!("not a .{extension} file: {}", path.display());
         }
     }
 }
 
 fn all_fixtures() -> Vec<(String, Value)> {
     let mut paths = Vec::new();
-    files(Path::new(ROOT), &mut paths);
+    files(Path::new(ROOT), "json", &mut paths);
     paths.sort();
     paths
         .into_iter()
@@ -60,14 +61,20 @@ fn all_fixtures() -> Vec<(String, Value)> {
         .collect()
 }
 
-/// Read `json` as `T`, write it back, and require the same JSON.
+/// Read `json` as `T`, write it back, and require the same JSON: as a JSON
+/// value, and as text both with sorted keys (a tag after some of its fields)
+/// and as this crate writes it (the tag first).
 fn roundtrip<T: DeserializeOwned + Serialize>(json: &Value) -> Result<T, String> {
     let typed: T = serde_json::from_value(json.clone()).map_err(|e| format!("read: {e}"))?;
-    let back = serde_json::to_value(&typed).map_err(|e| format!("write: {e}"))?;
-    if &back != json {
-        return Err(format!(
-            "written back differently:\n  fixture: {json}\n  written: {back}"
-        ));
+    let written = serde_json::to_string(&typed).map_err(|e| format!("write: {e}"))?;
+    let read_text = |text: &str| serde_json::from_str::<T>(text).map_err(|e| format!("read text: {e}"));
+    for message in [&typed, &read_text(&json.to_string())?, &read_text(&written)?] {
+        let back = serde_json::to_value(message).map_err(|e| format!("write: {e}"))?;
+        if &back != json {
+            return Err(format!(
+                "written back differently:\n  fixture: {json}\n  written: {back}"
+            ));
+        }
     }
     Ok(typed)
 }
@@ -76,6 +83,10 @@ fn roundtrip<T: DeserializeOwned + Serialize>(json: &Value) -> Result<T, String>
 fn check_event_data(event_type: &str, data: &Value) -> Result<EventData, String> {
     let typed =
         EventData::from_parts(event_type, data.clone()).map_err(|e| format!("data of {event_type}: {e}"))?;
+    let borrowed = EventData::from_parts_ref(event_type, data).map_err(|e| format!("borrowed: {e}"))?;
+    if borrowed != typed {
+        return Err(format!("{event_type} read from borrowed data differs"));
+    }
     let (t, d) = typed.to_parts().map_err(|e| e.to_string())?;
     if t != event_type || &d != data {
         return Err(format!(
@@ -475,20 +486,17 @@ fn every_body_and_result_has_a_fixture() {
 
 #[test]
 fn every_enum_is_listed() {
-    let sources = [
-        include_str!("capsule.rs"),
-        include_str!("client/http.rs"),
-        include_str!("client/live.rs"),
-        include_str!("client/mod.rs"),
-        include_str!("client/ws.rs"),
-        include_str!("codes.rs"),
-        include_str!("common.rs"),
-        include_str!("daemon.rs"),
-        include_str!("events.rs"),
-    ];
+    let mut sources = Vec::new();
+    files(
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
+        "rs",
+        &mut sources,
+    );
     let mut declared = BTreeSet::new();
-    for source in sources {
-        for marker in ["string_enum! {", "tagged_union! {"] {
+    for path in sources {
+        let source =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        for marker in ["\nstring_enum! {", "\ntagged_union! {"] {
             for (at, _) in source.match_indices(marker) {
                 let rest = &source[at..];
                 let Some(start) = rest.find("pub enum ") else {

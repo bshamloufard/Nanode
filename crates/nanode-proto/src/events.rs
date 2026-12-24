@@ -1,11 +1,12 @@
 //! The event schema (`docs/contracts/events.md`): the durable event envelope,
-//! its typed view, items, ephemeral deltas and the snapshot of open items, and
-//! the rule for which events the daemon may write.
+//! its typed view, ephemeral deltas and the snapshot of open items. Items are
+//! in `item`, the rule for which events the daemon may write in `daemon_rules`.
+
+mod daemon_rules;
+mod item;
 
 use chrono::{DateTime, Utc};
-use serde::de::Error as _;
-use serde::ser::Error as _;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -16,6 +17,9 @@ use crate::common::{
     TurnStatus, TurnUsage,
 };
 use crate::macros::null_default;
+
+pub use daemon_rules::{DaemonEventVerdict, check_daemon_event};
+pub use item::*;
 
 /// A durable event as it is stored and forwarded (events.md, Envelope).
 ///
@@ -51,7 +55,7 @@ impl std::fmt::Debug for Event {
             .field("ts", &self.ts)
             .field("type", &self.event_type)
             .field("turn_id", &self.turn_id)
-            .field("data_bytes", &crate::macros::json_len(&self.data))
+            .field("data_bytes", &crate::json::encoded_len(&self.data).unwrap_or(0))
             .finish()
     }
 }
@@ -78,9 +82,9 @@ impl Event {
 
     /// The typed view of `type` and `data`. An unknown type is
     /// [`EventData::Unknown`]; a known type whose `data` does not match is an
-    /// error.
+    /// error. Copies only what the typed view keeps.
     pub fn parse(&self) -> Result<EventData, serde_json::Error> {
-        EventData::from_parts(&self.event_type, self.data.clone())
+        EventData::from_parts_ref(&self.event_type, &self.data)
     }
 }
 
@@ -151,14 +155,6 @@ tagged_union! {
     }
 }
 
-impl EventData {
-    /// Whether this is one of the two input types (`message.user`,
-    /// `trigger.received`).
-    pub fn is_input(&self) -> bool {
-        is_input_type(self.tag())
-    }
-}
-
 /// Whether an event type is an input (events.md, Conversation).
 pub fn is_input_type(event_type: &str) -> bool {
     matches!(event_type, "message.user" | "trigger.received")
@@ -199,40 +195,6 @@ string_enum! {
         /// Something went wrong and was handled.
         Warning => "warning",
         /// Something failed.
-        Error => "error",
-    }
-}
-
-string_enum! {
-    /// The channel a tool acts through.
-    pub enum ToolChannel {
-        /// A shell command.
-        Shell => "shell",
-        /// File reads and edits.
-        Files => "files",
-        /// The browser through DevTools.
-        Browser => "browser",
-        /// Screenshots, mouse and keyboard.
-        Pixels => "pixels",
-        /// The accessibility tree.
-        Accessibility => "accessibility",
-        /// Nanode's own tools.
-        Nanode => "nanode",
-        /// A subagent the call started (`run_subagent`).
-        Agent => "agent",
-        /// Anything else.
-        Other => "other",
-    }
-}
-
-string_enum! {
-    /// The status of a tool call.
-    pub enum ToolStatus {
-        /// Still running.
-        Running => "running",
-        /// Finished without error.
-        Ok => "ok",
-        /// Finished with an error.
         Error => "error",
     }
 }
@@ -320,130 +282,6 @@ pub struct ItemEvent {
     pub item: Item,
 }
 
-/// One visible step of a turn (events.md, Items).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Item {
-    /// Unique within the thread; at most 64 ASCII characters.
-    pub id: String,
-    /// One line for the UI. A reader that does not know the kind shows this.
-    pub title: String,
-    /// `kind` and the fields that go with it.
-    pub detail: ItemDetail,
-}
-
-impl Item {
-    /// The item's `kind`.
-    pub fn kind(&self) -> &str {
-        self.detail.tag()
-    }
-}
-
-impl Serialize for Item {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let (kind, payload) = self.detail.to_parts().map_err(S::Error::custom)?;
-        let mut object = match payload {
-            Value::Object(map) => map,
-            Value::Null => Map::new(),
-            _ => return Err(S::Error::custom("item payload is not an object")),
-        };
-        object.insert("id".into(), Value::String(self.id.clone()));
-        object.insert("kind".into(), Value::String(kind));
-        object.insert("title".into(), Value::String(self.title.clone()));
-        object.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for Item {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut object = Map::<String, Value>::deserialize(deserializer)?;
-        let mut take = |field: &'static str| match object.remove(field) {
-            Some(Value::String(s)) => Ok(s),
-            Some(_) => Err(D::Error::invalid_type(
-                serde::de::Unexpected::Other("non-string"),
-                &field,
-            )),
-            None => Err(D::Error::missing_field(field)),
-        };
-        let id = take("id")?;
-        let kind = take("kind")?;
-        let title = take("title")?;
-        let detail = ItemDetail::from_parts(&kind, Value::Object(object)).map_err(D::Error::custom)?;
-        Ok(Self { id, title, detail })
-    }
-}
-
-tagged_union! {
-    /// An item's `kind` and its extra fields. An unknown kind keeps its fields.
-    pub enum ItemDetail {
-        /// Text from the model. Title `Message`.
-        "agent_message" => AgentMessage(TextItem),
-        /// A summary of the model's thinking. Title `Thinking`.
-        "reasoning" => Reasoning(TextItem),
-        /// A tool call. Title chosen per tool.
-        "tool_call" => ToolCall(ToolCall),
-    }
-}
-
-/// The fields of an `agent_message` or `reasoning` item.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextItem {
-    /// The text; empty in `item.started`.
-    pub text: String,
-}
-
-/// The fields of a `tool_call` item.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ToolCall {
-    /// The tool's name.
-    pub tool: String,
-    /// The channel it acts through.
-    pub channel: ToolChannel,
-    /// Its input, as given to the tool.
-    pub input: Value,
-    /// `running` in `item.started`.
-    pub status: ToolStatus,
-    /// Its output; absent in `item.started`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<ToolOutput>,
-    /// The command's exit code, when it has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    /// The terminal the command ran in.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_id: Option<String>,
-    /// How long it ran; on completion.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
-    /// The subagent that made the call: the id of the `run_subagent` item
-    /// that owns it. Absent for the main agent's own calls.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_id: Option<String>,
-}
-
-/// A tool's output as an event carries it: at most 32 KiB, the first 8 KiB
-/// and the last 24 KiB (see [`crate::text::truncate_tool_output`]).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolOutput {
-    /// The text kept.
-    pub text: String,
-    /// Whether text was cut.
-    pub truncated: bool,
-    /// The real size of the whole output, in bytes.
-    pub total_bytes: u64,
-}
-
-impl ToolOutput {
-    /// The event form of a whole output.
-    pub fn from_full(full: &str) -> Self {
-        let (text, truncated) = crate::text::truncate_tool_output(full);
-        Self {
-            text,
-            truncated,
-            total_bytes: full.len() as u64,
-        }
-    }
-}
-
 /// `context.compacted`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextCompacted {
@@ -498,17 +336,7 @@ pub struct PushDefaultBranchDetails {
 impl PushDefaultBranchDetails {
     /// Read from an approval's `details`.
     pub fn from_details(details: &Map<String, Value>) -> Result<Self, serde_json::Error> {
-        serde_json::from_value(Value::Object(details.clone()))
-    }
-
-    /// As an approval's `details`.
-    pub fn to_details(&self) -> Map<String, Value> {
-        let mut map = Map::new();
-        map.insert("repo".into(), Value::String(self.repo.clone()));
-        map.insert("ref".into(), Value::String(self.git_ref.clone()));
-        map.insert("old_sha".into(), Value::String(self.old_sha.clone()));
-        map.insert("new_sha".into(), Value::String(self.new_sha.clone()));
-        map
+        Self::deserialize(details)
     }
 }
 
@@ -755,203 +583,10 @@ pub struct OpenItem {
     pub text_offset: u64,
 }
 
-/// The only event types the daemon may append (events.md, What the daemon may write).
-pub const DAEMON_WRITABLE_TYPES: &[&str] = &[
-    "turn.started",
-    "turn.completed",
-    "item.started",
-    "item.completed",
-    "input.consumed",
-    "input.cancelled",
-    "context.compacted",
-    "notice",
-    "terminal.opened",
-    "terminal.closed",
-    "desktop.state",
-    "task.started",
-    "task.ended",
-];
-
-/// Whether the daemon may append an event of this type.
-pub fn daemon_may_write(event_type: &str) -> bool {
-    DAEMON_WRITABLE_TYPES.contains(&event_type)
-}
-
-/// What a daemon event's `turn_id` must be.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TurnIdRule {
-    /// A new turn's id: absent from the log so far, with no turn open.
-    NewTurn,
-    /// The open turn.
-    OpenTurn,
-    /// The open turn, or absent.
-    OpenTurnOrAbsent,
-    /// Absent.
-    Absent,
-}
-
-/// The `turn_id` rule for a type the daemon may write, or `None` for any
-/// other type.
-pub fn daemon_turn_rule(event_type: &str) -> Option<TurnIdRule> {
-    Some(match event_type {
-        "turn.started" => TurnIdRule::NewTurn,
-        "turn.completed" | "item.started" | "item.completed" | "context.compacted" => TurnIdRule::OpenTurn,
-        "input.consumed" | "notice" | "terminal.opened" | "terminal.closed" | "desktop.state"
-        | "task.started" | "task.ended" => TurnIdRule::OpenTurnOrAbsent,
-        "input.cancelled" => TurnIdRule::Absent,
-        _ => return None,
-    })
-}
-
-/// What the control plane does with an event from the daemon.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DaemonEventVerdict {
-    /// Append it.
-    Append,
-    /// Its `turn_id` names a turn already closed: acknowledge and drop it.
-    Drop,
-    /// A type the daemon may not write, or a wrong `turn_id`: close the
-    /// socket with 4400.
-    Reject,
-}
-
-/// Check a daemon event against the thread's open turn (events.md, What the
-/// daemon may write).
-///
-/// `open_turn` is the thread's open turn. `turn_in_log` says whether a turn id
-/// already appears in the thread's log; a turn in the log that is not the open
-/// one is closed.
-pub fn check_daemon_event(
-    event_type: &str,
-    turn_id: Option<Uuid>,
-    open_turn: Option<Uuid>,
-    turn_in_log: impl Fn(Uuid) -> bool,
-) -> DaemonEventVerdict {
-    use DaemonEventVerdict::*;
-    let Some(rule) = daemon_turn_rule(event_type) else {
-        return Reject;
-    };
-    let Some(turn) = turn_id else {
-        return match rule {
-            TurnIdRule::OpenTurnOrAbsent | TurnIdRule::Absent => Append,
-            TurnIdRule::NewTurn | TurnIdRule::OpenTurn => Reject,
-        };
-    };
-    if open_turn == Some(turn) {
-        return match rule {
-            TurnIdRule::OpenTurn | TurnIdRule::OpenTurnOrAbsent => Append,
-            TurnIdRule::NewTurn | TurnIdRule::Absent => Reject,
-        };
-    }
-    if turn_in_log(turn) {
-        // A closed turn: whatever the type, the event is late, not wrong.
-        return Drop;
-    }
-    match rule {
-        TurnIdRule::NewTurn if open_turn.is_none() => Append,
-        _ => Reject,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    fn uuid(n: u128) -> Uuid {
-        Uuid::from_u128(n)
-    }
-
-    #[test]
-    fn allowlist_matches_rules() {
-        for t in DAEMON_WRITABLE_TYPES {
-            assert!(daemon_turn_rule(t).is_some(), "{t}");
-            assert!(EventData::KNOWN.contains(t), "{t}");
-        }
-        assert!(!daemon_may_write("message.user"));
-        assert!(!daemon_may_write("approval.requested"));
-        assert!(!daemon_may_write("git.pushed"));
-        assert!(!daemon_may_write("thread.spawned"));
-        assert!(daemon_may_write("task.started"));
-        assert!(daemon_may_write("task.ended"));
-        assert_eq!(daemon_turn_rule("thread.state"), None);
-    }
-
-    #[test]
-    fn daemon_event_checks() {
-        use DaemonEventVerdict::*;
-        let open = uuid(1);
-        let closed = uuid(2);
-        let fresh = uuid(3);
-        let in_log = |t: Uuid| t == open || t == closed;
-
-        assert_eq!(
-            check_daemon_event("turn.started", Some(fresh), None, in_log),
-            Append
-        );
-        assert_eq!(
-            check_daemon_event("turn.started", Some(fresh), Some(open), in_log),
-            Reject
-        );
-        assert_eq!(
-            check_daemon_event("turn.started", Some(open), Some(open), in_log),
-            Reject
-        );
-        assert_eq!(check_daemon_event("turn.started", None, None, in_log), Reject);
-        assert_eq!(
-            check_daemon_event("turn.started", Some(closed), None, in_log),
-            Drop
-        );
-
-        assert_eq!(
-            check_daemon_event("item.completed", Some(open), Some(open), in_log),
-            Append
-        );
-        assert_eq!(
-            check_daemon_event("item.completed", None, Some(open), in_log),
-            Reject
-        );
-        assert_eq!(
-            check_daemon_event("item.completed", Some(closed), Some(open), in_log),
-            Drop
-        );
-        assert_eq!(
-            check_daemon_event("item.completed", Some(fresh), Some(open), in_log),
-            Reject
-        );
-
-        assert_eq!(check_daemon_event("input.consumed", None, None, in_log), Append);
-        assert_eq!(
-            check_daemon_event("input.consumed", Some(open), Some(open), in_log),
-            Append
-        );
-        assert_eq!(
-            check_daemon_event("input.cancelled", None, Some(open), in_log),
-            Append
-        );
-        assert_eq!(
-            check_daemon_event("input.cancelled", Some(open), Some(open), in_log),
-            Reject
-        );
-        assert_eq!(check_daemon_event("notice", None, Some(open), in_log), Append);
-        assert_eq!(
-            check_daemon_event("desktop.state", Some(closed), None, in_log),
-            Drop
-        );
-        assert_eq!(check_daemon_event("task.started", None, None, in_log), Append);
-        assert_eq!(
-            check_daemon_event("task.ended", Some(open), Some(open), in_log),
-            Append
-        );
-        assert_eq!(
-            check_daemon_event("task.ended", Some(fresh), Some(open), in_log),
-            Reject
-        );
-        assert_eq!(check_daemon_event("thread.spawned", None, None, in_log), Reject);
-
-        assert_eq!(check_daemon_event("message.user", None, None, in_log), Reject);
-        assert_eq!(check_daemon_event("future.type", None, None, in_log), Reject);
-    }
 
     #[test]
     fn unknown_event_type_round_trips() {
@@ -991,33 +626,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_item_kind_keeps_its_fields() {
-        let raw = json!({"id": "it_9", "kind": "plan", "title": "Plan", "steps": ["a", "b"]});
-        let item: Item = serde_json::from_value(raw.clone()).unwrap();
-        assert_eq!(item.kind(), "plan");
-        assert_eq!(item.title, "Plan");
-        assert_eq!(serde_json::to_value(&item).unwrap(), raw);
-    }
-
-    #[test]
-    fn tool_output_from_full() {
-        let out = ToolOutput::from_full("hi");
-        assert_eq!(
-            out,
-            ToolOutput {
-                text: "hi".into(),
-                truncated: false,
-                total_bytes: 2
-            }
-        );
-        let big = "x".repeat(40_000);
-        let out = ToolOutput::from_full(&big);
-        assert!(out.truncated);
-        assert_eq!(out.total_bytes, 40_000);
-        assert_eq!(out.text.len(), 32 * 1024);
-    }
-
-    #[test]
     fn push_details_round_trip() {
         let d = PushDefaultBranchDetails {
             repo: "acme/web".into(),
@@ -1025,9 +633,9 @@ mod tests {
             old_sha: "1a2b".into(),
             new_sha: "9c1e".into(),
         };
-        assert_eq!(
-            PushDefaultBranchDetails::from_details(&d.to_details()).unwrap(),
-            d
-        );
+        let Value::Object(details) = serde_json::to_value(&d).unwrap() else {
+            panic!("not an object")
+        };
+        assert_eq!(PushDefaultBranchDetails::from_details(&details).unwrap(), d);
     }
 }
