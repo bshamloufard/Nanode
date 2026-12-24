@@ -143,11 +143,6 @@ public final class APIClient: Sendable {
         try await typed("GET", "/v1/threads/\(id)/artifacts/\(artifactID)/url")
     }
 
-    /// `GET /v1/threads/{id}/usage`.
-    public func threadUsage(_ id: UUIDString) async throws -> Usage {
-        try await typed("GET", "/v1/threads/\(id)/usage")
-    }
-
     /// `GET /v1/threads/{id}/files` (the workspace without `path`); needs an
     /// `active` thread.
     public func files(_ id: UUIDString, path: String? = nil) async throws -> FilesResponse {

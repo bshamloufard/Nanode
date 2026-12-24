@@ -14,9 +14,6 @@ public let eventsPageDefault = 500
 /// Largest `limit` of `GET …/events`.
 public let eventsPageMax = 2000
 
-/// More missing events than this and the server sends `resync` instead of replaying.
-public let maxReplayEvents: Int64 = 2000
-
 /// A thread as the API, `baseline` and `thread.patch` carry it (the
 /// contract's `Thread`; named so as not to clash with `Foundation.Thread`).
 public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {

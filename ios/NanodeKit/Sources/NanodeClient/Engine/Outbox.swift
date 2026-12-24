@@ -27,14 +27,16 @@ struct Outbox {
         var hasNewThreadID = false
     }
 
-    private(set) var rows: [OutboxRow]
+    private(set) var rows: [OutboxRow] = []
     private var deliveries: [String: Delivery] = [:]
 
-    init(rows: [OutboxRow] = []) {
-        self.rows = rows
-    }
-
     // MARK: - Rows
+
+    /// The rows as the store has them. A request that is out stays out: it
+    /// outlives the engine being stopped and started.
+    mutating func load(_ stored: [OutboxRow]) {
+        rows = stored
+    }
 
     func row(_ id: String) -> OutboxRow? {
         rows.first { $0.clientMsgID == id }

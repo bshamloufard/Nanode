@@ -6,7 +6,9 @@ import NanodeSync
 /// needs (the store, the outbox, the thread list, presence).
 ///
 /// One actor owns the socket. Everything the interface needs comes out of
-/// ``updates``; it never talks to the network itself.
+/// ``updates``; it never talks to the network itself. Here are its state, its
+/// lifecycle and what it emits; what it does is in the extensions beside this
+/// file, which is why the state is not `private`.
 ///
 /// **Updates.** ``updates`` makes a new subscriber on every access; each
 /// receives every update from then on, in order, unbuffered-dropping never.
@@ -132,7 +134,7 @@ public actor SyncEngine {
                 if let thread = row.thread, thread.state != .deleting { threads[row.id] = thread }
             }
             let (rows, skipped) = try store.outboxRowsReporting()
-            outbox = Outbox(rows: rows)
+            outbox.load(rows)
             for id in skipped {
                 emit(
                     .failure(
