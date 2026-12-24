@@ -25,7 +25,8 @@ struct TerminalPage: View {
         }
         .animation(Motion.swapIn, value: shell == nil)
         .modifier(MadeInTurn(id: thread.work.commands, document: $document) {
-            await .commands(thread.work.commands.map { CodeRun(command: $0.command ?? "", output: $0.output ?? "") })
+            let commands = thread.work.commands
+            return await .made { CodeDocument(commands.map { CodeRun(command: $0.command ?? "", output: $0.output ?? "") }) }
         })
     }
 }

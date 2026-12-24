@@ -113,21 +113,9 @@ nonisolated struct CodeDocument: Sendable {
     /// What the gutter makes room for.
     var lastLine: Int { firstLine + lineCount - 1 - firstNumbered }
 
-    /// A file of any size, made ready off the main thread.
-    static func file(_ text: String, language: CodeLanguage?, firstLine: Int = 1, under path: String? = nil) async -> CodeDocument {
-        await Task.detached(priority: .userInitiated) {
-            CodeDocument(file: text, language: language, firstLine: firstLine, under: path)
-        }.value
-    }
-
-    /// A diff of any size, made ready off the main thread.
-    static func diff(_ diff: DiffState) async -> CodeDocument {
-        await Task.detached(priority: .userInitiated) { CodeDocument(diff) }.value
-    }
-
-    /// What ran, made ready off the main thread.
-    static func commands(_ runs: [CodeRun]) async -> CodeDocument {
-        await Task.detached(priority: .userInitiated) { CodeDocument(runs) }.value
+    /// A document of any size, made ready off the main thread.
+    static func made(_ make: @escaping @Sendable () -> CodeDocument) async -> CodeDocument {
+        await Task.detached(priority: .userInitiated, operation: make).value
     }
 
     /// A file, or the part of it that starts at `firstLine`: its lines

@@ -62,8 +62,7 @@ private struct HeldMenu: ViewModifier {
     func body(content: Content) -> some View {
         if let menu {
             content.contextMenu {
-                if let wraps = menu.wraps { Toggle("Wrap lines", systemImage: "arrow.turn.down.left", isOn: wraps) }
-                if let copy = menu.copy { Button("Copy all", systemImage: "doc.on.doc", action: copy) }
+                CodeActions(wraps: menu.wraps, copy: menu.copy)
                 if let terminals = menu.terminals { TerminalChoices(terminal: terminals) }
             }
         } else {

@@ -63,7 +63,7 @@ struct FilesPage: View {
             return self.path = root
         }
         if case .success(.file(let path, _, let text?, _)) = answer {
-            document = await .file(text, language: CodeLanguage.of(fileName: path))
+            document = await .made { CodeDocument(file: text, language: .of(fileName: path)) }
         }
         withAnimation(Motion.swapIn) { listing = answer }
     }
@@ -152,9 +152,9 @@ private extension StepState {
     var document: CodeDocument {
         get async {
             guard case .file(let path, let text, let firstLine)? = StepEvidence.all(of: [.step(self)]).first else {
-                return await .commands([CodeRun(command: "", output: output ?? "")])
+                return await .made { CodeDocument([CodeRun(command: "", output: output ?? "")]) }
             }
-            return await .file(text, language: CodeLanguage.of(fileName: path), firstLine: firstLine, under: path)
+            return await .made { CodeDocument(file: text, language: .of(fileName: path), firstLine: firstLine, under: path) }
         }
     }
 }

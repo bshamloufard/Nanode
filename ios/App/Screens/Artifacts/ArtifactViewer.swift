@@ -161,11 +161,8 @@ private struct ArtifactText: View {
             }
         }
         .task(id: text) {
-            if diff {
-                let diff = await Task.detached(priority: .userInitiated) { DiffParser.parse(text) }.value
-                document = await .diff(diff)
-            } else {
-                document = await CodeDocument.file(text, language: CodeLanguage.of(fileName: name))
+            document = await .made { [name, text, diff] in
+                diff ? CodeDocument(DiffParser.parse(text)) : CodeDocument(file: text, language: .of(fileName: name))
             }
         }
     }

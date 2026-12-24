@@ -56,9 +56,7 @@ struct ChangesPage: View {
         .onChange(of: motion.isWhole) { _, on in if !on { whole = nil } }
         .modifier(Made(id: Shown(edits: thread.work.edits, changes: thread.work.changes, whole: whole), document: $document) {
             let work = thread.work, whole = whole
-            return await Task.detached(priority: .userInitiated) {
-                CodeDocument(whole.map { DiffState(files: $0.files) } ?? work.diff)
-            }.value
+            return await .made { CodeDocument(whole.map { DiffState(files: $0.files) } ?? work.diff) }
         })
     }
 }
