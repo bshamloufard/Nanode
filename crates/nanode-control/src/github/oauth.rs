@@ -178,16 +178,9 @@ async fn get<T: for<'de> Deserialize<'de>>(
 /// An answer's body as JSON, read up to [`MAX_ANSWER`] bytes: a longer
 /// body, or one that is not `T`, fails.
 async fn read_json<T: for<'de> Deserialize<'de>>(resp: reqwest::Response) -> Result<T, ReadError> {
-    use futures_util::StreamExt as _;
-    let mut body = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| ReadError::Failed)?;
-        if body.len() + chunk.len() > MAX_ANSWER {
-            return Err(ReadError::Failed);
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = super::read_up_to(resp, MAX_ANSWER)
+        .await
+        .ok_or(ReadError::Failed)?;
     serde_json::from_slice(&body).map_err(|_| ReadError::Failed)
 }
 
