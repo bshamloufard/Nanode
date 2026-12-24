@@ -105,8 +105,8 @@ Plain English. If a name needs "and", it is two things.
 
 Colour is in `ios/colour.md` and motion in `ios/motion.md`; this is the summary.
 
-- **A screen writes no numbers.** Corners, spacing, sizes and shadows are `Radius`, `Spacing`, `Layout`, `Elevation`
-  (`DesignSystem/Tokens.swift`); text is `.type(…)` (`Typography.swift`); colour is `Palette` and `Tone`; time is `Motion`.
+- **A screen writes no numbers.** Corners, spacing, sizes and shadows are `Radius`, `Spacing`, `Layout`, `elevation()`
+  (`DesignSystem/Tokens/Tokens.swift`); text is `.type(…)` (`Tokens/Typography.swift`); colour is `Palette` and `Tone`; time is `Motion`.
   A missing value is added there, with a sentence on what it is for.
 - **Every control is one of four:** action, icon button, row, bare pressable (`Buttons.swift`). They share one press.
 - **One component for each idea:** `EmptyState`, `GlassSheet`, `ScreenHeader`, `Toast`. A component takes values and closures and knows

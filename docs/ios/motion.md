@@ -13,9 +13,9 @@ what lands, leaves and unfolds in a thread.
    more than 60 Hz for its display links and its own animations.
 
 2. **A value that changes every frame is read only by what it moves.**
-   `SidebarTransition` moves both sides of the thread, its history and its
+   `PanelTransition` moves both sides of the thread, its history and its
    machine: it drives the blur, a side's transform and its opacities
-   directly from `SidebarMotion`. SwiftUI only hears when a side becomes
+   directly from `PanelSpring`. SwiftUI only hears when a side becomes
    visible, has settled, or is gone. What moves at the machine is in
    `MachineMotion.rows`, read only by the small views that place a row, a
    page or the glass; which row is open is a value of its own.
@@ -55,13 +55,13 @@ what lands, leaves and unfolds in a thread.
    `phaseAnimator`/`keyframeAnimator` that repeats updates the view graph on
    the main thread every frame it is on screen, so a swipe shares the main
    thread with a dot. The pulsing dot, the thinking shimmer and the status
-   mark are repeating `CAAnimation`s (`DesignSystem/Loops.swift`,
+   mark are repeating `CAAnimation`s (`DesignSystem/Motion/Loops.swift`,
    `StatusMarkView`): set up once, then no work per frame. A new looping
    indicator goes there too. Nothing loops while a thread is at rest.
 
 6. **Ask for the full rate only while a panel moves.** Core Animation lowers
    the rate as an animation slows, so a settle used to finish at 60 Hz.
-   `SidebarTransition` asks for the display's maximum for its spring and
+   `PanelTransition` asks for the display's maximum for its spring and
    fades, and `Frames` does for what folds, parts or grows. Each stops its
    display link once everything has settled.
 
@@ -90,7 +90,7 @@ what lands, leaves and unfolds in a thread.
 
 How a thread reads is decision
 [0034](../decisions/0034-ios-thread-as-a-story.md); the times and curves are
-in `DesignSystem/Motion.swift`.
+in `DesignSystem/Motion/Motion.swift`.
 
 10. **Out, then in.** What gives way is gone before what replaces it
     shows: marks (`.swap`), words (`.words`, out of focus and back), rows

@@ -6,7 +6,8 @@ edges, shadows, gradients and glass. Decision
 [0023](../decisions/0023-ios-colour-language.md) records what was decided and
 why; this document is how to work inside it.
 
-Every colour is written in one file, `ios/App/DesignSystem/Palette.swift`.
+Every colour is written in one file, `ios/App/DesignSystem/Tokens/Palette.swift`
+(what colours code is beside it, `Code/CodePalette.swift`, from the same values).
 If this document and that file disagree, the file is what ships: fix
 whichever is wrong.
 
@@ -60,7 +61,7 @@ Four solid greys, back to front.
 | Token | L | sRGB | What it is |
 |---|---|---|---|
 | `backdrop` | 0.115 | `#050505` | What panels slide over. The terminal is drawn on it. (The thread list has no place of its own: it sits on the main panel, blurred.) |
-| `background` | 0.145 | `#0A0A0A` | A panel or a system sheet. A well shows it through a card. |
+| `background` | 0.145 | `#0A0A0A` | A panel or a system sheet. |
 | `card` | 0.20 | `#161616` | A card on a panel. |
 | `raised` | 0.25 | `#222222` | One step nearer than a card: a text field, the user's own words, a thumbnail's plate. |
 
@@ -230,13 +231,9 @@ alone. `Color(hex:)` exists for sample content only.
   the edge of what its place cannot set apart by lightness. That is
   imagery, the machine's screen among it (its own colours could run
   into the place). White at 10%, one device pixel.
-- **Shadows** are cast only by what floats over content. There are two,
-  and each is two layers:
-
-  | Token | Under | Contact | Ambient |
-  |---|---|---|---|
-  | `.bar` | Floating bars, the toast | black 35%, radius 1, y 1 | black 32%, radius 12, y 6 |
-  | `.sheet` | A panel that slides over another | black 45%, radius 1, y 1 | black 45%, radius 28, y 12 |
+- **Shadows** are cast only by what floats over content: a floating bar, a
+  key's pad, the toast. There is one, `.elevation()`, and it is two layers:
+  contact (black 35%, radius 1, y 1) and ambient (black 32%, radius 12, y 6).
 
   Light comes from above, so both layers fall straight down. The tight
   one pins the edge to what is under it; the wide one says how far up the

@@ -37,7 +37,8 @@ nonisolated struct Damped: Sendable, Equatable {
     }
 }
 
-/// The display's frames, at its full rate, until it is stopped.
+/// The display's frames, at its full rate, for as long as this is held or
+/// until it is stopped.
 @MainActor
 final class Frames {
     private var link: CADisplayLink?
@@ -50,7 +51,7 @@ final class Frames {
     init(fromNow: Bool = false, _ step: @escaping (_ seconds: CGFloat) -> Void) {
         self.step = step
         if fromNow { last = CACurrentMediaTime() }
-        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        let link = CADisplayLink(target: Target(self), selector: #selector(Target.tick(_:)))
         link.preferredFrameRateRange = .full
         link.add(to: .main, forMode: .common)
         self.link = link
@@ -61,9 +62,23 @@ final class Frames {
         link = nil
     }
 
-    @objc private func tick(_ link: CADisplayLink) {
+    private func tick(_ link: CADisplayLink) {
         let seconds = last == 0 ? link.duration : min(max(0, link.targetTimestamp - last), 1 / 30)
         last = link.targetTimestamp
         step(seconds)
+    }
+
+    /// What the link holds in place of the frames themselves: a view that
+    /// goes in the middle of a move would leave them running for good.
+    @MainActor
+    private final class Target {
+        private weak var frames: Frames?
+
+        init(_ frames: Frames) { self.frames = frames }
+
+        @objc func tick(_ link: CADisplayLink) {
+            guard let frames else { return link.invalidate() }
+            frames.tick(link)
+        }
     }
 }
