@@ -73,8 +73,12 @@ struct RunWatch {
 }
 
 impl Handler for RunWatch {
-    fn record(&mut self, raw: &Value) {
-        self.printer.record(raw);
+    fn received(&mut self, text: &str) {
+        self.printer.received(text);
+    }
+
+    fn record(&mut self, record: &Value) {
+        self.printer.record(record);
     }
 
     fn delta(&mut self, log: &ThreadLog, delta: &Delta, outcome: &DeltaOutcome) {

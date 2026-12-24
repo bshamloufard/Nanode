@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use futures_util::{SinkExt as _, StreamExt as _};
-use nanode_proto::client::{ClientOp, ServerMsg, TermDetach, TermFrame, TermOpen, TermResize, close};
+use nanode_proto::client::{ClientOp, ServerMsg, TermDetach, TermFrame, TermOpen, TermResize};
 use nanode_proto::frame::FrameKind;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -39,8 +39,8 @@ use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 use crate::api::Api;
-use crate::client::{SILENCE_LIMIT, Ws, backoff, connect, refresh_delay, send, send_fresh_token};
-use crate::output::json_line;
+use crate::output::{json_frame, json_line};
+use crate::socket::{self, Reconnect, SILENCE_LIMIT, Ws, refresh_delay, send, send_fresh_token};
 use crate::tty;
 
 /// The key that leaves an interactive terminal: Ctrl-], as in telnet.
@@ -51,9 +51,6 @@ const DEFAULT_SIZE: (u16, u16) = (80, 24);
 
 /// The most terminal bytes one input frame carries (client-protocol.md).
 const MAX_INPUT_BYTES: usize = 64 * 1024;
-
-/// Connection attempts before giving up, while none has ever succeeded.
-const FIRST_CONNECT_ATTEMPTS: u32 = 6;
 
 /// What `nanode term` was asked to do.
 #[derive(Debug, Clone)]
@@ -106,7 +103,7 @@ pub async fn run(api: Api, options: TermOptions) -> anyhow::Result<ExitCode> {
 enum End {
     /// The command is done.
     Done(ExitCode),
-    /// The socket closed with this code (1006 when it just went away).
+    /// The socket closed with this code ([`socket::LOST`] when it just went away).
     Closed(u16),
 }
 
@@ -130,71 +127,30 @@ struct Term {
 impl Term {
     async fn run(&mut self) -> anyhow::Result<ExitCode> {
         let device_id = Uuid::new_v4();
-        let mut failures: u32 = 0;
-        let mut connected_once = false;
-        let mut unauthorized_in_a_row = 0;
+        let mut reconnect = Reconnect::new("a newer connection");
         loop {
-            let end = match connect(&self.api, device_id).await? {
-                Some(ws) => self.session(ws, &mut failures, &mut connected_once).await?,
-                None => End::Closed(1006),
+            let end = match socket::connect(&self.api, device_id).await? {
+                Some(ws) => self.session(ws, &mut reconnect).await?,
+                None => End::Closed(socket::LOST),
             };
-            let code = match end {
+            match end {
                 End::Done(code) => return Ok(code),
-                End::Closed(code) => code,
-            };
-            if !connected_once && failures + 1 >= FIRST_CONNECT_ATTEMPTS {
-                bail!("cannot connect to the control plane (last close code {code})");
+                End::Closed(code) => reconnect.closed(&self.api, code).await?,
             }
-            match code {
-                close::REPLACED => bail!("replaced by a newer connection (4409)"),
-                close::BAD_REQUEST => bail!("the control plane refused the connection request (4400)"),
-                close::ACCOUNT_DELETING => {
-                    let _ = self.api.sessions().lock().await.logout().await;
-                    bail!(
-                        "closed with 4403: the account is being deleted, or this account may not use \
-                         this control plane (NANODE_ALLOWED_USERS); signed out"
-                    )
-                }
-                close::UNAUTHORIZED => {
-                    unauthorized_in_a_row += 1;
-                    if unauthorized_in_a_row > 2 {
-                        bail!("the control plane keeps refusing the session (4401): run `nanode login`");
-                    }
-                    self.api.sessions().lock().await.refresh().await?;
-                    continue;
-                }
-                close::TOO_MANY_CONNECTIONS => failures = failures.max(5),
-                _ => {}
-            }
-            unauthorized_in_a_row = 0;
-            let delay = backoff(failures);
-            failures = failures.saturating_add(1);
-            tracing::debug!(code, ?delay, "reconnecting");
-            tokio::time::sleep(delay).await;
         }
     }
 
     /// One socket: `ready`, `term.open`, then bytes both ways until the
     /// command ends or the socket closes.
-    async fn session(
-        &mut self,
-        mut ws: Ws,
-        failures: &mut u32,
-        connected_once: &mut bool,
-    ) -> anyhow::Result<End> {
-        let ready = match next_text(&mut ws).await {
-            Ok(raw) => raw,
+    async fn session(&mut self, mut ws: Ws, reconnect: &mut Reconnect) -> anyhow::Result<End> {
+        let ready = match socket::ready(&mut ws).await? {
+            Ok(ready) => ready,
             Err(code) => return Ok(End::Closed(code)),
         };
-        if ready["op"] != "ready" {
-            bail!("the control plane did not start with ready: {ready}");
-        }
         self.record(&ready);
-        if *connected_once {
-            self.record(&json!({ "client": "reconnected", "attempts": *failures + 1 }));
+        if let Some(attempts) = reconnect.opened() {
+            self.record(&json!({ "client": "reconnected", "attempts": attempts }));
         }
-        *connected_once = true;
-        *failures = 0;
 
         let req_id = Uuid::new_v4().to_string();
         let (cols, rows) = self.size();
@@ -235,11 +191,10 @@ impl Term {
                     heard = Instant::now();
                     match frame {
                         Some(Ok(Message::Text(text))) => {
-                            let Ok(raw) = serde_json::from_str::<Value>(text.as_str()) else {
-                                continue;
-                            };
-                            self.record(&raw);
-                            match serde_json::from_value::<ServerMsg>(raw) {
+                            if self.options.json {
+                                json_frame(&text);
+                            }
+                            match serde_json::from_str::<ServerMsg>(&text) {
                                 Ok(ServerMsg::TermAttached(a)) if a.req_id == req_id => {
                                     channel = Some(a.channel);
                                     self.attached(&a.terminal_id);
@@ -282,7 +237,7 @@ impl Term {
                         }
                         // Pings are answered by the socket library.
                         Some(Ok(_)) => {}
-                        Some(Err(_)) | None => return Ok(End::Closed(1006)),
+                        Some(Err(_)) | None => return Ok(End::Closed(socket::LOST)),
                     }
                 }
                 chunk = input => match (chunk, channel) {
@@ -313,7 +268,7 @@ impl Term {
                     }
                     return Ok(End::Done(ExitCode::SUCCESS));
                 }
-                () = tokio::time::sleep_until(heard + SILENCE_LIMIT) => return Ok(End::Closed(1006)),
+                () = tokio::time::sleep_until(heard + SILENCE_LIMIT) => return Ok(End::Closed(socket::LOST)),
                 () = tokio::time::sleep(refresh_in) => send_fresh_token(&self.api, &mut ws).await?,
             }
         }
@@ -350,10 +305,10 @@ impl Term {
         }
     }
 
-    /// A server message as received, with `--json`.
-    fn record(&self, raw: &Value) {
+    /// `ready`, or a record of the client's own, with `--json`.
+    fn record(&self, record: &Value) {
         if self.options.json {
-            json_line(raw);
+            json_line(record);
         }
     }
 
@@ -370,25 +325,6 @@ impl Term {
             tty::size().unwrap_or(DEFAULT_SIZE)
         } else {
             DEFAULT_SIZE
-        }
-    }
-}
-
-/// The next text frame as JSON, or the close code.
-async fn next_text(ws: &mut Ws) -> Result<Value, u16> {
-    loop {
-        let next = tokio::time::timeout(SILENCE_LIMIT, ws.next())
-            .await
-            .map_err(|_| 1006u16)?;
-        match next {
-            Some(Ok(Message::Text(text))) => {
-                if let Ok(v) = serde_json::from_str(text.as_str()) {
-                    return Ok(v);
-                }
-            }
-            Some(Ok(Message::Close(frame))) => return Err(frame.map_or(1005, |f| u16::from(f.code))),
-            Some(Ok(_)) => {}
-            Some(Err(_)) | None => return Err(1006),
         }
     }
 }

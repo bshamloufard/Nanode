@@ -6,8 +6,9 @@
 //!
 //! - [`log::ThreadLog`]: one thread as a client holds it, with the `seq`,
 //!   delta and `rev` rules; pure state.
-//! - [`client::Connection`]: the socket, reconnects, resubscriptions,
-//!   token refresh and close codes, reporting to a [`client::Handler`].
+//! - [`client::Connection`]: following threads, with resubscriptions,
+//!   reporting to a [`client::Handler`]; [`socket`]: the socket itself,
+//!   reconnects, token refresh and close codes.
 //! - [`api::Api`]: the HTTP API; [`session::Sessions`]: Supabase sign-in.
 //! - [`output::Printer`]: output for people or `--json`.
 //! - [`term`]: a terminal in a thread's machine.
@@ -21,5 +22,6 @@ pub mod config;
 pub mod log;
 pub mod output;
 pub mod session;
+pub mod socket;
 pub mod term;
 pub mod tty;

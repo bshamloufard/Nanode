@@ -58,6 +58,15 @@ pub fn json(value: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Writes a text frame from the server as one line of JSON. One that is not
+/// JSON is ignored, as it is everywhere else.
+pub fn json_frame(text: &str) {
+    match serde_json::from_str::<Value>(text) {
+        Ok(value) => json_line(&value),
+        Err(e) => tracing::debug!(error = %e, "a text frame that is not JSON; ignored"),
+    }
+}
+
 /// Writes text to stdout as it is, with no newline of its own.
 pub fn raw_text(text: &str) -> std::io::Result<()> {
     let mut out = std::io::stdout().lock();
@@ -235,27 +244,27 @@ impl Printer {
                 kind: kind.clone(),
                 at_line_start: label.is_empty(),
             });
+            self.streamed.insert(item_id.to_owned());
         }
         let Some(s) = self.streaming.as_mut() else {
             return;
         };
-        let pad = if s.kind == DeltaKind::ToolOutput {
-            OUTPUT_INDENT
-        } else {
-            ""
-        };
-        let mut out = String::new();
-        for c in text.chars() {
-            if s.at_line_start {
-                out.push_str(pad);
+        if s.kind == DeltaKind::ToolOutput {
+            let mut indented = String::with_capacity(text.len() + OUTPUT_INDENT.len());
+            for piece in text.split_inclusive('\n') {
+                if s.at_line_start {
+                    indented.push_str(OUTPUT_INDENT);
+                }
+                indented.push_str(piece);
+                s.at_line_start = piece.ends_with('\n');
             }
-            out.push(c);
-            s.at_line_start = c == '\n';
+            let _ = raw_text(&indented);
+        } else {
+            if !text.is_empty() {
+                s.at_line_start = text.ends_with('\n');
+            }
+            let _ = raw_text(text);
         }
-        let mut stdout = std::io::stdout().lock();
-        let _ = write!(stdout, "{out}");
-        let _ = stdout.flush();
-        self.streamed.insert(item_id.to_owned());
     }
 
     /// One event, for people.
@@ -451,19 +460,25 @@ pub fn describe(event: &Event, parsed: Option<&EventData>) -> String {
 }
 
 impl Handler for Printer {
-    fn record(&mut self, raw: &Value) {
+    fn received(&mut self, text: &str) {
         if self.json {
-            json_line(raw);
+            json_frame(text);
+        }
+    }
+
+    fn record(&mut self, record: &Value) {
+        if self.json {
+            json_line(record);
             return;
         }
-        if let Some(kind) = raw["client"].as_str() {
+        if let Some(kind) = record["client"].as_str() {
             self.end_stream();
             let detail = match kind {
                 "gap" => format!(
                     "missed events {} to {}; resubscribing",
-                    raw["expected"], raw["got"]
+                    record["expected"], record["got"]
                 ),
-                "resubscribed" => format!("resubscribed after {}", raw["after_seq"]),
+                "resubscribed" => format!("resubscribed after {}", record["after_seq"]),
                 "reconnected" => "reconnected".to_owned(),
                 "deleted" => "the thread was deleted".to_owned(),
                 other => other.to_owned(),

@@ -8,7 +8,7 @@ use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_mai
 use nanode_cli::log::ThreadLog;
 use nanode_proto::client::{CaughtUp, ServerMsg, Thread};
 use nanode_proto::events::Delta;
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 
 /// An answer of 200 KB, four characters at a time.
@@ -81,8 +81,7 @@ fn deltas(c: &mut Criterion) {
     group.bench_function("read_frame", |b| {
         b.iter(|| {
             for frame in &frames {
-                let raw: Value = serde_json::from_str(frame).expect("JSON");
-                black_box(serde_json::from_value::<ServerMsg>(raw).expect("a message"));
+                black_box(serde_json::from_str::<ServerMsg>(frame).expect("a message"));
             }
         });
     });
