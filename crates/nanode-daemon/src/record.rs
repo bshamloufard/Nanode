@@ -35,10 +35,11 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::desktop::Screen;
+use crate::process::Running;
 use crate::publish::{ControlFn, RunFn};
 use crate::screen::{AGENT_PATH, fit};
-use crate::users::Runner;
 use crate::sync::lock;
+use crate::users::Runner;
 
 /// How long a publish (`artifact.begin`, the upload, `artifact.commit`) may
 /// take in all, across reconnects; under the upload URL's 15 minutes.
@@ -335,11 +336,9 @@ impl Recorder {
         .env("PATH", AGENT_PATH)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| format!("starting ffmpeg: {e}"))?;
-        let pid = child.id();
+        .stderr(Stdio::piped());
+        let mut ffmpeg = Running::start(&mut cmd).map_err(|e| format!("starting ffmpeg: {e}"))?;
+        let pid = ffmpeg.child.id();
         let pgid = pid.and_then(|p| i32::try_from(p).ok());
         if let Some(pgid) = pgid
             && let Err(e) = crate::process::table::record_group(&config.pid_file, pgid)
@@ -351,9 +350,11 @@ impl Recorder {
                 crate::process::table::forget_group(&config.pid_file, pgid);
             }
         };
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
+        let (Some(stdin), Some(stdout), Some(stderr)) = (
+            ffmpeg.child.stdin.take(),
+            ffmpeg.child.stdout.take(),
+            ffmpeg.child.stderr.take(),
+        ) else {
             forget();
             return Err("ffmpeg's pipes are missing".to_owned());
         };
@@ -362,7 +363,7 @@ impl Recorder {
         let errors = Arc::new(Mutex::new(String::new()));
         tokio::spawn(keep_errors(stderr, errors.clone()));
         // One that fails at once (no display, no encoder) says so now.
-        if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_millis(700), child.wait()).await {
+        if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_millis(700), ffmpeg.wait()).await {
             forget();
             tokio::time::sleep(Duration::from_millis(50)).await;
             return Err(format!(
@@ -373,7 +374,7 @@ impl Recorder {
         let (ending_tx, ending_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
         let job = Job {
-            child,
+            ffmpeg,
             stdin,
             path: path.to_owned(),
             started: Instant::now(),
@@ -406,7 +407,7 @@ impl Recorder {
 
 /// One recording from `ffmpeg`'s start to its publication or discard.
 struct Job {
-    child: tokio::process::Child,
+    ffmpeg: Running,
     stdin: tokio::process::ChildStdin,
     path: PathBuf,
     started: Instant,
@@ -424,7 +425,7 @@ struct Job {
 impl Job {
     async fn run(mut self, ending: oneshot::Receiver<Ending>) -> Outcome {
         let (title, at_cap) = tokio::select! {
-            status = self.child.wait() => {
+            status = self.ffmpeg.wait() => {
                 // It stopped by itself: at the cap, or it failed.
                 let ok = status.as_ref().is_ok_and(std::process::ExitStatus::success);
                 if !ok {
@@ -450,8 +451,8 @@ impl Job {
                     (if title.is_empty() { self.title.clone() } else { title }, false)
                 }
                 Ok(Ending::Discard) | Err(_) => {
-                    let _ = self.child.start_kill();
-                    let _ = self.child.wait().await;
+                    self.ffmpeg.kill();
+                    let _ = self.ffmpeg.wait().await;
                     self.remove();
                     tracing::info!("recording discarded");
                     return Outcome { result: Err("the recording was discarded".to_owned()), at_cap: false };
@@ -480,17 +481,17 @@ impl Job {
     async fn finish(&mut self) -> Result<(), String> {
         let _ = self.stdin.write_all(b"q").await;
         let _ = self.stdin.flush().await;
-        if let Ok(status) = tokio::time::timeout(Duration::from_secs(10), self.child.wait()).await {
+        if let Ok(status) = tokio::time::timeout(Duration::from_secs(10), self.ffmpeg.wait()).await {
             return self.stopped(status, false);
         }
-        if let Some(pid) = self.child.id().and_then(|p| i32::try_from(p).ok()) {
+        if let Some(pid) = self.ffmpeg.child.id().and_then(|p| i32::try_from(p).ok()) {
             let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGINT);
         }
-        if let Ok(status) = tokio::time::timeout(Duration::from_secs(10), self.child.wait()).await {
+        if let Ok(status) = tokio::time::timeout(Duration::from_secs(10), self.ffmpeg.wait()).await {
             return self.stopped(status, true);
         }
-        let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
+        self.ffmpeg.kill();
+        let _ = self.ffmpeg.wait().await;
         Err("the recorder did not stop when asked and was killed; nothing was published".to_owned())
     }
 

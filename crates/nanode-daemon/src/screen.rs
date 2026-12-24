@@ -7,19 +7,20 @@
 //! read from its standard output: the daemon reads no file.
 
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
-
 use crate::desktop::Screen;
+use crate::process::{self, Capture, Failure};
 use crate::users::Runner;
 
 /// The largest screenshot returned to the model, in pixels.
 pub const MAX_SHOT: (u32, u32) = (1280, 800);
 
 /// The largest PNG read from `ffmpeg`.
-const MAX_PNG: u64 = 32 * 1024 * 1024;
+const MAX_PNG: usize = 32 * 1024 * 1024;
+
+/// How long a screenshot may take.
+const SHOT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// `PATH` for the agent-user programs the tools run.
 pub const AGENT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
@@ -72,35 +73,24 @@ pub async fn screenshot(runner: &Runner, cwd: &Path, screen: &Screen) -> Result<
         .args(["-i", &screen.display, "-frames:v", "1"])
         .args(["-vf", &format!("scale={width}:{height}:flags=lanczos")])
         .args(["-f", "image2pipe", "-c:v", "png", "-"])
-        .env("PATH", AGENT_PATH)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| format!("starting ffmpeg: {e}"))?;
-    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        return Err("ffmpeg's pipes are missing".to_owned());
-    };
-    let run = async {
-        let mut png = Vec::new();
-        let mut err = Vec::new();
-        let mut out = (&mut stdout).take(MAX_PNG);
-        let mut diag = (&mut stderr).take(64 * 1024);
-        let (read, _) = tokio::join!(out.read_to_end(&mut png), diag.read_to_end(&mut err));
-        read.map_err(|e| format!("reading the screenshot: {e}"))?;
-        let status = child.wait().await.map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!(
-                "ffmpeg could not take a screenshot of {}: {}",
-                screen.display,
-                String::from_utf8_lossy(&err).trim()
-            ));
-        }
-        Ok(png)
-    };
-    let png = tokio::time::timeout(Duration::from_secs(15), run)
+        .env("PATH", AGENT_PATH);
+    let out = process::capture(&mut cmd, Capture::reading(MAX_PNG, SHOT_TIMEOUT))
         .await
-        .map_err(|_| "the screenshot took longer than 15 s".to_owned())??;
+        .map_err(|e| match e {
+            Failure::Start(e) => format!("starting ffmpeg: {e}"),
+            Failure::TimedOut(limit) => format!("the screenshot took longer than {} s", limit.as_secs()),
+            Failure::Io(e) => format!("reading the screenshot: {e}"),
+        })?;
+    if out.cut {
+        return Err(format!("the screenshot is over {MAX_PNG} bytes"));
+    }
+    if !out.ok() {
+        return Err(format!(
+            "ffmpeg could not take a screenshot of {}: {}",
+            screen.display, out.stderr
+        ));
+    }
+    let png = out.stdout;
     let (w, h) = png_size(&png).ok_or("ffmpeg's screenshot is not a PNG")?;
     Ok(Shot {
         png,

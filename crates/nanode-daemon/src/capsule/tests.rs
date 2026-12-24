@@ -1153,6 +1153,24 @@ async fn a_clean_filter_that_never_ends_costs_its_repository_and_not_the_capsule
     assert_eq!(paths, ["good"]);
     let detail = left_out(&manifest, "stuck").detail.clone().unwrap_or_default();
     assert!(detail.contains("longer than"), "{detail}");
+    // The filter went with the git that started it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while runs("4170101") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the filter outlived its git"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether a process runs with `argument` in its command line. A process
+/// that was killed and not yet reaped has none.
+fn runs(argument: &str) -> bool {
+    let processes = std::fs::read_dir("/proc").expect("/proc").flatten();
+    processes
+        .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
+        .any(|line| String::from_utf8_lossy(&line).contains(argument))
 }
 
 #[tokio::test]

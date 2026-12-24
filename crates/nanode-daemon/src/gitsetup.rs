@@ -4,11 +4,12 @@
 //! harness-pi.md, Extension and skill).
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::time::Duration;
 
 use nanode_proto::RepoRef;
 use nanode_proto::daemon::GitUser;
 
+use crate::process::{self, Capture, SMALL_OUTPUT};
 use crate::users::Runner;
 
 /// The environment every git the daemon starts for the agent gets, beside
@@ -89,6 +90,14 @@ pub fn remote_url(repo: &RepoRef) -> String {
     format!("https://github.com/{}/{}.git", repo.owner, repo.name)
 }
 
+/// How long the first clone of the thread's repository may take: the
+/// largest repositories take many minutes, and the thread cannot start
+/// without it.
+const CLONE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// How long any other command may take; one of them asks the remote.
+const QUESTION_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// The environment of a git command run for the agent.
 pub struct GitContext {
     pub runner: Runner,
@@ -98,24 +107,22 @@ pub struct GitContext {
 impl GitContext {
     fn command(&self, cwd: &Path) -> tokio::process::Command {
         let mut cmd = self.runner.command("git", cwd);
-        cmd.envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .stdin(Stdio::null());
+        cmd.envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         cmd
     }
 
-    /// `git <args>` in `cwd`; its trimmed stdout on success.
+    /// `git <args>` in `cwd`, a question answered in little text; its
+    /// trimmed stdout on success.
     pub async fn output(&self, cwd: &Path, args: &[&str]) -> Result<String, String> {
-        let out = self
-            .command(cwd)
-            .args(args)
-            .output()
+        self.run(cwd, args, QUESTION_TIMEOUT).await
+    }
+
+    async fn run(&self, cwd: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+        let how = Capture::reading(SMALL_OUTPUT, limit);
+        let out = process::capture(self.command(cwd).args(args), how)
             .await
             .map_err(|e| format!("running git: {e}"))?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
-        }
+        if out.ok() { Ok(out.text()) } else { Err(out.stderr) }
     }
 
     /// Clones `repo` into `dir` with its base branch checked out, unless a
@@ -132,7 +139,7 @@ impl GitContext {
         }
         let target = dir.to_string_lossy().into_owned();
         args.extend(["--", url.as_str(), target.as_str()]);
-        self.output(workspace, &args).await.map(|_| dir)
+        self.run(workspace, &args, CLONE_TIMEOUT).await.map(|_| dir)
     }
 }
 

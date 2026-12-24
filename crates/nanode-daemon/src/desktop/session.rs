@@ -47,6 +47,7 @@ use tokio::sync::{oneshot, watch};
 use super::Screen;
 use super::bridge::{PASSWORD_VAR, READY_LINE, WEB_PATH_VAR};
 use super::setup::{CHILD_PATH, Setup};
+use crate::process::{self, Capture, Failure, SMALL_OUTPUT};
 use crate::sync::lock;
 use crate::users::Runner;
 
@@ -810,20 +811,13 @@ async fn set_view_only(ctx: &Ctx, display: &str, view_only: bool) -> Result<(), 
             command_name,
             "-query",
             "viewonly",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
-        .await
-        .map_err(|_| "x11vnc -remote did not answer".to_owned())?
-        .map_err(|e| format!("running x11vnc -remote: {e}"))?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+        ]);
+    let how = Capture::reading(SMALL_OUTPUT, Duration::from_secs(10));
+    let out = process::capture(&mut cmd, how).await.map_err(|e| match e {
+        Failure::TimedOut(_) => "x11vnc -remote did not answer".to_owned(),
+        e => format!("running x11vnc -remote: {e}"),
+    })?;
+    let text = format!("{}\n{}", out.text(), out.stderr);
     let want = format!("ans=viewonly:{}", u8::from(view_only));
     if text.lines().any(|l| l.trim() == want) {
         Ok(())

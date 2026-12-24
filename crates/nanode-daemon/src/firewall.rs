@@ -37,12 +37,12 @@
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
 
+use crate::process::{self, Capture, Failure, Stdout};
 use crate::users::Resolution;
 
 /// The setting's name, for messages.
@@ -99,6 +99,9 @@ const SYSTEM_PATH: [&str; 6] = [
 
 /// How long one run of `nft` may take.
 const NFT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The most `nft` may print: the daemon's one table as JSON is a few KiB.
+const MAX_LISTING: usize = 16 * 1024 * 1024;
 
 /// What `NANODE_FIREWALL` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,39 +401,26 @@ pub async fn apply(nft: &Path, plan: &Plan) -> Result<(), String> {
 /// failed.
 async fn run(nft: &Path, args: &[&str], input: Option<&str>) -> Result<String, String> {
     let shown = format!("{} {}", nft.display(), args.join(" "));
-    let mut child = tokio::process::Command::new(nft)
-        .args(args)
-        .env_clear()
-        .current_dir("/")
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("{shown} could not be started: {e}"))?;
-    // A program that exits without reading all of its input breaks the
-    // pipe: its own exit status and message say more than that, so they
-    // are waited for first.
-    let mut written = Ok(());
-    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-        written = stdin.write_all(text.as_bytes()).await;
-    }
-    let output = tokio::time::timeout(NFT_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| format!("{shown} did not finish in {} s", NFT_TIMEOUT.as_secs()))?
-        .map_err(|e| format!("{shown}: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr: String = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut command = tokio::process::Command::new(nft);
+    command.args(args).env_clear().current_dir("/");
+    let how = Capture {
+        limit: NFT_TIMEOUT,
+        // Rules `nft` did not read to their end are missing when they are
+        // read back.
+        input: input.map(str::as_bytes),
+        stdout: Stdout::Keep(MAX_LISTING),
+    };
+    let output = process::capture(&mut command, how).await.map_err(|e| match e {
+        Failure::Start(e) => format!("{shown} could not be started: {e}"),
+        Failure::TimedOut(limit) => format!("{shown} did not finish in {} s", limit.as_secs()),
+        Failure::Io(e) => format!("{shown}: {e}"),
+    })?;
+    if !output.ok() {
+        let stderr: String = output.stderr.split_whitespace().collect::<Vec<_>>().join(" ");
         let stderr: String = stderr.chars().take(400).collect();
         return Err(format!("{shown} failed ({}): {stderr}", output.status));
     }
-    written.map_err(|e| format!("{shown}: writing the rules: {e}"))?;
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(output.text())
 }
 
 /// The first executable `nft` in [`SYSTEM_PATH`].

@@ -20,7 +20,6 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use nanode_proto::ErrorInfo;
@@ -29,12 +28,12 @@ use nanode_proto::codes;
 use nanode_proto::daemon::{ControlCall, ControlRequest, DaemonToControl, RequestId, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::capsule::agentop::Op;
 use crate::capsule::git::{self, Git};
 use crate::capsule::{self, Ctx};
+use crate::process::{Capture, Stdout};
 
 /// `max_bytes` when none is given, and the most it may be.
 pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024;
@@ -664,14 +663,11 @@ async fn base_commit(
         return Ok(head);
     }
     // No commit yet: everything is new.
-    let mut cmd = git.command(dir, env);
-    cmd.args(["hash-object", "-t", "tree", "--stdin"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let out = cmd.output().await.map_err(|e| format!("running git: {e}"))?;
-    let tree = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if out.status.success() && git::is_commit_id(&tree) {
-        Ok(tree)
+    let ran = git
+        .run(dir, &["hash-object", "-t", "tree", "--stdin"], env, None)
+        .await;
+    if ran.ok && git::is_commit_id(&ran.text()) {
+        Ok(ran.text())
     } else {
         Err("no base to diff against".to_owned())
     }
@@ -679,32 +675,23 @@ async fn base_commit(
 
 /// `git add -N` of the NUL-separated paths, into the index `env` names.
 async fn add_intent(git: &Git, dir: &Path, env: &[(&str, &str)], paths: Vec<u8>) -> Result<(), String> {
-    let mut cmd = git.command(dir, env);
-    cmd.args([
+    let args = [
         "add",
         "--intent-to-add",
         "--ignore-errors",
         "--pathspec-from-file=-",
         "--pathspec-file-nul",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("running git: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    let feed = async move {
-        let _ = stdin.write_all(&paths).await;
-        drop(stdin);
+    ];
+    let how = Capture {
+        limit: git.limit,
+        input: Some(&paths),
+        stdout: Stdout::Discard,
     };
-    let (_, out) = tokio::join!(feed, child.wait_with_output());
-    let out = out.map_err(|e| format!("running git: {e}"))?;
-    if out.status.success() {
+    let ran = git.capture(dir, &args, env, how).await;
+    if ran.ok {
         Ok(())
     } else {
-        Err(format!(
-            "adding untracked files: {}",
-            first_line(&String::from_utf8_lossy(&out.stderr))
-        ))
+        Err(format!("adding untracked files: {}", first_line(&ran.stderr)))
     }
 }
 
@@ -716,8 +703,7 @@ async fn diff_limited(
     env: &[(&str, &str)],
     base: &str,
 ) -> Result<(String, bool), String> {
-    let mut cmd = git.command(dir, env);
-    cmd.args([
+    let args = [
         "--no-pager",
         "diff",
         "--no-ext-diff",
@@ -727,50 +713,15 @@ async fn diff_limited(
         "--submodule=short",
         base,
         "--",
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("running git: {e}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or("no stdout")?
-        .take(MAX_DIFF_BYTES as u64 + 1);
-    let mut stderr = child.stderr.take().ok_or("no stderr")?;
-    // Read to its end apart, so git never waits on a full pipe; only its
-    // start is kept.
-    let errors = tokio::spawn(async move {
-        let mut kept = Vec::new();
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = stderr.read(&mut buf).await
-            && n > 0
-        {
-            if kept.len() < 64 * 1024 {
-                kept.extend_from_slice(&buf[..n]);
-            }
-        }
-        kept
-    });
-    let mut bytes = Vec::new();
-    stdout
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|e| format!("reading the diff: {e}"))?;
-    let truncated = bytes.len() > MAX_DIFF_BYTES;
-    if truncated {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-    } else {
-        let status = child.wait().await.map_err(|e| format!("running git: {e}"))?;
-        if !status.success() {
-            let errors = errors.await.unwrap_or_default();
-            return Err(format!(
-                "git diff: {}",
-                first_line(&String::from_utf8_lossy(&errors))
-            ));
-        }
+    ];
+    // One byte more shows whether a character ends at the limit.
+    let how = Capture::reading(MAX_DIFF_BYTES + 1, git.limit);
+    let ran = git.capture(dir, &args, env, how).await;
+    let truncated = ran.cut || ran.stdout.len() > MAX_DIFF_BYTES;
+    if !ran.ok && !truncated {
+        return Err(format!("git diff: {}", first_line(&ran.stderr)));
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(&ran.stdout);
     let text = cut_at_char(&text, MAX_DIFF_BYTES).to_owned();
     Ok((text, truncated))
 }

@@ -27,6 +27,10 @@ use tokio::process::{Child, ChildStdin, Command};
 /// dropped, so that the child never waits on a full pipe.
 const MAX_STDERR: usize = 64 * 1024;
 
+/// The most a command prints that answers a small question (a commit id, a
+/// property of the screen): far more than any answer.
+pub const SMALL_OUTPUT: usize = 1024 * 1024;
+
 /// A running child that leads its own process group. Dropped before
 /// [`Running::wait`] has seen it end, it is killed with its group.
 pub struct Running {
@@ -74,6 +78,8 @@ pub enum Stdout {
     Keep(usize),
     /// Straight into a file.
     File(std::fs::File),
+    /// Nowhere.
+    Discard,
 }
 
 /// What a child is given and how long it has.
@@ -101,6 +107,11 @@ impl Output {
     pub fn ok(&self) -> bool {
         self.status.success() && !self.cut
     }
+
+    /// Its standard output as text, without surrounding space.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).trim().to_owned()
+    }
 }
 
 /// Why there is no [`Output`].
@@ -126,11 +137,23 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+impl Capture<'_> {
+    /// No input, and at most `max` bytes of output, within `limit`.
+    pub fn reading(max: usize, limit: Duration) -> Self {
+        Self {
+            limit,
+            input: None,
+            stdout: Stdout::Keep(max),
+        }
+    }
+}
+
 /// Runs `command` to its end. Its standard streams are set here.
 pub async fn capture(command: &mut Command, how: Capture<'_>) -> Result<Output, Failure> {
     let (stdout, keep) = match how.stdout {
         Stdout::Keep(max) => (Stdio::piped(), max),
         Stdout::File(file) => (Stdio::from(file), 0),
+        Stdout::Discard => (Stdio::null(), 0),
     };
     let stdin = match how.input {
         Some(_) => Stdio::piped(),
@@ -211,20 +234,15 @@ mod tests {
         command
     }
 
-    fn keeping(max: usize, limit: Duration) -> Capture<'static> {
-        Capture {
-            limit,
-            input: None,
-            stdout: Stdout::Keep(max),
-        }
-    }
-
     #[tokio::test]
     async fn a_childs_output_and_status_are_returned() {
-        let out = capture(&mut sh("echo out; echo err >&2; exit 3"), keeping(100, LONG))
-            .await
-            .expect("it ran");
-        assert_eq!((&out.stdout[..], out.stderr.as_str()), (&b"out\n"[..], "err"));
+        let out = capture(
+            &mut sh("echo out; echo err >&2; exit 3"),
+            Capture::reading(100, LONG),
+        )
+        .await
+        .expect("it ran");
+        assert_eq!((out.text().as_str(), out.stderr.as_str()), ("out", "err"));
         assert_eq!(out.status.code(), Some(3));
         assert!(!out.ok());
     }
@@ -247,7 +265,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_that_prints_too_much_is_stopped() {
-        let out = capture(&mut sh("yes"), keeping(1000, LONG))
+        let out = capture(&mut sh("yes"), Capture::reading(1000, LONG))
             .await
             .expect("it ran");
         assert!(out.cut && !out.ok());
@@ -259,7 +277,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let pid_file = dir.path().join("pid");
         let script = format!("sleep 4170201 & echo $! > {}; wait", pid_file.display());
-        let failed = capture(&mut sh(&script), keeping(100, Duration::from_millis(500))).await;
+        let failed = capture(
+            &mut sh(&script),
+            Capture::reading(100, Duration::from_millis(500)),
+        )
+        .await;
         assert!(matches!(failed, Err(Failure::TimedOut(_))), "{failed:?}");
         let pid = std::fs::read_to_string(&pid_file).expect("the pid");
         let stat = format!("/proc/{}/stat", pid.trim());
@@ -275,7 +297,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_program_that_is_not_there_says_so() {
-        let failed = capture(&mut Command::new("/nonexistent/program"), keeping(1, LONG)).await;
+        let failed = capture(
+            &mut Command::new("/nonexistent/program"),
+            Capture::reading(1, LONG),
+        )
+        .await;
         assert!(matches!(failed, Err(Failure::Start(_))), "{failed:?}");
     }
 }

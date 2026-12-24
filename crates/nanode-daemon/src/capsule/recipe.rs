@@ -8,10 +8,15 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nanode_proto::capsule::Installed;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::ChildStderr;
 
+use crate::process::{self, Capture, Running};
+use crate::sync::lock;
 use crate::users::Runner;
 
 /// Where the image keeps its lists.
@@ -22,6 +27,16 @@ pub const STEP_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long listing what is installed may take.
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The most such a listing prints.
+const MAX_LIST: usize = 64 * 1024 * 1024;
+
+/// How long a step that failed may take to close its standard error. It
+/// may have left something running that holds it open.
+const LAST_ERRORS_WAIT: Duration = Duration::from_secs(2);
+
+/// How much of the end of a step's standard error is kept.
+const MAX_STEP_ERRORS: usize = 64 * 1024;
 
 /// The base image's name, from `image` in the base directory.
 pub fn base_image(base: &Path) -> String {
@@ -43,16 +58,11 @@ async fn listing(
 ) -> Option<String> {
     let mut cmd = runner.command(program, cwd);
     cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .args(args)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(LIST_TIMEOUT, cmd.output())
+        .args(args);
+    let out = process::capture(&mut cmd, Capture::reading(MAX_LIST, LIST_TIMEOUT))
         .await
-        .ok()?
         .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    out.ok().then(|| out.text())
 }
 
 fn lines(text: &str) -> BTreeSet<String> {
@@ -208,7 +218,6 @@ pub async fn run_step(
     step: &Step,
     timeout: Duration,
 ) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
     let mut cmd = runner.command(&step.program, cwd);
     cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .env("DEBIAN_FRONTEND", "noninteractive")
@@ -219,30 +228,24 @@ pub async fn run_step(
             Stdio::null()
         })
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| format!("could not start: {e}"))?;
-    let pgid = child.id();
-    if let (Some(input), Some(mut stdin)) = (&step.stdin, child.stdin.take()) {
+        .stderr(Stdio::piped());
+    let mut running = Running::start(&mut cmd).map_err(|e| format!("could not start: {e}"))?;
+    if let (Some(input), Some(mut stdin)) = (&step.stdin, running.child.stdin.take()) {
         let input = input.clone();
         tokio::spawn(async move {
             let _ = stdin.write_all(&input).await;
         });
     }
-    let stderr = child.stderr.take();
-    let tail = tokio::spawn(async move {
-        let mut text = Vec::new();
-        if let Some(mut stderr) = stderr {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut text).await;
-        }
-        text
-    });
-    match tokio::time::timeout(timeout, child.wait()).await {
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let reading = tokio::spawn(keep_end(running.child.stderr.take(), Arc::clone(&errors)));
+    // The step's own end counts, not that of what it left running (a
+    // service it started): that keeps running.
+    match tokio::time::timeout(timeout, running.wait()).await {
         Ok(Ok(status)) if status.success() => Ok(()),
         Ok(Ok(status)) => {
-            let text = tail.await.unwrap_or_default();
-            let text = String::from_utf8_lossy(&text);
+            let _ = tokio::time::timeout(LAST_ERRORS_WAIT, reading).await;
+            let errors = lock(&errors);
+            let text = String::from_utf8_lossy(&errors);
             let last = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
             Err(format!(
                 "{status}: {}",
@@ -250,15 +253,22 @@ pub async fn run_step(
             ))
         }
         Ok(Err(e)) => Err(format!("waiting for it: {e}")),
-        Err(_) => {
-            if let Some(pgid) = pgid.and_then(|p| i32::try_from(p).ok()) {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pgid),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-            }
-            let _ = child.kill().await;
-            Err(format!("did not finish in {} minutes", timeout.as_secs() / 60))
+        // Dropped, it is killed with its group.
+        Err(_) => Err(format!("did not finish in {} minutes", timeout.as_secs() / 60)),
+    }
+}
+
+/// Reads a step's standard error to its end, keeping in `kept` at least
+/// its last [`MAX_STEP_ERRORS`] bytes.
+async fn keep_end(from: Option<ChildStderr>, kept: Arc<Mutex<Vec<u8>>>) {
+    let Some(mut from) = from else { return };
+    let mut chunk = Vec::with_capacity(8 * 1024);
+    while from.read_buf(&mut chunk).await.is_ok_and(|n| n > 0) {
+        let mut kept = lock(&kept);
+        kept.append(&mut chunk);
+        if kept.len() > 2 * MAX_STEP_ERRORS {
+            let extra = kept.len() - MAX_STEP_ERRORS;
+            kept.drain(..extra);
         }
     }
 }

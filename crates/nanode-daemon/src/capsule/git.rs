@@ -66,6 +66,8 @@ pub struct Ran {
     pub ok: bool,
     /// It was stopped because its time was over.
     pub timed_out: bool,
+    /// It was stopped because it printed too much; `stdout` is the start.
+    pub cut: bool,
     pub stdout: Vec<u8>,
     pub stderr: String,
 }
@@ -77,8 +79,8 @@ impl Ran {
 }
 
 impl Git {
-    /// Git with the options above; also `git.diff`'s (`workspace.rs`).
-    pub(crate) fn command(&self, cwd: &Path, env: &[(&str, &str)]) -> tokio::process::Command {
+    /// Git with the options above.
+    fn command(&self, cwd: &Path, env: &[(&str, &str)]) -> tokio::process::Command {
         let mut cmd = self.runner.command("git", cwd);
         cmd.envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .envs(env.iter().copied())
@@ -113,38 +115,31 @@ impl Git {
         env: &[(&str, &str)],
         timeout: Option<Duration>,
     ) -> Ran {
-        let stdout = Stdout::Keep(MAX_LISTING);
-        self.capture(cwd, args, env, stdout, timeout.unwrap_or(self.limit))
+        let limit = timeout.unwrap_or(self.limit);
+        self.capture(cwd, args, env, Capture::reading(MAX_LISTING, limit))
             .await
     }
 
-    async fn capture(
-        &self,
-        cwd: &Path,
-        args: &[&str],
-        env: &[(&str, &str)],
-        stdout: Stdout,
-        limit: Duration,
-    ) -> Ran {
-        let how = Capture {
-            limit,
-            input: None,
-            stdout,
-        };
+    /// Runs git with its input, output and limit as `how` says.
+    pub async fn capture(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)], how: Capture<'_>) -> Ran {
         let failed = |stderr: String, timed_out: bool| Ran {
             ok: false,
             timed_out,
+            cut: false,
             stdout: Vec::new(),
             stderr,
         };
         let name = args.first().unwrap_or(&"");
         match process::capture(self.command(cwd, env).args(args), how).await {
-            Ok(out) if out.cut => failed(format!("git {name} printed too much"), false),
             Ok(out) => Ran {
                 ok: out.ok(),
                 timed_out: false,
+                cut: out.cut,
+                stderr: match out.cut {
+                    true => format!("git {name} printed too much"),
+                    false => out.stderr,
+                },
                 stdout: out.stdout,
-                stderr: out.stderr,
             },
             Err(Failure::TimedOut(limit)) => {
                 failed(format!("git {name} took longer than {}s", limit.as_secs()), true)
@@ -175,7 +170,12 @@ impl Git {
     /// Runs git with its standard output going to a file of root's.
     async fn to_file(&self, cwd: &Path, args: &[&str], out: &Path) -> Result<(), String> {
         let file = std::fs::File::create(out).map_err(|e| format!("creating {}: {e}", out.display()))?;
-        let ran = self.capture(cwd, args, &[], Stdout::File(file), self.limit).await;
+        let how = Capture {
+            limit: self.limit,
+            input: None,
+            stdout: Stdout::File(file),
+        };
+        let ran = self.capture(cwd, args, &[], how).await;
         if ran.ok {
             Ok(())
         } else {
