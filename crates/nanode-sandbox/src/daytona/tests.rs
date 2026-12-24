@@ -2,6 +2,7 @@
 //! fake in `tests/daytona_fake.rs`.
 
 use super::daemon::{STAGING_BASES, boot_install_script};
+use super::lifecycle::Pace;
 use super::*;
 use crate::Isolation;
 
@@ -357,4 +358,14 @@ fn foreign_refs_are_refused() {
         id: "x".into(),
     };
     assert!(DaytonaProvider::check_ref(&r).is_err());
+}
+
+#[test]
+fn looks_at_a_sandbox_come_quickly_at_first_and_slow_to_the_configured_interval() {
+    let mut pace = Pace::new(Duration::from_millis(1000));
+    let waits: Vec<u128> = (0..5).map(|_| pace.step().as_millis()).collect();
+    assert_eq!(waits, [150, 300, 600, 1000, 1000]);
+    // An interval shorter than the first look is kept to.
+    let mut short = Pace::new(Duration::from_millis(20));
+    assert_eq!([short.step(), short.step()], [Duration::from_millis(20); 2]);
 }

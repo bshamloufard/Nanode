@@ -281,6 +281,7 @@ impl SandboxProvider for DaytonaProvider {
             target: spec.region.as_deref().or(self.config.target.as_deref()),
         };
         let mut activated = false;
+        let mut pace = self.pace();
         let id = loop {
             let url = self.api(&["sandbox"])?;
             let mut hint = None;
@@ -319,7 +320,7 @@ impl SandboxProvider for DaytonaProvider {
                     other => return Err(other),
                 },
             }
-            self.nap(deadline, hint).await?;
+            self.nap(&mut pace, deadline, hint).await?;
         };
         match self.wait_started(&id, deadline).await {
             // It vanished while starting: a new create makes a new one.
@@ -359,6 +360,7 @@ impl SandboxProvider for DaytonaProvider {
         // Set once Daytona has answered the pause with a pausing sandbox; a
         // later `started` is then the runner rolling the pause back.
         let mut accepted = false;
+        let mut pace = self.pace();
         loop {
             let mut hint = None;
             let sb = self.read(id, deadline).await?.ok_or(ProviderError::NotFound)?;
@@ -379,7 +381,7 @@ impl SandboxProvider for DaytonaProvider {
                 "destroying" => return Err(ProviderError::NotFound),
                 _ => {}
             }
-            self.nap(deadline, hint).await?;
+            self.nap(&mut pace, deadline, hint).await?;
         }
     }
 
@@ -387,6 +389,7 @@ impl SandboxProvider for DaytonaProvider {
         let id = Self::check_ref(sandbox)?;
         let deadline = Instant::now() + self.config.deadlines.lifecycle;
         let mut memory_lost = false;
+        let mut pace = self.pace();
         let sb = loop {
             let mut hint = None;
             let sb = self.read(id, deadline).await?.ok_or(ProviderError::NotFound)?;
@@ -405,7 +408,7 @@ impl SandboxProvider for DaytonaProvider {
                 "destroying" => return Err(ProviderError::NotFound),
                 _ => {}
             }
-            self.nap(deadline, hint).await?;
+            self.nap(&mut pace, deadline, hint).await?;
         };
         let started = self.ensure_daemon(&sb, boot, deadline).await?;
         Ok(if started || memory_lost {
@@ -418,6 +421,7 @@ impl SandboxProvider for DaytonaProvider {
     async fn destroy(&self, sandbox: &SandboxRef) -> Result<(), ProviderError> {
         let id = Self::check_ref(sandbox)?;
         let deadline = Instant::now() + self.config.deadlines.lifecycle;
+        let mut pace = self.pace();
         loop {
             let mut hint = None;
             let Some(sb) = self.read(id, deadline).await? else {
@@ -446,7 +450,7 @@ impl SandboxProvider for DaytonaProvider {
                     Err(e) => return Err(e),
                 }
             }
-            self.nap(deadline, hint).await?;
+            self.nap(&mut pace, deadline, hint).await?;
         }
     }
 

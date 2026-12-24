@@ -27,7 +27,40 @@ pub(super) enum Posted {
     Refused(String),
 }
 
+/// The first wait of a loop that looks at a sandbox until its state is the
+/// wanted one.
+const FIRST_LOOK: Duration = Duration::from_millis(150);
+
+/// The waits between the looks of one such loop: short at first, because a
+/// person waits for a machine to wake and many do within a moment, then
+/// twice as long each time up to the configured interval.
+#[derive(Debug)]
+pub(super) struct Pace {
+    next: Duration,
+    longest: Duration,
+}
+
+impl Pace {
+    pub(super) fn new(longest: Duration) -> Self {
+        Self {
+            next: FIRST_LOOK.min(longest),
+            longest,
+        }
+    }
+
+    pub(super) fn step(&mut self) -> Duration {
+        let wait = self.next;
+        self.next = (wait * 2).min(self.longest);
+        wait
+    }
+}
+
 impl DaytonaProvider {
+    /// The pace of a loop that starts now.
+    pub(super) fn pace(&self) -> Pace {
+        Pace::new(self.config.poll_interval)
+    }
+
     /// One `GET /sandbox/{id}`.
     pub(super) async fn fetch(&self, id: &str, deadline: Instant) -> Result<WireSandbox, Failure> {
         let url = self.api(&["sandbox", id]).map_err(local_failure)?;
@@ -43,13 +76,16 @@ impl DaytonaProvider {
         id: &str,
         deadline: Instant,
     ) -> Result<Option<WireSandbox>, ProviderError> {
+        let mut pace = self.pace();
         loop {
             match self.fetch(id, deadline).await {
                 Ok(sb) if sb.state() == "destroyed" => return Ok(None),
                 Ok(sb) => return Ok(Some(sb)),
                 Err(f) => match f.to_error() {
                     ProviderError::NotFound => return Ok(None),
-                    ProviderError::Transient { retry_after } => self.nap(deadline, retry_after).await?,
+                    ProviderError::Transient { retry_after } => {
+                        self.nap(&mut pace, deadline, retry_after).await?
+                    }
                     other => return Err(other),
                 },
             }
@@ -68,10 +104,15 @@ impl DaytonaProvider {
         }
     }
 
-    /// Waits one poll interval (or Daytona's `Retry-After`) before the
+    /// Waits the next step of `pace` (or Daytona's `Retry-After`) before the
     /// deadline, or fails `Transient` when that is not possible.
-    pub(super) async fn nap(&self, deadline: Instant, hint: Option<Duration>) -> Result<(), ProviderError> {
-        let wait = hint.unwrap_or_else(|| jittered(self.config.poll_interval));
+    pub(super) async fn nap(
+        &self,
+        pace: &mut Pace,
+        deadline: Instant,
+        hint: Option<Duration>,
+    ) -> Result<(), ProviderError> {
+        let wait = hint.unwrap_or_else(|| jittered(pace.step()));
         // `checked_add`: a hint is clamped already, but an overflowing
         // `Instant + Duration` would panic, so it is never assumed.
         let past_deadline = Instant::now().checked_add(wait).is_none_or(|t| t > deadline);
@@ -151,6 +192,7 @@ impl DaytonaProvider {
         deadline: Instant,
     ) -> Result<WireSandbox, ProviderError> {
         let mut asked_start = false;
+        let mut pace = self.pace();
         loop {
             let mut hint = None;
             let sb = self.read(id, deadline).await?.ok_or(ProviderError::NotFound)?;
@@ -167,7 +209,7 @@ impl DaytonaProvider {
                 }
                 _ => {}
             }
-            self.nap(deadline, hint).await?;
+            self.nap(&mut pace, deadline, hint).await?;
         }
     }
 
@@ -175,6 +217,7 @@ impl DaytonaProvider {
     /// `archived`): the provider check's stop hook, and a container's
     /// `pause`. Idempotent: a stopped sandbox is left as it is.
     pub(super) async fn stop_until_stopped(&self, id: &str, deadline: Instant) -> Result<(), ProviderError> {
+        let mut pace = self.pace();
         loop {
             let mut hint = None;
             let sb = self.read(id, deadline).await?.ok_or(ProviderError::NotFound)?;
@@ -190,7 +233,7 @@ impl DaytonaProvider {
                 "destroying" => return Err(ProviderError::NotFound),
                 _ => {}
             }
-            self.nap(deadline, hint).await?;
+            self.nap(&mut pace, deadline, hint).await?;
         }
     }
 }
