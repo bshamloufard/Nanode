@@ -543,7 +543,7 @@ fn pid_of(child: &Child) -> i32 {
 }
 
 fn record(ctx: &Ctx, pgid: i32) {
-    if let Err(e) = crate::harness::record_group(&ctx.setup.pid_file(), pgid) {
+    if let Err(e) = crate::process::table::record_group(&ctx.setup.pid_file(), pgid) {
         tracing::warn!(error = %e, "cannot record the desktop's process group");
     }
 }

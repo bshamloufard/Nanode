@@ -9,12 +9,15 @@
 //! sessions they lead, found in `/proc`. A program that drops the variable
 //! from its environment and leaves the tree is not found.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
+use tokio::time::Instant;
+
+use crate::process::table::{Proc, all, stat, tree};
 
 /// The environment variable that marks a terminal's processes:
 /// `<machine key>-<terminal id>`.
@@ -93,78 +96,6 @@ pub fn machine_key(run: &Path) -> String {
     key
 }
 
-/// One process, from `/proc/<pid>/stat`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Proc {
-    pub pid: i32,
-    pub state: char,
-    pub ppid: i32,
-    pub pgrp: i32,
-    pub sid: i32,
-    /// The foreground process group of its controlling terminal.
-    pub tpgid: i32,
-    /// Clock ticks since boot.
-    pub start: u64,
-}
-
-/// Parses a `/proc/<pid>/stat` line. The command name may hold spaces and
-/// parentheses; the fields resume after the last `)`.
-pub fn parse_stat(pid: i32, stat: &str) -> Option<Proc> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    Some(Proc {
-        pid,
-        state: f.first()?.chars().next()?,
-        ppid: f.get(1)?.parse().ok()?,
-        pgrp: f.get(2)?.parse().ok()?,
-        sid: f.get(3)?.parse().ok()?,
-        tpgid: f.get(5)?.parse().ok()?,
-        start: f.get(19)?.parse().ok()?,
-    })
-}
-
-/// One process, `None` when there is no such process.
-pub fn stat(pid: i32) -> Option<Proc> {
-    parse_stat(pid, &std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
-}
-
-/// Every process, zombies left out.
-fn all() -> Vec<Proc> {
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    dir.flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
-        .filter_map(stat)
-        .filter(|p| !matches!(p.state, 'Z' | 'X' | 'x'))
-        .collect()
-}
-
-/// The processes that `seed` picks, everything below one of them, and the
-/// members of every session one of them leads.
-pub fn tree(procs: &[Proc], seed: impl Fn(&Proc) -> bool) -> Vec<Proc> {
-    let mut children: HashMap<i32, Vec<&Proc>> = HashMap::new();
-    let mut members: HashMap<i32, Vec<&Proc>> = HashMap::new();
-    for p in procs {
-        children.entry(p.ppid).or_default().push(p);
-        members.entry(p.sid).or_default().push(p);
-    }
-    let mut found: BTreeSet<i32> = BTreeSet::new();
-    let mut todo: Vec<&Proc> = procs.iter().filter(|p| seed(p)).collect();
-    let mut out = Vec::new();
-    while let Some(p) = todo.pop() {
-        if !found.insert(p.pid) {
-            continue;
-        }
-        out.push(p.clone());
-        todo.extend(children.get(&p.pid).into_iter().flatten().copied());
-        if p.sid == p.pid {
-            todo.extend(members.get(&p.pid).into_iter().flatten().copied());
-        }
-    }
-    out
-}
-
 /// The target's processes, the daemon and init left out.
 fn find(target: &Target) -> Vec<Proc> {
     let me = std::process::id();
@@ -226,6 +157,23 @@ pub fn signal_all(target: &Target, signal: Signal) -> usize {
 /// How many processes the target has.
 pub fn count(target: &Target) -> usize {
     find(target).len()
+}
+
+/// [`signal_all`] off the runtime's threads.
+pub async fn signal(target: Target, signal: Signal) {
+    let _ = tokio::task::spawn_blocking(move || signal_all(&target, signal)).await;
+}
+
+/// Waits until the target has no process, or `until`.
+pub async fn wait_gone(target: Target, until: Instant) {
+    loop {
+        let t = target.clone();
+        let left = tokio::task::spawn_blocking(move || count(&t)).await.unwrap_or(0);
+        if left == 0 || Instant::now() >= until {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// [`end_now`] off the runtime's threads.
@@ -409,67 +357,6 @@ pub fn in_line_editor(shell: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn p(pid: i32, ppid: i32, sid: i32) -> Proc {
-        Proc {
-            pid,
-            state: 'S',
-            ppid,
-            pgrp: pid,
-            sid,
-            tpgid: -1,
-            start: 1,
-        }
-    }
-
-    #[test]
-    fn stat_lines_parse_with_odd_names() {
-        let line = "42 (a b) c)) S 7 42 40 34816 42 4194560 0 0 0 0 0 0 0 0 20 0 1 0 12345 0 0";
-        let got = parse_stat(42, line).expect("parses");
-        assert_eq!(
-            got,
-            Proc {
-                pid: 42,
-                state: 'S',
-                ppid: 7,
-                pgrp: 42,
-                sid: 40,
-                tpgid: 42,
-                start: 12345
-            }
-        );
-        assert_eq!(parse_stat(1, "1 (x) S 0"), None);
-    }
-
-    #[test]
-    fn a_session_tree_holds_members_and_what_is_below_them() {
-        let procs = vec![
-            p(10, 1, 10),  // the shell
-            p(11, 10, 10), // a job
-            p(12, 11, 12), // a session of its own below the job
-            p(13, 12, 12),
-            p(14, 1, 10), // a member whose parent is gone
-            p(20, 1, 20), // someone else's
-            p(21, 20, 20),
-        ];
-        let mut pids: Vec<i32> = tree(&procs, |p| p.sid == 10).iter().map(|p| p.pid).collect();
-        pids.sort_unstable();
-        assert_eq!(pids, vec![10, 11, 12, 13, 14]);
-        assert!(tree(&procs, |p| p.sid == 99).is_empty());
-    }
-
-    #[test]
-    fn a_tree_holds_the_sessions_its_processes_lead() {
-        let procs = vec![
-            p(30, 1, 30), // a marked process that left the tree
-            p(31, 1, 30), // a member of its session whose parent is gone
-            p(32, 31, 32),
-            p(40, 1, 40),
-        ];
-        let mut pids: Vec<i32> = tree(&procs, |p| p.pid == 30).iter().map(|p| p.pid).collect();
-        pids.sort_unstable();
-        assert_eq!(pids, vec![30, 31, 32]);
-    }
 
     #[test]
     fn a_marked_process_is_found() {

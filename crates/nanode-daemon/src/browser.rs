@@ -225,7 +225,7 @@ fn answer(text: String, notes: Vec<String>) -> Value {
 impl Browser {
     /// The browser; ends one an earlier daemon left running.
     pub fn new(config: BrowserConfig) -> Self {
-        if crate::harness::end_recorded_group(&config.pid_file) {
+        if crate::process::table::end_recorded_group(&config.pid_file) {
             tracing::warn!("ended the browser a previous daemon left running");
         }
         remove_temp_link(&config.home);
@@ -820,7 +820,7 @@ impl Browser {
             .map_err(|e| (format!("starting {}: {e}", bin.display()), String::new()))?;
         let pgid = child.id().and_then(|id| i32::try_from(id).ok());
         if let Some(pgid) = pgid
-            && let Err(e) = crate::harness::record_group(&config.pid_file, pgid)
+            && let Err(e) = crate::process::table::record_group(&config.pid_file, pgid)
         {
             tracing::warn!(error = %e, "cannot record the browser's process group");
         }
@@ -1002,7 +1002,7 @@ impl Running {
                 nix::unistd::Pid::from_raw(pgid),
                 nix::sys::signal::Signal::SIGKILL,
             );
-            crate::tools::forget_group(&self.pid_file, pgid);
+            crate::process::table::forget_group(&self.pid_file, pgid);
             remove_temp_link(&self.home);
         }
     }

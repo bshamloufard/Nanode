@@ -105,7 +105,7 @@ impl Setup {
     }
 
     /// The running desktop's process group, so that a daemon started after
-    /// a `SIGKILL` of the last one can end it (`harness::record_group`).
+    /// a `SIGKILL` of the last one can end it (`process::table::record_group`).
     pub fn pid_file(&self) -> PathBuf {
         self.run_dir.join("desktop.pid")
     }

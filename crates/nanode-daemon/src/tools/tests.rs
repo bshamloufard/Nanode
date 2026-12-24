@@ -587,8 +587,8 @@ async fn new_tools_end_what_a_previous_daemon_left() {
     std::fs::create_dir_all(run.join("record")).unwrap();
     let mut browser = group_leader();
     let mut recorder = group_leader();
-    crate::harness::record_group(&run.join("browser.pid"), browser.id() as i32).unwrap();
-    crate::harness::record_group(&run.join("recorder.pid"), recorder.id() as i32).unwrap();
+    crate::process::table::record_group(&run.join("browser.pid"), browser.id() as i32).unwrap();
+    crate::process::table::record_group(&run.join("recorder.pid"), recorder.id() as i32).unwrap();
     // Recordings that daemons killed while recording left.
     std::fs::write(run.join("record/recording-1-1.mp4"), b"left").unwrap();
     std::fs::write(run.join("record/recording-2-1.mp4"), b"left").unwrap();

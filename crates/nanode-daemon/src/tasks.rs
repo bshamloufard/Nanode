@@ -797,14 +797,14 @@ impl Tasks {
                     };
                     if let Some(asked) = asked {
                         why = Some(asked);
-                        signal(Target::task(pid, mark.clone()), Signal::SIGTERM).await;
+                        procs::signal(Target::task(pid, mark.clone()), Signal::SIGTERM).await;
                         kill_at = Some(Instant::now() + grace);
                     }
                 }
                 () = timer => {
                     tracing::info!(task_id = %id, "a background task ran past its timeout");
                     why = Some(Why::Timeout);
-                    signal(Target::task(pid, mark.clone()), Signal::SIGTERM).await;
+                    procs::signal(Target::task(pid, mark.clone()), Signal::SIGTERM).await;
                     kill_at = Some(Instant::now() + grace);
                 }
                 () = killer => {
@@ -818,7 +818,7 @@ impl Tasks {
         // grace a stop gave it.
         let marked = Target::task(None, mark);
         if let Some(at) = kill_at {
-            wait_gone(marked.clone(), at).await;
+            procs::wait_gone(marked.clone(), at).await;
         }
         procs::end(marked).await;
         let drain_until = Instant::now() + DRAIN;
@@ -1796,25 +1796,6 @@ fn not_found(id: &str) -> ErrorInfo {
         codes::NOT_FOUND,
         format!("no background task {id}; task_output with no id lists them"),
     )
-}
-
-/// Sends `signal` once to every process of the target, off the runtime.
-async fn signal(target: Target, signal: Signal) {
-    let _ = tokio::task::spawn_blocking(move || procs::signal_all(&target, signal)).await;
-}
-
-/// Waits until the target has no process, or `until`.
-async fn wait_gone(target: Target, until: Instant) {
-    loop {
-        let t = target.clone();
-        let left = tokio::task::spawn_blocking(move || procs::count(&t))
-            .await
-            .unwrap_or(0);
-        if left == 0 || Instant::now() >= until {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 #[cfg(test)]

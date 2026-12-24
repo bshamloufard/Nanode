@@ -408,7 +408,7 @@ async fn until(what: &str, f: impl Fn() -> bool) {
 }
 
 fn alive(pid: i32) -> bool {
-    procs::stat(pid).is_some()
+    crate::process::table::stat(pid).is_some()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

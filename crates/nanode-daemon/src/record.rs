@@ -137,7 +137,7 @@ impl Recorder {
     /// The recorder; ends a recorder an earlier daemon left running, and
     /// removes the files of its recordings.
     pub fn new(config: RecorderConfig, control: ControlFn, open_run: RunFn) -> Self {
-        if crate::harness::end_recorded_group(&config.pid_file) {
+        if crate::process::table::end_recorded_group(&config.pid_file) {
             tracing::warn!("ended the recorder a previous daemon left running");
         }
         // Only the daemon writes entries here (root's 0711 directory).
@@ -342,13 +342,13 @@ impl Recorder {
         let pid = child.id();
         let pgid = pid.and_then(|p| i32::try_from(p).ok());
         if let Some(pgid) = pgid
-            && let Err(e) = crate::harness::record_group(&config.pid_file, pgid)
+            && let Err(e) = crate::process::table::record_group(&config.pid_file, pgid)
         {
             tracing::warn!(error = %e, "cannot record the recorder's process group");
         }
         let forget = || {
             if let Some(pgid) = pgid {
-                crate::tools::forget_group(&config.pid_file, pgid);
+                crate::process::table::forget_group(&config.pid_file, pgid);
             }
         };
         let (Some(stdin), Some(stdout), Some(stderr)) =
@@ -391,7 +391,7 @@ impl Recorder {
             let outcome = job.run(ending_rx).await;
             // `ffmpeg` has ended by now, whichever way.
             if let Some(pgid) = pgid {
-                crate::tools::forget_group(&pid_file, pgid);
+                crate::process::table::forget_group(&pid_file, pgid);
             }
             let _ = done_tx.send(outcome);
         });

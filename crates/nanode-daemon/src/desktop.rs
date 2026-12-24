@@ -241,7 +241,7 @@ impl Desktop {
     pub fn with_setup(runner: Runner, cwd: &Path, setup: Result<Setup, String>) -> Self {
         let desktop = Self::build(runner, cwd, setup.map(Arc::new));
         if let Ok(setup) = &desktop.inner.setup {
-            if crate::harness::end_recorded_group(&setup.pid_file()) {
+            if crate::process::table::end_recorded_group(&setup.pid_file()) {
                 tracing::warn!("ended the desktop a previous daemon left running");
             }
             desktop.write_env(None);

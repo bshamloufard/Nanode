@@ -200,7 +200,7 @@ fn running(needle: &str) -> Vec<i32> {
         };
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-        if cmdline.contains(needle) && procs::stat(pid).is_some_and(|p| p.state != 'Z') {
+        if cmdline.contains(needle) && crate::process::table::stat(pid).is_some_and(|p| p.state != 'Z') {
             found.push(pid);
         }
     }

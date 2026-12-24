@@ -12,6 +12,8 @@
 //! (`setpriv --pdeathsig`, see `users`), so these functions must be called
 //! on one of the runtime's worker threads, never from `spawn_blocking`.
 
+pub mod table;
+
 use std::io;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
