@@ -61,6 +61,10 @@ const TOKEN_MARGIN: chrono::Duration = chrono::Duration::minutes(5);
 const BRANCH_TTL: Duration = Duration::from_secs(300);
 /// Longest GitHub message passed on in [`GitHubError::Rejected`].
 const MAX_MESSAGE: usize = 500;
+/// How long one REST call may take, its answer read. A repository's token
+/// is fetched under a lock, so a call without an end would hold up every
+/// later one for the repository.
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long fetching a job's log may take, redirect included.
 pub const LOG_TIMEOUT: Duration = Duration::from_secs(20);
 /// How much of a job's log is read at most (webhooks.md, CI runs).
@@ -264,6 +268,7 @@ impl Inner {
         let mut req = self
             .http
             .request(method.clone(), url)
+            .timeout(CALL_TIMEOUT)
             .bearer_auth(bearer)
             .header("accept", "application/vnd.github+json")
             .header("x-github-api-version", &self.api_version);

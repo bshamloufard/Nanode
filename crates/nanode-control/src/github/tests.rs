@@ -566,6 +566,33 @@ async fn a_failed_log_download_is_logged_without_its_address() {
     );
 }
 
+/// A GitHub that takes the connection and never answers holds up a
+/// repository's calls for the deadline, not for good: the lock on its token
+/// is let go for the next one. Time is paused, so no real time passes.
+#[tokio::test(start_paused = true)]
+async fn a_github_that_never_answers_does_not_hold_a_repository_for_good() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::for_tests();
+    config.github_api_url = format!("http://{}", silent.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    config.github_app = Some(GitHubAppConfig {
+        app_id: "12345".to_owned(),
+        client_id: None,
+        slug: None,
+        private_key: Secret::new(keys().pkcs8),
+        webhook_secret: None,
+    });
+    let github = GitHubClient::new(&config, client()).unwrap();
+    let web = repo("acme", "web");
+    let both = async { tokio::join!(github.git_token(&web), github.git_token(&web)) };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(120), both)
+        .await
+        .expect("both calls are answered");
+    let unanswered = Err(GitHubError::Upstream { status: None });
+    assert_eq!((first, second), (unanswered.clone(), unanswered));
+}
+
 fn response(chunks: Vec<&'static [u8]>) -> reqwest::Response {
     let stream = futures_util::stream::iter(chunks.into_iter().map(|c| Ok::<_, std::io::Error>(c.to_vec())));
     reqwest::Response::from(
