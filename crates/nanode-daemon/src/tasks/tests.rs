@@ -3,7 +3,13 @@
 //! test's user otherwise. The tools, the notices and the waits at the end
 //! of a run against the real daemon and Pi are in `tests/tasks.rs`.
 
+use super::notices::{NOTICE_HEADER, join_notices};
+use super::output::{cut_tail, lossy_tail};
+use super::run::{CAP_MARKER, new_id};
+use super::wording::human;
 use super::*;
+use crate::redact::Redactor;
+use nanode_proto::daemon::TaskRead;
 
 use std::os::unix::fs::PermissionsExt;
 
