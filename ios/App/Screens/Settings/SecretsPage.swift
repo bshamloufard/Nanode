@@ -27,17 +27,10 @@ struct SecretsPage: View {
         .glassSheet($editor) { editor in
             AddSecretSheet(fixedName: editor.name, existing: Set(state.secrets.map(\.name)), save: actions.save)
         }
-        .confirmationDialog(
-            "Delete \(deleting ?? "")?",
-            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
-            titleVisibility: .visible,
-            presenting: deleting
-        ) { name in
-            Button("Delete", role: .destructive) { actions.delete(name) }
-            Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("Machines that start from now on will not have it. Terminals already open keep it until they close.")
-        }
+        .asks(
+            "Delete \(deleting ?? "")?", about: $deleting, "Delete",
+            message: "Machines that start from now on will not have it. Terminals already open keep it until they close.",
+            act: actions.delete)
     }
 
     @ViewBuilder
@@ -110,10 +103,7 @@ private struct SecretEditor: Identifiable {
 /// one is saved.
 struct SecretsNotice: View {
     var body: some View {
-        Text("Secrets are given to the agent in every one of your threads, as environment variables. The agent, and any program it runs, can read them. If the agent prints a secret, it is sent to the model provider with the rest of the conversation. Nanode hides secret values in the thread's history, but not in terminals.")
-            .type(.callout, weight: .regular)
-            .foregroundStyle(Palette.textStrong)
-            .fixedSize(horizontal: false, vertical: true)
+        EntryNote("Secrets are given to the agent in every one of your threads, as environment variables. The agent, and any program it runs, can read them. If the agent prints a secret, it is sent to the model provider with the rest of the conversation. Nanode hides secret values in the thread's history, but not in terminals.")
     }
 }
 
@@ -126,8 +116,7 @@ private struct AddSecretSheet: View {
 
     @State private var name = ""
     @State private var hasValue = false
-    @State private var saving = false
-    @State private var error: String?
+    @State private var sending = Sending()
     @State private var field = SecretFieldHandle()
     @Environment(\.leave) private var leave
 
@@ -141,11 +130,10 @@ private struct AddSecretSheet: View {
     }
 
     var body: some View {
-        SettingsEntry(title: fixedName == nil ? "New secret" : "Replace value", isSending: saving) {
+        SettingsEntry(title: fixedName == nil ? "New secret" : "Replace value", isSending: sending.isSending) {
             SecretsNotice()
-            VStack(alignment: .leading, spacing: Spacing.s) {
-                SectionLabel("Name")
-                TextField("", text: $name, prompt: Text("OPENAI_API_KEY").foregroundStyle(Palette.textFaint))
+            LabeledField("Name") {
+                TextField("", text: $name, prompt: .fieldPrompt("OPENAI_API_KEY"))
                     .type(.mono)
                     .textInputAutocapitalization(.characters)
                     .autocorrectionDisabled()
@@ -159,34 +147,23 @@ private struct AddSecretSheet: View {
                     SettingsMessage(text: "Saving replaces the value of \(trimmed).", isError: false)
                 }
             }
-            VStack(alignment: .leading, spacing: Spacing.s) {
-                SectionLabel("Value")
+            LabeledField("Value") {
                 SecretValueField(handle: field, hasText: $hasValue).inputField()
                 Text("Shown as dots, sent once, never shown again.").smallPrint()
             }
-            if let error { SettingsMessage(text: error) }
-            Button(action: submit) { BusyLabel("Save", busy: saving) }
+            if let error = sending.problem { SettingsMessage(text: error) }
+            Button(action: submit) { BusyLabel("Save", busy: sending.isSending) }
                 .buttonStyle(.action(.primary, size: .large))
-                .disabled(saving || trimmed.isEmpty || nameProblem != nil || !hasValue)
+                .disabled(sending.isSending || trimmed.isEmpty || nameProblem != nil || !hasValue)
         }
         .onAppear { if let fixedName { name = fixedName } }
         .onDisappear { field.clear() }
     }
 
     private func submit() {
-        guard !saving, let value = field.take() else { return }
-        saving = true
-        error = nil
+        // Refused, the value is gone from the field: it is typed again.
+        guard !sending.isSending, let value = field.take() else { return }
         let secretName = trimmed
-        Task {
-            let problem = await save(secretName, value)
-            saving = false
-            if let problem {
-                // The value is gone from the field: it is typed again.
-                error = problem
-            } else {
-                leave()
-            }
-        }
+        sending.send { await save(secretName, value) } taken: { leave() }
     }
 }

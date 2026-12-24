@@ -10,8 +10,7 @@ struct DeleteAccountPage: View {
 
     @State private var typed = ""
     @State private var confirming = false
-    @State private var working = false
-    @State private var error: String?
+    @State private var sending = Sending()
 
     private var matches: Bool {
         !email.isEmpty && typed.trimmingCharacters(in: .whitespaces).lowercased() == email.lowercased()
@@ -34,30 +33,28 @@ struct DeleteAccountPage: View {
             ])
             list("Not deleted", items: notDeleted)
 
-            VStack(alignment: .leading, spacing: Spacing.s) {
-                SectionLabel("Type your email to confirm")
-                TextField("", text: $typed, prompt: Text(email).foregroundStyle(Palette.textFaint))
+            LabeledField("Type your email to confirm") {
+                TextField("", text: $typed, prompt: .fieldPrompt(email))
                     .type(.rowTitle, weight: .regular)
                     .keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .inputField()
-                    .disabled(working)
+                    .disabled(sending.isSending)
                     .accessibilityLabel("Type your email, \(email), to confirm")
             }
 
-            if let error { SettingsMessage(text: error) }
+            if let error = sending.problem { SettingsMessage(text: error) }
 
-            Button { confirming = true } label: { BusyLabel("Delete account", busy: working) }
+            Button { confirming = true } label: { BusyLabel("Delete account", busy: sending.isSending) }
                 .buttonStyle(.action(.destructive, size: .large))
-                .disabled(!matches || working || deletesSignIn == nil)
+                .disabled(!matches || sending.isSending || deletesSignIn == nil)
         }
-        .staysUp(working)
-        .confirmationDialog("Delete your account now?", isPresented: $confirming, titleVisibility: .visible) {
-            Button("Delete account", role: .destructive, action: run)
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Everything listed as deleted goes, on every device. This cannot be undone.")
+        .staysUp(sending.isSending)
+        .asks("Delete your account now?", isPresented: $confirming, "Delete account",
+              message: "Everything listed as deleted goes, on every device. This cannot be undone.") {
+            // On success the app signs out and this sheet goes with it.
+            sending.send(ends: true) { await delete() }
         }
     }
 
@@ -71,18 +68,6 @@ struct DeleteAccountPage: View {
             items.append("Your sign-in itself: signing in again starts an empty account")
         }
         return items
-    }
-
-    private func run() {
-        working = true
-        error = nil
-        Task {
-            if let problem = await delete() {
-                error = problem
-                working = false
-            }
-            // On success the app signs out and this sheet goes with it.
-        }
     }
 
     private func list(_ title: String, items: [String]) -> some View {

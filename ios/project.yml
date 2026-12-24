@@ -271,6 +271,7 @@ targets:
       - path: App/ViewState/ProviderCopy.swift
       - path: App/Model/LaunchArgument.swift
       - path: App/Model/Hex.swift
+      - path: App/DesignSystem/Forms/Sending.swift
     dependencies:
       - package: NanodeKit
         product: NanodeProto

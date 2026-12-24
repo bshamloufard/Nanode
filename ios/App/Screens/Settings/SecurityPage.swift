@@ -35,8 +35,7 @@ private struct ChangePasswordSheet: View {
     @State private var old = ""
     @State private var new = ""
     @State private var again = ""
-    @State private var saving = false
-    @State private var error: String?
+    @State private var sending = Sending()
     @FocusState private var focused: Field?
     @Environment(\.leave) private var leave
 
@@ -45,7 +44,7 @@ private struct ChangePasswordSheet: View {
     private var mismatch: Bool { !again.isEmpty && again != new }
 
     var body: some View {
-        SettingsEntry(title: "Change password", isSending: saving) {
+        SettingsEntry(title: "Change password", isSending: sending.isSending) {
             field("Current password", text: $old, field: .old, content: .password)
             VStack(alignment: .leading, spacing: Spacing.s) {
                 field("New password", text: $new, field: .new, content: .newPassword)
@@ -56,39 +55,27 @@ private struct ChangePasswordSheet: View {
                     Text("At least 8 characters. Other devices stay signed in.").smallPrint()
                 }
             }
-            if let error { SettingsMessage(text: error) }
-            Button(action: submit) { BusyLabel("Change password", busy: saving) }
+            if let error = sending.problem { SettingsMessage(text: error) }
+            Button(action: submit) { BusyLabel("Change password", busy: sending.isSending) }
                 .buttonStyle(.action(.primary, size: .large))
-                .disabled(saving || old.isEmpty || new.count < 8 || again != new)
+                .disabled(sending.isSending || old.isEmpty || new.count < 8 || again != new)
         }
         .onAppear { focused = .old }
     }
 
     private func field(_ label: String, text: Binding<String>, field: Field, content: UITextContentType) -> some View {
-        VStack(alignment: .leading, spacing: Spacing.s) {
-            SectionLabel(label)
+        LabeledField(label) {
             SecureField("", text: text)
                 .textContentType(content)
                 .type(.rowTitle, weight: .regular)
                 .focused($focused, equals: field)
                 .inputField()
-                .disabled(saving)
+                .disabled(sending.isSending)
                 .accessibilityLabel(label)
         }
     }
 
     private func submit() {
-        guard !saving else { return }
-        saving = true
-        error = nil
-        Task {
-            let problem = await change(old, new)
-            saving = false
-            if let problem {
-                error = problem
-            } else {
-                leave()
-            }
-        }
+        sending.send { await change(old, new) } taken: { leave() }
     }
 }

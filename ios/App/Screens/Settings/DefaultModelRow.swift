@@ -13,20 +13,9 @@ struct DefaultModelRow: View {
             let current = state.models.first { $0.id == values.defaultModelID }
             let name = current?.name ?? values.defaultModelID
             VStack(spacing: 0) {
-                Button { choosing = true } label: {
-                    HStack(spacing: Spacing.m) {
-                        RowLabel("Default model")
-                        Spacer(minLength: Spacing.m)
-                        if state.saving.contains(.defaultModel) { Spinner(.mini) }
-                        Text(name)
-                            .type(.rowTitle, weight: .regular)
-                            .foregroundStyle(Palette.textTertiary)
-                            .lineLimit(1)
-                        Glyph("chevron.right", size: .micro, color: Palette.textFaint)
-                    }
-                    .listRow()
+                SettingsLinkRow(label: "Default model", detail: name, isSaving: state.saving.contains(.defaultModel)) {
+                    choosing = true
                 }
-                .buttonStyle(.press(.row))
                 .disabled(runnable.isEmpty)
                 .accessibilityLabel("Default model, \(name)")
                 if let error = state.errors[.defaultModel] {

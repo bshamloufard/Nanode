@@ -13,7 +13,7 @@ struct LinkConfirmation: ViewModifier {
     func body(content: Content) -> some View {
         content.confirmationDialog(
             "Open this link outside Nanode?",
-            isPresented: Binding(get: { link != nil }, set: { if !$0 { link = nil } }),
+            isPresented: Binding(isPresent: $link),
             titleVisibility: .visible,
             presenting: link.map(DisplayText.link)
         ) { shown in

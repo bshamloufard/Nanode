@@ -100,7 +100,7 @@ struct SettingsValueRow: View {
     }
 }
 
-/// A row that opens a page.
+/// A row that opens a page of settings, or something else over this one.
 struct SettingsLinkRow: View {
     let label: String
     var detail: String?
@@ -111,17 +111,24 @@ struct SettingsLinkRow: View {
     /// It leads to something that cannot be undone: its name is in the
     /// failed colour, as the platform writes a destructive action.
     var destructive = false
-    let page: SettingsPage
+    /// What it says is on its way to the server.
+    var isSaving = false
+    /// The page it opens; `open` where it is not one of settings.
+    var page: SettingsPage?
+    var open: () -> Void = {}
     @Environment(\.settingsPath) private var path
 
     var body: some View {
-        Button { path.wrappedValue.append(page) } label: {
+        Button {
+            if let page { path.wrappedValue.append(page) } else { open() }
+        } label: {
             HStack(spacing: Spacing.m) {
                 if let provider {
                     ProviderMark(provider: provider).frame(width: SettingsLayout.markColumn)
                 }
                 RowLabel(label, color: destructive ? Tone.failed.color : Palette.text)
                 Spacer(minLength: Spacing.m)
+                if isSaving { Spinner(.mini) }
                 if let detail {
                     Text(detail)
                         .type(.rowTitle, weight: .regular)
@@ -201,6 +208,18 @@ struct SettingsMessage: View {
         Text(text)
             .smallPrint(flag: isError ? .failed : nil)
             .padding(.bottom, Spacing.m)
+            .accessibilityLabel(isError ? "Error: \(text)" : text)
+    }
+}
+
+/// How a sign-in on the web stands: what went wrong, or what to do next.
+struct SignInMessage: View {
+    let text: String
+    let isError: Bool
+
+    var body: some View {
+        Text(text)
+            .smallPrint(Palette.textSecondary, flag: isError ? .failed : nil)
             .accessibilityLabel(isError ? "Error: \(text)" : text)
     }
 }
