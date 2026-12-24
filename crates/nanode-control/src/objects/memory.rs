@@ -32,6 +32,8 @@ struct Inner {
     page_size: usize,
     gets: HashMap<String, u32>,
     deletes: Vec<String>,
+    heads_now: usize,
+    most_heads_at_once: usize,
 }
 
 /// A bucket in memory. Cheap to share behind an `Arc`.
@@ -143,6 +145,11 @@ impl MemoryStore {
         self.lock().page_size = n.max(1);
     }
 
+    /// The most `head` calls that were waiting for their answer together.
+    pub fn most_heads_at_once(&self) -> usize {
+        self.lock().most_heads_at_once
+    }
+
     /// How many times `get` was called for `key`.
     pub fn gets(&self, key: &str) -> u32 {
         self.lock().gets.get(key).copied().unwrap_or(0)
@@ -157,8 +164,14 @@ impl MemoryStore {
 #[async_trait]
 impl ObjectStore for MemoryStore {
     async fn head(&self, key: &str) -> Result<Option<ObjectInfo>, ObjectError> {
+        {
+            let mut inner = self.lock();
+            inner.heads_now += 1;
+            inner.most_heads_at_once = inner.most_heads_at_once.max(inner.heads_now);
+        }
         self.delay().await;
-        let inner = self.lock();
+        let mut inner = self.lock();
+        inner.heads_now -= 1;
         if inner.fail_heads {
             return Err(ObjectError::Transient("head refused by the test".to_owned()));
         }

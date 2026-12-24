@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::StreamExt as _;
+use futures_util::{Stream, StreamExt as _};
 use nanode_proto::Secret;
 use nanode_proto::capsule::{BlobRef, Manifest, OmittedReason};
 use nanode_proto::daemon::{BlobSize, CapsuleBegin, CapsuleBeginResult, CapsuleCommit, MissingBlob, Restore};
@@ -22,7 +22,7 @@ use sha2::{Digest as _, Sha256};
 use super::{
     CapsuleError, CapsuleLimits, CapsuleThread, Capsules, CommitOutcome, RestorePlan, VerifyOutcome,
 };
-use crate::objects::{ObjectError, ObjectStore, blob_key, manifest_key, thread_prefix};
+use crate::objects::{ObjectError, ObjectInfo, ObjectStore, blob_key, manifest_key, thread_prefix};
 use crate::store::{CapsuleRecord, Store, StoreError};
 
 /// The real [`Capsules`].
@@ -70,6 +70,11 @@ const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495
 /// while it read.
 const COMMIT_ROUNDS: u32 = 3;
 
+/// How many blobs of one capsule storage is asked about at a time. Each
+/// answer is a round trip, and a capsule may have many blobs; the bound keeps
+/// one capsule from taking every connection to the bucket.
+const HEADS_AT_ONCE: usize = 8;
+
 fn missing_thread() -> CapsuleError {
     CapsuleError::ManifestInvalid("not this thread".into())
 }
@@ -84,6 +89,23 @@ impl CapsuleService {
         }))
     }
 
+    /// What storage has of each blob, in the order of `digests`.
+    fn heads(
+        &self,
+        thread: CapsuleThread,
+        digests: Vec<String>,
+    ) -> impl Stream<Item = Result<Option<ObjectInfo>, ObjectError>> + Unpin {
+        let look_up = move |digest: String| async move {
+            let key = blob_key(thread.user_id, thread.thread_id, &digest);
+            self.objects.head(&key).await
+        };
+        Box::pin(
+            futures_util::stream::iter(digests)
+                .map(look_up)
+                .buffered(HEADS_AT_ONCE),
+        )
+    }
+
     /// The size storage reports for each distinct blob of `manifest`, which
     /// the manifest must agree with. Read without the lock.
     async fn stored_sizes(
@@ -91,14 +113,24 @@ impl CapsuleService {
         thread: CapsuleThread,
         manifest: &Manifest,
     ) -> Result<BTreeMap<String, u64>, CapsuleError> {
+        let parts = parts(manifest);
+        let mut named = BTreeSet::new();
+        let distinct = parts
+            .iter()
+            .map(|(blob, _)| blob.digest().as_str())
+            .filter(|digest| named.insert(*digest))
+            .map(str::to_owned)
+            .collect();
+        let mut heads = self.heads(thread, distinct);
         let mut stored: BTreeMap<String, u64> = BTreeMap::new();
-        for (blob, claimed) in parts(manifest) {
+        for (blob, claimed) in parts {
             let digest = blob.digest().as_str().to_owned();
             let size = match stored.get(&digest) {
                 Some(&size) => size,
                 None => {
-                    let key = blob_key(thread.user_id, thread.thread_id, &digest);
-                    let Some(info) = self.objects.head(&key).await? else {
+                    // The answers come in the order the manifest first names
+                    // the blobs, so this one is about `digest`.
+                    let Some(info) = heads.next().await.transpose()?.flatten() else {
                         // Whatever the records said, the next begin asks for it.
                         let mut tx = self.store.capsule_tx(thread.thread_id).await?;
                         tx.forget_blob(&digest).await?;
@@ -221,17 +253,21 @@ impl Capsules for CapsuleService {
         let deleting = tx.deleting_blobs(&names).await?;
         tx.commit().await?;
 
+        order.retain(|sha| !held.contains(sha.as_str()));
+        // One the sweep is deleting is uploaded again whatever storage holds
+        // now.
+        let asked = order
+            .iter()
+            .map(|sha| sha.as_str().to_owned())
+            .filter(|digest| !deleting.contains(digest.as_str()))
+            .collect();
+        let mut heads = self.heads(thread, asked);
         let mut missing = Vec::new();
         for sha in order {
-            if held.contains(sha.as_str()) {
+            if !deleting.contains(sha.as_str()) && heads.next().await.transpose()?.flatten().is_some() {
                 continue;
             }
             let key = blob_key(thread.user_id, thread.thread_id, sha.as_str());
-            // One the sweep is deleting is uploaded again whatever storage
-            // holds now.
-            if !deleting.contains(sha.as_str()) && self.objects.head(&key).await?.is_some() {
-                continue;
-            }
             let put_url =
                 self.objects
                     .presign_put(&key, sizes[sha.as_str()], None, self.limits.put_url_ttl)?;
