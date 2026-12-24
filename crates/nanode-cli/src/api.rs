@@ -74,9 +74,24 @@ impl ApiError {
     }
 }
 
-/// How many times a request that is safe to repeat is sent when it gets no
-/// answer at all.
+/// How many times a request is sent when it gets no answer at all.
 const ATTEMPTS: u32 = 3;
+
+/// Whether a request that got no answer may be sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Repeat {
+    /// Taking it twice does no more than taking it once.
+    Safe,
+    /// It may have been taken, and a second one would then be refused: it is
+    /// sent again only when no connection was made.
+    Once,
+}
+
+impl Repeat {
+    fn allows(self, error: &reqwest::Error) -> bool {
+        self == Self::Safe || error.is_connect()
+    }
+}
 
 /// A client of the HTTP API.
 #[derive(Clone, Debug)]
@@ -108,11 +123,24 @@ impl Api {
         url
     }
 
-    /// Sends a request with the access token; on 401 refreshes the session
-    /// once and sends it again. Requests the contract makes repeatable are
-    /// also sent again when no answer came.
+    /// [`Self::send_request`] for a request that is safe to repeat, which
+    /// all but one are.
     async fn call<B: Serialize>(
         &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&B>,
+    ) -> Result<(StatusCode, Value), ApiError> {
+        self.send_request(Repeat::Safe, method, path, query, body).await
+    }
+
+    /// Sends a request with the access token; on 401, which refuses it
+    /// before it is acted on, refreshes the session once and sends it again.
+    /// With no answer at all it is sent again as `repeat` allows.
+    async fn send_request<B: Serialize>(
+        &self,
+        repeat: Repeat,
         method: Method,
         path: &str,
         query: &[(&str, String)],
@@ -133,7 +161,7 @@ impl Api {
             }
             let response = match req.send().await {
                 Ok(r) => r,
-                Err(e) if attempt < ATTEMPTS => {
+                Err(e) if attempt < ATTEMPTS && repeat.allows(&e) => {
                     tracing::debug!(error = %e, "no answer; sending again");
                     tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt))).await;
                     continue;
@@ -424,11 +452,19 @@ impl Api {
     }
 
     /// `POST /v1/github/link`: finishes a linking with the code its page
-    /// showed. 400 `invalid_request` for any code that does not work.
+    /// showed. 400 `invalid_request` for any code that does not work. A code
+    /// works once, so after a lost answer a second request would be told the
+    /// code is used although the account may be linked.
     pub async fn github_link(&self, code: Secret) -> Result<(), ApiError> {
-        self.call(Method::POST, "/v1/github/link", &[], Some(&GithubLink { code }))
-            .await
-            .map(|_| ())
+        self.send_request(
+            Repeat::Once,
+            Method::POST,
+            "/v1/github/link",
+            &[],
+            Some(&GithubLink { code }),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// `DELETE /v1/me`: 202 once the account's deletion has begun. The
@@ -478,7 +514,72 @@ impl Api {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::AsyncReadExt as _;
+
     use super::*;
+
+    /// A signed-in client of a control plane that takes every request and
+    /// closes the connection without answering it, with the count of
+    /// requests it took.
+    async fn api_that_gets_no_answer(dir: &std::path::Path) -> (Api, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let url = Url::parse(&format!("http://{}", listener.local_addr().expect("address"))).expect("url");
+        let taken = Arc::new(AtomicUsize::new(0));
+        let counter = taken.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0u8; 4096];
+                if stream.read(&mut request).await.is_ok_and(|n| n > 0) {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let session = crate::session::Session {
+            access_token: "nanode-dummy-access".to_owned(),
+            refresh_token: "nanode-dummy-refresh".to_owned(),
+            expires_at: chrono::Utc::now().timestamp() + 3600,
+            user_id: Uuid::nil(),
+            email: "someone@example.test".to_owned(),
+        };
+        let settings = crate::config::Settings::new(
+            url.clone(),
+            url.clone(),
+            "nanode-dummy-publishable".to_owned(),
+            dir.to_owned(),
+        );
+        std::fs::write(
+            settings.session_path(),
+            serde_json::to_vec(&session).expect("a session"),
+        )
+        .expect("session file");
+        let http = reqwest::Client::new();
+        let sessions = Sessions::load(&settings, http.clone()).expect("sessions");
+        (Api::new(http, url, Arc::new(Mutex::new(sessions))), taken)
+    }
+
+    /// The server may have linked the account before its answer was lost:
+    /// the code, spent, would then be refused.
+    #[tokio::test]
+    async fn a_link_code_is_sent_once_when_its_answer_is_lost() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let (api, taken) = api_that_gets_no_answer(dir.path()).await;
+        let lost = api.github_link(Secret::new("nanode-dummy-code".to_owned())).await;
+        assert!(matches!(lost, Err(ApiError::Transport(_))), "{lost:?}");
+        assert_eq!(taken.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_repeatable_request_is_sent_again_when_its_answer_is_lost() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let (api, taken) = api_that_gets_no_answer(dir.path()).await;
+        let lost = api.github_repos().await;
+        assert!(matches!(lost, Err(ApiError::Transport(_))), "{lost:?}");
+        assert_eq!(taken.load(Ordering::SeqCst), ATTEMPTS as usize);
+    }
 
     /// Newcomer (11): an error from before the request, such as being
     /// signed out, is said once where `main` prints it with its causes.
