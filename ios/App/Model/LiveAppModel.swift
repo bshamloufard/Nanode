@@ -72,30 +72,6 @@ final class LiveAppModel: AppModel {
     /// (``ThreadMapper/nextChange(_:now:)``), and when.
     @ObservationIgnored private var timedRedraw: (at: Date, task: Task<Void, Never>)?
 
-    private struct OpenThread {
-        var id: UUIDString
-        var timeline = ThreadTimeline()
-        var streaming: [String: [DeltaKind: String]] = [:]
-        var outbox: [OutboxRow] = []
-        var desktop: DesktopState?
-        var hasOlder = false
-        var isLoadingOlder = false
-        var loaded = false
-        /// The approvals decided here that the log does not hold yet.
-        var answered: [String: Bool] = [:]
-        var expiredArtifacts: Set<String> = []
-        /// What had changed as each turn ended, by turn end. Empty: asked
-        /// for, and none came.
-        var changes: [String: [RepoDiffState]] = [:]
-        /// The model last picked here, and which request carries it.
-        var modelChange: ModelChange?
-        var modelRequest = 0
-        /// Its background tasks, as the engine holds them.
-        var tasks: [BackgroundTask] = []
-        /// What the link that opened it is for, until the screen has done it.
-        var arrival: LiveLink.Place?
-    }
-
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let server = Self.storedServer(defaults)
@@ -499,67 +475,29 @@ final class LiveAppModel: AppModel {
             if open != nil { redrawThread() }
 
         case .threadOpened(let snapshot):
-            guard var current = open, current.id == snapshot.threadID else { return }
-            current.timeline = ThreadTimeline(events: snapshot.events)
-            current.streaming = [:]
-            for text in snapshot.streaming { current.streaming[text.itemID, default: [:]][text.kind] = text.text }
-            current.outbox = snapshot.outbox
-            current.desktop = snapshot.desktop.map(Self.desktop)
-            current.tasks = snapshot.tasks
-            terminals.update(threadID: snapshot.threadID, terminals: snapshot.terminals,
-                             thread: threads.first { $0.id == snapshot.threadID })
-            current.hasOlder = snapshot.hasOlder
-            current.isLoadingOlder = false
-            current.loaded = true
-            open = current
+            guard take(update) else { return }
+            terminals.update(threadID: snapshot.threadID, terminals: snapshot.terminals, thread: listed(snapshot.threadID))
             noteDecisions()
             redrawThread()
             markRead()
 
-        case .eventsAppended(let threadID, let events):
-            guard var current = open, current.id == threadID else { return }
-            for event in events {
-                current.timeline.apply(event)
-                if case .itemCompleted(let item) = event.body { current.streaming[item.id] = nil }
-            }
-            open = current
+        case .eventsAppended:
+            guard take(update) else { return }
             noteDecisions()
             redrawThread()
             markRead()
 
-        case .eventsPrepended(let threadID, let events, let hasOlder):
-            guard var current = open, current.id == threadID else { return }
-            current.timeline.prepend(events)
-            current.hasOlder = hasOlder
-            current.isLoadingOlder = false
-            open = current
+        case .eventsPrepended:
+            guard take(update) else { return }
             noteDecisions()
             redrawThread()
 
-        case .olderEventsFailed:
-            break
+        case .olderEventsFailed, .streaming, .streamingTexts, .outbox:
+            if take(update) { redrawThread() }
 
-        case .streaming(let threadID, let text):
-            guard open?.id == threadID else { return }
-            open?.streaming[text.itemID, default: [:]][text.kind] = text.text
-            redrawThread()
-
-        case .streamingTexts(let threadID, let texts):
-            guard open?.id == threadID else { return }
-            for text in texts { open?.streaming[text.itemID, default: [:]][text.kind] = text.text }
-            redrawThread()
-
-        case .outbox(let threadID, let rows):
-            guard open?.id == threadID else { return }
-            open?.outbox = rows
-            redrawThread()
-
-        case .live(let threadID, let list, let desktop, let tasks):
-            guard open?.id == threadID else { return }
-            terminals.update(threadID: threadID, terminals: list,
-                             thread: threads.first { $0.id == threadID })
-            open?.desktop = desktop.map(Self.desktop)
-            open?.tasks = tasks
+        case .live(let threadID, let list, _, _):
+            guard take(update) else { return }
+            terminals.update(threadID: threadID, terminals: list, thread: listed(threadID))
             redrawThread()
 
         case .threadRemoved(let threadID):
@@ -575,6 +513,12 @@ final class LiveAppModel: AppModel {
             if !error.isNetwork { show(error.message.isEmpty ? error.code.rawValue : error.message) }
         }
     }
+
+    /// Hands an update to the open thread, and says whether it was for it.
+    private func take(_ update: EngineUpdate) -> Bool { open?.apply(update) ?? false }
+
+    /// A thread as the list has it.
+    private func listed(_ id: UUIDString) -> NanodeThread? { threads.first { $0.id == id } }
 
     // MARK: Threads
 
@@ -774,10 +718,9 @@ final class LiveAppModel: AppModel {
     }
 
     private func loadOlder() {
-        guard let current = open, current.hasOlder, !current.isLoadingOlder, let engine = signedIn?.engine else { return }
-        open?.isLoadingOlder = true
+        guard let engine = signedIn?.engine, let id = open?.id, open?.startLoadingOlder() == true else { return }
         redrawThread()
-        Task { await engine.loadOlder(current.id) }
+        Task { await engine.loadOlder(id) }
     }
 
     private func markRead() {
@@ -787,7 +730,7 @@ final class LiveAppModel: AppModel {
     }
 
     private func noteDecisions() {
-        guard let current = open, current.loaded else { return }
+        guard let current = open, current.isLoaded else { return }
         let id = current.id.rawValue
         let waiting = !current.timeline.pendingApprovals.isEmpty
         if waiting != needsDecision.contains(id) {
@@ -805,33 +748,20 @@ final class LiveAppModel: AppModel {
             scheduleRedraw(at: nil)
             return
         }
-        terminals.update(threadID: current.id, terminals: nil,
-                         thread: threads.first { $0.id == current.id })
+        let listed = self.listed(current.id)
+        terminals.update(threadID: current.id, terminals: nil, thread: listed)
         if let api = nano?.api {
-            let made = current.timeline.entries.compactMap { entry -> ArtifactCreated? in
-                if case .artifact(let artifact) = entry.kind { artifact } else { nil }
-            }
-            thumbnails.want(api: api, threadID: current.id, artifacts: made)
-        }
-        let pending = current.outbox.compactMap { row -> PendingSend? in
-            guard let text = row.text else { return nil }
-            var steer = false
-            if case .message(let message) = row.kind { steer = message.mode == .steer }
-            var failure: String?
-            if case .failed(let code, let message) = row.state {
-                failure = message.isEmpty ? code.rawValue : message
-            }
-            return PendingSend(clientMsgID: Self.messageID(row), text: text, isSteer: steer, failure: failure)
+            thumbnails.want(api: api, threadID: current.id, artifacts: current.timeline.artifacts)
         }
         let inputs = ThreadInputs(
             threadID: current.id.rawValue,
-            thread: threads.first { $0.id == current.id },
+            thread: listed,
             timeline: current.timeline,
             streaming: current.streaming,
-            pending: pending,
+            pending: current.pending,
             connection: connection,
-            isLoadingOlder: current.isLoadingOlder,
-            hasOlder: current.hasOlder,
+            isLoadingOlder: current.older == .loading,
+            hasOlder: current.older != .none,
             answeredApprovals: current.answered,
             expiredArtifacts: current.expiredArtifacts,
             thumbnails: thumbnails.files,
@@ -844,19 +774,15 @@ final class LiveAppModel: AppModel {
             needsDecision: needsDecision)
         let now = Date()
         var next = ThreadMapper.screen(inputs, now: now)
-        let awake = threads.first { $0.id == current.id }?.state == .active
+        let awake = listed?.state == .active
         next.entries = ThreadMapper.withChanges(next.entries, read: current.changes, mayAsk: awake && !next.turnOpen)
         next.arrival = arrival(in: next)
         if thread != next { thread = next }
-        machine.update(
-            threadID: current.id, thread: threads.first { $0.id == current.id },
-            desktop: current.desktop.map { DesktopInfo(running: $0.running, control: $0.control) }
-                ?? current.timeline.desktop.map { DesktopInfo(running: $0.running, control: $0.control) },
-            connection: connection)
+        machine.update(threadID: current.id, thread: listed, desktop: current.desktop, connection: connection)
         scheduleRedraw(at: ThreadMapper.nextChange(inputs, now: now))
         // Last: stopping the watcher redraws again, without its samples.
         taskWatcher.update(
-            threadID: current.id, active: inputs.thread?.state == .active, running: !next.tasks.running.isEmpty,
+            threadID: current.id, active: awake, running: !next.tasks.running.isEmpty,
             awaited: next.status?.taskID)
     }
 
@@ -880,15 +806,11 @@ final class LiveAppModel: AppModel {
 
     private func openArtifact(_ id: String) {
         guard let current = open, let api = nano?.api else { return }
-        for entry in current.timeline.entries {
-            if case .artifact(let artifact) = entry.kind, artifact.artifactID.rawValue == id {
-                // Linked artifacts open outside the app from their card; only
-                // stored bytes come here.
-                guard artifact.stored else { return }
-                artifacts.open(api: api, threadID: current.id, artifact: artifact)
-                return
-            }
-        }
+        // Linked artifacts open outside the app from their card; only stored
+        // bytes come here.
+        guard let artifact = current.timeline.artifacts.first(where: { $0.artifactID.rawValue == id }), artifact.stored
+        else { return }
+        artifacts.open(api: api, threadID: current.id, artifact: artifact)
     }
 
     // MARK: Push
@@ -951,15 +873,6 @@ final class LiveAppModel: AppModel {
         guard link.place != .thread else { return }
         open?.arrival = link.place
         redrawThread()
-    }
-
-    /// The `client_msg_id` the server will echo in `message.user` for this
-    /// row: a thread's creation carries its first message's id inside.
-    private static func messageID(_ row: OutboxRow) -> String {
-        switch row.kind {
-        case .message(let message): return message.clientMsgID
-        case .createThread(let create): return create.message?.clientMsgID ?? row.clientMsgID
-        }
     }
 
     // MARK: Lists
@@ -1108,7 +1021,7 @@ final class LiveAppModel: AppModel {
     /// or an empty diff shows nothing.
     private func loadChanges(after turnEndID: String) {
         guard let current = open, current.changes[turnEndID] == nil,
-              threads.first(where: { $0.id == current.id })?.state == .active else { return }
+              listed(current.id)?.state == .active else { return }
         open?.changes[turnEndID] = []
         let threadID = current.id
         Task {
@@ -1161,7 +1074,7 @@ final class LiveAppModel: AppModel {
     /// machine; they would refuse anyway) and while the server is reachable.
     private func reachTasks(_ threadID: String) -> Result<(SyncEngine, UUIDString), TaskProblem> {
         guard let engine = signedIn?.engine, let id = UUIDString(threadID) else { return .failure(.unavailable) }
-        guard threads.first(where: { $0.id == id })?.state == .active else { return .failure(.asleep) }
+        guard listed(id)?.state == .active else { return .failure(.asleep) }
         guard connection != .offline else { return .failure(.offline) }
         return .success((engine, id))
     }
@@ -1188,10 +1101,6 @@ final class LiveAppModel: AppModel {
             self.redrawThread()
         }
         timedRedraw = (date, task)
-    }
-
-    private static func desktop(_ info: DesktopInfo) -> DesktopState {
-        DesktopState(running: info.running, control: info.control, reason: "")
     }
 
     // MARK: Small things

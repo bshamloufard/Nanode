@@ -1,0 +1,81 @@
+import Foundation
+import NanodeClient
+import NanodeProto
+import NanodeSync
+import Testing
+
+/// What the thread on screen makes of the engine's updates.
+@Suite("The open thread")
+struct OpenThreadTests {
+    private static let other: UUIDString = "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f99"
+
+    /// Opened, and holding what `log` does.
+    private func opened(_ log: Log, hasOlder: Bool = false) -> OpenThread {
+        var open = OpenThread(id: Log.threadID)
+        #expect(open.apply(.eventsAppended(threadID: Log.threadID, events: log.events)) == true)
+        #expect(open.apply(.eventsPrepended(threadID: Log.threadID, events: [], hasOlder: hasOlder)) == true)
+        return open
+    }
+
+    @Test func eventsJoinTheLogInOrder() throws {
+        var log = Log()
+        try log.startTurn()
+        var open = opened(log)
+        let held = log.events.count
+        try log.say("m1", "Hello")
+        #expect(open.apply(.eventsAppended(threadID: Log.threadID, events: Array(log.events[held...]))) == true)
+        #expect(open.timeline == log.timeline)
+
+        var tail = OpenThread(id: Log.threadID)
+        #expect(tail.apply(.eventsAppended(threadID: Log.threadID, events: Array(log.events[2...]))) == true)
+        #expect(tail.apply(.eventsPrepended(threadID: Log.threadID, events: Array(log.events[..<2]), hasOlder: false)) == true)
+        #expect(tail.timeline == log.timeline)
+    }
+
+    @Test func anotherThreadsUpdatesAreNotItsOwn() throws {
+        var log = Log()
+        try log.startTurn()
+        var open = opened(log, hasOlder: true)
+        let before = open.timeline
+        let text = StreamingText(itemID: "m1", kind: .text, text: "Hi", base: 0)
+        #expect(open.apply(.streaming(threadID: Self.other, text)) == false)
+        #expect(open.apply(.eventsAppended(threadID: Self.other, events: log.events)) == false)
+        #expect(open.apply(.olderEventsFailed(threadID: Self.other)) == false)
+        #expect(open.apply(.threads([])) == false)
+        #expect(open.timeline == before && open.streaming.isEmpty && open.older == .more)
+    }
+
+    @Test func textIsHeldUntilItsItemIsOver() throws {
+        var log = Log()
+        try log.startTurn()
+        try log.add(.itemStarted(Item(id: "m1", title: "Message", detail: .agentMessage(text: ""))))
+        var open = opened(log)
+        #expect(open.apply(.streaming(threadID: Log.threadID, StreamingText(itemID: "m1", kind: .text, text: "He", base: 0))) == true)
+        #expect(open.streaming == ["m1": [.text: "He"]])
+        #expect(open.apply(.streamingTexts(threadID: Log.threadID, [
+            StreamingText(itemID: "m1", kind: .text, text: "Hello", base: 0),
+            StreamingText(itemID: "c1", kind: .toolOutput, text: "1 passed", base: 0),
+        ])) == true)
+        #expect(open.streaming == ["m1": [.text: "Hello"], "c1": [.toolOutput: "1 passed"]])
+        let held = log.events.count
+        try log.add(.itemCompleted(Item(id: "m1", title: "Message", detail: .agentMessage(text: "Hello."))))
+        #expect(open.apply(.eventsAppended(threadID: Log.threadID, events: Array(log.events[held...]))) == true)
+        #expect(open.streaming == ["c1": [.toolOutput: "1 passed"]])
+    }
+
+    // MARK: Older events
+
+    @Test func olderEventsAreAskedForOnce() throws {
+        var log = Log()
+        try log.startTurn()
+        var open = opened(log, hasOlder: true)
+        #expect(open.older == .more)
+        #expect(open.startLoadingOlder() == true)
+        #expect(open.startLoadingOlder() == false)
+        #expect(open.apply(.eventsPrepended(threadID: Log.threadID, events: [], hasOlder: true)) == true)
+        #expect(open.startLoadingOlder() == true)
+        #expect(open.apply(.eventsPrepended(threadID: Log.threadID, events: [], hasOlder: false)) == true)
+        #expect(open.older == .none)
+        #expect(open.startLoadingOlder() == false)
+    }
+}
