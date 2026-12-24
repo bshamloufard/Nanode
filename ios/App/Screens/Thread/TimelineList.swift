@@ -67,7 +67,7 @@ struct TimelineList: View, Equatable {
                         olderLoader(isBusy: isLoadingOlder || waits)
                     }
                     ForEach(rows[..<lazy]) { row in
-                        FoldingRow(row: row, page: page, handlers: handlers)
+                        FoldingRow(row: row, page: page, handlers: handlers).equatable()
                             .scrollRow(row.id)
                             // One that was the last has long been there.
                             .transition(row.isNow ? .identity : .rise)
@@ -75,7 +75,7 @@ struct TimelineList: View, Equatable {
                     }
                 }
                 ForEach(rows[lazy...]) { row in
-                    FoldingRow(row: row, page: page, handlers: handlers)
+                    FoldingRow(row: row, page: page, handlers: handlers).equatable()
                         .scrollRow(row.id)
                         .transition(.asymmetric(insertion: .rise, removal: .identity))
                         // Read last, as it stands.
@@ -139,12 +139,16 @@ struct TimelineList: View, Equatable {
 }
 
 /// A row as far open as the thread's length has it, and soft while a
-/// question asks for the reader.
-private struct FoldingRow: View {
+/// question asks for the reader. The list goes through its rows with every
+/// event; those that say the same as before are left as they are. The page
+/// is watched by itself, and the handlers are stable in effect.
+private struct FoldingRow: View, Equatable {
     let row: TimelineRowState
     let page: ThreadPage
     let handlers: TimelineHandlers
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    nonisolated static func == (a: FoldingRow, b: FoldingRow) -> Bool { a.row == b.row && a.page === b.page }
 
     var body: some View {
         VStack(spacing: 0) {
