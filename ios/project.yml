@@ -148,10 +148,10 @@ targets:
       - path: App/ViewState/SidebarState.swift
       - path: App/ViewState/WorkState.swift
       - path: App/ViewState/WorkspaceState.swift
-      - path: App/DesignSystem/Motion.swift
-      - path: App/DesignSystem/Palette.swift
-      - path: App/DesignSystem/Tokens.swift
-      - path: App/DesignSystem/Typography.swift
+      - path: App/DesignSystem/Motion/Motion.swift
+      - path: App/DesignSystem/Tokens/Palette.swift
+      - path: App/DesignSystem/Tokens/Tokens.swift
+      - path: App/DesignSystem/Tokens/Typography.swift
       - path: App/DesignSystem/StatusMark/LineActs.swift
       - path: App/DesignSystem/StatusMark/LineLook.swift
       - path: App/DesignSystem/StatusMark/LineRig.swift
@@ -204,9 +204,9 @@ targets:
       - path: App/Screens/Machine/TerminalResponseFilter.swift
       - path: App/Screens/Machine/ScreenCamera.swift
       # The machine's side: how its rows part, what they show, what is said.
-      - path: App/DesignSystem/Tokens.swift
-      - path: App/DesignSystem/Motion.swift
-      - path: App/DesignSystem/Typography.swift
+      - path: App/DesignSystem/Tokens/Tokens.swift
+      - path: App/DesignSystem/Motion/Motion.swift
+      - path: App/DesignSystem/Tokens/Typography.swift
       - path: App/ViewState/MachineRows.swift
       - path: App/ViewState/MachineWork.swift
       - path: App/ViewState/MachineStory.swift
@@ -255,9 +255,9 @@ targets:
       # What moves by hand: the easing, and a frame at a time.
       - path: App/DesignSystem/Motion/Easing.swift
       - path: App/DesignSystem/Motion/Frames.swift
-      - path: App/DesignSystem/FrameRate.swift
-      - path: App/DesignSystem/Loops.swift
-      - path: App/DesignSystem/Palette.swift
+      - path: App/DesignSystem/Motion/FrameRate.swift
+      - path: App/DesignSystem/Motion/Loops.swift
+      - path: App/DesignSystem/Tokens/Palette.swift
     dependencies:
       - package: NanodeKit
         product: NanodeProto
