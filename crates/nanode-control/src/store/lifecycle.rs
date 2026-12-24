@@ -1850,17 +1850,6 @@ impl Store {
         .await?)
     }
 
-    /// Threads in `state`, for the tick.
-    pub async fn threads_in_state(&self, state: &str) -> StoreResult<Vec<ThreadRow>> {
-        let sql = format!(
-            "SELECT {THREAD_COLS} FROM threads WHERE state = $1 ORDER BY waiting_for_slot_at NULLS LAST, state_since"
-        );
-        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(state)
-            .fetch_all(&self.pool)
-            .await?)
-    }
-
     /// Threads with an open turn, for the turn limits.
     pub async fn threads_with_open_turn(&self) -> StoreResult<Vec<(ThreadRow, i32)>> {
         let sql = format!(

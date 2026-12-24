@@ -19,7 +19,7 @@ use axum::extract::ws::Utf8Bytes;
 use nanode_proto::Event;
 use nanode_proto::client::{Baseline, CaughtUp, EventMsg, ServerMsg, Thread, ThreadPatch};
 use nanode_proto::common::{ControlHolder, DeltaKind, DesktopInfo, TaskInfo, TaskState, TerminalInfo};
-use nanode_proto::daemon::{Abort, ApprovalResolution, ControlCall, Response, Tokens};
+use nanode_proto::daemon::{Abort, ApprovalResolution, ControlCall, Response};
 use nanode_proto::events::{Delta, EventData, OpenItem, is_input_type};
 use nanode_proto::text::{STREAM_WINDOW_BYTES, char_len, cut_to_bytes, cut_to_chars, tail_bytes};
 use tokio::sync::{Notify, mpsc};
@@ -220,9 +220,6 @@ pub enum DaemonCmd {
     Abort(Abort),
     /// A decision on an approval.
     Approval(ApprovalResolution),
-    /// Fresh proxy and git tokens (sent by the connection itself; listed for
-    /// completeness of what can reach the daemon).
-    Tokens(Tokens),
     /// Close the connection with this code.
     Close(u16),
     /// Stop sending inputs: the thread is pausing.

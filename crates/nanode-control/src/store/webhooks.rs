@@ -242,18 +242,6 @@ impl Store {
         .await?)
     }
 
-    /// The delivery's work, while it is not processed.
-    pub async fn delivery_work(&self, delivery_id: &str) -> StoreResult<Option<Value>> {
-        Ok(sqlx::query_scalar(
-            "SELECT work FROM webhook_deliveries
-             WHERE source = $1 AND delivery_id = $2 AND processed_at IS NULL AND work IS NOT NULL",
-        )
-        .bind(GITHUB)
-        .bind(delivery_id)
-        .fetch_optional(&self.pool)
-        .await?)
-    }
-
     /// Mark the delivery processed.
     pub async fn finish_delivery(&self, delivery_id: &str) -> StoreResult<()> {
         sqlx::query(

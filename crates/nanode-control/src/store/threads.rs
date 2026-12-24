@@ -620,15 +620,4 @@ impl Store {
             .await?;
         Ok(())
     }
-
-    /// The newest input's `seq`.
-    pub async fn last_input_seq(&self, thread_id: Uuid) -> StoreResult<i64> {
-        Ok(
-            sqlx::query_scalar("SELECT last_input_seq FROM threads WHERE id = $1")
-                .bind(thread_id)
-                .fetch_optional(&self.pool)
-                .await?
-                .unwrap_or(0),
-        )
-    }
 }

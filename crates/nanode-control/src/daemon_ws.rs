@@ -908,7 +908,6 @@ impl Session {
             }
             DaemonCmd::Abort(abort) => send(sink, &ControlToDaemon::Abort(abort)).await,
             DaemonCmd::Approval(r) => send(sink, &ControlToDaemon::ApprovalResolved(r)).await,
-            DaemonCmd::Tokens(t) => send(sink, &ControlToDaemon::Token(t)).await,
             DaemonCmd::Close(code) => Err(Close(
                 code,
                 match code {
