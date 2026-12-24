@@ -425,7 +425,7 @@ impl CapsuleTx {
             }),
         )?;
         let mut committed = Committed::none();
-        append_into(&mut self.tx, thread_id, &event, &mut committed).await?;
+        append_into(&mut self.tx, thread_id, event, &mut committed).await?;
         if metered {
             let bytes = held_bytes(&mut self.tx, thread_id).await?;
             if let Some(thread) = record_storage(&mut self.tx, thread_id, bytes, None).await? {

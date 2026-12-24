@@ -538,7 +538,7 @@ async fn patch_thread(
         )
         .await?
         .ok_or_else(ApiError::thread_not_found)?;
-    core.hub.thread_patch(&thread.to_api(), user);
+    core.hub.thread_patch(&thread);
     Ok(Json(thread.to_api()))
 }
 
@@ -554,7 +554,7 @@ async fn mark_read(
         .mark_read(user, id, read.seq)
         .await?
         .ok_or_else(ApiError::thread_not_found)?;
-    core.hub.thread_patch(&thread.to_api(), user);
+    core.hub.thread_patch(&thread);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -725,7 +725,7 @@ async fn patch_settings(
     if (saved.idle_to_warm_secs, saved.warm_to_cold_secs) != (row.idle_to_warm_secs, row.warm_to_cold_secs) {
         // The times a client shows (`pauses_at`, `shuts_down_at`) moved.
         for thread in core.store.sleep_times_changed(user).await? {
-            core.hub.thread_patch(&thread.to_api(), user);
+            core.hub.thread_patch(&thread);
         }
     }
     if patch.max_active_threads.is_some() {

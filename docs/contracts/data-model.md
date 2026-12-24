@@ -87,6 +87,10 @@ Notes on `threads`:
   daemon events and daemon reports (`status`, deltas) do not move it.
   Moving it with no turn open moves the client's `pauses_at`, so `rev`
   too.
+- No index holds `last_activity_at`, `rev` or `last_seq`. Every event moves
+  them, and an update that touches no indexed column writes no index entry
+  (`threads` keeps room on its pages for this, `fillfactor`). A user's
+  threads are found by `user_id` and sorted.
 - The client's `pauses_at` and `shuts_down_at` are not stored: they are
   worked out from the row and the user's settings, by the reaper's rules
   (`GREATEST(last_used_at, state_since) + idle_to_warm_secs` while
@@ -169,7 +173,7 @@ archiving has checked the blob's SHA-256.
 
 ### Appending an event
 
-One transaction:
+One statement does both halves, so they commit together or not at all:
 
 1. `UPDATE threads SET last_seq = last_seq + 1, rev = rev + 1, …
    WHERE id = $1 RETURNING last_seq`. The row lock is what makes `seq`
@@ -178,8 +182,20 @@ One transaction:
    `daemon_boot_id = $boot AND acked_event_n = $n - 1` and sets
    `acked_event_n = $n`; zero rows updated means a resend, and the earlier
    result is returned.
-2. `INSERT INTO events (thread_id, seq, …)`, with a daemon `ts` later than
-   the transaction's time replaced by that time.
+2. `INSERT INTO events (thread_id, seq, …)` from the row that returned, with
+   a daemon `ts` later than the transaction's time replaced by that time.
+
+It runs inside a transaction when other rows change with it: a message's
+`client_msg_id`, or the approvals that a `turn.completed` cancels. On its
+own it is the transaction, and the event counts as committed when Postgres
+has confirmed the statement.
+
+Most daemon events are ones that the row alone decides on: a type allowed
+in the open turn that neither opens nor ends a turn nor settles an input.
+For these the update also requires the connection's `generation`, a state
+that admits a daemon, and the event's turn to be the open one, so nothing is
+read first. When it updates no row, the thread and the log are read, and the
+event is appended, dropped or refused by the rules of events.md.
 
 A daemon event for a turn already closed only advances `acked_event_n`.
 

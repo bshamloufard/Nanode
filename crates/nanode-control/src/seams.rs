@@ -313,18 +313,9 @@ impl InFlight {
         Self::default()
     }
 
-    /// Mark a call as started. Hold the guard until its ledger row is
-    /// written (or has failed to be).
-    pub fn start(&self, thread_id: Uuid) -> InFlightGuard {
-        *self.lock().entry(thread_id).or_insert(0) += 1;
-        InFlightGuard {
-            inner: Arc::clone(&self.inner),
-            thread_id,
-        }
-    }
-
-    /// [`InFlight::start`], unless the thread already has `limit` calls in
-    /// flight: then `None`, and nothing is counted.
+    /// Mark a call as started, unless the thread already has `limit` calls
+    /// in flight: then `None`, and nothing is counted. Hold the guard until
+    /// the call's ledger row is written (or has failed to be).
     pub fn try_start(&self, thread_id: Uuid, limit: usize) -> Option<InFlightGuard> {
         let mut counts = self.lock();
         let n = counts.entry(thread_id).or_insert(0);

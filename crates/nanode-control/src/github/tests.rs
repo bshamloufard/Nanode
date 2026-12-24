@@ -566,6 +566,96 @@ async fn a_failed_log_download_is_logged_without_its_address() {
     );
 }
 
+/// A GitHub that takes the connection and never answers holds up a
+/// repository's calls for the deadline, not for good: the lock on its token
+/// is let go for the next one. Time is paused, so no real time passes.
+#[tokio::test(start_paused = true)]
+async fn a_github_that_never_answers_does_not_hold_a_repository_for_good() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::for_tests();
+    config.github_api_url = format!("http://{}", silent.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    config.github_app = Some(GitHubAppConfig {
+        app_id: "12345".to_owned(),
+        client_id: None,
+        slug: None,
+        private_key: Secret::new(keys().pkcs8),
+        webhook_secret: None,
+    });
+    let github = GitHubClient::new(&config, client()).unwrap();
+    let web = repo("acme", "web");
+    let both = async { tokio::join!(github.git_token(&web), github.git_token(&web)) };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(120), both)
+        .await
+        .expect("both calls are answered");
+    let unanswered = Err(GitHubError::Upstream { status: None });
+    assert_eq!((first, second), (unanswered.clone(), unanswered));
+}
+
+/// An answer is read up to a limit, so nothing at GitHub's address can fill
+/// the memory.
+#[tokio::test]
+async fn an_answer_without_an_end_is_not_read_to_it() {
+    use futures_util::StreamExt as _;
+    let endless = || async {
+        let filler = futures_util::stream::repeat_with(|| Ok::<_, std::io::Error>(vec![b' '; 64 << 10]));
+        // Many times the limit, so that a client with none ends too.
+        axum::body::Body::from_stream(
+            filler
+                .take(8 * MAX_ANSWER / (64 << 10))
+                .chain(futures_util::stream::once(async { Ok(br#"{"id":1}"#.to_vec()) })),
+        )
+    };
+    let router = Router::new().route("/repos/{owner}/{repo}/installation", get(endless));
+    let addr = serve(router).await;
+    let mut config = Config::for_tests();
+    config.github_api_url = format!("http://{addr}").parse().unwrap();
+    config.github_app = Some(GitHubAppConfig {
+        app_id: "12345".to_owned(),
+        client_id: None,
+        slug: None,
+        private_key: Secret::new(keys().pkcs8),
+        webhook_secret: None,
+    });
+    let github = GitHubClient::new(&config, client()).unwrap();
+    let answer = github.installation(&repo("acme", "web")).await;
+    assert_eq!(answer, Err(GitHubError::Upstream { status: Some(200) }));
+}
+
+/// What is kept of a repository goes once it is of no more use and another
+/// repository is asked about.
+#[tokio::test]
+async fn repositories_not_asked_about_lately_are_forgotten() {
+    let s = setup(false, None).await;
+    {
+        let mut fake = s.fake.lock().unwrap();
+        fake.token_life_secs = 60;
+        for i in 0..5 {
+            fake.repos.insert(format!("acme/old-{i}"), "main".to_owned());
+        }
+    }
+    for i in 0..5 {
+        s.client
+            .default_branch(&repo("acme", &format!("old-{i}")))
+            .await
+            .unwrap();
+    }
+    let kept = |s: &Setup| {
+        let inner = s.client.inner().unwrap();
+        (
+            inner.tokens.lock().unwrap().len(),
+            inner.branches.lock().unwrap().len(),
+        )
+    };
+    // Tokens this close to their end are not used again; branches are.
+    assert_eq!(kept(&s), (1, 5));
+    s.fake.lock().unwrap().token_life_secs = 3600;
+    s.client.git_token(&repo("acme", "web")).await.unwrap();
+    s.client.git_token(&repo("acme", "old-0")).await.unwrap();
+    assert_eq!(kept(&s), (2, 5));
+}
+
 fn response(chunks: Vec<&'static [u8]>) -> reqwest::Response {
     let stream = futures_util::stream::iter(chunks.into_iter().map(|c| Ok::<_, std::io::Error>(c.to_vec())));
     reqwest::Response::from(

@@ -291,8 +291,8 @@ pub async fn sweep(core: &Core) -> ArtifactSweep {
                     Ok(thread) => core.publish(
                         thread_id,
                         &crate::store::Committed {
-                            events: Vec::new(),
                             thread,
+                            ..Default::default()
                         },
                     ),
                     Err(e) => {

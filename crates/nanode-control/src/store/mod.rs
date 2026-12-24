@@ -90,12 +90,22 @@ pub struct Committed {
     /// The thread after the commit, when a field of the client's `Thread`
     /// may have changed.
     pub thread: Option<ThreadRow>,
+    /// Of the client's `Thread` only `rev`, `last_seq` and
+    /// `last_activity_at` moved: its `thread.patch` may wait for the next.
+    pub only_log_moved: bool,
 }
 
 impl Committed {
     /// Nothing committed.
     pub fn none() -> Self {
         Self::default()
+    }
+
+    /// One event.
+    fn one(event: Event, thread: ThreadRow) -> Self {
+        let mut committed = Self::none();
+        committed.push(event, thread);
+        committed
     }
 
     fn push(&mut self, event: Event, thread: ThreadRow) {
@@ -125,6 +135,11 @@ pub async fn connect(config: &Config) -> StoreResult<PgPool> {
     Ok(pool_options(config).connect(config.database_url.expose()).await?)
 }
 
+/// How long a connection may have been idle and still be used without a
+/// ping. A pooler or a restart closes idle connections, which the ping
+/// finds; on one used a moment ago it is a wasted round trip per query.
+const PING_AFTER_IDLE: Duration = Duration::from_secs(1);
+
 /// The pool settings [`connect`] uses.
 pub fn pool_options(config: &Config) -> PgPoolOptions {
     PgPoolOptions::new()
@@ -132,6 +147,16 @@ pub fn pool_options(config: &Config) -> PgPoolOptions {
         .min_connections(0)
         .idle_timeout(config.database_idle_timeout)
         .acquire_timeout(Duration::from_secs(10))
+        .test_before_acquire(false)
+        .before_acquire(|connection, about| {
+            Box::pin(async move {
+                if about.idle_for >= PING_AFTER_IDLE {
+                    // An error drops the connection and another is taken.
+                    sqlx::Connection::ping(connection).await?;
+                }
+                Ok(true)
+            })
+        })
 }
 
 impl Store {

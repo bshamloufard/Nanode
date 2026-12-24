@@ -847,6 +847,34 @@ where
     assert_eq!(seen, 0, "{what} held a transaction open across a storage call");
 }
 
+/// A capsule of many blobs waits for a few round trips to storage, not for
+/// one per blob, and what is wrong with it is still the first thing in the
+/// manifest's order.
+#[tokio::test]
+async fn storage_is_asked_about_eight_blobs_at_a_time() {
+    let db = need_db!();
+    let fx = Fx::new(db, CapsuleLimits::default()).await;
+    let blobs: Vec<Blob> = (0..20).map(|i| blob(&format!("blob {i}"))).collect();
+    let all: Vec<&Blob> = blobs.iter().collect();
+    fx.mem.set_latency(Duration::from_millis(20));
+
+    let begun = fx.caps.begin(fx.thread, begin_of(&all)).await.unwrap();
+    let asked_for: Vec<&str> = begun.missing.iter().map(|m| m.sha256.as_str()).collect();
+    let expected: Vec<&str> = blobs.iter().map(|b| b.sha.as_str()).collect();
+    assert_eq!(asked_for, expected);
+    assert_eq!(fx.mem.most_heads_at_once(), 8);
+
+    fx.upload(&all);
+    fx.mem.remove(&fx.key(&blobs[12]));
+    fx.mem.remove(&fx.key(&blobs[3]));
+    match fx.commit(&all).await {
+        Err(CapsuleError::BlobMissing(digest)) => assert_eq!(digest, blobs[3].sha),
+        other => panic!("{other:?}"),
+    }
+    fx.upload(&[&blobs[3], &blobs[12]]);
+    assert_eq!(fx.commit(&all).await.unwrap(), 1);
+}
+
 #[tokio::test]
 async fn no_storage_call_runs_inside_a_database_transaction() {
     let db = need_db!();
