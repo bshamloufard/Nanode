@@ -22,7 +22,7 @@ machine panel keep their dots for now.
   so every mark sat about 0.054 × its size too high (1.2 pt at 22 pt).
   It is centred now.
 - **The faces are shaded.** That is a hue on more than a mark, so it is
-  exception 6 in [`ios-colour.md`](../ios-colour.md#4-the-exceptions):
+  exception 6 in [`ios/colour.md`](../ios/colour.md#4-the-exceptions):
   one light, four stops of one palette, nothing behind it.
 - **Metal, with a depth buffer.** Loops never cross (the prototype's own
   check, ported as a test). But 101 of the 110 morphs pass a block

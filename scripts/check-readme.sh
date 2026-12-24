@@ -30,6 +30,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
+. scripts/lib/common.sh
 DOC="${1:-docs/getting-started.md}"
 [ -f "$DOC" ] || { echo "check-readme: no $DOC" >&2; exit 1; }
 
@@ -41,9 +42,7 @@ export NANODE_DEV_RUN
 trap 'rm -rf "$WORK" "$NANODE_DEV_RUN"' EXIT
 export NANODE_DEV_DB="nanode_check_$$"
 if [ -z "${NANODE_DEV_PORT:-}" ]; then
-  for p in $(seq 8150 8199); do
-    curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$p/" || { NANODE_DEV_PORT=$p; break; }
-  done
+  NANODE_DEV_PORT="$(free_port 8150 8199)"
 fi
 export NANODE_DEV_PORT
 
@@ -91,7 +90,7 @@ R="$WORK/runner.sh"
   echo 'set -E -o pipefail'
   echo '__fails=0'
   echo 'trap '\''echo "check-readme: command failed (exit $?): $BASH_COMMAND"; __fails=$((__fails + 1))'\'' ERR'
-  echo 'strip() { sed -E '\''s/\x1b\][^\x07]*\x07//g; s/\x1b\[[0-9;?]*[ -\/]*[@-~]//g; s/\x1b[()][0-9A-Za-z]//g; s/\x1b[=>]//g; s/\r//g'\''; }'
+  printf 'source "%s/scripts/lib/common.sh"\n' "$ROOT"
   for i in $(seq 1 "$N"); do
     timeout="$(meta "$i" timeout | head -1)"
     timeout="${timeout:-120}"
@@ -107,13 +106,13 @@ R="$WORK/runner.sh"
       printf 'setsid bash -c '\''source "$1"'\'' bash "%s/block-%d.sh" > "%s/out-%d" 2>&1 < /dev/null &\n' "$WORK" "$i" "$WORK" "$i"
       printf 'echo $! > "%s/background.pid"\n' "$WORK"
       printf 'until { %s; } > /dev/null 2>&1; do\n' "$ready"
-      printf '  kill -0 $(cat "%s/background.pid") 2>/dev/null || { echo "check-readme: block %d stopped:"; strip < "%s/out-%d" | tail -30; exit 1; }\n' "$WORK" "$i" "$WORK" "$i"
+      printf '  kill -0 $(cat "%s/background.pid") 2>/dev/null || { echo "check-readme: block %d stopped:"; strip_escapes < "%s/out-%d" | tail -30; exit 1; }\n' "$WORK" "$i" "$WORK" "$i"
       printf '  sleep 2\ndone\n'
     else
       printf '{ source "%s/block-%d.sh"; } > "%s/out-%d" 2>&1 < /dev/null\n' "$WORK" "$i" "$WORK" "$i"
     fi
     printf 'kill $__watch 2>/dev/null || true; wait $__watch 2>/dev/null || true\n'
-    printf 'strip < "%s/out-%d" | tee "%s/clean-%d" | cut -c1-160 | sed "s/^/   | /"\n' "$WORK" "$i" "$WORK" "$i"
+    printf 'strip_escapes < "%s/out-%d" | tee "%s/clean-%d" | cut -c1-160 | sed "s/^/   | /"\n' "$WORK" "$i" "$WORK" "$i"
     printf '[ "$__fails" = 0 ] || { echo "FAIL block %d: a command failed"; exit 1; }\n' "$i"
     while IFS= read -r want; do
       [ -n "$want" ] || continue
@@ -143,10 +142,8 @@ done < <(cat "$WORK"/block-*.sh | tr -s ' \t\n;&|<>()"`'"'" '\000')
 stop_all() {
   local group
   group="$(cat "$WORK/background.pid" 2>/dev/null || true)"
-  if [ -n "$group" ] && kill -0 -- "-$group" 2>/dev/null; then
-    kill -INT -- "-$group" 2>/dev/null || true
-    for _ in $(seq 1 60); do kill -0 -- "-$group" 2>/dev/null || break; sleep 1; done
-    if kill -0 -- "-$group" 2>/dev/null; then
+  if [ -n "$group" ] && group_alive "$group"; then
+    if ! interrupt_group "$group"; then
       echo "check-readme: the stack did not stop on SIGINT within 60 s" >&2
       kill -TERM -- "-$group" 2>/dev/null || true
       sleep 5

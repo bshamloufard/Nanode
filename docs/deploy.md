@@ -2,7 +2,7 @@
 
 This has run on real Supabase, Railway, Daytona and Anthropic accounts
 since 2026-12-04, once each by hand
-([reports/real-services-2026-12-04.md](reports/real-services-2026-12-04.md));
+([reports/real-services-2026-12-04.md](history/reports/real-services-2026-12-04.md));
 the GitHub App and Apple push have still run against fakes only.
 [NEEDS_FROM_OWNER.md](../NEEDS_FROM_OWNER.md) is the full list and says what
 each item blocks; [.env.example](../.env.example) lists every setting.
@@ -286,7 +286,9 @@ variables of your `.env` on the service, set its health check path to
 (`https://<name>.up.railway.app`, made in the service's networking
 settings or by the API's `serviceDomainCreate`). The Dockerfile has no cache mount, because Railway
 accepts one only with the service's id written into it (Railway's
-"Dockerfiles" page), so each Railway build compiles from nothing. The
+"Dockerfiles" page). Its dependencies are a layer of their own instead: a
+builder that kept its layers compiles only Nanode's crates after a change
+to the code. Whether Railway's keeps them between deploys was not checked. The
 service listens on `0.0.0.0` and the `PORT` Railway passes
 (`NANODE_BIND_ADDR` changes the address). On Daytona's Tier 1 or 2 keep
 that `*.up.railway.app` address: sandboxes there may only reach listed

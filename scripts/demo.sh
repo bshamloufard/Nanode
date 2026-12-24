@@ -15,10 +15,11 @@
 #   NANODE_DEMO_VIDEO_OUT (a path to copy the agent's video to).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+. scripts/lib/common.sh
 
 if [ $# -gt 0 ]; then
   case "$1" in
-    -h | --help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) print_help; exit 0 ;;
     *) echo "unknown argument: $1 (scripts/demo.sh takes none; see scripts/demo.sh --help)" >&2; exit 2 ;;
   esac
 fi
@@ -28,16 +29,14 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/nanode-demo.XXXXXX")"
 NANODE_DEV_RUN="$(mktemp -d /tmp/nd.XXXXXX)"
 export NANODE_DEV_RUN NANODE_DEV_DB="nanode_demo_$$"
 if [ -z "${NANODE_DEV_PORT:-}" ]; then
-  for p in $(seq 8200 8249); do
-    curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$p/" || { NANODE_DEV_PORT=$p; break; }
-  done
+  NANODE_DEV_PORT="$(free_port 8200 8249)"
 fi
 export NANODE_DEV_PORT
 
 # ---- Showing things -----------------------------------------------------
 
 clean() {
-  sed -E 's/\x1b\][^\x07]*\x07//g; s/\x1b\[[0-9;?]*[ -\/]*[@-~]//g; s/\x1b[()][0-9A-Za-z]//g; s/\x1b[=>]//g; s/\r//g' \
+  strip_escapes \
     | sed -E 's#(https?://[^ ]*/)[0-9a-f]{32,}/[0-9a-f]{32,}/#\1<credential>/#; s#([?&](path|token)=)[^& ]*#\1<credential>#g' \
     | cut -c1-200
 }
@@ -64,10 +63,8 @@ thread_id() { nanode threads | grep -w "$1" | grep -oE '[0-9a-f-]{36}' | head -1
 
 stop() {
   trap '' INT TERM HUP
-  if [ -n "${group:-}" ] && kill -0 -- "-$group" 2>/dev/null; then
-    kill -INT -- "-$group" 2>/dev/null || true
-    for _ in $(seq 1 60); do kill -0 -- "-$group" 2>/dev/null || break; sleep 1; done
-    kill -TERM -- "-$group" 2>/dev/null || true
+  if [ -n "${group:-}" ] && group_alive "$group"; then
+    interrupt_group "$group" || kill -TERM -- "-$group" 2>/dev/null || true
   fi
   rm -rf "$WORK" "$NANODE_DEV_RUN"
 }
@@ -186,8 +183,6 @@ show 'nanode settings set monthly_budget_usd_micros 50000000'
 show 'nanode settings get monthly_budget_usd_micros'
 
 say "Stop everything (Ctrl-C, here SIGINT to the stack's process group)"
-kill -INT -- "-$group"
-for _ in $(seq 1 60); do kill -0 -- "-$group" 2>/dev/null || break; sleep 1; done
-if kill -0 -- "-$group" 2>/dev/null; then echo "demo: the stack did not stop" >&2; exit 1; fi
+interrupt_group "$group" || { echo "demo: the stack did not stop" >&2; exit 1; }
 group=
 tail -1 "$WORK/stack.log" | clean

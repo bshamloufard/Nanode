@@ -1,0 +1,23 @@
+# What an editor does by itself, so that no change carries another's
+# whitespace. cargo fmt (rustfmt.toml) has the last word on Rust.
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{ts,js,json,yml,yaml,toml,sh,sql}]
+indent_size = 2
+
+# Two spaces at the end of a line are a line break.
+[*.md]
+trim_trailing_whitespace = false
+
+# Captured from real programs and compared byte for byte.
+[{docs/research/pi-samples/**,**/fixtures/**}]
+insert_final_newline = unset
+trim_trailing_whitespace = false

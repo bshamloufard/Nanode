@@ -3,14 +3,14 @@
 # display, captured with ffmpeg at a low frame rate (text needs few frames).
 # Also keeps the transcript and the video the agent made in the demo.
 #
-# Usage: scripts/record-demo.sh [output directory]   (default docs/reports/phase-7)
+# Usage: scripts/record-demo.sh [output directory]   (default: a new one, named at the end)
 # Writes demo.mp4 (the recording), demo.txt (the transcript) and
 # demo.agent.mp4 (the agent's own video) there.
 # Needs Xvfb, xterm and ffmpeg, and what scripts/demo.sh needs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-OUT="${1:-docs/reports/phase-7}"
+OUT="${1:-$(mktemp -d "${TMPDIR:-/tmp}/nanode-demo.XXXXXX")}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 for p in Xvfb xterm ffmpeg; do

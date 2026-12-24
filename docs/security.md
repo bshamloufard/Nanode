@@ -4,8 +4,18 @@ Enforced by the code, whatever the model does:
 
 - Only the people `NANODE_ALLOWED_USERS` lists can use the service at
   all, and each of them is rate-limited.
-- The model key never enters a sandbox: the daemon's local forwarder swaps
-  a dummy key for a short-lived proxy token; the control plane adds the key.
+- A model provider's API key never enters a sandbox, and neither do the
+  tokens of a ChatGPT plan: the daemon's local forwarder swaps a dummy key
+  for a short-lived proxy token, and the control plane adds the real
+  credential.
+- **A Claude plan is different.** If you connect one, its token goes to the
+  machines of your own Claude Code threads, because Claude Code itself must
+  hold it ([decision 0032](decisions/0032-claude-plan-through-claude-code.md)).
+  It is in the memory of the daemon and of the `claude` process, handed over
+  on a pipe, and Nanode puts it in no environment variable, argument, file,
+  log or saved state there. The agent's commands run as the same user as
+  that process, so count the token as something a hostile agent might
+  reach. If that is not acceptable to you, connect an API key and no plan.
 - Sandboxes take no inbound connections; the daemon dials out. In the
   sandbox image the agent is an unprivileged user, and the daemon blocks
   the cloud metadata addresses.
@@ -35,4 +45,4 @@ their ports, which has not yet been checked on a real Daytona sandbox.
 The fake stack's local sandboxes have no isolation at all. Details and
 known gaps:
 [architecture.md](architecture.md) (sections 6, 11 and 13) and
-[reports/phase-7/security-pass.md](reports/phase-7/security-pass.md).
+[history/reports/phase-7/security-pass.md](history/reports/phase-7/security-pass.md).

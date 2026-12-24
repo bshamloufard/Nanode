@@ -10,9 +10,9 @@ The owner, on the thread screen:
 > at the most
 
 This is what a thread looks like since, and why. How it is coloured is
-[`ios-colour.md`](../ios-colour.md), how it moves
-[`ios-motion.md`](../ios-motion.md), and what helpers and tasks say
-[`ios-e-background-work.md`](../specs/ios-e-background-work.md).
+[`ios/colour.md`](../ios/colour.md), how it moves
+[`ios/motion.md`](../ios/motion.md), and what helpers and tasks say
+[`ios/background-work.md`](../ios/background-work.md).
 
 ## What was wrong
 

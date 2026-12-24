@@ -34,6 +34,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+. "$ROOT/scripts/lib/common.sh"
+. "$ROOT/scripts/lib/dotenv.sh"
 MIN_SECRET_BYTES=32
 
 fail() { echo "install-cron: $*" >&2; exit 1; }
@@ -45,73 +47,11 @@ while [ $# -gt 0 ]; do
     --remove) remove=1 ;;
     --env-file) [ $# -ge 2 ] || fail "--env-file needs a file"; env_file="$2"; shift ;;
     --env-file=*) env_file="${1#--env-file=}" ;;
-    -h|--help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) print_help; exit 0 ;;
     *) fail "unknown argument $1 (use --remove, --env-file FILE, or nothing)" ;;
   esac
   shift
 done
-
-# A copy of scripts/setup.sh's dotenv_read, word for word
-# (scripts/test-scripts.sh checks that it is): reads a file of NAME=value
-# lines into DOTENV_NAMES and DOTENV_VALUES, and names each line it cannot
-# read by its number and the kind of thing wrong with it, never by its
-# content.
-dotenv_read() {
-  local line n=0 name value why
-  local re_line='^([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
-  local re_double='^"([^"]*)"$'
-  local re_single="^'([^']*)'\$"
-  local re_quote="[\"']"
-  local re_quote_first="^[\"']"
-  local re_space_first='^[[:space:]]'
-  local re_space_last='[[:space:]]$'
-  local re_export='^export[[:space:]]'
-  local re_space_or_hash='[[:space:]#]'
-  DOTENV_NAMES=()
-  DOTENV_VALUES=()
-  DOTENV_BAD=0
-  while IFS= read -r line || [ -n "$line" ]; do
-    n=$((n + 1))
-    line="${line%$'\r'}"
-    [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
-    why=""
-    if ! [[ "$line" =~ $re_line ]]; then
-      if [[ "$line" != *=* ]]; then
-        why="no = in it"
-      elif [[ "$line" =~ $re_export ]]; then
-        why="export before the name"
-      elif [[ "$line" =~ $re_space_first ]]; then
-        why="space before the name"
-      elif [[ "${line%%=*}" =~ $re_space_last ]]; then
-        why="space around the ="
-      else
-        why="the name is not letters, digits and _, not starting with a digit"
-      fi
-    else
-      name="${BASH_REMATCH[1]}"
-      value="${BASH_REMATCH[2]}"
-      if [[ "$value" =~ $re_double ]] || [[ "$value" =~ $re_single ]]; then
-        value="${BASH_REMATCH[1]}"
-      elif [[ "$value" =~ $re_space_first ]]; then
-        why="space around the ="
-      elif [[ "$value" =~ $re_quote_first ]]; then
-        why="unbalanced quotes"
-      elif [[ "$value" =~ $re_space_or_hash ]]; then
-        why="a space, tab or # in a value without quotes"
-      elif [[ "$value" =~ $re_quote ]]; then
-        why="a quote inside a value without quotes"
-      fi
-    fi
-    if [ -n "$why" ]; then
-      echo "line $n of $1: $why" >&2
-      DOTENV_BAD=$((DOTENV_BAD + 1))
-      continue
-    fi
-    DOTENV_NAMES+=("$name")
-    DOTENV_VALUES+=("$value")
-  done <"$1"
-  [ "$DOTENV_BAD" = 0 ]
-}
 
 if [ -n "$env_file" ]; then
   [ -f "$env_file" ] || fail "no file $env_file"

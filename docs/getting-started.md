@@ -212,7 +212,7 @@ also ends the dev user, so stop and start the stack to get it back).
 The stack's start-up message lists the rest. `scripts/demo.sh` starts a
 stack of its own (on the first free port from 8200), runs the whole flow
 above by itself and prints a transcript
-([docs/reports/phase-7/demo.txt](reports/phase-7/demo.txt)); it
+([docs/history/reports/phase-7/demo.txt](history/reports/phase-7/demo.txt)); it
 stops that stack and removes its files at the end, or when interrupted.
 
 ### Running the backend on a Mac
@@ -258,7 +258,7 @@ settings, GitHub linking, secrets and push. Decision 0022 says how it is
 put together. It has been installed on a phone
 pointed at the real service, but its features have been shown against the
 local stand-ins only; the reports say what was and was not shown
-(`docs/reports/ios-phase-a-b.md` to `ios-phase-e.md`), and
+(`docs/history/reports/ios-phase-a-b.md` to `ios-phase-e.md`), and
 [NEEDS_FROM_OWNER.md](../NEEDS_FROM_OWNER.md) says what a first real run
 needs. It needs a Mac with Xcode 27 and
 [XcodeGen](https://github.com/yonaskolb/XcodeGen); iOS 26 or later.
@@ -299,7 +299,7 @@ The three addresses can also be typed on the sign-in screen (under
 Server), or set as the build's defaults in `ios/Config/Local.xcconfig`
 (copy `Local.xcconfig.example`; the file is not committed). `-devEmail`
 and `-devPassword` exist in debug builds only. `-demoScene new` runs the
-screens on sample data with no backend. `ios/Tests/exit-test-b.sh` is the
+screens on sample data with no backend. `ios/EndToEnd/reconnect.sh` is the
 test that cuts the network mid-stream and compares what the app stored
 with the server's log.
 
@@ -326,14 +326,11 @@ build without it. The phone needs iOS 26 or later.
 | `harness/` | The pinned agent harness (Pi) |
 | `images/` | The sandbox image (and the control plane's) |
 | `supabase/` | The migrations, and a stand-in `auth` schema for plain Postgres |
-| `scripts/` | `setup.sh`, `dev-up.sh` (the fake stack), `dev-db.sh` (throwaway Postgres), `demo.sh`, image builds, `check-readme.sh` (runs this README's "Try it" blocks) |
+| `scripts/` | `setup.sh`, `dev-up.sh` (the fake stack), `dev-db.sh` (throwaway Postgres), `demo.sh`, image builds, `check.sh` (run it before you commit), `check-readme.sh` (runs the "Try it" blocks of this page) |
+| `ios/` | The iPhone app: `NanodeKit` (no interface), `App`, `Widget`, their tests |
+| `docs/` | [What is law, what is a guide, what is history](README.md) |
 
-Where things are written down:
-[architecture.md](architecture.md) (how it fits together; start
-here), [contracts/](contracts/) (the protocols, events and data
-model: the law), [decisions/](decisions/) (why, with dates),
-[specs/](specs/) (each task's spec),
-[reports/](reports/) (each phase's report, reviews and demo),
-[research/](research/) (vendor facts, each marked confirmed or
-not), [plan/build-plan.md](plan/build-plan.md) (the plan),
-[engineering.md](engineering.md) (the engineering rules).
+To understand it, start with [architecture.md](architecture.md); to change
+it, with [design-language.md](design-language.md) and
+[engineering.md](engineering.md). [The index of the documents](README.md)
+lists the rest.

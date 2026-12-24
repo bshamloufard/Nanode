@@ -4,7 +4,7 @@ Date: 2026-12-06. Status: provisional (the agent that redid the colour).
 The owner asked for the app's colour and gradients to be redone as a
 design language, because they read as generated. This is what was
 decided and why. How to work inside it is
-[`docs/ios-colour.md`](../ios-colour.md); the numbers are in
+[`docs/ios/colour.md`](../ios/colour.md); the numbers are in
 `ios/App/DesignSystem/Palette.swift`.
 
 ## What was seen first

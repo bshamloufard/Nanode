@@ -8,7 +8,7 @@ scrolled. Files, a thread's changes and an artifact's text now open in one
 reader (`ios/App/DesignSystem/Code.swift`), coloured by an on-phone
 highlighter (`ios/App/Model/Syntax.swift`). The colours are in
 `CodePalette` (`ios/App/DesignSystem/Palette.swift`) and in
-[`ios-colour.md`](../ios-colour.md), section 10.
+[`ios/colour.md`](../ios/colour.md), section 10.
 
 ## What was wrong
 

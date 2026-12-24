@@ -255,7 +255,6 @@ curl -s -w ' %{http_code}\n' -H 'Content-Type: application/json' -H 'X-GitHub-Ev
   --data-binary "\$body" "$NANODE_URL/v1/webhooks/github"
 EOF
 chmod 700 "$RUN/bin/nanode-dev-ci-fail"
-ln -s bin/nanode-dev-ci-fail "$RUN/ci-fail" # its earlier name, which docs/ios-handoff.md uses
 
 # What a second shell needs to use this stack (`scripts/setup.sh env`
 # prints it): the client's settings, signed in as the dev user, and the
