@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Phase B's exit test, run on a Mac against the local stack
+# The app keeps its log whole, run on a Mac against the local stack
 # (scripts/mac-dev-up.sh): cutting the network mid-stream leaves no gaps and
 # no duplicates after reconnect.
 #
-#   ios/Tests/exit-test-b.sh [cut|kill]
+#   ios/EndToEnd/reconnect.sh [cut|kill]
 #
 #   cut   (default) the app talks to the control plane through a TCP relay;
 #         the relay is killed while text streams (no close frame), kept down
@@ -29,7 +29,7 @@ OUT="${OUT:-${TMPDIR:-/tmp}/nanode-exit-b-$MODE}"
 APP=ios/.build-xcode/Build/Products/Debug-iphonesimulator/Nanode.app
 BUNDLE=dev.nanode.app
 [ -f .nanode-dev/app.env ] || { echo "the local stack is not up: scripts/mac-dev-up.sh" >&2; exit 1; }
-[ -d "$APP" ] || { echo "build the app first (see the README)" >&2; exit 1; }
+[ -d "$APP" ] || { echo "build the app first (docs/getting-started.md, The iOS app)" >&2; exit 1; }
 set -a; . .nanode-dev/app.env; set +a
 eval "$(scripts/mac-dev-env.sh)"
 CONTROL_PORT="${NANODE_URL##*:}"
