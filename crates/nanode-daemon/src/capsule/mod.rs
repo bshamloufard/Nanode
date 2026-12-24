@@ -19,6 +19,7 @@ pub mod transfer;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use nanode_proto::ErrorInfo;
@@ -311,6 +312,11 @@ fn to_last_line(bytes: &[u8]) -> &[u8] {
     }
 }
 
+/// How long all repositories of one capsule may take together. One that
+/// has not started by then is left out and listed: many slow ones must not
+/// take the write past what the control plane waits for (5 minutes).
+const REPOS_BUDGET: Duration = Duration::from_secs(180);
+
 /// Builds every part of a capsule (Writing steps 1 and 2). With `repair`,
 /// a bundle kept from the last capsule is reused only when its bytes still
 /// hash to its name.
@@ -323,20 +329,17 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
     let mut omitted: Vec<Omitted> = Vec::new();
     let mut remaining = ctx.total_cap;
     let tmp = |name: &str| work.join(format!("tmp-{name}"));
-    let op =
-        |op: Op, input: Input, output: Output| agentop::run(&ctx.git.runner, &ctx.git.exe, op, input, output);
+    let op = |op: Op, input: Input, output: Output| ctx.git.op(op, input, output);
 
     // 1. The repositories.
-    let found = op(
-        Op::FindRepos {
+    let found = ctx
+        .git
+        .ask(Op::FindRepos {
             root: ctx.workspace.clone(),
             skip_abs: vec![ctx.home.clone()],
-        },
-        Input::None,
-        Output::Bytes(0),
-    )
-    .await
-    .map_err(|e| format!("finding the repositories: {e:#}"))?;
+        })
+        .await
+        .map_err(|e| format!("finding the repositories: {e:#}"))?;
     let paths: Vec<String> = serde_json::from_value(found.answer["repos"].clone()).unwrap_or_default();
     let mut repos = Vec::new();
     let mut bundles = Vec::new();
@@ -347,6 +350,7 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
     let mut captured: Vec<&str> = Vec::new();
     let mut submodules: Vec<&str> = Vec::new();
     let mut nested: Vec<String> = Vec::new();
+    let started = Instant::now();
     for path in &paths {
         if submodules.iter().any(|s| is_under(path, s)) {
             continue;
@@ -384,12 +388,22 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
             ));
             continue;
         }
+        let left = REPOS_BUDGET.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            omitted.push(not_captured(
+                path,
+                None,
+                "the repositories before it took all the time there is".to_owned(),
+            ));
+            continue;
+        }
+        let git = ctx.git.within(left);
         let own = ctx.thread_repo.as_ref();
         let base = own
             .filter(|t| t.path == *path)
             .and_then(|t| t.base_branch.as_deref());
         let reachable = own.map(|t| t.remote.as_str());
-        let c = match git::capture(&ctx.git, &ctx.workspace, path, reachable, base).await {
+        let c = match git::capture(&git, &ctx.workspace, path, reachable, base).await {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!(repo = %path, error = %e, "a repository is not captured");
@@ -417,7 +431,7 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
             Some(kept) => kept.clone(),
             None => {
                 let out = tmp("bundle");
-                if let Err(e) = git::bundle(&ctx.git, &ctx.workspace, &c, &out).await {
+                if let Err(e) = git::bundle(&git, &ctx.workspace, &c, &out).await {
                     tracing::warn!(repo = %path, error = %e, "a repository is not captured");
                     omitted.push(not_captured(path, None, e));
                     continue;
@@ -447,36 +461,41 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
             None
         } else {
             let out = tmp("untracked");
-            let done = op(
-                Op::Pack(PackRequest {
-                    root: ctx.workspace.join(path),
-                    select: Select::Paths {
-                        paths: c.untracked.clone(),
-                    },
-                    file_cap: ctx.file_cap,
-                    total_cap: remaining,
-                    prefix: format!("{path}/"),
-                }),
-                Input::None,
-                Output::File(out.clone()),
-            )
-            .await
-            .map_err(|e| format!("packing the untracked files of {path}: {e:#}"))?;
-            let report: PackReport =
-                serde_json::from_value(done.answer).map_err(|e| format!("a pack report: {e}"))?;
-            remaining = remaining.saturating_sub(report.bytes);
-            omitted.extend(report.omitted);
-            if report.files == 0 {
-                None
-            } else {
-                let (blob, bytes, file) = finish_blob(&out, &work).await?;
-                files.insert(blob.clone(), (file, bytes));
-                Some(FilesPart {
-                    blob,
-                    bytes,
-                    format: BlobFormat::TarZstd,
-                    files: report.files,
-                })
+            let request = PackRequest {
+                root: ctx.workspace.join(path),
+                select: Select::Listed,
+                file_cap: ctx.file_cap,
+                total_cap: remaining,
+                prefix: format!("{path}/"),
+            };
+            let listed = Input::Bytes(archive::path_list(&c.untracked));
+            let packed = git.op(Op::Pack(request), listed, Output::File(out.clone())).await;
+            match packed {
+                Ok(done) => {
+                    let report: PackReport =
+                        serde_json::from_value(done.answer).map_err(|e| format!("a pack report: {e}"))?;
+                    remaining = remaining.saturating_sub(report.bytes);
+                    omitted.extend(report.omitted);
+                    if report.files == 0 {
+                        None
+                    } else {
+                        let (blob, bytes, file) = finish_blob(&out, &work).await?;
+                        files.insert(blob.clone(), (file, bytes));
+                        Some(FilesPart {
+                            blob,
+                            bytes,
+                            format: BlobFormat::TarZstd,
+                            files: report.files,
+                        })
+                    }
+                }
+                // The repository goes without them, and says so.
+                Err(e) => {
+                    let e = format!("its untracked files: {e:#}");
+                    tracing::warn!(repo = %path, error = %e, "untracked files are not captured");
+                    omitted.push(not_captured(path, None, e));
+                    None
+                }
             }
         };
         omitted.extend(c.omitted.iter().cloned());

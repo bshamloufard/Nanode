@@ -508,6 +508,7 @@ pub fn start(
             runner: core.runner.clone(),
             env: git_env,
             exe: core.settings.exe.clone(),
+            limit: capsule::git::COMMAND_LIMIT,
         },
         core.settings.workspace.clone(),
         core.settings.home.clone(),
@@ -3303,6 +3304,7 @@ impl Core {
                 runner: self.runner.clone(),
                 env,
                 exe: self.settings.exe.clone(),
+                limit: capsule::git::COMMAND_LIMIT,
             },
             thread_id,
             harness_version: if claude {

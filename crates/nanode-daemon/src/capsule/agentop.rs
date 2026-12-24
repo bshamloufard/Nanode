@@ -20,19 +20,23 @@ use std::process::Stdio;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use super::archive::{self, PackRequest, UnpackRequest};
+use super::git::Git;
+use crate::process::Running;
 use crate::users::Runner;
 
-/// The longest answer line read back.
-const MAX_LINE: usize = 16 * 1024 * 1024;
+/// The longest op line, and the longest answer line read back: a listing's
+/// or a pack's, with an entry for each file it names.
+const MAX_LINE: u64 = 64 * 1024 * 1024;
 
 /// One piece of work.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
-    /// Packs files; answers a [`archive::PackReport`], outputs the archive.
+    /// Packs files (the input names them for [`archive::Select::Listed`]);
+    /// answers a [`archive::PackReport`], outputs the archive.
     Pack(PackRequest),
     /// Unpacks the archive on the input; answers an
     /// [`archive::UnpackReport`].
@@ -107,26 +111,44 @@ pub struct Done {
 }
 
 /// Runs `op` as the agent user (in this process when the daemon does not
-/// switch users).
-pub async fn run(runner: &Runner, exe: &Path, op: Op, input: Input, output: Output) -> anyhow::Result<Done> {
-    if runner.user().is_none() {
-        return tokio::task::spawn_blocking(move || run_in_process(&op, input, output))
+/// switch users), within `git`'s limit: a file system that hangs must not hold
+/// the daemon's work for good.
+pub async fn run(git: &Git, op: Op, input: Input, output: Output) -> anyhow::Result<Done> {
+    let limit = git.limit;
+    let work = async {
+        if git.runner.user().is_some() {
+            return run_as_agent(&git.runner, &git.exe, &op, input, output).await;
+        }
+        tokio::task::spawn_blocking(move || run_in_process(&op, input, output))
             .await
-            .map_err(|e| anyhow::anyhow!("agent op: {e}"))?;
-    }
-    let mut child = runner
-        .command(exe, Path::new("/"))
+            .map_err(|e| anyhow::anyhow!("agent op: {e}"))?
+    };
+    tokio::time::timeout(limit, work)
+        .await
+        .map_err(|_| anyhow::anyhow!("agent op: took longer than {} s", limit.as_secs()))?
+}
+
+/// Runs `op` in a child. Dropped, it kills the child.
+async fn run_as_agent(
+    runner: &Runner,
+    exe: &Path,
+    op: &Op,
+    input: Input,
+    output: Output,
+) -> anyhow::Result<Done> {
+    let mut command = runner.command(exe, Path::new("/"));
+    command
         .arg("agent-op")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .stderr(Stdio::piped());
+    let mut running = Running::start(&mut command)
         .map_err(|e| anyhow::anyhow!("starting {} agent-op: {e}", exe.display()))?;
+    let child = &mut running.child;
     let mut stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("no stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no stdout"))?;
     let mut stderr = child.stderr.take().ok_or_else(|| anyhow::anyhow!("no stderr"))?;
-    let mut line = serde_json::to_vec(&op)?;
+    let mut line = serde_json::to_vec(op)?;
     line.push(b'\n');
     let feed = async move {
         stdin.write_all(&line).await?;
@@ -145,11 +167,14 @@ pub async fn run(runner: &Runner, exe: &Path, op: Op, input: Input, output: Outp
     let read = async move {
         let mut reader = tokio::io::BufReader::new(stdout);
         let mut first = Vec::new();
-        reader.read_until(b'\n', &mut first).await?;
+        (&mut reader).take(MAX_LINE).read_until(b'\n', &mut first).await?;
+        if first.len() as u64 == MAX_LINE {
+            return Err(io::Error::other("the answer is too long"));
+        }
         let mut bytes = Vec::new();
         match &output {
             Output::Bytes(max) => {
-                let mut limited = tokio::io::AsyncReadExt::take(reader, max.saturating_add(1));
+                let mut limited = reader.take(max.saturating_add(1));
                 tokio::io::copy(&mut limited, &mut bytes).await?;
                 if bytes.len() as u64 > *max {
                     return Err(io::Error::other("the output is too long"));
@@ -165,11 +190,11 @@ pub async fn run(runner: &Runner, exe: &Path, op: Op, input: Input, output: Outp
     };
     let errors = async move {
         let mut text = Vec::new();
-        let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut text).await;
+        let _ = stderr.read_to_end(&mut text).await;
         text
     };
     let (fed, read, errors) = tokio::join!(feed, read, errors);
-    let status = child.wait().await?;
+    let status = running.wait().await?;
     let errors = String::from_utf8_lossy(&errors).trim().to_owned();
     if !status.success() {
         return Err(anyhow::anyhow!("agent-op failed ({status}): {errors}"));
@@ -256,7 +281,7 @@ pub fn agent_op_command() -> std::process::ExitCode {
     let stdin = io::stdin();
     let mut input = BufReader::new(stdin.lock());
     let mut line = Vec::new();
-    if let Err(e) = (&mut input).take(MAX_LINE as u64).read_until(b'\n', &mut line) {
+    if let Err(e) = Read::take(&mut input, MAX_LINE).read_until(b'\n', &mut line) {
         eprintln!("nanoded agent-op: reading the op: {e}");
         return std::process::ExitCode::FAILURE;
     }
@@ -291,7 +316,7 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
         Op::Pack(request) => {
             // The report is known before the archive is written, so it can
             // go first; the archive is built in memory only as it streams.
-            let (chosen, report) = archive::choose_for(request)?;
+            let (chosen, report) = archive::choose_for(request, input)?;
             answer(out, &report)?;
             archive::write_chosen(&request.root, &chosen, out)
         }
@@ -300,30 +325,19 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
             answer(out, &report)
         }
         Op::Read { path, max_bytes, cut } => {
-            let file = match OpenOptions::new()
-                .read(true)
-                .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-                .open(path)
-            {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return answer(out, &json!({"exists": false}));
-                }
-                Err(e) => return Err(e),
+            let Some(file) = archive::open_regular(path)? else {
+                return answer(out, &json!({"exists": false}));
             };
-            let meta = file.metadata()?;
-            if !meta.is_file() {
-                return Err(io::Error::other(format!("{} is not a file", path.display())));
-            }
-            let over = meta.len() > *max_bytes;
+            let len = file.metadata()?.len();
+            let over = len > *max_bytes;
             if over && !*cut {
                 return Err(io::Error::other(format!(
                     "{} is larger than {max_bytes} bytes",
                     path.display()
                 )));
             }
-            answer(out, &json!({"exists": true, "cut": over, "len": meta.len()}))?;
-            io::copy(&mut file.take(*max_bytes), out)?;
+            answer(out, &json!({"exists": true, "cut": over, "len": len}))?;
+            io::copy(&mut Read::take(file, *max_bytes), out)?;
             Ok(())
         }
         Op::Write { path, mode, in_place } => {
@@ -361,16 +375,8 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
             answer(out, &json!({}))
         }
         Op::Copy { from, to } => {
-            let mut source = match OpenOptions::new()
-                .read(true)
-                .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-                .open(from)
-            {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return answer(out, &json!({"copied": false}));
-                }
-                Err(e) => return Err(e),
+            let Some(mut source) = archive::open_regular(from)? else {
+                return answer(out, &json!({"copied": false}));
             };
             let mut target = OpenOptions::new()
                 .write(true)
@@ -516,7 +522,7 @@ fn find_session(dir: &Path, id: &str) -> Option<String> {
             return false;
         };
         let mut first = String::new();
-        if BufReader::new(file.take(64 * 1024))
+        if BufReader::new(Read::take(file, 64 * 1024))
             .read_line(&mut first)
             .is_err()
         {
@@ -529,17 +535,22 @@ fn find_session(dir: &Path, id: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[tokio::test]
     async fn ops_run_in_process_and_split_answer_from_output() {
         let dir = tempfile::tempdir().expect("tmp");
-        let runner = Runner::new(None);
-        let exe = Path::new("/nonexistent");
+        let git = Git {
+            runner: Runner::new(None),
+            env: Vec::new(),
+            exe: PathBuf::from("/nonexistent"),
+            limit: Duration::from_secs(60),
+        };
         let file = dir.path().join("a.txt");
         run(
-            &runner,
-            exe,
+            &git,
             Op::Write {
                 path: file.clone(),
                 mode: 0o640,
@@ -551,8 +562,7 @@ mod tests {
         .await
         .expect("write");
         let done = run(
-            &runner,
-            exe,
+            &git,
             Op::Read {
                 path: file.clone(),
                 max_bytes: 100,
@@ -568,8 +578,7 @@ mod tests {
         assert_eq!(done.bytes, b"hello\nworld");
         assert!(
             run(
-                &runner,
-                exe,
+                &git,
                 Op::Read {
                     path: file.clone(),
                     max_bytes: 3,
@@ -582,8 +591,7 @@ mod tests {
             .is_err()
         );
         let cut = run(
-            &runner,
-            exe,
+            &git,
             Op::Read {
                 path: file.clone(),
                 max_bytes: 3,
@@ -600,8 +608,7 @@ mod tests {
         );
         assert_eq!(cut.bytes, b"hel");
         let missing = run(
-            &runner,
-            exe,
+            &git,
             Op::Read {
                 path: dir.path().join("none"),
                 max_bytes: 3,
@@ -617,8 +624,7 @@ mod tests {
         std::os::unix::fs::symlink(&file, dir.path().join("link")).expect("symlink");
         assert!(
             run(
-                &runner,
-                exe,
+                &git,
                 Op::Write {
                     path: dir.path().join("link"),
                     mode: 0o600,

@@ -22,6 +22,7 @@ mod mcp;
 mod messages;
 mod outbox;
 mod piconfig;
+mod process;
 mod publish;
 mod record;
 mod redact;

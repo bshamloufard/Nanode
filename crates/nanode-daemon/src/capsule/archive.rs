@@ -44,9 +44,10 @@ pub fn is_secret_name(name: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Select {
-    /// These paths, relative to the root (a repository's untracked files as
-    /// git lists them).
-    Paths { paths: Vec<String> },
+    /// The paths on the input, relative to the root, each ended by a NUL
+    /// (a repository's untracked files as git lists them). On the input
+    /// because there may be any number of them.
+    Listed,
     /// Every file under the root, except in `skip` (relative paths: the
     /// repositories), `skip_abs` (the daemon's own directory, should it lie
     /// inside) and cache directories, which are reported as omitted.
@@ -95,20 +96,18 @@ enum ChosenKind {
 /// Chooses the entries of a pack (sorted, so an unchanged directory gives
 /// the same archive) and writes the archive to `out`.
 #[cfg(test)]
-pub fn pack(request: &PackRequest, out: impl Write) -> io::Result<PackReport> {
-    let (chosen, report) = choose_for(request)?;
+pub fn pack(request: &PackRequest, listed: impl Read, out: impl Write) -> io::Result<PackReport> {
+    let (chosen, report) = choose_for(request, listed)?;
     write_chosen(&request.root, &chosen, out)?;
     Ok(report)
 }
 
-/// The entries a pack takes, and what it leaves out.
-pub fn choose_for(request: &PackRequest) -> io::Result<(Vec<Chosen>, PackReport)> {
+/// The entries a pack takes, and what it leaves out. `listed` holds the
+/// paths of [`Select::Listed`].
+pub fn choose_for(request: &PackRequest, listed: impl Read) -> io::Result<(Vec<Chosen>, PackReport)> {
     let mut report = PackReport::default();
     let candidates: Vec<String> = match &request.select {
-        Select::Paths { paths } => {
-            let set: BTreeSet<&String> = paths.iter().collect();
-            set.into_iter().cloned().collect()
-        }
+        Select::Listed => read_list(listed)?,
         Select::Walk { skip, skip_abs } => {
             let mut found = Vec::new();
             walk(
@@ -176,6 +175,44 @@ pub fn choose_for(request: &PackRequest) -> io::Result<(Vec<Chosen>, PackReport)
         chosen.push(Chosen { path, kind });
     }
     Ok((chosen, report))
+}
+
+/// Paths as a pack's input: each ended by a NUL, which no path holds.
+pub fn path_list(paths: &[String]) -> Vec<u8> {
+    let mut list = Vec::with_capacity(paths.iter().map(|p| p.len() + 1).sum());
+    for path in paths {
+        list.extend_from_slice(path.as_bytes());
+        list.push(0);
+    }
+    list
+}
+
+/// Reads a [`path_list`], sorted, each path once.
+fn read_list(mut listed: impl Read) -> io::Result<Vec<String>> {
+    let mut text = String::new();
+    listed.read_to_string(&mut text)?;
+    let paths: BTreeSet<&str> = text.split_terminator('\0').collect();
+    Ok(paths.into_iter().map(str::to_owned).collect())
+}
+
+/// Opens the regular file at `path` for reading, never following a link in
+/// its last part and never waiting: opening a FIFO nobody writes to would
+/// otherwise block for good. `None` when there is nothing there.
+pub fn open_regular(path: &Path) -> io::Result<Option<File>> {
+    let flags = nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits())
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(format!("{} is not a file", path.display())));
+    }
+    Ok(Some(file))
 }
 
 fn omitted(path: String, reason: OmittedReason, bytes: Option<u64>) -> Omitted {
@@ -271,9 +308,9 @@ pub fn write_chosen(root: &Path, chosen: &[Chosen], out: impl Write) -> io::Resu
                 header.set_mode(*mode);
                 header.set_mtime(u64::try_from(*mtime).unwrap_or(0));
                 // A file that vanished since it was chosen is stored empty.
-                let data: Box<dyn Read> = match File::open(root.join(&entry.path)) {
-                    Ok(file) => Box::new(file),
-                    Err(_) => Box::new(io::empty()),
+                let data: Box<dyn Read> = match open_regular(&root.join(&entry.path)) {
+                    Ok(Some(file)) => Box::new(file),
+                    Ok(None) | Err(_) => Box::new(io::empty()),
                 };
                 builder.append_data(&mut header, &entry.path, Exactly::new(data, *size))?;
             }
@@ -624,7 +661,7 @@ mod tests {
         .map(|s| (*s).to_owned())
         .collect();
         let mut out = Vec::new();
-        let report = pack(&caps(root, Select::Paths { paths: paths.clone() }), &mut out).expect("pack");
+        let report = pack(&caps(root, Select::Listed), &path_list(&paths)[..], &mut out).expect("pack");
         let reasons: Vec<(String, OmittedReason)> = report
             .omitted
             .iter()
@@ -646,7 +683,7 @@ mod tests {
         assert_eq!(report.files, 5);
         // The same files give the same bytes.
         let mut again = Vec::new();
-        pack(&caps(root, Select::Paths { paths }), &mut again).expect("pack");
+        pack(&caps(root, Select::Listed), &path_list(&paths)[..], &mut again).expect("pack");
         assert_eq!(out, again);
 
         let dst = tempfile::tempdir().expect("tmp");
@@ -699,7 +736,7 @@ mod tests {
             prefix: String::new(),
         };
         let mut out = Vec::new();
-        let report = pack(&request, &mut out).expect("pack");
+        let report = pack(&request, io::empty(), &mut out).expect("pack");
         assert_eq!(report.files, 2);
         assert_eq!(
             report.omitted,
@@ -833,13 +870,12 @@ mod tests {
         pack(
             &PackRequest {
                 root: src.path().to_path_buf(),
-                select: Select::Paths {
-                    paths: vec!["f".into()],
-                },
+                select: Select::Listed,
                 file_cap: 10_000,
                 total_cap: 10_000,
                 prefix: String::new(),
             },
+            &path_list(&["f".into()])[..],
             &mut out,
         )
         .expect("pack");

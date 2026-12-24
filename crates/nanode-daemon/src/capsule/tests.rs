@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
@@ -195,6 +196,7 @@ impl World {
                 runner: Runner::new(None),
                 env,
                 exe: PathBuf::from("/nonexistent/nanoded"),
+                limit: git::COMMAND_LIMIT,
             },
             thread_id: THREAD.parse().expect("uuid"),
             harness_version: "1.7.0".into(),
@@ -1112,4 +1114,67 @@ async fn a_file_whose_name_is_not_utf8_is_listed() {
     );
     assert_eq!(manifest.repos[0].untracked.as_ref().map(|u| u.files), Some(1));
     assert_eq!(manifest.loose_files.as_ref().map(|l| l.files), Some(1));
+}
+
+/// The entry of `omitted` for something left out whole at `path`.
+fn left_out<'a>(manifest: &'a Manifest, path: &str) -> &'a Omitted {
+    manifest
+        .omitted
+        .iter()
+        .find(|o| o.path == path && o.reason == OmittedReason::NotCaptured)
+        .unwrap_or_else(|| panic!("{path} is not listed: {:?}", manifest.omitted))
+}
+
+/// Two repositories with a commit each: `good` and `stuck`.
+fn build_a_good_and_a_stuck_repository(world: &World) {
+    world.sh(
+        "ws",
+        "for r in good stuck; do mkdir $r; (cd $r; git init -q; echo a > a.txt; git add -A; git commit -qm a); done",
+    );
+}
+
+#[tokio::test]
+async fn a_clean_filter_that_never_ends_costs_its_repository_and_not_the_capsule() {
+    let cloud = Cloud::start().await;
+    let mut world = World::new();
+    world.ctx.git.limit = Duration::from_secs(3);
+    build_a_good_and_a_stuck_repository(&world);
+    world.sh(
+        "ws/stuck",
+        "git config filter.hang.clean 'sleep 4170101'; echo '*.txt filter=hang' > .gitattributes; echo b >> a.txt",
+    );
+
+    let write = tokio::time::timeout(Duration::from_secs(30), world.write(Last::default(), &cloud));
+    let (written, _) = write.await.expect("the write ends");
+
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let paths: Vec<&str> = manifest.repos.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["good"]);
+    let detail = left_out(&manifest, "stuck").detail.clone().unwrap_or_default();
+    assert!(detail.contains("longer than"), "{detail}");
+}
+
+#[tokio::test]
+async fn an_index_that_is_a_pipe_costs_its_repository_and_not_the_capsule() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    build_a_good_and_a_stuck_repository(&world);
+    world.sh("ws/stuck", "rm .git/index; mkfifo .git/index");
+
+    let write = tokio::time::timeout(Duration::from_secs(30), world.write(Last::default(), &cloud));
+    let ended = write.await;
+    // Lets a reader still blocked on the pipe go, so that a failure here
+    // does not also hang the test's runtime.
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+        .open(world.ws().join("stuck/.git/index"));
+    let (written, _) = ended.expect("the write ends");
+
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let paths: Vec<&str> = manifest.repos.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["good"]);
+    left_out(&manifest, "stuck");
 }

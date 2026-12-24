@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::capsule::agentop::{self, Input, Op, Output};
+use crate::capsule::agentop::Op;
 use crate::capsule::git::{self, Git};
 use crate::capsule::{self, Ctx};
 
@@ -171,15 +171,7 @@ async fn fs_read(ctx: &Ctx, path: &str, max_bytes: Option<u64>) -> Result<Value,
         path,
         max_bytes,
     };
-    let done = agentop::run(
-        &ctx.git.runner,
-        &ctx.git.exe,
-        Op::ReadWorkspace(request),
-        Input::None,
-        Output::Bytes(0),
-    )
-    .await
-    .map_err(|e| {
+    let done = ctx.git.ask(Op::ReadWorkspace(request)).await.map_err(|e| {
         tracing::warn!(error = format!("{e:#}"), "fs.read failed");
         ErrorInfo::new(codes::INTERNAL, "the read failed")
     })?;
@@ -301,24 +293,20 @@ fn list(dir: &Path, deadline: Instant) -> Option<Value> {
 // ---- git.diff -----------------------------------------------------------
 
 async fn git_diff(ctx: &Ctx) -> Result<DiffResult, ErrorInfo> {
-    let found = agentop::run(
-        &ctx.git.runner,
-        &ctx.git.exe,
-        Op::FindRepos {
+    let found = ctx
+        .git
+        .ask(Op::FindRepos {
             root: ctx.workspace.clone(),
             skip_abs: vec![ctx.home.clone()],
-        },
-        Input::None,
-        Output::Bytes(0),
-    )
-    .await
-    .map_err(|e| {
-        tracing::warn!(
-            error = format!("{e:#}"),
-            "git.diff: finding the repositories failed"
-        );
-        ErrorInfo::new(codes::INTERNAL, "finding the repositories failed")
-    })?;
+        })
+        .await
+        .map_err(|e| {
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "git.diff: finding the repositories failed"
+            );
+            ErrorInfo::new(codes::INTERNAL, "finding the repositories failed")
+        })?;
     let paths: Vec<String> = serde_json::from_value(found.answer["repos"].clone()).unwrap_or_default();
     let mut repos = Vec::new();
     // As the capsule decides: a submodule's checkout is its outer
@@ -466,8 +454,7 @@ const INDEX_COPY_PREFIX: &str = "nanode-diff-index-";
 /// diff ends: when the diff is dropped at its deadline, by a task of its
 /// own.
 struct IndexCopy {
-    runner: crate::users::Runner,
-    exe: PathBuf,
+    git: Git,
     path: Option<PathBuf>,
 }
 
@@ -478,16 +465,16 @@ impl IndexCopy {
         [path.to_path_buf(), PathBuf::from(lock)]
     }
 
-    async fn remove_now(runner: &crate::users::Runner, exe: &Path, path: &Path) {
+    async fn remove_now(git: &Git, path: &Path) {
         for path in Self::paths(path) {
-            let _ = agentop::run(runner, exe, Op::Remove { path }, Input::None, Output::Bytes(0)).await;
+            let _ = git.ask(Op::Remove { path }).await;
         }
     }
 
     /// Removes it and waits.
     async fn remove(mut self) {
         if let Some(path) = self.path.take() {
-            Self::remove_now(&self.runner, &self.exe, &path).await;
+            Self::remove_now(&self.git, &path).await;
         }
     }
 }
@@ -497,9 +484,9 @@ impl Drop for IndexCopy {
         let Some(path) = self.path.take() else {
             return;
         };
-        let (runner, exe) = (self.runner.clone(), self.exe.clone());
+        let git = self.git.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move { Self::remove_now(&runner, &exe, &path).await });
+            rt.spawn(async move { Self::remove_now(&git, &path).await });
         }
     }
 }
@@ -511,17 +498,12 @@ pub async fn remove_index_copies(git: Git, workspace: PathBuf, home: PathBuf) {
     let Ok(_all) = AT_ONCE.acquire_many(4).await else {
         return;
     };
-    let found = agentop::run(
-        &git.runner,
-        &git.exe,
-        Op::FindRepos {
+    let found = git
+        .ask(Op::FindRepos {
             root: workspace.clone(),
             skip_abs: vec![home],
-        },
-        Input::None,
-        Output::Bytes(0),
-    )
-    .await;
+        })
+        .await;
     let Ok(found) = found else {
         return;
     };
@@ -553,14 +535,7 @@ pub async fn remove_index_copies(git: Git, workspace: PathBuf, home: PathBuf) {
             {
                 let path = entry.path();
                 tracing::info!(path = %path.display(), "removing a diff's left-over index copy");
-                let _ = agentop::run(
-                    &git.runner,
-                    &git.exe,
-                    Op::Remove { path },
-                    Input::None,
-                    Output::Bytes(0),
-                )
-                .await;
+                let _ = git.ask(Op::Remove { path }).await;
             }
         }
     }
@@ -589,8 +564,7 @@ async fn diff_repo(
     let copy = git_dir.join(format!("{INDEX_COPY_PREFIX}{}", uuid::Uuid::new_v4().simple()));
     let copy_str = copy.to_string_lossy().into_owned();
     let guard = IndexCopy {
-        runner: git.runner.clone(),
-        exe: git.exe.clone(),
+        git: git.clone(),
         path: Some(copy.clone()),
     };
     let index = git
@@ -603,16 +577,10 @@ async fn diff_repo(
         .await;
     let result = async {
         // With no index yet, the copy is absent: git starts an empty one.
-        agentop::run(
-            &git.runner,
-            &git.exe,
-            Op::Copy {
-                from: PathBuf::from(index.text()),
-                to: copy.clone(),
-            },
-            Input::None,
-            Output::Bytes(0),
-        )
+        git.ask(Op::Copy {
+            from: PathBuf::from(index.text()),
+            to: copy.clone(),
+        })
         .await
         .map_err(|e| format!("copying the index: {e:#}"))?;
         let mut env = env.clone();
@@ -900,6 +868,7 @@ mod tests {
                 ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
             ],
             exe: PathBuf::from("/nonexistent"),
+            limit: git::COMMAND_LIMIT,
         }
     }
 
