@@ -50,6 +50,8 @@ use crate::state::{InputMark, Outcome};
 use crate::users::{Resolution, Runner};
 
 mod claude_code;
+#[cfg(test)]
+mod delta_timing;
 
 /// Messages from the connection to the core.
 pub enum Msg {
@@ -244,6 +246,15 @@ pub struct Servers {
     pub mcp: crate::mcp::Server,
 }
 
+/// What reaches the core: one queue for each of the parts that talk to it.
+struct Inbox {
+    connection: mpsc::UnboundedReceiver<Msg>,
+    harness: mpsc::Receiver<(u64, Output)>,
+    socket: mpsc::UnboundedReceiver<socket::Incoming>,
+    internal: mpsc::UnboundedReceiver<Internal>,
+    capsules: mpsc::UnboundedReceiver<CapsuleCall>,
+}
+
 /// Starts the core. Returns where the connection sends its messages, and
 /// the terminals, whose requests and frames the connection hands them
 /// directly.
@@ -260,6 +271,22 @@ pub fn start(
     tokio::task::JoinHandle<()>,
     crate::term::Terminals,
 ) {
+    let (core, inbox, tx) = assemble(settings, users, firewall, boot_id, stop, target, servers);
+    let terms = core.terms.clone();
+    (tx, tokio::spawn(core.run(inbox)), terms)
+}
+
+/// Makes the core, with everything it owns, ready to run; ends what an
+/// earlier daemon left behind.
+fn assemble(
+    settings: Settings,
+    users: Resolution,
+    firewall: crate::firewall::Report,
+    boot_id: Uuid,
+    stop: watch::Sender<bool>,
+    target: watch::Sender<Target>,
+    servers: Servers,
+) -> (Core, Inbox, mpsc::UnboundedSender<Msg>) {
     let Servers { forwarder, mcp } = servers;
     let (tx, rx) = mpsc::unbounded_channel();
     let (pi_tx, pi_rx) = mpsc::channel(PI_OUTPUT_QUEUE);
@@ -513,8 +540,14 @@ pub fn start(
         core.settings.workspace.clone(),
         core.settings.home.clone(),
     ));
-    let handle = tokio::spawn(core.run(rx, pi_rx, local_rx, internal_rx, capsule_rx));
-    (tx, handle, terms)
+    let inbox = Inbox {
+        connection: rx,
+        harness: pi_rx,
+        socket: local_rx,
+        internal: internal_rx,
+        capsules: capsule_rx,
+    };
+    (core, inbox, tx)
 }
 
 /// An input the daemon holds and has not handed to Pi.
@@ -800,43 +833,36 @@ struct Core {
 }
 
 impl Core {
-    async fn run(
-        mut self,
-        mut rx: mpsc::UnboundedReceiver<Msg>,
-        mut pi_rx: mpsc::Receiver<(u64, Output)>,
-        mut local_rx: mpsc::UnboundedReceiver<socket::Incoming>,
-        mut internal_rx: mpsc::UnboundedReceiver<Internal>,
-        mut capsule_rx: mpsc::UnboundedReceiver<CapsuleCall>,
-    ) {
+    async fn run(mut self, mut inbox: Inbox) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                msg = rx.recv() => match msg {
+                msg = inbox.connection.recv() => match msg {
                     Some(Msg::Stop(done)) => {
                         // Pi's reader stops waiting on a core that is gone.
-                        pi_rx.close();
+                        inbox.harness.close();
                         self.shut_down().await;
-                        self.drain_task_reports(&mut internal_rx);
+                        self.drain_task_reports(&mut inbox.internal);
                         let _ = done.send(());
                         return;
                     }
                     Some(msg) => self.on_msg(msg),
                     None => {
-                        pi_rx.close();
+                        inbox.harness.close();
                         self.shut_down().await;
-                        self.drain_task_reports(&mut internal_rx);
+                        self.drain_task_reports(&mut inbox.internal);
                         return;
                     }
                 },
                 // Pi's output is not read while the outbox is full: Pi
                 // stalls until the control plane takes events again.
-                Some((generation, output)) = pi_rx.recv(), if !self.outbox.is_full() => {
+                Some((generation, output)) = inbox.harness.recv(), if !self.outbox.is_full() => {
                     self.on_pi(generation, output);
                 }
-                Some(incoming) = local_rx.recv() => self.on_local(incoming),
-                Some(internal) = internal_rx.recv() => self.on_internal(internal),
-                Some((call, reply)) = capsule_rx.recv() => {
+                Some(incoming) = inbox.socket.recv() => self.on_local(incoming),
+                Some(internal) = inbox.internal.recv() => self.on_internal(internal),
+                Some((call, reply)) = inbox.capsules.recv() => {
                     let key = self.new_key("capsule");
                     self.add_request(key, call, Purpose::Capsule(reply));
                 }
@@ -4266,20 +4292,7 @@ mod tests {
             .build()
             .expect("runtime");
         let dir = tempfile::tempdir().expect("tmp");
-        let settings = Settings {
-            home: dir.path().join("home"),
-            workspace: dir.path().join("workspace"),
-            pi_bin: dir.path().join("no-pi"),
-            claude_bin: dir.path().join("no-claude"),
-            extension_dir: dir.path().join("no-extension"),
-            agent_user: None,
-            allow_root_agent: true,
-            exe: dir.path().join("no-nanoded"),
-            chromium_bin: None,
-            firewall: None,
-            firewall_closed_ports: None,
-            test: Default::default(),
-        };
+        let settings = Settings::nothing_installed(dir.path());
         let (stop, mut stopped) = watch::channel(false);
         let (target, _target) = watch::channel(Target::default());
         let forwarder = "127.0.0.1:9".parse().expect("address");
@@ -4375,23 +4388,11 @@ mod tests {
                 .expect("install")
                 .success()
         );
-        let home = dir.path().join("home");
-        let workspace = dir.path().join("workspace");
-        std::fs::create_dir_all(&home).expect("home");
-        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(dir.path().join("home")).expect("home");
+        std::fs::create_dir_all(dir.path().join("workspace")).expect("workspace");
         let settings = Settings {
-            home,
-            workspace,
-            pi_bin: dir.path().join("no-pi"),
-            claude_bin: dir.path().join("no-claude"),
-            extension_dir: dir.path().join("no-extension"),
-            agent_user: None,
-            allow_root_agent: true,
-            exe: dir.path().join("no-nanoded"),
-            chromium_bin: None,
             firewall: Some("metadata".to_owned()),
-            firewall_closed_ports: None,
-            test: Default::default(),
+            ..Settings::nothing_installed(dir.path())
         };
         let firewall = crate::firewall::Report {
             watch: Some(crate::firewall::Watch {
@@ -4400,7 +4401,8 @@ mod tests {
                     metadata: true,
                     closed: None,
                 },
-                every: Duration::from_millis(300),
+                // Long enough for a busy machine to open the terminal first.
+                every: Duration::from_secs(2),
             }),
             ..Default::default()
         };

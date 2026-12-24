@@ -75,6 +75,26 @@ pub struct TestLimits {
 }
 
 impl Settings {
+    /// A daemon under `dir` for a test: no agent user, no firewall, and no
+    /// program where one is looked for.
+    #[cfg(test)]
+    pub fn nothing_installed(dir: &std::path::Path) -> Self {
+        Self {
+            home: dir.join("home"),
+            workspace: dir.join("workspace"),
+            pi_bin: dir.join("no-pi"),
+            claude_bin: dir.join("no-claude"),
+            extension_dir: dir.join("no-extension"),
+            agent_user: None,
+            allow_root_agent: true,
+            exe: dir.join("no-nanoded"),
+            chromium_bin: None,
+            firewall: None,
+            firewall_closed_ports: None,
+            test: TestLimits::default(),
+        }
+    }
+
     /// Pi's agent directory (`PI_CODING_AGENT_DIR`).
     pub fn pi_agent_dir(&self) -> PathBuf {
         self.home.join("pi-agent")

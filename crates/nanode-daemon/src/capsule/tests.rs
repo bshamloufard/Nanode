@@ -20,7 +20,7 @@ use super::*;
 use crate::users::Runner;
 
 #[derive(Default)]
-struct Store {
+pub(super) struct Store {
     blobs: BTreeMap<String, Vec<u8>>,
     puts: Vec<String>,
     fail_puts: bool,
@@ -28,11 +28,15 @@ struct Store {
     corrupt: Option<String>,
     /// Served cut in half.
     truncate: Option<String>,
+    /// Waited before each answer.
+    pub(super) wait: Duration,
 }
 
-type Shared = Arc<Mutex<Store>>;
+pub(super) type Shared = Arc<Mutex<Store>>;
 
 async fn put_blob(State(s): State<Shared>, UrlPath(key): UrlPath<String>, body: Bytes) -> StatusCode {
+    let wait = s.lock().expect("lock").wait;
+    tokio::time::sleep(wait).await;
     let mut s = s.lock().expect("lock");
     if s.fail_puts {
         return StatusCode::INTERNAL_SERVER_ERROR;
@@ -43,6 +47,8 @@ async fn put_blob(State(s): State<Shared>, UrlPath(key): UrlPath<String>, body: 
 }
 
 async fn get_blob(State(s): State<Shared>, UrlPath(key): UrlPath<String>) -> Result<Vec<u8>, StatusCode> {
+    let wait = s.lock().expect("lock").wait;
+    tokio::time::sleep(wait).await;
     let s = s.lock().expect("lock");
     let mut bytes = s.blobs.get(&key).cloned().ok_or(StatusCode::NOT_FOUND)?;
     if s.corrupt.as_deref() == Some(key.as_str()) {
@@ -55,15 +61,15 @@ async fn get_blob(State(s): State<Shared>, UrlPath(key): UrlPath<String>) -> Res
 }
 
 /// The object server and a control plane that hands out its URLs.
-struct Cloud {
-    store: Shared,
+pub(super) struct Cloud {
+    pub(super) store: Shared,
     addr: SocketAddr,
     manifests: Arc<Mutex<Vec<Manifest>>>,
     caller: Caller,
 }
 
 impl Cloud {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let store: Shared = Arc::default();
         let app = axum::Router::new()
             .route("/blob/{key}", axum::routing::put(put_blob).get(get_blob))
@@ -152,16 +158,16 @@ impl Cloud {
 
 /// A workspace, a daemon home and an agent git environment, all under one
 /// temporary directory.
-struct World {
+pub(super) struct World {
     _tmp: tempfile::TempDir,
-    root: PathBuf,
-    ctx: Ctx,
+    pub(super) root: PathBuf,
+    pub(super) ctx: Ctx,
 }
 
 const THREAD: &str = "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01";
 
 impl World {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tmp");
         let root = std::fs::canonicalize(tmp.path()).expect("canonical");
         for d in ["ws", "home/pi-sessions", "agent-home", "base"] {
@@ -223,7 +229,7 @@ impl World {
 
     /// Runs a shell command in `dir` (relative to the root) with the git
     /// environment; its stdout.
-    fn sh(&self, dir: &str, cmd: &str) -> String {
+    pub(super) fn sh(&self, dir: &str, cmd: &str) -> String {
         let out = std::process::Command::new("bash")
             .arg("-c")
             .arg(cmd)
@@ -240,7 +246,7 @@ impl World {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    async fn write(&self, last: Last, cloud: &Cloud) -> (Result<Written, String>, Last) {
+    pub(super) async fn write(&self, last: Last, cloud: &Cloud) -> (Result<Written, String>, Last) {
         self.write_as(last, cloud, false).await
     }
 
@@ -269,7 +275,7 @@ impl World {
         .await
     }
 
-    async fn restore_from(&self, cloud: &Cloud) -> Result<restore::Restored, String> {
+    pub(super) async fn restore_from(&self, cloud: &Cloud) -> Result<restore::Restored, String> {
         self.restore_cleared(cloud, false).await
     }
 

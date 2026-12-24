@@ -14,6 +14,8 @@ pub mod restore;
 pub mod schedule;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timing;
 pub mod transfer;
 
 use std::collections::BTreeMap;
