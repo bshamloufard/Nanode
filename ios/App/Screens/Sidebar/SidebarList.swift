@@ -12,6 +12,14 @@ final class SidebarList: UIView, UICollectionViewDelegateFlowLayout {
 
     /// The strip beside the list, where the thread behind it shows.
     static let margin: CGFloat = 38
+    private static let inset = Spacing.m
+    /// The gap between one section and the next.
+    private static let gap: CGFloat = 24
+    private static let row: CGFloat = 48
+    /// The two shortcuts at the top.
+    private static let largeRow: CGFloat = 56
+    /// The middle of the first row, from the top of the list.
+    private static let firstMiddle: CGFloat = 52
 
     var onHome: (() -> Void)?
     var onSelect: ((ThreadRowState) -> Void)?
@@ -139,17 +147,17 @@ final class SidebarList: UIView, UICollectionViewDelegateFlowLayout {
         softenTitles()
     }
 
-    private func height(_ item: Item?) -> CGFloat { item == .home || item == .more ? 56 : 48 }
+    private func height(_ item: Item?) -> CGFloat { item == .home || item == .more ? Self.largeRow : Self.row }
 
     func collectionView(_ view: UICollectionView, layout: UICollectionViewLayout, sizeForItemAt path: IndexPath) -> CGSize {
-        CGSize(width: max(1, bounds.width - Self.margin - 24), height: height(source.itemIdentifier(for: path)))
+        CGSize(width: max(1, bounds.width - Self.margin - 2 * Self.inset), height: height(source.itemIdentifier(for: path)))
     }
 
     func collectionView(_ view: UICollectionView, layout: UICollectionViewLayout, insetForSectionAt section: Int) -> UIEdgeInsets {
         let first = source.itemIdentifier(for: IndexPath(item: 0, section: section))
         // The first row's middle is at the same height, whichever row it is.
         return UIEdgeInsets(
-            top: section == 0 ? top + 52 - height(first) / 2 : 0, left: 12, bottom: 24, right: Self.margin + 12)
+            top: section == 0 ? top + Self.firstMiddle - height(first) / 2 : 0, left: Self.inset, bottom: Self.gap, right: Self.margin + Self.inset)
     }
 
     // MARK: Edges

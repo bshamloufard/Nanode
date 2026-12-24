@@ -19,6 +19,9 @@ final class SidebarView: UIView {
     /// Where the whole list was when a search began.
     private var offsetBeforeSearch: CGFloat?
 
+    /// From the bottom of the screen to the tools, with no keyboard up.
+    private static let toolsBottom: CGFloat = 38
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         accessibilityViewIsModal = true
@@ -45,13 +48,13 @@ final class SidebarView: UIView {
         tools.search.addAction(UIAction { [weak self] _ in self?.onSearch?() }, for: .editingDidBegin)
 
         tools.translatesAutoresizingMaskIntoConstraints = false
-        let bottom = tools.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor, constant: -6)
+        let bottom = tools.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor, constant: -Spacing.snug)
         bottom.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            tools.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
-            tools.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-            tools.heightAnchor.constraint(equalToConstant: 48),
-            tools.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -38),
+            tools.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Layout.edge),
+            tools.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Layout.edge),
+            tools.heightAnchor.constraint(equalToConstant: Layout.barButton),
+            tools.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -Self.toolsBottom),
             bottom
         ])
     }

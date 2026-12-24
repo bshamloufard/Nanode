@@ -43,7 +43,7 @@ struct TaskDock: View {
                 .scrollIndicators(.hidden)
                 .scrollClipDisabled()
                 .frame(height: Layout.tapTarget)
-                .transition(.opacity.combined(with: .offset(y: Spacing.s)))
+                .transition(.pill(reduced: reduceMotion))
             }
         }
         .animation(Motion.pop(reduced: reduceMotion), value: chips.map(\.id))
@@ -75,7 +75,7 @@ struct TaskDock: View {
             }
             .padding(.leading, Spacing.m)
             .padding(.trailing, Spacing.l)
-            .frame(height: 36)
+            .frame(height: Layout.control)
             .navGlass(in: .capsule, interactive: true)
             .frame(minHeight: Layout.tapTarget)
             .contentShape(.rect)

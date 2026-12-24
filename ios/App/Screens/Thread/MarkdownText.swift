@@ -38,9 +38,9 @@ struct MarkdownText: View {
         case (.item, .item): Spacing.s
         case (.heading, _): Spacing.s
         case (_, .heading): Spacing.xl
-        case (.paragraph, .item): Spacing.s + Spacing.xxs
+        case (.paragraph, .item): Spacing.sm
         case (.rule, _), (_, .rule): Spacing.l
-        default: Spacing.m + Spacing.xxs
+        default: Spacing.ml
         }
     }
 }
@@ -49,6 +49,8 @@ private struct MarkdownBlock: View, Equatable {
     let block: MarkdownBlocks.Block
     /// The room above it.
     let gap: CGFloat
+
+    private static let quoteBar: CGFloat = 2
 
     nonisolated static func == (a: MarkdownBlock, b: MarkdownBlock) -> Bool { a.block == b.block && a.gap == b.gap }
 
@@ -70,7 +72,7 @@ private struct MarkdownBlock: View, Equatable {
             MarkdownLine(text, color: Palette.textSecondary)
                 .padding(.leading, Spacing.l)
                 .overlay(alignment: .leading) {
-                    Capsule().fill(Palette.fillStrong).frame(width: 2)
+                    Capsule().fill(Palette.fillStrong).frame(width: Self.quoteBar)
                 }
         case .code(let code, let language):
             CodeBlock(code: code, language: language)
@@ -100,8 +102,7 @@ private struct MarkdownLine: View {
 
     var body: some View {
         Text(MarkdownBlocks.inline(text, code: .system(size: codeSize, weight: weight, design: .monospaced)))
-            .type(style, weight: weight)
-            .lineSpacing(5)
+            .type(style, weight: weight, leading: .reading)
             .foregroundStyle(color)
             .tint(Palette.text)
             .textSelection(.enabled)
@@ -165,12 +166,11 @@ private struct CodeBlock: View {
     var body: some View {
         ScrollView(.horizontal) {
             Text(code)
-                .type(.mono)
-                .lineSpacing(4)
+                .type(.mono, leading: .code)
                 .foregroundStyle(Palette.textStrong)
                 .textSelection(.enabled)
                 .fixedSize()
-                .padding(.vertical, Spacing.m + Spacing.xxs)
+                .padding(.vertical, Spacing.ml)
                 .padding(.leading, Spacing.l)
                 // The first line ends clear of the copy button.
                 .padding(.trailing, Layout.tapTarget)
@@ -202,6 +202,8 @@ private struct CodeBlock: View {
 /// The copy glyph, a check for a moment after each copy.
 struct CopyGlyph: View {
     let copies: Int
+    /// How long the check stays.
+    private static let stays: Duration = .seconds(1.6)
     @State private var copied = false
 
     var body: some View {
@@ -212,7 +214,7 @@ struct CopyGlyph: View {
             .task(id: copies) {
                 guard copies > 0 else { return }
                 copied = true
-                try? await Task.sleep(for: .seconds(1.6))
+                try? await Task.sleep(for: Self.stays)
                 if !Task.isCancelled { copied = false }
             }
     }
@@ -225,6 +227,7 @@ struct CopyGlyph: View {
 private struct MarkdownTable: View {
     let rows: [[String]]
     let hasHeader: Bool
+    private static let widestCell: CGFloat = 220
     @ScaledMetric(relativeTo: .callout) private var codeSize = MarkdownBlocks.codeSize(in: .callout)
 
     private var columns: Int { rows.map(\.count).max() ?? 0 }
@@ -251,17 +254,16 @@ private struct MarkdownTable: View {
 
     private func cell(_ row: Int, _ column: Int) -> some View {
         let isHeader = hasHeader && row == 0
-        return AtMost(width: 220) {
+        return AtMost(width: Self.widestCell) {
             Text(MarkdownBlocks.inline(
                 rows[row].indices.contains(column) ? rows[row][column] : "",
                 code: .system(size: codeSize, design: .monospaced)))
-                .type(.callout, weight: isHeader ? .semibold : .regular)
-                .lineSpacing(3)
+                .type(.callout, weight: isHeader ? .semibold : .regular, leading: .prose)
                 .foregroundStyle(isHeader || column == 0 ? Palette.text : Palette.textStrong)
                 .tint(Palette.text)
                 .textSelection(.enabled)
         }
-        .padding(.vertical, Spacing.s + Spacing.xxs)
+        .padding(.vertical, Spacing.sm)
     }
 }
 

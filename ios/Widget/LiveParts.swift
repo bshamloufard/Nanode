@@ -256,7 +256,7 @@ private struct LiveButtonView: View {
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .frame(maxWidth: .infinity)
-            .frame(height: LiveLayout.button)
+            .frame(height: Layout.control)
             .background(isPrimary ? Palette.text : Palette.fill, in: .capsule)
     }
 }

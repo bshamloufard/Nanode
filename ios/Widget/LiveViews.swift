@@ -73,7 +73,7 @@ private struct OneThread: View {
             Spacer(minLength: Spacing.s)
             // Their place stays, so that nothing moves as the display dims.
             LiveButtons(card: card)
-                .frame(height: LiveLayout.button)
+                .frame(height: Layout.control)
                 .opacity(isDimmed ? 0 : 1)
         }
         .padding(14)
@@ -241,7 +241,7 @@ struct IslandBottom: View {
                         if story.isShared { OneOfSeveral(card: card) } else { OneAlone(card: card) }
                     }
                     .frame(maxHeight: .infinity)
-                    LiveButtons(card: card).frame(height: LiveLayout.button)
+                    LiveButtons(card: card).frame(height: Layout.control)
                 }
             } else if let story {
                 ThreadList(rows: story.rows, rowHeight: story.rows.count > 2 ? 34 : 44).padding(.horizontal, Spacing.xxs)

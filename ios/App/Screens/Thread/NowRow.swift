@@ -89,13 +89,19 @@ struct NowRow: View {
             }
         }
 
+        /// Only the line under the words is another.
+        private static let sameWords = Pace(stay: .milliseconds(300))
+        /// Long enough to be read, and not for one that is over in a blink.
+        private static let afterWords = Pace(stay: .milliseconds(500), settle: .milliseconds(150))
+        private static let afterFiller = Pace(stay: .zero, settle: .milliseconds(150))
+
         /// A step's words leave the moment it is over, as it joins the
         /// work above. One that is over in a blink goes straight there and
         /// is never said here.
         static func pace(_ shown: Words, _ next: Words) -> Pace {
             if !next.isLive || next.text.isEmpty || next.isFiller { return .atOnce }
-            if next.text == shown.text { return Pace(stay: .milliseconds(300)) }
-            return Pace(stay: shown.isFiller ? .zero : .milliseconds(500), settle: .milliseconds(150))
+            if next.text == shown.text { return sameWords }
+            return shown.isFiller ? afterFiller : afterWords
         }
     }
 
@@ -129,8 +135,7 @@ struct NowRow: View {
         if case .ended(let end) = state {
             if case .failed(let message) = end.outcome {
                 Text(message)
-                    .type(.subtitle)
-                    .lineSpacing(2)
+                    .type(.subtitle, leading: .row)
                     .foregroundStyle(Palette.textStrong)
                     .textSelection(.enabled)
                     .multilineTextAlignment(.leading)
@@ -233,7 +238,7 @@ private extension AnyTransition {
     /// is usually a blink away, so it waits to see that nothing follows.
     static var filler: AnyTransition {
         .asymmetric(
-            insertion: .opacity.animation(.easeOut(duration: 0.3).delay(0.7)),
+            insertion: .opacity.animation(Motion.leave.delay(0.7)),
             removal: .opacity.animation(Motion.swapOut))
     }
 }

@@ -28,6 +28,8 @@ struct StepThing: View, Equatable {
 
 private struct StepGlanceLine: View {
     let line: StepGlance.Line
+    /// Lines of code nearly touch: they are one piece.
+    private static let gap: CGFloat = 3
 
     var body: some View {
         Text(line.text.isEmpty ? " " : line.text)
@@ -35,8 +37,8 @@ private struct StepGlanceLine: View {
             .foregroundStyle(line.isQuiet ? Palette.textTertiary : Palette.textStrong)
             .lineLimit(line.isCode ? 1 : 12)
             .multilineTextAlignment(.leading)
-            .padding(.horizontal, Spacing.m + Spacing.xxs)
-            .padding(.vertical, 3)
+            .padding(.horizontal, Spacing.ml)
+            .padding(.vertical, Self.gap)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(line.tone.background ?? .clear)
     }

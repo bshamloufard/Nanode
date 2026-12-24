@@ -20,6 +20,11 @@ struct HeldMessageView: View {
 
     /// The room Copy takes under it.
     private static let deeds: CGFloat = 76
+    /// Where Copy stands under the message, and how wide it is at least.
+    private static let deedX: CGFloat = 108
+    private static let deedWidth: CGFloat = 140
+    /// How much the message grows as it is held.
+    private static let growth: CGFloat = 1.035
 
     var body: some View {
         GeometryReader { space in
@@ -36,17 +41,17 @@ struct HeldMessageView: View {
                 VStack(alignment: .leading, spacing: Spacing.m) {
                     MessageBubble(words: held.bubble)
                         .frame(width: held.frame.width, height: held.frame.height)
-                        .scaleEffect(isUp && !reduceMotion ? 1.035 : 1, anchor: .topTrailing)
+                        .scaleEffect(isUp && !reduceMotion ? Self.growth : 1, anchor: .topTrailing)
                         .padding(.leading, held.frame.minX)
                     Button(action: copy) {
                         Label("Copy", systemImage: "doc.on.doc")
                             .type(.headline)
                             .foregroundStyle(Palette.text)
-                            .frame(minWidth: 140, minHeight: 48, alignment: .leading)
+                            .frame(minWidth: Self.deedWidth, minHeight: Layout.choiceRow, alignment: .leading)
                             .contentShape(.rect)
                     }
                     .buttonStyle(.press())
-                    .padding(.leading, 108)
+                    .padding(.leading, Self.deedX)
                     .opacity(isUp ? 1 : 0)
                     .animation(isUp ? GlassMotion.words : GlassMotion.wordsOut, value: isUp)
                 }

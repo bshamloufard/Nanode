@@ -25,6 +25,7 @@ struct NewThreadView: View {
     /// What is wrong with the connection, once it is worth a word.
     @State private var trouble: String?
     @Environment(PanelMotion.self) private var motion
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Choosing: Identifiable {
         case repo, model
@@ -87,7 +88,7 @@ struct NewThreadView: View {
         .safeAreaBar(edge: .bottom, spacing: 0) {
             composer
                 .floatingBarInset(onKeyboard: writing)
-                .animation(Motion.pop(), value: writing)
+                .animation(Motion.pop(reduced: reduceMotion), value: writing)
         }
         .onAppear(perform: chooseDefaultRepo)
         .onChange(of: motion.mainPanelDisplaced) { _, away in
@@ -135,6 +136,9 @@ struct NewThreadView: View {
 
     // MARK: Header
 
+    /// How long "Connecting…" goes unsaid.
+    private static let patience: Duration = .seconds(2)
+
     private var header: some View {
         ScreenHeader(title: trouble) {
             IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
@@ -143,7 +147,7 @@ struct NewThreadView: View {
             // Being connected goes without saying, and so does a moment
             // without it: every launch begins with one.
             if state.connection == .connecting {
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                do { try await Task.sleep(for: Self.patience) } catch { return }
             }
             trouble = switch state.connection {
             case .live: nil
@@ -200,6 +204,9 @@ struct NewThreadView: View {
 
     // MARK: Recent
 
+    /// The recent threads land one after the other.
+    private static func landing(_ index: Int) -> Double { 0.05 + Double(index) * 0.07 }
+
     private var recentSection: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Recent threads")
@@ -207,12 +214,12 @@ struct NewThreadView: View {
                 .foregroundStyle(Palette.text)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, Layout.rowPadding)
-                .frame(minHeight: 48)
+                .frame(minHeight: Layout.choiceRow)
             ForEach(Array(state.recent.enumerated()), id: \.element.id) { index, row in
                 Button { selectThread(row.id) } label: { RecentRow(row: row) }
                     .buttonStyle(.row())
                     .accessibilityLabel(row.accessibilityText)
-                    .riseOnAppear(delay: 0.05 + Double(index) * 0.07)
+                    .riseOnAppear(delay: Self.landing(index))
             }
         }
     }
@@ -262,6 +269,6 @@ private struct RecentRow: View {
                 .lineLimit(1)
         }
         .padding(.horizontal, Layout.rowPadding)
-        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: Layout.choiceRow, alignment: .leading)
     }
 }

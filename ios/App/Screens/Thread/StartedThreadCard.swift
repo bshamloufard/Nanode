@@ -37,9 +37,12 @@ struct OriginChip: View {
     let origin: ThreadOriginState
     let open: (_ threadID: String) -> Void
 
+    /// Lower than a chip: it says where this came from, and little more.
+    private static let height: CGFloat = 30
+
     var body: some View {
         Button { open(origin.threadID) } label: {
-            HStack(spacing: Spacing.s - Spacing.xxs) {
+            HStack(spacing: Spacing.snug) {
                 Image(systemName: "arrow.turn.left.up")
                     .icon(.micro)
                     .foregroundStyle(Palette.textTertiary)
@@ -51,7 +54,7 @@ struct OriginChip: View {
                     .truncationMode(.tail)
             }
             .padding(.horizontal, Spacing.m)
-            .frame(height: 30)
+            .frame(height: Self.height)
             .navGlass(in: .capsule, interactive: true)
             .frame(minHeight: Layout.tapTarget)
             .contentShape(.rect)

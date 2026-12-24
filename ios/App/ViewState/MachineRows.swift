@@ -46,7 +46,7 @@ nonisolated struct MachineRows: Sendable, Equatable {
     var tallRoom: CGFloat { size.height - 144 - safeTop - rowHeight / 2 }
     /// The bar's top, and that of the keys over it while the user drives.
     var barTop: CGFloat { size.height - 86 }
-    var keysTop: CGFloat { barTop - 48 }
+    var keysTop: CGFloat { barTop - Layout.barButton }
     /// The screen's top and height while the user drives. The keyboard
     /// takes the trackpad's room, and more where it must.
     var nearTop: CGFloat { safeTop + 90 }
@@ -171,7 +171,7 @@ nonisolated struct MachineRows: Sendable, Equatable {
         }
         // The screen does not grow like this: it turns.
         let grows = up && hold.row != MachineRow.screen.rawValue && gaps[hold.row] > 0.999
-        return (gaps, min(1, max(0, hold.whole + ((grows ? left * room : 0) - back) / fall)))
+        return (gaps, (hold.whole + ((grows ? left * room : 0) - back) / fall).unit)
     }
 
     private static func widest(_ shares: [CGFloat]) -> MachineRow {
@@ -265,20 +265,4 @@ nonisolated struct GlassHole: Sendable, Equatable {
     var clear: CGFloat
     /// How far its upper part goes soft, for lines that were read already.
     var fades: CGFloat = 0
-}
-
-nonisolated extension CGFloat {
-    static func mix(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat) -> CGFloat { a + (b - a) * t }
-
-    /// Held between 0 and 1.
-    var unit: CGFloat { Swift.min(1, Swift.max(0, self)) }
-
-    /// 0 at `a`, 1 at `b`, straight in between.
-    func ramp(_ a: CGFloat, _ b: CGFloat) -> CGFloat { ((self - a) / (b - a)).unit }
-
-    /// The same, easing at both ends.
-    func smooth(_ a: CGFloat, _ b: CGFloat) -> CGFloat {
-        let t = ramp(a, b)
-        return t * t * (3 - 2 * t)
-    }
 }

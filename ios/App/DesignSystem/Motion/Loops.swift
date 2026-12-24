@@ -1,0 +1,103 @@
+import SwiftUI
+import UIKit
+
+// The indicators that loop for as long as they are on screen (the thinking
+// shimmer), run by Core Animation.
+//
+// SwiftUI's repeating animations (`phaseAnimator`, `keyframeAnimator`)
+// update the view graph on the main thread every frame they are on screen:
+// at 120 Hz, a frame's work 120 times a second, forever, for one word. A
+// swipe then shares the main thread with them and drops frames. Here each
+// loop is handed to Core Animation once, as a repeating animation the
+// render server plays by itself: the main thread does nothing per frame.
+// See docs/ios-motion.md.
+
+/// A view whose layers carry one repeating animation. It adds the loop
+/// when it is in a window and has a size, and again when its size changes;
+/// the loop keeps running across the app going to the background.
+class LoopView: UIView {
+    private var loopSize: CGSize = .zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    /// Lays out the layers for `bounds` and adds their animations.
+    func startLoop() {}
+
+    /// The loop's layers, for taking their animations off.
+    var loopLayers: [CALayer] { [] }
+
+    /// Starts the loop again, from its beginning: for a new colour or timing.
+    func restartLoop() {
+        loopSize = .zero
+        setNeedsLayout()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { restartLoop() }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard window != nil, bounds.size != loopSize, bounds.width > 0, bounds.height > 0 else { return }
+        loopSize = bounds.size
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for layer in loopLayers { layer.removeAllAnimations() }
+        startLoop()
+        CATransaction.commit()
+    }
+
+    /// A repeating animation that survives the app going to the background.
+    static func forever(_ animation: CAAnimation) -> CAAnimation {
+        animation.repeatCount = .infinity
+        animation.isRemovedOnCompletion = false
+        return animation
+    }
+}
+
+// MARK: - The thinking shimmer's band
+
+/// The band of `ShimmerText`: `stops` across 60% of the width, sweeping
+/// from just off the leading edge to just past the trailing one in 1.6 s,
+/// at an even speed, again and again.
+struct ShimmerBand: UIViewRepresentable {
+    var stops: [Gradient.Stop]
+
+    func makeUIView(context: Context) -> ShimmerBandView { ShimmerBandView(stops: stops) }
+
+    func updateUIView(_ view: ShimmerBandView, context: Context) {}
+}
+
+final class ShimmerBandView: LoopView {
+    private let band = CAGradientLayer()
+
+    init(stops: [Gradient.Stop]) {
+        super.init(frame: .zero)
+        band.startPoint = CGPoint(x: 0, y: 0.5)
+        band.endPoint = CGPoint(x: 1, y: 0.5)
+        band.colors = stops.map { UIColor($0.color).cgColor }
+        band.locations = stops.map { NSNumber(value: Double($0.location)) }
+        layer.addSublayer(band)
+    }
+
+    override var loopLayers: [CALayer] { [band] }
+
+    override func startLoop() {
+        let w = bounds.width
+        band.frame = CGRect(x: 0, y: 0, width: w * 0.6, height: bounds.height)
+        let sweep = CABasicAnimation(keyPath: "transform.translation.x")
+        sweep.fromValue = -w * 0.6
+        sweep.toValue = w * 1.2
+        sweep.duration = 1.6
+        sweep.timingFunction = CAMediaTimingFunction(name: .linear)
+        band.add(Self.forever(sweep), forKey: "sweep")
+    }
+}

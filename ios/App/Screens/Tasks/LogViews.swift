@@ -18,14 +18,13 @@ struct CommandBlock: View {
             withAnimation(Motion.disclose) { open.toggle() }
         } label: {
             Text(DisplayText.text(command))
-                .type(.monoSmall)
-                .lineSpacing(2)
+                .type(.monoSmall, leading: .row)
                 .foregroundStyle(Palette.textStrong)
                 .folded(to: lines, isOpen: open)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, Spacing.m)
-                .padding(.vertical, Spacing.s + Spacing.xxs)
+                .padding(.vertical, Spacing.sm)
                 .background(Palette.card, in: .rounded(Radius.inset))
         }
         .buttonStyle(.press(.row))
@@ -41,8 +40,7 @@ struct LogLineView: View, Equatable {
 
     var body: some View {
         Text(Self.attributed(line))
-            .type(.monoSmall)
-            .lineSpacing(2)
+            .type(.monoSmall, leading: .row)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 1)
     }

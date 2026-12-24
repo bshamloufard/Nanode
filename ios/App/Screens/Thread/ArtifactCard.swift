@@ -15,6 +15,7 @@ struct ArtifactCard: View {
     /// corners follow each other.
     private static let inset = Radius.card - Radius.row
     private static let rowInset = Radius.row - Radius.inset
+    private static let tile: CGFloat = 40
 
     var body: some View {
         if state.isPicture {
@@ -30,7 +31,7 @@ struct ArtifactCard: View {
                 Image(systemName: symbol)
                     .icon(.medium)
                     .foregroundStyle(state.expired ? Palette.textFaint : Palette.textStrong)
-                    .frame(width: 40, height: 40)
+                    .frame(width: Self.tile, height: Self.tile)
                     .background(Palette.raised, in: .rounded(Radius.inset))
                     .accessibilityHidden(true)
 
@@ -99,6 +100,8 @@ private struct MediaCard: View {
 
     /// A desktop's shape, until the picture says its own.
     private static let defaultAspect: CGFloat = 16 / 10
+    /// The plate of a video's play sign.
+    private static let play: CGFloat = 52
 
     var body: some View {
         Button(action: open) {
@@ -142,7 +145,7 @@ private struct MediaCard: View {
             .overlay {
                 if state.kind == .video, image != nil {
                     Glyph("play.fill", size: .medium, color: Palette.text)
-                        .frame(width: 52, height: 52)
+                        .frame(width: Self.play, height: Self.play)
                         .background(Palette.background, in: .circle)
                 }
             }

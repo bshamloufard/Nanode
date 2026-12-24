@@ -57,6 +57,11 @@ struct StepPage: View {
         reduceMotion ? .words : .push(from: forward ? .trailing : .leading)
     }
 
+    /// A page turns quicker than a panel goes, and the count between the
+    /// arrows keeps them where they are from "1 of 9" to "10 of 12".
+    private static let turning = 0.35
+    private static let countWidth: CGFloat = 64
+
     private func pager(_ beats: [WorkBeat], at place: Int) -> some View {
         HStack(spacing: 0) {
             IconButton("chevron.left", label: "Previous step", surface: .plain) { go(to: place - 1, in: beats) }
@@ -66,7 +71,7 @@ struct StepPage: View {
                 .monospacedDigit()
                 .foregroundStyle(Palette.textStrong)
                 .contentTransition(.numericText(value: Double(place)))
-                .frame(minWidth: 64)
+                .frame(minWidth: Self.countWidth)
             IconButton("chevron.right", label: "Next step", surface: .plain) { go(to: place + 1, in: beats) }
                 .disabled(place == beats.count - 1)
         }
@@ -78,7 +83,7 @@ struct StepPage: View {
     private func go(to place: Int, in beats: [WorkBeat]) {
         guard beats.indices.contains(place), let part = beats[place].parts.first else { return }
         forward = place > (beats.firstIndex { $0.parts.contains { $0.id == partID } } ?? 0)
-        withAnimation(Motion.navigation(reduced: reduceMotion, duration: 0.35)) { partID = part.id }
+        withAnimation(Motion.navigation(reduced: reduceMotion, duration: Self.turning)) { partID = part.id }
     }
 }
 
@@ -238,6 +243,7 @@ private struct ReadingPage: View {
     let startsAtEnd: Bool
 
     @State private var following = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if startsAtEnd {
@@ -249,10 +255,10 @@ private struct ReadingPage: View {
                     if !following, isLive {
                         FloatingPill("Latest", systemImage: "arrow.down") { following = true }
                             .padding(.trailing, Layout.pageMargin)
-                            .transition(.opacity.combined(with: .offset(y: Spacing.s)))
+                            .transition(.pill(reduced: reduceMotion))
                     }
                 }
-                .animation(Motion.pop(), value: following)
+                .animation(Motion.pop(reduced: reduceMotion), value: following)
         } else {
             ScrollView { page(Color.clear.frame(height: Spacing.l)) }
         }
@@ -341,8 +347,7 @@ private struct EvidenceExcerpt: View {
 
     var body: some View {
         Text(text)
-            .type(.monoSmall)
-            .lineSpacing(3)
+            .type(.monoSmall, leading: .prose)
             .foregroundStyle(Palette.textStrong)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Spacing.m)
