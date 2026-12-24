@@ -16,6 +16,7 @@
 
 pub mod bins;
 pub mod db;
+pub mod events;
 pub mod git;
 pub mod nanode;
 pub mod procs;
@@ -23,11 +24,12 @@ pub mod relay;
 pub mod screen;
 pub mod socket;
 pub mod system;
+pub mod turns;
 
 pub use git::RepoState;
 pub use nanode::{Device, Output, Records, Running, files_containing};
 pub use socket::Socket;
 pub use system::{
     AgentUser, BUNDLE_ID, DEFAULT_BRANCH, LOCAL_MACHINE_MICROS_PER_SEC, Options, REPO_NAME, REPO_OWNER,
-    SEED_FILE, SEED_TEXT, StartError, StoredEvent, System, TestUser, ThreadRow, captured_log,
+    SEED_FILE, SEED_TEXT, StartError, StoredEvent, System, TestUser, ThreadRow, captured_log, http_client,
 };

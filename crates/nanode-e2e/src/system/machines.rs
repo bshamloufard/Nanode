@@ -10,6 +10,11 @@ use uuid::Uuid;
 use super::System;
 
 impl System {
+    /// The local provider, as the control plane made its own.
+    fn provider(&self) -> LocalProvider {
+        LocalProvider::new(LocalConfig::new(&self.sandbox_root, &self.bins.nanoded))
+    }
+
     /// The machine directories under the local provider's root.
     pub fn sandbox_dirs(&self) -> Vec<PathBuf> {
         std::fs::read_dir(&self.sandbox_root)
@@ -36,8 +41,7 @@ impl System {
 
     /// Every machine the local provider reports, of any thread.
     pub async fn machines(&self) -> Vec<SandboxInfo> {
-        let provider = LocalProvider::new(LocalConfig::new(&self.sandbox_root, &self.bins.nanoded));
-        provider
+        self.provider()
             .list(&BTreeMap::new())
             .await
             .expect("listing the local provider's machines")
@@ -68,8 +72,7 @@ impl System {
     /// Kills every process of the machine (its daemon, Pi, whatever the
     /// agent runs) and keeps its directory, as a machine that crashed.
     pub async fn kill_machine(&self, machine: &SandboxInfo) {
-        let provider = LocalProvider::new(LocalConfig::new(&self.sandbox_root, &self.bins.nanoded));
-        provider
+        self.provider()
             .force_stop(&machine.sandbox)
             .await
             .expect("killing the machine's processes");

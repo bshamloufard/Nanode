@@ -23,7 +23,7 @@ use crate::db::TestDb;
 use crate::nanode::Device;
 use crate::relay::Relay;
 
-/// That rate table: $0.36 an hour is 100 micro-dollars a second.
+/// The rate table the control plane is given: $0.36 an hour is 100 micro-dollars a second.
 const RATES_FILE: &str = r#"{
   "providers": {
     "local": {
@@ -285,14 +285,7 @@ impl System {
         // repositories.
         let github_user = github.create_user(REPO_OWNER);
 
-        let password = format!("pw-{}", Uuid::new_v4().simple());
-        let email = format!("user-{}@example.test", &Uuid::new_v4().simple().to_string()[..8]);
-        let created = auth.create_user(&email, &password);
-        let user = TestUser {
-            id: created.id.parse().context("user id")?,
-            email,
-            password,
-        };
+        let user = TestUser::create(&auth);
         let devices = dir.path().join("devices");
         let system = Self {
             db,

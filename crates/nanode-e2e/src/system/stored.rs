@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use nanode_fakes::wait::eventually_ok;
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
@@ -53,8 +54,8 @@ impl System {
         .collect()
     }
 
-    /// Waits until the thread has a stored event `pick` accepts (checked
-    /// every 50 ms) and returns it; panics after `limit`.
+    /// Waits until the thread has a stored event `pick` accepts and returns
+    /// it; panics after `limit`.
     pub async fn wait_stored_event(
         &self,
         thread: Uuid,
@@ -62,21 +63,17 @@ impl System {
         what: &str,
         pick: impl Fn(&StoredEvent) -> bool,
     ) -> StoredEvent {
-        let deadline = tokio::time::Instant::now() + limit;
-        loop {
+        eventually_ok(&format!("stored {what}"), limit, async || {
             let events = self.stored_events(thread).await;
-            if let Some(e) = events.iter().find(|e| pick(e)) {
-                return e.clone();
-            }
-            if tokio::time::Instant::now() >= deadline {
-                let types: Vec<String> = events
+            match events.iter().find(|e| pick(e)) {
+                Some(found) => Ok(found.clone()),
+                None => Err(events
                     .iter()
                     .map(|e| format!("{} {}", e.seq, e.event_type))
-                    .collect();
-                panic!("no stored {what} within {limit:?}; events: {types:?}");
+                    .collect::<Vec<_>>()),
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        })
+        .await
     }
 
     /// The thread's row as the database holds it.
@@ -124,20 +121,17 @@ impl System {
         counts
     }
 
-    /// Waits until the thread is in `state` (checked every 50 ms) and
-    /// returns its row; panics after `limit`, naming the state it is in.
+    /// Waits until the thread is in `state` and returns its row; panics
+    /// after `limit`, naming the state it is in.
     pub async fn wait_state(&self, thread: Uuid, state: &str, limit: Duration) -> ThreadRow {
-        let deadline = tokio::time::Instant::now() + limit;
-        loop {
-            let row = self.thread_row(thread).await;
-            if let Some(row) = row.as_ref().filter(|r| r.state == state) {
-                return row.clone();
-            }
-            if tokio::time::Instant::now() >= deadline {
-                panic!("thread {thread} not {state} within {limit:?}; it is {row:?}");
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        eventually_ok(&format!("thread {thread} is {state}"), limit, async || match self
+            .thread_row(thread)
+            .await
+        {
+            Some(row) if row.state == state => Ok(row),
+            other => Err(other),
+        })
+        .await
     }
 
     /// Checks the thread's latest capsule from both sides: the control
@@ -156,7 +150,7 @@ impl System {
                 .fetch_one(&self.db.pool)
                 .await
                 .expect("the latest capsule's manifest");
-        let prefix = format!("capsules/{}/{thread}/", self.user.id);
+        let prefix = self.capsule_prefix(thread);
         assert!(
             self.s3.object(&format!("{prefix}manifests/{n}.json")).is_some(),
             "manifest {n} of {thread} is in storage"
@@ -186,9 +180,13 @@ impl System {
         n
     }
 
+    fn capsule_prefix(&self, thread: Uuid) -> String {
+        format!("capsules/{}/{thread}/", self.user.id)
+    }
+
     /// The object keys under the thread's capsule prefix in the fake S3.
     pub fn capsule_keys(&self, thread: Uuid) -> Vec<String> {
-        let prefix = format!("capsules/{}/{thread}/", self.user.id);
+        let prefix = self.capsule_prefix(thread);
         self.s3
             .keys()
             .into_iter()

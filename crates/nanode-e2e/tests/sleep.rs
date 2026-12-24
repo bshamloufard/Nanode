@@ -1,5 +1,7 @@
-//! Phase 3's exit tests and their companions (docs/specs/p3-overview.md,
-//! "The exit tests"; docs/specs/p3-e2e.md). Fake-only: every vendor is a
+//! A thread that sleeps and wakes: pausing, stopping, capsules, a lost
+//! machine restored, archiving and deleting (sandbox-provider.md; capsule.md).
+//!
+//! Fake-only: every vendor is a
 //! fake (the model, Supabase Auth, GitHub, S3); Postgres, the control
 //! plane, `nanoded`, Pi and git are real, the sandbox provider is the local
 //! one, and the client is the real `nanode` binary.
@@ -7,79 +9,23 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use nanode_e2e::events::{agent_texts, last_seq, tool_outputs};
+use nanode_e2e::turns::{
+    AWAKE, REPO, STATE_LIMIT, TURN_LIMIT, run_turn, send, starts_with_input, turn_completed,
+};
 use nanode_e2e::{Options, REPO_NAME, RepoState, StoredEvent, System, system_or_skip};
 use nanode_fakes::anthropic::script;
-use serde_json::Value;
+use nanode_fakes::wait::eventually_ok;
 use uuid::Uuid;
-
-/// The longest a whole scripted turn may take, start-up or restore
-/// included. Each takes seconds; this only stops a broken run from hanging.
-const TURN_LIMIT: Duration = Duration::from_secs(120);
-/// The longest a thread may take to reach a state once it is due. The
-/// intervals are a second each and the reaper ticks every 200 ms; this
-/// only stops a broken run from hanging.
-const STATE_LIMIT: Duration = Duration::from_secs(60);
-
-const REPO: &str = "acme/web";
 
 /// The project's test, committed on `main` before the thread starts.
 const TEST_SCRIPT: &str = "#!/bin/sh\ngrep -q 'Hello' README.md && echo 'project tests passed'\n";
-
-/// Intervals long enough that nothing sleeps while a test looks.
-const AWAKE: (u64, u64) = (600, 3600);
-
-fn thread_of(record: &Value) -> Uuid {
-    record["event"]["thread_id"]
-        .as_str()
-        .and_then(|t| Uuid::parse_str(t).ok())
-        .expect("an event names its thread")
-}
-
-/// Runs `nanode run` with `prompt` on `acme/web` and returns the thread.
-async fn run_turn(sys: &System, prompt: &str) -> Uuid {
-    let out = sys
-        .run_nanode(
-            &sys.device,
-            &["run", "--repo", REPO, "--json", prompt],
-            TURN_LIMIT,
-        )
-        .await;
-    assert_eq!(
-        out.code(),
-        0,
-        "nanode run: {}\nstdout:\n{}",
-        out.stderr,
-        out.stdout()
-    );
-    let first = out.records().ops("event").first().cloned().expect("an event");
-    thread_of(&first)
-}
-
-/// Sends `text` with `nanode send` and returns its `seq`.
-async fn send(sys: &System, thread: Uuid, text: &str) -> i64 {
-    let out = sys
-        .run_nanode(
-            &sys.device,
-            &["send", &thread.to_string(), text, "--json"],
-            TURN_LIMIT,
-        )
-        .await;
-    assert_eq!(out.code(), 0, "nanode send: {}", out.stderr);
-    out.records()
-        .0
-        .first()
-        .and_then(|r| r["seq"].as_i64())
-        .expect("send prints its seq")
-}
 
 /// Waits for the turn that input `seq` started to complete; returns the
 /// thread's stored events from that turn's start.
 async fn turn_of(sys: &System, thread: Uuid, seq: i64) -> Vec<StoredEvent> {
     let turn = Some(turn_taking(sys, thread, seq, seq).await);
-    sys.wait_stored_event(thread, TURN_LIMIT, "the turn.completed", |e| {
-        e.event_type == "turn.completed" && e.turn_id == turn
-    })
-    .await;
+    turn_completed(sys, thread, turn, TURN_LIMIT).await;
     sys.stored_events(thread)
         .await
         .into_iter()
@@ -92,14 +38,9 @@ async fn turn_of(sys: &System, thread: Uuid, seq: i64) -> Vec<StoredEvent> {
 async fn turn_taking(sys: &System, thread: Uuid, seq: i64, after: i64) -> Uuid {
     let taken = sys
         .wait_stored_event(thread, TURN_LIMIT, &format!("a turn taking input {seq}"), |e| {
-            e.seq > after
-                && match e.event_type.as_str() {
-                    "turn.started" => e.data["input_seqs"]
-                        .as_array()
-                        .is_some_and(|s| s.contains(&Value::from(seq))),
-                    "input.consumed" => e.data["input_seq"] == seq && e.turn_id.is_some(),
-                    _ => false,
-                }
+            let consumed =
+                e.event_type == "input.consumed" && e.data["input_seq"] == seq && e.turn_id.is_some();
+            e.seq > after && (starts_with_input(e, seq) || consumed)
         })
         .await;
     taken.turn_id.expect("a turn")
@@ -113,35 +54,6 @@ async fn capsule_after(sys: &System, thread: Uuid, seq: i64) -> i64 {
         })
         .await;
     written.data["capsule_n"].as_i64().expect("capsule_n")
-}
-
-fn last_seq(events: &[StoredEvent]) -> i64 {
-    events.last().map_or(0, |e| e.seq)
-}
-
-/// The agent's messages in `events`.
-fn agent_texts(events: &[StoredEvent]) -> Vec<String> {
-    events
-        .iter()
-        .filter(|e| e.event_type == "item.completed" && e.data["item"]["kind"] == "agent_message")
-        .filter_map(|e| e.data["item"]["text"].as_str().map(str::to_owned))
-        .collect()
-}
-
-/// The output of the completed tool calls in `events`.
-fn tool_outputs(events: &[StoredEvent]) -> Vec<String> {
-    events
-        .iter()
-        .filter(|e| e.event_type == "item.completed" && e.data["item"]["kind"] == "tool_call")
-        .map(|e| {
-            format!(
-                "{} {}: {}",
-                e.data["item"]["tool"].as_str().unwrap_or(""),
-                e.data["item"]["status"].as_str().unwrap_or(""),
-                e.data["item"]["output"]["text"].as_str().unwrap_or("")
-            )
-        })
-        .collect()
 }
 
 fn notes_of(machine_dir: &Path) -> Option<String> {
@@ -291,22 +203,21 @@ async fn restore_into_a_fresh_machine() {
 /// Waits until the thread is `active` again in a generation above `above`,
 /// with a `thread.restored` after `after_seq`; returns the generation.
 async fn restored_into_new_generation(sys: &System, thread: Uuid, above: i64, after_seq: i64) -> i64 {
-    let deadline = tokio::time::Instant::now() + STATE_LIMIT;
-    loop {
+    let what = format!("thread {thread} active in a generation above {above}");
+    let row = eventually_ok(&what, STATE_LIMIT, async || {
         let row = sys.thread_row(thread).await.expect("the thread");
         if row.state == "active" && row.generation > above {
-            sys.wait_stored_event(thread, STATE_LIMIT, "a thread.restored", |e| {
-                e.event_type == "thread.restored" && e.seq > after_seq
-            })
-            .await;
-            return row.generation;
+            Ok(row)
+        } else {
+            Err(row)
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "thread {thread} not restored into a generation above {above}: {row:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await;
+    sys.wait_stored_event(thread, STATE_LIMIT, "a thread.restored", |e| {
+        e.event_type == "thread.restored" && e.seq > after_seq
+    })
+    .await;
+    row.generation
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -469,16 +380,17 @@ async fn wake_from_warm_resumes_the_same_machine() {
     sys.stop().await;
 }
 
-/// Waits until the thread's row is gone; panics after `STATE_LIMIT`.
+/// Waits until the thread's row is gone.
 async fn wait_gone(sys: &System, thread: Uuid) {
-    let deadline = tokio::time::Instant::now() + STATE_LIMIT;
-    while let Some(row) = sys.thread_row(thread).await {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "thread {thread} not deleted: {row:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    eventually_ok(
+        &format!("thread {thread} is deleted"),
+        STATE_LIMIT,
+        async || match sys.thread_row(thread).await {
+            None => Ok(()),
+            Some(row) => Err(row),
+        },
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -537,7 +449,7 @@ async fn delete_removes_everything() {
                 TURN_LIMIT,
             )
             .await;
-        assert_eq!(out.code(), 0, "nanode delete: {}", out.stderr);
+        out.assert_success("nanode delete");
         assert_eq!(
             out.records().0.first().map(|r| r["deleting"].clone()),
             Some(true.into())
@@ -581,7 +493,7 @@ async fn delete_removes_everything() {
 
     // The watcher saw the thread fall asleep, then its deletion, and ended.
     let watched = watch.finish(TURN_LIMIT).await;
-    assert_eq!(watched.code(), 0, "nanode watch: {}", watched.stderr);
+    watched.assert_success("nanode watch");
     let text = watched.stdout();
     for shown in [
         "thread pausing (idle)",
@@ -687,8 +599,6 @@ async fn an_idle_account_runs_nothing() {
     sys.stop().await;
 }
 
-// Carried from phase 1 (docs/reports/phase-1.md, Known gaps 1 and 2).
-
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approved_push_goes_through_once() {
     let sys = system_or_skip!("an_approved_push_goes_through_once");
@@ -741,7 +651,7 @@ async fn an_approved_push_goes_through_once() {
             TURN_LIMIT,
         )
         .await;
-    assert_eq!(out.code(), 0, "nanode approve: {}", out.stderr);
+    out.assert_success("nanode approve");
     let turn = turn_of(&sys, thread, seq).await;
     let outputs = tool_outputs(&turn);
     assert!(

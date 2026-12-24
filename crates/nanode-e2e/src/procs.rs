@@ -1,17 +1,26 @@
-//! The processes of one machine, and of its screen, as the process table
-//! shows them.
+//! Processes as the process table (`/proc`) shows them: all of the
+//! computer, one machine's, and those of its screen.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use nanode_fakes::wait::{eventually, eventually_ok};
 
 /// One process, as `/proc` shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proc {
     /// Its id.
     pub pid: i32,
+    /// Its parent's id.
+    pub ppid: i32,
     /// Its process group.
     pub pgid: i32,
-    /// Its real user id.
-    pub uid: u32,
+    /// Its state's letter: `R`, `S`, `T` (stopped), `Z` (ended), ….
+    pub state: char,
+    /// Its real, effective, saved and filesystem user ids.
+    pub uids: Vec<u32>,
+    /// What the kernel calls it (`comm`), which a program may change.
+    pub comm: String,
     /// The base name of the program it runs (`argv[0]`, else `comm`).
     pub name: String,
     /// Its arguments, joined by spaces.
@@ -19,6 +28,53 @@ pub struct Proc {
 }
 
 impl Proc {
+    /// The process `pid`, while there is one.
+    pub fn read(pid: i32) -> Option<Self> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // `comm` is in parentheses and may hold anything; the fields after
+        // the last `)` are fixed: state, ppid, pgrp, …
+        let (head, tail) = stat.rsplit_once(')')?;
+        let comm = head.split_once('(')?.1.to_owned();
+        let mut fields = tail.split_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let ppid = fields.next()?.parse().ok()?;
+        let pgid = fields.next()?.parse().ok()?;
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let uids = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))?
+            .split_whitespace()
+            .filter_map(|uid| uid.parse().ok())
+            .collect();
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let args: Vec<String> = raw
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        let name = args
+            .first()
+            .and_then(|a| Path::new(a).file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| comm.clone());
+        Some(Self {
+            pid,
+            ppid,
+            pgid,
+            state,
+            uids,
+            comm,
+            name,
+            cmdline: args.join(" "),
+        })
+    }
+
+    /// Its real user id.
+    pub fn uid(&self) -> u32 {
+        self.uids.first().copied().unwrap_or(u32::MAX)
+    }
+
     /// What part of a screen this process is, if it is one: the display
     /// server, the window manager, the VNC server, the web bridge, the
     /// browser, the recorder, or a program that only talks to a display.
@@ -49,9 +105,55 @@ impl std::fmt::Display for Proc {
         write!(
             f,
             "pid {} pgid {} uid {} {}: {cmd}",
-            self.pid, self.pgid, self.uid, self.name
+            self.pid,
+            self.pgid,
+            self.uid(),
+            self.name
         )
     }
+}
+
+/// Every process of the computer but this one, by id.
+pub fn all() -> Vec<Proc> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let me = i32::try_from(std::process::id()).ok();
+    let mut pids: Vec<i32> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|pid| Some(*pid) != me)
+        .collect();
+    pids.sort_unstable();
+    pids.into_iter().filter_map(Proc::read).collect()
+}
+
+/// Every process whose command line holds `needle`.
+pub fn running(needle: &str) -> Vec<Proc> {
+    let mut found = all();
+    found.retain(|p| p.cmdline.contains(needle));
+    found
+}
+
+/// How long a process that was ended may take to be gone.
+pub const GONE_LIMIT: Duration = Duration::from_secs(20);
+
+/// Waits until no process's command line holds `needle`.
+pub async fn wait_gone(needle: &str, what: &str) {
+    eventually_ok(&format!("{what} is gone"), GONE_LIMIT, async || {
+        let left = running(needle);
+        if left.is_empty() { Ok(()) } else { Err(left) }
+    })
+    .await;
+}
+
+/// Waits until a process runs `command` (its command line ends with it:
+/// the command itself, or a shell running it), not merely names it.
+pub async fn wait_running(command: &str, what: &str) {
+    eventually(&format!("{what} runs"), Duration::from_secs(30), async || {
+        running(command).iter().any(|p| p.cmdline.ends_with(command))
+    })
+    .await;
 }
 
 /// The process group the local provider recorded for a machine
@@ -83,19 +185,9 @@ pub fn processes_of(dir: &Path, group: Option<i32>) -> Vec<Proc> {
             .iter()
             .any(|r| path == r || path.starts_with(&format!("{r}/")))
     };
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let me = std::process::id();
     let mut found = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
-            continue;
-        };
-        if u32::try_from(pid).ok() == Some(me) {
-            continue;
-        }
-        let Some(proc) = read_proc(pid) else { continue };
+    for proc in all() {
+        let pid = proc.pid;
         let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
             .map(|p| p.to_string_lossy().trim_end_matches(" (deleted)").to_owned())
             .unwrap_or_default();
@@ -114,7 +206,6 @@ pub fn processes_of(dir: &Path, group: Option<i32>) -> Vec<Proc> {
             found.push(proc);
         }
     }
-    found.sort_by_key(|p| p.pid);
     found
 }
 
@@ -155,39 +246,4 @@ pub fn screen_processes(dir: &Path, group: Option<i32>) -> Vec<Proc> {
         .into_iter()
         .filter(|p| p.screen_part().is_some())
         .collect()
-}
-
-fn read_proc(pid: i32) -> Option<Proc> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // `comm` is in parentheses and may hold anything; the fields after
-    // the last `)` are fixed: state, ppid, pgrp, …
-    let close = stat.rfind(')')?;
-    let comm = stat.get(stat.find('(')? + 1..close)?.to_owned();
-    let mut fields = stat.get(close + 2..)?.split_whitespace();
-    let pgid = fields.nth(2)?.parse().ok()?;
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let uid = status
-        .lines()
-        .find_map(|l| l.strip_prefix("Uid:"))
-        .and_then(|l| l.split_whitespace().next())
-        .and_then(|u| u.parse().ok())?;
-    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let args: Vec<String> = raw
-        .split(|b| *b == 0)
-        .filter(|a| !a.is_empty())
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect();
-    let name = args
-        .first()
-        .and_then(|a| Path::new(a).file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|n| !n.is_empty())
-        .unwrap_or(comm);
-    Some(Proc {
-        pid,
-        pgid,
-        uid,
-        name,
-        cmdline: args.join(" "),
-    })
 }

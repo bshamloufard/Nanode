@@ -1,5 +1,7 @@
-//! Phase 7's exit tests for deleting an account (client-protocol.md,
-//! "Deleting the account"; data-model.md, "Deleting an account").
+//! Deleting an account: everything of it goes, and nothing of another's
+//! (client-protocol.md, "Deleting the account"; data-model.md, "Deleting an
+//! account").
+//!
 //! Fake-only: every vendor is a fake (the model, Supabase Auth, GitHub, S3,
 //! APNs); Postgres, the control plane, `nanoded`, Pi and git are real, the
 //! sandbox provider is the local one, and the client is the real `nanode`
@@ -7,22 +9,16 @@
 
 use std::time::Duration;
 
-use nanode_e2e::{Device, Options, System, TestUser, system_or_skip};
+use nanode_e2e::turns::{AWAKE, STATE_LIMIT, TURN_LIMIT, run_turn, run_turn_on};
+use nanode_e2e::{Device, Options, System, TestUser, http_client, system_or_skip};
 use nanode_fakes::anthropic::script;
+use nanode_fakes::wait::eventually_ok;
 use serde_json::Value;
 use uuid::Uuid;
 
-/// The longest a whole scripted turn may take, start-up included.
-const TURN_LIMIT: Duration = Duration::from_secs(120);
-/// The longest a thread may take to reach a state once it is due.
-const STATE_LIMIT: Duration = Duration::from_secs(60);
 /// The longest a deletion may take once asked for: the reaper ticks every
 /// 200 ms and each running machine is stopped and removed.
 const DELETE_LIMIT: Duration = Duration::from_secs(90);
-
-const REPO: &str = "acme/web";
-/// Intervals long enough that nothing sleeps while a test looks.
-const AWAKE: (u64, u64) = (600, 3600);
 
 fn options(delete_sign_in: bool) -> Options {
     Options {
@@ -31,26 +27,10 @@ fn options(delete_sign_in: bool) -> Options {
     }
 }
 
-/// `nanode run` on `device`, on `acme/web` when `repo`; returns the thread.
-async fn run_turn(sys: &System, device: &Device, repo: bool, prompt: &str) -> Uuid {
-    let mut args = vec!["run", "--json"];
-    if repo {
-        args.extend(["--repo", REPO]);
-    }
-    args.push(prompt);
-    let out = sys.run_nanode(device, &args, TURN_LIMIT).await;
-    assert_eq!(
-        out.code(),
-        0,
-        "nanode run: {}\nstdout:\n{}",
-        out.stderr,
-        out.stdout()
-    );
-    let first = out.records().ops("event").first().cloned().expect("an event");
-    first["event"]["thread_id"]
-        .as_str()
-        .and_then(|t| Uuid::parse_str(t).ok())
-        .expect("an event names its thread")
+/// `nanode run` with `prompt` on `device`, on no repository; returns the
+/// thread.
+async fn run_bare_turn(sys: &System, device: &Device, prompt: &str) -> Uuid {
+    run_turn_on(sys, device, &[], prompt).await.0
 }
 
 fn prompt(tag: &str) -> String {
@@ -96,34 +76,23 @@ fn objects_of(sys: &System, user: Uuid) -> Vec<String> {
 
 /// Waits until the user's deletion has completed.
 async fn wait_deleted(sys: &System, user: Uuid) {
-    let done = tokio::time::timeout(DELETE_LIMIT, async {
-        loop {
-            let completed: Option<Option<chrono::DateTime<chrono::Utc>>> =
-                sqlx::query_scalar("SELECT completed_at FROM account_deletions WHERE user_id = $1")
-                    .bind(user)
-                    .fetch_optional(&sys.db.pool)
-                    .await
-                    .expect("reading the deletion");
-            if matches!(completed, Some(Some(_))) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+    eventually_ok("the deletion completes", DELETE_LIMIT, async || {
+        let completed: Option<Option<chrono::DateTime<chrono::Utc>>> =
+            sqlx::query_scalar("SELECT completed_at FROM account_deletions WHERE user_id = $1")
+                .bind(user)
+                .fetch_optional(&sys.db.pool)
+                .await
+                .expect("reading the deletion");
+        match completed.flatten() {
+            Some(_) => Ok(()),
+            None => Err(rows_of_user(sys, user).await),
         }
     })
     .await;
-    assert!(
-        done.is_ok(),
-        "the deletion did not complete; left: {:?}",
-        rows_of_user(sys, user).await
-    );
 }
 
 async fn get(sys: &System, token: &str, path: &str) -> (u16, Value) {
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .expect("an HTTP client");
-    let r = http
+    let r = http_client()
         .get(format!("{}{path}", sys.url()))
         .bearer_auth(token)
         .send()
@@ -148,7 +117,7 @@ impl Bystander {
         let device = sys.new_device("bystander");
         let login = sys.login(&device, &user).await;
         assert!(login.status.success(), "login: {}", login.stderr);
-        let thread = run_turn(sys, &device, false, &prompt("bystander")).await;
+        let thread = run_bare_turn(sys, &device, &prompt("bystander")).await;
         let set = sys
             .run_nanode_with_input(
                 &device,
@@ -157,7 +126,7 @@ impl Bystander {
                 TURN_LIMIT,
             )
             .await;
-        assert_eq!(set.code(), 0, "secrets set: {}", set.stderr);
+        set.assert_success("secrets set");
         Self { user, device, thread }
     }
 
@@ -183,12 +152,12 @@ async fn deleting_an_account_leaves_nothing_of_it() {
     let other = Bystander::new(&sys).await;
 
     // A cold thread, with a capsule in the bucket.
-    let cold = run_turn(&sys, &sys.device, true, &prompt("cold")).await;
+    let cold = run_turn(&sys, &prompt("cold")).await;
     sys.set_sleep_intervals(1, 1).await;
     sys.wait_state(cold, "cold", STATE_LIMIT).await;
     sys.set_sleep_intervals(AWAKE.0, AWAKE.1).await;
     // A running thread, with a machine.
-    let running = run_turn(&sys, &sys.device, true, &prompt("running")).await;
+    let running = run_turn(&sys, &prompt("running")).await;
     assert!(!sys.machines_of(running).await.is_empty(), "a running machine");
     let set = sys
         .run_nanode_with_input(
@@ -198,7 +167,7 @@ async fn deleting_an_account_leaves_nothing_of_it() {
             TURN_LIMIT,
         )
         .await;
-    assert_eq!(set.code(), 0, "secrets set: {}", set.stderr);
+    set.assert_success("secrets set");
     sys.register_device(Uuid::new_v4(), &"ab".repeat(32), "sandbox")
         .await;
 
@@ -227,7 +196,7 @@ async fn deleting_an_account_leaves_nothing_of_it() {
     let out = sys
         .run_nanode(&sys.device, &["account", "delete", "--yes", "--json"], TURN_LIMIT)
         .await;
-    assert_eq!(out.code(), 0, "account delete: {}", out.stderr);
+    out.assert_success("account delete");
     assert!(
         out.stderr.contains("Your sign-in is deleted too."),
         "{}",
@@ -273,7 +242,7 @@ async fn deleting_an_account_leaves_nothing_of_it() {
     let threads = sys
         .run_nanode(&other.device, &["threads", "--json"], TURN_LIMIT)
         .await;
-    assert_eq!(threads.code(), 0, "threads: {}", threads.stderr);
+    threads.assert_success("threads");
     assert!(threads.stdout().contains(&other.thread.to_string()));
     sys.stop().await;
 }
@@ -289,7 +258,7 @@ async fn without_the_admin_key_signing_in_again_finds_an_empty_account() {
     );
     let user = sys.user.id;
     let other = Bystander::new(&sys).await;
-    let thread = run_turn(&sys, &sys.device, true, &prompt("mine")).await;
+    let thread = run_turn(&sys, &prompt("mine")).await;
     let bystander = other.snapshot(&sys).await;
 
     let no = sys
@@ -302,7 +271,7 @@ async fn without_the_admin_key_signing_in_again_finds_an_empty_account() {
     let out = sys
         .run_nanode_with_input(&sys.device, &["account", "delete"], b"delete\n", TURN_LIMIT)
         .await;
-    assert_eq!(out.code(), 0, "account delete: {}", out.stderr);
+    out.assert_success("account delete");
     assert!(out.stderr.contains("Your sign-in stays"), "{}", out.stderr);
     wait_deleted(&sys, user).await;
     assert_eq!(rows_of_user(&sys, user).await, vec![]);
@@ -320,7 +289,7 @@ async fn without_the_admin_key_signing_in_again_finds_an_empty_account() {
     let list = sys
         .run_nanode(&sys.device, &["threads", "--json"], TURN_LIMIT)
         .await;
-    assert_eq!(list.code(), 0, "threads: {}", list.stderr);
+    list.assert_success("threads");
     let listed = list.records().0.first().cloned().expect("a record");
     assert_eq!(listed["threads"], serde_json::json!([]), "{listed}");
     // The deletion took the user's model key with the rest: connected
@@ -328,7 +297,7 @@ async fn without_the_admin_key_signing_in_again_finds_an_empty_account() {
     sys.connect_model_key(&sys.user)
         .await
         .expect("connecting the key again");
-    let fresh = run_turn(&sys, &sys.device, false, &prompt("again")).await;
+    let fresh = run_bare_turn(&sys, &sys.device, &prompt("again")).await;
     assert!(sys.thread_row(fresh).await.is_some());
     assert_eq!(other.snapshot(&sys).await, bystander);
     sys.stop().await;

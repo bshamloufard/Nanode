@@ -1,4 +1,4 @@
-//! [`System`]: everything a phase's exit test runs against, started inside
+//! [`System`]: everything an end-to-end test runs against, started inside
 //! the test and torn down when the value goes, even when the test panics.
 
 use std::net::SocketAddr;
@@ -18,6 +18,7 @@ use crate::bins::Bins;
 use crate::db::TestDb;
 use crate::nanode::Device;
 use crate::relay::Relay;
+use crate::turns::nanode_ok;
 
 mod agent_user;
 mod log_capture;
@@ -106,6 +107,14 @@ impl std::fmt::Debug for System {
     }
 }
 
+/// A client for loopback addresses: no proxy, whatever the environment says.
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("an HTTP client")
+}
+
 impl System {
     /// A note for test output on who the agent runs as, when the tests run
     /// as root: without an agent user the daemon runs Pi as root, which the
@@ -182,29 +191,15 @@ impl System {
             ("idle_to_warm_secs", idle_to_warm_secs),
             ("warm_to_cold_secs", warm_to_cold_secs),
         ] {
-            let out = self
-                .run_nanode(
-                    &self.device,
-                    &["settings", "set", key, &value.to_string(), "--json"],
-                    Duration::from_secs(30),
-                )
-                .await;
-            assert_eq!(out.code(), 0, "nanode settings set {key}: {}", out.stderr);
-            assert_eq!(
-                out.records().0.first().map(|s| s[key].clone()),
-                Some(value.into())
-            );
+            let saved = nanode_ok(self, &["settings", "set", key, &value.to_string()]).await;
+            assert_eq!(saved[key], value, "the setting {key} as saved");
         }
     }
 
     /// `POST /internal/cron/<which>` (`tick` or `sweep`) with the cron
     /// secret; returns the answer's body.
     pub async fn cron(&self, which: &str) -> serde_json::Value {
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("an HTTP client");
-        let res = http
+        let res = http_client()
             .post(format!("{}/internal/cron/{which}", self.direct_url()))
             .bearer_auth(&self.cron_secret)
             .send()
@@ -225,11 +220,7 @@ impl System {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> (u16, serde_json::Value) {
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("an HTTP client");
-        let mut request = http
+        let mut request = http_client()
             .request(method.clone(), format!("{}{path}", self.url()))
             .bearer_auth(self.access_token(&self.user));
         if let Some(body) = body {

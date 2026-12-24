@@ -1,5 +1,7 @@
-//! Phase 1's exit test and its companions (docs/specs/p1-overview.md, "The
-//! exit test"; docs/specs/p1-cli-e2e.md). Fake-only: every vendor is a
+//! One turn from the command line to a pull request, and what may happen
+//! during one: steering, an abort, a lost connection, a change of model.
+//!
+//! Fake-only: every vendor is a
 //! fake; Postgres, the control plane, `nanoded`, Pi and git are real, and
 //! the client is the real `nanode` binary.
 
@@ -7,6 +9,10 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use nanode_e2e::procs::{self, Proc};
+use nanode_e2e::turns::{
+    REPO, TURN_LIMIT, completed_after, nanode_ok, run_turn_on, send, thread_of, turn_completed,
+};
 use nanode_e2e::{
     DEFAULT_BRANCH, Options, REPO_NAME, REPO_OWNER, Records, SEED_FILE, SEED_TEXT, System, files_containing,
     system_or_skip,
@@ -15,13 +21,8 @@ use nanode_fakes::anthropic::script;
 use serde_json::Value;
 use uuid::Uuid;
 
-/// The longest a whole scripted turn may take, start-up included. Each
-/// takes a few seconds; this only stops a broken run from hanging.
-const TURN_LIMIT: Duration = Duration::from_secs(120);
 /// The longest one step inside a turn may take to show.
 const STEP_LIMIT: Duration = Duration::from_secs(60);
-
-const REPO: &str = "acme/web";
 
 /// A bash command that waits (at most a minute) until the harness creates
 /// `$HOME/<name>`: a gate the test opens when it is ready.
@@ -36,13 +37,6 @@ fn open_gate(sys: &System, name: &str) {
     let machines = sys.sandbox_dirs();
     assert_eq!(machines.len(), 1, "one sandbox: {machines:?}");
     std::fs::write(machines[0].join("home").join(name), b"").expect("opening the gate");
-}
-
-fn thread_of(record: &Value) -> Uuid {
-    record["event"]["thread_id"]
-        .as_str()
-        .and_then(|t| Uuid::parse_str(t).ok())
-        .expect("an event names its thread")
 }
 
 fn is_event(record: &Value, ty: &str) -> bool {
@@ -133,19 +127,8 @@ async fn walk(sys: &System) -> Uuid {
             "say: Opened the pull request; pushing to main needs your approval.",
         ])
     );
-    let out = sys
-        .run_nanode(&device, &["run", "--repo", REPO, "--json", &prompt], TURN_LIMIT)
-        .await;
-    assert_eq!(
-        out.code(),
-        0,
-        "nanode run: {}\nstdout:\n{}",
-        out.stderr,
-        out.stdout()
-    );
+    let (thread, out) = run_turn_on(sys, &device, &["--repo", REPO], &prompt).await;
     let records = out.records();
-    let first = records.ops("event").first().cloned().expect("an event");
-    let thread = thread_of(&first);
     let tid = thread.to_string();
 
     // The client's log: seq order, no gap, the path of one prompt.
@@ -349,26 +332,14 @@ async fn walking_skeleton_with_an_agent_user() {
     );
     let agent = sys.agent_user().expect("an agent user").clone();
     let thread = walk(&sys).await;
-    let tid = thread.to_string();
 
     // A second turn reports who runs the agent's commands, and makes a file.
     let steps = script(&[
         "bash: id -un; id -u; id -g; touch made-by-the-agent",
         "say: Done.",
     ]);
-    let out = sys
-        .run_nanode(
-            &sys.device,
-            &["send", &tid, &format!("Who am I?\n\n{steps}"), "--json"],
-            TURN_LIMIT,
-        )
-        .await;
-    let seq = sent_seq(&out);
-    let done = sys
-        .wait_stored_event(thread, TURN_LIMIT, "the second turn.completed", |e| {
-            e.seq > seq && e.event_type == "turn.completed"
-        })
-        .await;
+    let seq = send(&sys, thread, &format!("Who am I?\n\n{steps}")).await;
+    let done = completed_after(&sys, thread, seq, TURN_LIMIT).await;
     assert_eq!(done.data["status"], "completed", "{:?}", done.data);
     let events = sys.stored_events(thread).await;
     let output = events
@@ -420,7 +391,7 @@ async fn walking_skeleton_with_an_agent_user() {
         .collect();
     assert_eq!(sids.len(), 1, "one daemon, in one session of its own: {meta}");
     let members = machine_processes(pgid, &sids);
-    let (agents, others): (Vec<&Member>, Vec<&Member>) = members
+    let (agents, others): (Vec<&Proc>, Vec<&Proc>) = members
         .iter()
         .partition(|m| m.uids.iter().all(|u| *u == agent.uid));
     let mut kinds: Vec<&str> = others
@@ -476,27 +447,15 @@ fn owners(dir: &Path, out: &mut Vec<(PathBuf, u32)>) {
     }
 }
 
-/// A process of a machine. The fields are read through `Debug` when an
-/// assertion fails.
-#[derive(Debug)]
-struct Member {
-    pid: i32,
-    ppid: i32,
-    pgrp: i32,
-    comm: String,
-    cmdline: String,
-    /// Real, effective, saved and filesystem user ids.
-    uids: Vec<u32>,
-}
-
 /// The live processes of the group `pgid`, those of the groups the
 /// sessions `sids` began with (a session's first group has its number),
 /// and every live process below them.
-fn machine_processes(pgid: i32, sids: &[i32]) -> Vec<Member> {
-    let all = live_processes();
+fn machine_processes(pgid: i32, sids: &[i32]) -> Vec<Proc> {
+    let mut all = procs::all();
+    all.retain(|p| p.state != 'Z');
     let mut pids: Vec<i32> = all
         .iter()
-        .filter(|p| p.pgrp == pgid || sids.contains(&p.pgrp))
+        .filter(|p| p.pgid == pgid || sids.contains(&p.pgid))
         .map(|p| p.pid)
         .collect();
     loop {
@@ -510,72 +469,8 @@ fn machine_processes(pgid: i32, sids: &[i32]) -> Vec<Member> {
         }
         pids.extend(below);
     }
-    all.into_iter().filter(|p| pids.contains(&p.pid)).collect()
-}
-
-/// Every live process, from `/proc`.
-fn live_processes() -> Vec<Member> {
-    let mut members = Vec::new();
-    for entry in std::fs::read_dir("/proc").expect("/proc").flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        // The command name is in parentheses and may hold anything; the
-        // fields after its last ')' are state, ppid, pgrp, ….
-        let Some((head, tail)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        let fields: Vec<&str> = tail.split_whitespace().collect();
-        let field = |i: usize| fields.get(i).and_then(|f| f.parse::<i32>().ok());
-        let (Some(ppid), Some(pgrp)) = (field(1), field(2)) else {
-            continue;
-        };
-        if fields[0] == "Z" {
-            continue;
-        }
-        let comm = head
-            .split_once('(')
-            .map(|(_, c)| c.to_owned())
-            .unwrap_or_default();
-        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
-            continue;
-        };
-        let uids = status
-            .lines()
-            .find(|l| l.starts_with("Uid:"))
-            .map(|l| {
-                l.split_whitespace()
-                    .skip(1)
-                    .filter_map(|u| u.parse().ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"))
-            .map(|c| String::from_utf8_lossy(&c).replace('\0', " ").trim().to_owned())
-            .unwrap_or_default();
-        members.push(Member {
-            pid,
-            ppid,
-            pgrp,
-            comm,
-            cmdline,
-            uids,
-        });
-    }
-    members
-}
-
-/// The `seq` a `nanode send --json` printed.
-fn sent_seq(out: &nanode_e2e::Output) -> i64 {
-    assert_eq!(out.code(), 0, "nanode send: {}", out.stderr);
-    out.records()
-        .0
-        .first()
-        .and_then(|r| r["seq"].as_i64())
-        .expect("send prints its seq")
+    all.retain(|p| pids.contains(&p.pid));
+    all
 }
 
 /// Waits until the gated bash call of a `run` has started; returns the
@@ -604,31 +499,12 @@ async fn steer_and_queue() {
     let tid = thread.to_string();
 
     // While the turn waits at the gate: one message steered, one queued.
-    let steer = sys
-        .run_nanode(
-            &sys.device,
-            &["send", &tid, "Also mention the tests.", "--steer", "--json"],
-            STEP_LIMIT,
-        )
-        .await;
-    let steer_seq = sent_seq(&steer);
-    let queued = sys
-        .run_nanode(
-            &sys.device,
-            &["send", &tid, "Then tidy up.", "--json"],
-            STEP_LIMIT,
-        )
-        .await;
-    let queue_seq = sent_seq(&queued);
+    let steer = nanode_ok(&sys, &["send", &tid, "Also mention the tests.", "--steer"]).await;
+    let steer_seq = steer["seq"].as_i64().expect("send prints its seq");
+    let queue_seq = send(&sys, thread, "Then tidy up.").await;
     open_gate(&sys, "go");
     let out = run.finish(TURN_LIMIT).await;
-    assert_eq!(
-        out.code(),
-        0,
-        "nanode run: {}\nstdout:\n{}",
-        out.stderr,
-        out.stdout()
-    );
+    out.assert_success("nanode run");
 
     let events = assert_gap_free(&out.records(), &tid);
     let modes: Vec<(i64, &str)> = events
@@ -674,14 +550,7 @@ async fn steer_and_queue() {
     watch
         .wait_for(STEP_LIMIT, "watch's caught_up", |r| r["op"] == "caught_up")
         .await;
-    let third = sys
-        .run_nanode(
-            &sys.device,
-            &["send", &tid, "One more thing.", "--json"],
-            STEP_LIMIT,
-        )
-        .await;
-    let third_seq = sent_seq(&third);
+    let third_seq = send(&sys, thread, "One more thing.").await;
     let started = watch
         .wait_for(TURN_LIMIT, "the second turn.started", |r| {
             is_event(r, "turn.started")
@@ -739,28 +608,14 @@ async fn a_thread_changes_model_from_its_next_turn() {
     let tid = thread.to_string();
 
     // Changed while the turn waits at the gate.
-    let changed = sys
-        .run_nanode(
-            &sys.device,
-            &["model", &tid, "claude-sonnet-5-5", "--effort", "low", "--json"],
-            STEP_LIMIT,
-        )
-        .await;
-    assert_eq!(changed.code(), 0, "nanode model: {}", changed.stderr);
-    let shown = changed.records().0.first().cloned().expect("the thread");
+    let shown = nanode_ok(&sys, &["model", &tid, "claude-sonnet-5-5", "--effort", "low"]).await;
     assert_eq!(
         (shown["model"].as_str(), shown["effort"].as_str()),
         (Some("claude-sonnet-5-5"), Some("low"))
     );
     open_gate(&sys, "switch");
     let out = run.finish(TURN_LIMIT).await;
-    assert_eq!(
-        out.code(),
-        0,
-        "nanode run: {}\nstdout:\n{}",
-        out.stderr,
-        out.stdout()
-    );
+    out.assert_success("nanode run");
     let first_turn = sys.anthropic.message_calls();
     assert!(!first_turn.is_empty());
     for call in &first_turn {
@@ -774,20 +629,13 @@ async fn a_thread_changes_model_from_its_next_turn() {
 
     // The next message runs on the new model, in the same conversation.
     let second = format!("And now?\n\n{}", script(&["say: Done on the second model."]));
-    let sent = sys
-        .run_nanode(&sys.device, &["send", &tid, &second, "--json"], STEP_LIMIT)
-        .await;
-    let seq = sent_seq(&sent);
+    let seq = send(&sys, thread, &second).await;
     let started = sys
         .wait_stored_event(thread, TURN_LIMIT, "the second turn", |e| {
             e.event_type == "turn.started" && e.data["input_seqs"] == serde_json::json!([seq])
         })
         .await;
-    let done = sys
-        .wait_stored_event(thread, TURN_LIMIT, "the second turn's end", |e| {
-            e.event_type == "turn.completed" && e.turn_id == started.turn_id
-        })
-        .await;
+    let done = turn_completed(&sys, thread, started.turn_id, TURN_LIMIT).await;
     assert_eq!(done.data["status"], "completed", "{}", done.data);
     let calls = sys.anthropic.message_calls();
     let later = &calls[first_turn.len()..];
@@ -819,7 +667,7 @@ async fn abort_stops_turn() {
         .await;
     let tid = delta["thread_id"].as_str().expect("thread").to_owned();
     let abort = sys.run_nanode(&sys.device, &["abort", &tid], STEP_LIMIT).await;
-    assert_eq!(abort.code(), 0, "nanode abort: {}", abort.stderr);
+    abort.assert_success("nanode abort");
     let out = run.finish(TURN_LIMIT).await;
     assert_eq!(
         out.code(),
@@ -926,13 +774,7 @@ async fn reconnect_misses_nothing() {
     sys.restore_client_network();
 
     let out = run.finish(TURN_LIMIT).await;
-    assert_eq!(
-        out.code(),
-        0,
-        "nanode run: {}\nstdout:\n{}",
-        out.stderr,
-        out.stdout()
-    );
+    out.assert_success("nanode run");
     let records = out.records();
     assert!(
         !records.client("reconnected").is_empty(),
@@ -1009,13 +851,7 @@ async fn two_clients_see_the_same() {
         .await;
     open_gate(&sys, "go");
     let out = run.finish(TURN_LIMIT).await;
-    assert_eq!(
-        out.code(),
-        0,
-        "nanode run: {}\nstdout:\n{}",
-        out.stderr,
-        out.stdout()
-    );
+    out.assert_success("nanode run");
     watch
         .wait_for(TURN_LIMIT, "the tablet's turn.completed", |r| {
             is_event(r, "turn.completed")

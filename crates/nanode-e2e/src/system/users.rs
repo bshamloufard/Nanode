@@ -3,10 +3,10 @@
 
 use anyhow::Context as _;
 use nanode_fakes::github::UserInfo;
-use nanode_fakes::supabase_auth::TokenSpec;
+use nanode_fakes::supabase_auth::{FakeSupabaseAuth, TokenSpec};
 use uuid::Uuid;
 
-use super::System;
+use super::{System, http_client};
 
 /// A user known to the fake Supabase Auth.
 #[derive(Debug, Clone)]
@@ -19,29 +19,32 @@ pub struct TestUser {
     pub password: String,
 }
 
-impl System {
-    /// Creates another user in the fake Supabase Auth.
-    pub fn create_user(&self) -> TestUser {
+impl TestUser {
+    /// A user new to `auth`, with an email and a password made now.
+    pub(super) fn create(auth: &FakeSupabaseAuth) -> Self {
         let password = format!("pw-{}", Uuid::new_v4().simple());
         let email = format!("user-{}@example.test", &Uuid::new_v4().simple().to_string()[..8]);
-        let created = self.auth.create_user(&email, &password);
-        TestUser {
-            id: created.id.parse().unwrap_or_default(),
+        let created = auth.create_user(&email, &password);
+        Self {
+            id: created.id.parse().expect("the fake gives users UUIDs"),
             email,
             password,
         }
     }
+}
+
+impl System {
+    /// Creates another user in the fake Supabase Auth.
+    pub fn create_user(&self) -> TestUser {
+        TestUser::create(&self.auth)
+    }
 
     /// Connects the fake Anthropic's key as `user`'s own, the way a person
-    /// does in Settings, on the provider's page (client-protocol.md, Model accounts): the
-    /// operator holds no model key (decision 0033), so a user runs no model
-    /// without one.
+    /// does in Settings, on the provider's page (client-protocol.md, Model
+    /// accounts): the operator holds no model key (decision 0033), so a user
+    /// runs no model without one.
     pub async fn connect_model_key(&self, user: &TestUser) -> anyhow::Result<()> {
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .context("building an HTTP client")?;
-        let answer = http
+        let answer = http_client()
             .put(format!("{}/v1/model-accounts/anthropic/api-key", self.url()))
             .bearer_auth(self.access_token(user))
             .json(&serde_json::json!({ "key": self.anthropic.api_key() }))
@@ -55,15 +58,11 @@ impl System {
     /// Links `user`'s GitHub account, `github_user`, the way a person does
     /// in a browser (client-protocol.md, "Linking GitHub"): `install-url`,
     /// the fake GitHub's install page signed in as `github_user`, the
-    /// callback page, and its confirm button. Without the link the user may
+    /// callback page, and the link code it shows. Without the link the user may
     /// not use `acme/web`.
     pub async fn link_github(&self, user: &TestUser, github_user: &UserInfo) -> anyhow::Result<()> {
-        let browser = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .context("building the browser's HTTP client")?;
-        let answer = browser
+        let http = http_client();
+        let answer = http
             .get(format!("{}/v1/github/install-url", self.url()))
             .bearer_auth(self.access_token(user))
             .send()
@@ -74,7 +73,7 @@ impl System {
         let install = urls["url"].as_str().context("install-url has a url")?;
         let code = self.link_code_from(install, github_user).await?;
 
-        let done = browser
+        let done = http
             .post(format!("{}/v1/github/link", self.url()))
             .bearer_auth(self.access_token(user))
             .json(&serde_json::json!({ "code": code }))
@@ -142,8 +141,6 @@ impl System {
     }
 }
 
-/// The value of the linking page's confirm button
-/// (`name="confirm" value="…"`).
 /// The text of `<code id="link-code">…</code>` on the linking page: 43
 /// base64url characters, which HTML escaping leaves alone.
 fn link_code(page: &str) -> Option<&str> {
