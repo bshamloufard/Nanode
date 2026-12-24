@@ -407,6 +407,8 @@ impl DaytonaProvider {
             Err(f) if f.code() == Some(400) && !http::is_quota_message(&f.message) => {
                 Ok(Posted::Refused(f.message))
             }
+            // Accepted; the state, read next, says what came of it.
+            Err(f) if f.unreadable => Ok(Posted::Wait(None)),
             Err(f) => match f.to_error() {
                 ProviderError::Transient { retry_after } => Ok(Posted::Wait(retry_after)),
                 other => Err(other),
@@ -903,6 +905,9 @@ impl SandboxProvider for DaytonaProvider {
                     activated = true;
                     continue;
                 }
+                // Made, but the answer does not say what: the name is the
+                // key, so asking again finds it (409).
+                Err(f) if f.unreadable => {}
                 Err(f) => match f.to_error() {
                     ProviderError::Transient { retry_after } => hint = retry_after,
                     other => return Err(other),
@@ -1507,6 +1512,76 @@ mod tests {
         }
         assert!(p.start_daemon(&sb, &test_boot()).await.is_err());
         assert_eq!(hits.load(Ordering::SeqCst), 0, "the foreign host was called");
+    }
+
+    /// Serves `app` on a local port and returns its API URL.
+    async fn serve(app: axum::Router) -> Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Url::parse(&format!("http://{addr}/api")).unwrap()
+    }
+
+    fn sandbox_ref() -> SandboxRef {
+        SandboxRef {
+            provider: PROVIDER.into(),
+            id: "sb-1".into(),
+        }
+    }
+
+    /// Daytona renamed a field, say: asking again gives the same answer, and
+    /// what does not parse is what the operator needs to read.
+    #[tokio::test]
+    async fn an_answer_that_does_not_parse_is_fatal_and_is_not_asked_for_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = asked.clone();
+        let api = axum::Router::new().fallback(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { axum::Json(serde_json::json!({ "sandboxId": "sb-1", "state": "started" })) }
+        });
+        let mut config = DaytonaConfig::new(serve(api).await, "nanode-dummy-key");
+        config.poll_interval = Duration::from_millis(20);
+        config.deadlines.lifecycle = Duration::from_secs(2);
+        let p = DaytonaProvider::new(config).unwrap();
+        match p.pause(&sandbox_ref()).await {
+            Err(ProviderError::Fatal { message }) => assert!(message.contains("missing field"), "{message}"),
+            other => panic!("expected Fatal, got {other:?}"),
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// Daytona did what was asked, whatever it answered: the state it reads
+    /// back decides, not the answer's shape.
+    #[tokio::test]
+    async fn an_accepted_action_whose_answer_does_not_parse_still_counts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (stop, read) = (stopped.clone(), stopped.clone());
+        let api = axum::Router::new()
+            .route(
+                "/api/sandbox/{id}/stop",
+                axum::routing::post(move || {
+                    stop.store(true, Ordering::SeqCst);
+                    async { "" }
+                }),
+            )
+            .route(
+                "/api/sandbox/{id}",
+                axum::routing::get(move || {
+                    let state = if read.load(Ordering::SeqCst) {
+                        "stopped"
+                    } else {
+                        "started"
+                    };
+                    async move { axum::Json(serde_json::json!({ "id": "sb-1", "state": state })) }
+                }),
+            );
+        let mut config = DaytonaConfig::new(serve(api).await, "nanode-dummy-key");
+        config.poll_interval = Duration::from_millis(20);
+        config.deadlines.lifecycle = Duration::from_secs(5);
+        let p = DaytonaProvider::new(config).unwrap();
+        p.force_stop(&sandbox_ref()).await.expect("stopped");
     }
 
     fn test_boot() -> BootFile {

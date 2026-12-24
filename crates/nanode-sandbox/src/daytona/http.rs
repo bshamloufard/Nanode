@@ -42,6 +42,10 @@ pub struct Failure {
     /// The adapter decided, without an answer to classify, that retrying
     /// cannot help (an oversized answer, a URL it cannot build).
     pub fatal: bool,
+    /// Daytona accepted the request (a 2xx), but its answer does not parse.
+    /// Asking the same again gives the same; whoever posted an action must
+    /// still count it as done.
+    pub unreadable: bool,
 }
 
 impl Failure {
@@ -51,6 +55,7 @@ impl Failure {
             retry_after: None,
             message: message.into(),
             fatal: false,
+            unreadable: false,
         }
     }
 
@@ -61,6 +66,7 @@ impl Failure {
             retry_after: None,
             message: message.into(),
             fatal: true,
+            unreadable: false,
         }
     }
 
@@ -262,6 +268,7 @@ impl Http {
             retry_after: retry_after(&headers),
             message,
             fatal: false,
+            unreadable: false,
         })
     }
 
@@ -313,10 +320,8 @@ async fn read_limited(resp: &mut reqwest::Response, limit: usize, keep_tail: boo
 /// Parses a 2xx body; a body that does not parse is not worth retrying.
 pub fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, Failure> {
     serde_json::from_slice(body).map_err(|e| Failure {
-        status: Some(StatusCode::INTERNAL_SERVER_ERROR),
-        retry_after: None,
-        message: format!("unexpected response shape: {e}"),
-        fatal: false,
+        unreadable: true,
+        ..Failure::local_fatal(format!("unexpected response shape: {e}"))
     })
 }
 
