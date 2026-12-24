@@ -142,6 +142,9 @@ public enum EngineUpdate: Sendable, Hashable {
     case eventsAppended(threadID: UUIDString, events: [Event])
     /// Older events, in order, ending right before the first held.
     case eventsPrepended(threadID: UUIDString, events: [Event], hasOlder: Bool)
+    /// ``SyncEngine/loadOlder(_:)`` ended with nothing to show for it. What
+    /// is held stays, and it may be asked again; a `failure` says why.
+    case olderEventsFailed(threadID: UUIDString)
     /// An open item's whole held text (at most 30 times a second per
     /// thread). An `item.completed` among `eventsAppended` ends it.
     case streaming(threadID: UUIDString, StreamingText)

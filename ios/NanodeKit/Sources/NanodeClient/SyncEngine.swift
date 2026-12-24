@@ -1106,7 +1106,8 @@ public actor SyncEngine {
 
     /// Older events of an open thread: from the store first, then from
     /// `GET …/events?before_seq=` (stored as they come). Emits
-    /// ``EngineUpdate/eventsPrepended(threadID:events:hasOlder:)``.
+    /// ``EngineUpdate/eventsPrepended(threadID:events:hasOlder:)``, or
+    /// ``EngineUpdate/olderEventsFailed(threadID:)`` when none came.
     public func loadOlder(_ tid: UUIDString) async {
         guard let log = logs[tid], !loadingOlder.contains(tid) else { return }
         guard let boundary = log.events.first?.seq ?? log.lastApplied.map({ $0 + 1 }), boundary > 1 else {
@@ -1129,10 +1130,9 @@ public actor SyncEngine {
         let page: EventsPage
         do {
             page = try await api.events(tid, .before(boundary, limit: options.olderPageSize))
-        } catch let error as APIError {
-            emit(.failure(context: "events.older", error))
-            return
         } catch {
+            if let error = error as? APIError { emit(.failure(context: "events.older", error)) }
+            emit(.olderEventsFailed(threadID: tid))
             return
         }
         guard var current = logs[tid] else { return }

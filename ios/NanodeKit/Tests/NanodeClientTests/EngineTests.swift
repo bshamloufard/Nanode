@@ -616,6 +616,25 @@ struct Harness {
         #expect(try h.storedSeqs(tid) == Array(1...12))
     }
 
+    /// The screen shows a spinner, and asks for nothing more, until the
+    /// engine says the page came or did not.
+    @Test func aFailedOlderPageIsSaidAndCanBeAskedAgain() async throws {
+        let h = try await Harness { $0.openEventsLimit = 3 }
+        let tid = h.server.addThread(events: 12)
+        try h.store.upsertThread(h.server.thread(tid)!)
+        try h.store.prepend(threadID: tid, events: Array(h.server.events(tid)[9...]), positionIfEmpty: 12)
+        let (engine, updates) = h.engine()
+        await engine.open(tid)
+        h.server.update { $0.eventsFailure = 400 }
+        await engine.loadOlder(tid)
+        try await eventually("the end of the failed page") { updates.all.contains(.olderEventsFailed(threadID: tid)) }
+        #expect(await engine.snapshot(threadID: tid)?.events.first?.seq == 10)
+        h.server.update { $0.eventsFailure = nil }
+        await engine.loadOlder(tid)
+        #expect(await engine.snapshot(threadID: tid)?.events.map(\.seq) == Array(1...12))
+        #expect(updates.all.filter { $0 == .olderEventsFailed(threadID: tid) }.count == 1)
+    }
+
     @Test func verifyReportsTheFirstDifference() async throws {
         let h = try await Harness()
         let tid = h.server.addThread(events: 4)
