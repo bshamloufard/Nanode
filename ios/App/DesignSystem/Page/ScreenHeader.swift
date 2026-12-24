@@ -50,13 +50,11 @@ struct HeaderTitle: View {
     let title: String
 
     var body: some View {
-        ZStack(alignment: .leading) {
+        ChangingWords(told: title, alignment: .leading, transition: .fittedWords) {
             Text(title)
                 .type(.rowTitle, weight: .semibold)
                 .foregroundStyle(Palette.text)
                 .lineLimit(1)
-                .id(title)
-                .transition(.fittedWords)
         }
     }
 }
@@ -78,7 +76,7 @@ struct HeaderWords: View {
     var body: some View {
         ZStack(alignment: .leading) {
             if counts {
-                TimelineView(.periodic(from: .now, by: 1)) { context in line(context.date) }
+                EverySecond { now in line(now) }
                     .transition(.fittedWords)
             } else {
                 line(.now)

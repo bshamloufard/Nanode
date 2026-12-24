@@ -34,9 +34,7 @@ struct LandmarkRow: View {
                             .type(.label)
                             .foregroundStyle(Palette.textSecondary)
                         if state.step != nil {
-                            Image(systemName: "chevron.right")
-                                .icon(.micro)
-                                .foregroundStyle(Palette.textFaint)
+                            TrailingChevron()
                                 .accessibilityHidden(true)
                         }
                     }

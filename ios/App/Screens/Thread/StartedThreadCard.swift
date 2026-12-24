@@ -13,9 +13,7 @@ struct StartedThreadCard: View {
             Button { open(state.threadID) } label: {
                 HStack(spacing: Spacing.s) {
                     ThreadRowLabel(row: row, kind: "New thread")
-                    Image(systemName: "chevron.right")
-                        .icon(.micro)
-                        .foregroundStyle(Palette.textFaint)
+                    TrailingChevron()
                 }
                 .card(padding: Layout.cardPadding)
             }

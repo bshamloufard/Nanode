@@ -115,8 +115,8 @@ struct StatusLabel: View {
                 // Nothing happening is said more quietly.
                 .foregroundStyle(tone == .idle ? Palette.textSecondary : Palette.text)
             if let since {
-                TimelineView(.periodic(from: since, by: 1)) { context in
-                    second(Formats.clock(context.date.timeIntervalSince(since)))
+                EverySecond(from: since) { now in
+                    second(Formats.clock(now.timeIntervalSince(since)))
                         .monospacedDigit()
                 }
             } else if let detail {

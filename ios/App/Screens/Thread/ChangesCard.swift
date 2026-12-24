@@ -57,9 +57,7 @@ struct ChangesCard: View {
                 LineCounts(added: files.added, removed: files.removed)
                     .type(.subtitle, weight: .medium)
             }
-            Image(systemName: "chevron.right")
-                .icon(.micro)
-                .foregroundStyle(Palette.textFaint)
+            TrailingChevron()
         }
     }
 

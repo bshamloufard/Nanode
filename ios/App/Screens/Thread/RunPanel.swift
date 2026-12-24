@@ -66,13 +66,11 @@ struct PanelContent: View {
     }
 
     private func title(_ words: String) -> some View {
-        ZStack {
+        ChangingWords(told: words) {
             Text(words)
                 .type(.sheetTitle, weight: .semibold)
                 .foregroundStyle(Palette.text)
                 .lineLimit(2)
-                .id(words)
-                .transition(.words)
         }
         .animation(Motion.refit, value: words)
         .accessibilityAddTraits(.isHeader)
@@ -85,16 +83,16 @@ struct PanelContent: View {
             Text(" ")
         } else if let status = state.status {
             if status.isUnderWay, let since = status.since {
-                TimelineView(.periodic(from: since, by: 1)) { context in
-                    let time = Int64(context.date.timeIntervalSince(since) * 1_000)
+                EverySecond(from: since) { now in
+                    let time = Int64(now.timeIntervalSince(since) * 1_000)
                     Text(Formats.elapsed(time).map { "\($0) so far" } ?? " ")
                 }
             } else {
                 Text(status.isUnderWay ? " " : run.end?.cost ?? " ")
             }
         } else if state.power.counts {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                Text(state.power.pausesValue(now: context.date).map { "Pauses \($0.sentenceMiddle)" } ?? " ")
+            EverySecond { now in
+                Text(state.power.pausesValue(now: now).map { "Pauses \($0.sentenceMiddle)" } ?? " ")
             }
         } else {
             Text(" ")

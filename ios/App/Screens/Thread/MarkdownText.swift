@@ -167,7 +167,6 @@ private struct ListItem: View {
 private struct CodeBlock: View {
     let code: String
     let language: String?
-    @State private var copies = 0
 
     var body: some View {
         ScrollView(.horizontal) {
@@ -190,39 +189,14 @@ private struct CodeBlock: View {
     }
 
     private var copy: some View {
-        Button {
-            UIPasteboard.general.string = code
-            copies += 1
-        } label: {
+        CopyButton(text: code) { copies in
             CopyGlyph(copies: copies)
                 .frame(width: Layout.tapTarget, height: Layout.tapTarget)
                 // The code scrolls under it.
                 .background(Palette.card, in: .rounded(Radius.row))
         }
         .buttonStyle(.press(.icon))
-        .sensoryFeedback(.success, trigger: copies)
         .accessibilityLabel("Copy the code")
-    }
-}
-
-/// The copy glyph, a check for a moment after each copy.
-struct CopyGlyph: View {
-    let copies: Int
-    /// How long the check stays.
-    private static let stays: Duration = .seconds(1.6)
-    @State private var copied = false
-
-    var body: some View {
-        Image(systemName: copied ? "checkmark" : "square.on.square")
-            .icon(.small, weight: .medium)
-            .foregroundStyle(copied ? Palette.text : Palette.textTertiary)
-            .contentTransition(.symbolEffect(.replace))
-            .task(id: copies) {
-                guard copies > 0 else { return }
-                copied = true
-                try? await Task.sleep(for: Self.stays)
-                if !Task.isCancelled { copied = false }
-            }
     }
 }
 
