@@ -15,13 +15,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use axum::extract::ws::Utf8Bytes;
 use nanode_proto::Event;
 use nanode_proto::client::{Baseline, CaughtUp, EventMsg, ServerMsg, Thread, ThreadPatch};
 use nanode_proto::common::{ControlHolder, DeltaKind, DesktopInfo, TaskInfo, TaskState, TerminalInfo};
 use nanode_proto::daemon::{Abort, ApprovalResolution, ControlCall, Response, Tokens};
 use nanode_proto::events::{Delta, EventData, OpenItem, is_input_type};
 use nanode_proto::text::{STREAM_WINDOW_BYTES, char_len, cut_to_bytes, cut_to_chars, tail_bytes};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -70,8 +71,8 @@ pub const MAX_QUEUED_BINARY_BYTES: usize = 4 * 1024 * 1024;
 /// A frame queued for a client socket.
 #[derive(Debug)]
 pub enum Outbound {
-    /// A JSON message.
-    Text(Arc<str>),
+    /// A JSON message. Its bytes are shared by every socket it goes to.
+    Text(Utf8Bytes),
     /// A terminal output frame, header included.
     Binary(bytes::Bytes),
 }
@@ -87,10 +88,20 @@ impl ClientQueue {
     /// The next frame to write; `None` once every sender is gone.
     pub async fn recv(&mut self) -> Option<Outbound> {
         let frame = self.rx.recv().await?;
+        Some(self.taken(frame))
+    }
+
+    /// The next frame to write if one is queued already.
+    pub fn try_recv(&mut self) -> Option<Outbound> {
+        let frame = self.rx.try_recv().ok()?;
+        Some(self.taken(frame))
+    }
+
+    fn taken(&self, frame: Outbound) -> Outbound {
         if let Outbound::Binary(bytes) = &frame {
             self.binary_bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
         }
-        Some(frame)
+        frame
     }
 }
 
@@ -129,7 +140,7 @@ impl ClientSink {
     }
 
     /// Queue a frame; a full queue closes the socket with 4408.
-    pub fn send_text(&self, text: Arc<str>) {
+    pub fn send_text(&self, text: Utf8Bytes) {
         if self.closer.code().is_some() {
             return;
         }
@@ -188,9 +199,9 @@ impl ClientSink {
 }
 
 /// Serialise a server message once, for any number of sockets.
-pub fn encode(msg: &ServerMsg) -> Option<Arc<str>> {
+pub fn encode(msg: &ServerMsg) -> Option<Utf8Bytes> {
     match serde_json::to_string(msg) {
-        Ok(s) => Some(Arc::from(s)),
+        Ok(s) => Some(Utf8Bytes::from(s)),
         Err(e) => {
             tracing::error!(error = %e, "could not serialise a server message");
             None
@@ -415,7 +426,8 @@ struct ThreadHub {
     /// `caught_up` at `seq` agrees with the events up to `seq`.
     tasks: Vec<TaskInfo>,
     desktop: DesktopInfo,
-    /// Some item has a pending delta.
+    /// Some item has a pending delta, and the thread is in
+    /// [`HubInner::dirty`].
     dirty: bool,
 }
 
@@ -463,6 +475,13 @@ impl ThreadHub {
         })
     }
 
+    /// Whether a subscriber hears deltas now.
+    fn is_watched(&self) -> bool {
+        self.subscribers
+            .values()
+            .any(|sub| matches!(sub.state, SubState::Live { .. }))
+    }
+
     /// Forward the pending deltas of one item (or of all items) to live
     /// subscribers.
     fn flush(&mut self, thread_id: Uuid, only: Option<&str>) {
@@ -486,6 +505,9 @@ impl ThreadHub {
         if only.is_none() {
             self.dirty = false;
         }
+        if !self.is_watched() {
+            return;
+        }
         for msg in out {
             let Some(text) = encode(&msg) else { continue };
             for sub in self.subscribers.values() {
@@ -500,6 +522,8 @@ impl ThreadHub {
 #[derive(Debug, Default)]
 struct HubInner {
     threads: HashMap<Uuid, ThreadHub>,
+    /// The threads whose deltas wait for [`Hub::flush_deltas`].
+    dirty: Vec<Uuid>,
     /// Open client sockets per user.
     users: HashMap<Uuid, HashMap<SocketId, ClientSink>>,
     /// The socket of each `(user, device)`.
@@ -511,10 +535,33 @@ struct HubInner {
     daemons: HashMap<Uuid, DaemonLink>,
 }
 
+impl HubInner {
+    /// Forget `only` this thread, or any, that nobody watches and nothing is
+    /// open in. A forgotten thread's state is rebuilt from the database and
+    /// from the next status and events, so what the hub missed (a commit
+    /// whose answer was lost) is not held against the next subscriber.
+    fn forget_unwatched(&mut self, only: Option<Uuid>) {
+        let Self { threads, daemons, .. } = self;
+        let is_unwatched = |id: &Uuid, t: &mut ThreadHub| {
+            t.subscribers.is_empty() && t.items.is_empty() && !daemons.contains_key(id)
+        };
+        match only {
+            Some(id) => {
+                if threads.get_mut(&id).is_some_and(|t| is_unwatched(&id, t)) {
+                    threads.remove(&id);
+                }
+            }
+            None => threads.retain(|id, t| !is_unwatched(id, t)),
+        }
+    }
+}
+
 /// The hub. Cheap to clone.
 #[derive(Debug, Clone, Default)]
 pub struct Hub {
     inner: Arc<Mutex<HubInner>>,
+    /// Told when the first delta waits for [`Hub::flush_deltas`].
+    flush_wanted: Arc<Notify>,
 }
 
 /// Item kinds and the delta kind each streams.
@@ -634,6 +681,9 @@ impl Hub {
 
     /// Send the whole thread to every socket of its owner.
     pub fn thread_patch(&self, thread: &Thread, user_id: Uuid) {
+        if self.user_socket_count(user_id) == 0 {
+            return;
+        }
         let msg = ServerMsg::ThreadPatch(ThreadPatch::Full {
             thread: Box::new(thread.clone()),
         });
@@ -649,11 +699,14 @@ impl Hub {
     // ---- Subscriptions --------------------------------------------------
 
     /// Start (or restart) a subscription: register the live listener before
-    /// the caller reads the log (guarantee 8). Returns a number that
+    /// the caller reads the log (guarantee 8). For a thread nobody watched
+    /// until now, how far it was published is read again
+    /// ([`Hub::knows_published`]). Returns a number that
     /// [`Hub::subscribe_finish`] must present.
     pub fn subscribe_begin(&self, thread_id: Uuid, sink: &ClientSink) -> u64 {
         let ticket = next_id();
         let mut inner = self.lock();
+        inner.forget_unwatched(Some(thread_id));
         inner.threads.entry(thread_id).or_default().subscribers.insert(
             sink.id,
             Subscriber {
@@ -776,15 +829,20 @@ impl Hub {
                 _ => {}
             }
             thread.last_seq = Some(thread.last_seq.map_or(event.seq, |s| s.max(event.seq)));
-            let text = encode(&ServerMsg::Event(EventMsg { event: event.clone() }));
+            // Written once, when the first subscriber wants it.
+            let mut text = None;
+            let mut frame = || {
+                text.get_or_insert_with(|| encode(&ServerMsg::Event(EventMsg { event: event.clone() })))
+                    .clone()
+            };
             let mut caught_up_for = Vec::new();
             for (id, sub) in &mut thread.subscribers {
                 match &mut sub.state {
                     SubState::Opening { buffer, .. } => buffer.push(event.clone()),
                     SubState::Awaiting { last_sent } => {
                         if event.seq > *last_sent {
-                            if let Some(text) = &text {
-                                sub.sink.send_text(text.clone());
+                            if let Some(text) = frame() {
+                                sub.sink.send_text(text);
                             }
                             *last_sent = event.seq;
                         }
@@ -794,8 +852,8 @@ impl Hub {
                     }
                     SubState::Live { last_sent } => {
                         if event.seq > *last_sent {
-                            if let Some(text) = &text {
-                                sub.sink.send_text(text.clone());
+                            if let Some(text) = frame() {
+                                sub.sink.send_text(text);
                             }
                             *last_sent = event.seq;
                         }
@@ -825,9 +883,11 @@ impl Hub {
     /// connection's quota.
     pub fn delta(&self, thread_id: Uuid, item_id: &str, kind: &DeltaKind, offset: u64, text: &str) -> usize {
         let mut inner = self.lock();
-        let Some(thread) = inner.threads.get_mut(&thread_id) else {
+        let HubInner { threads, dirty, .. } = &mut *inner;
+        let Some(thread) = threads.get_mut(&thread_id) else {
             return 0;
         };
+        let is_watched = thread.is_watched();
         let holding = thread.holding;
         let Some(item) = thread.items.get_mut(item_id) else {
             return 0;
@@ -845,13 +905,18 @@ impl Hub {
             thread.holding += 1;
         }
         let held = item.held.as_mut().unwrap_or_else(|| unreachable!());
-        match held.apply(offset, text) {
-            Some(walked) => {
-                thread.dirty = true;
-                walked
-            }
-            None => 0,
+        let Some(walked) = held.apply(offset, text) else {
+            return 0;
+        };
+        if !is_watched {
+            // Whoever subscribes next has it from `caught_up`.
+            held.pending = None;
+        } else if !thread.dirty {
+            thread.dirty = true;
+            dirty.push(thread_id);
+            self.flush_wanted.notify_one();
         }
+        walked
     }
 
     /// Mark items as open that were started before this process saw them
@@ -867,20 +932,28 @@ impl Hub {
         }
     }
 
-    /// Forward coalesced deltas of every thread. Called about every 50 ms.
+    /// Resolves when deltas wait for [`Hub::flush_deltas`]. For one caller
+    /// at a time.
+    pub async fn flush_wanted(&self) {
+        self.flush_wanted.notified().await;
+    }
+
+    /// Forward the coalesced deltas of every thread.
     pub fn flush_deltas(&self) {
         let mut inner = self.lock();
-        for (id, thread) in &mut inner.threads {
-            if thread.dirty {
-                thread.flush(*id, None);
+        for thread_id in std::mem::take(&mut inner.dirty) {
+            if let Some(thread) = inner.threads.get_mut(&thread_id)
+                && thread.dirty
+            {
+                thread.flush(thread_id, None);
             }
         }
-        // Forget threads nobody watches and nothing is open in. A forgotten
-        // thread's state is rebuilt from the next status and events.
-        let daemons: HashSet<Uuid> = inner.daemons.keys().copied().collect();
-        inner
-            .threads
-            .retain(|id, t| !t.subscribers.is_empty() || !t.items.is_empty() || daemons.contains(id));
+    }
+
+    /// Forget threads nobody watches and nothing is open in, to hold no
+    /// memory for them.
+    pub fn forget_unwatched(&self) {
+        self.lock().forget_unwatched(None);
     }
 
     /// The terminals, background tasks and desktop the daemon reported,
@@ -1086,6 +1159,8 @@ fn apply_task_event(thread_id: Uuid, tasks: &mut Vec<TaskInfo>, event: &Event) {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
+
     use super::*;
 
     fn task_event(seq: i64, ts: &str, ty: &str, data: serde_json::Value) -> Event {
@@ -1221,6 +1296,62 @@ mod tests {
             "data": { "item": { "id": id, "kind": kind } }
         }))
         .unwrap()
+    }
+
+    /// The first to subscribe does not rely on what the hub last published:
+    /// it may have missed a commit. One who joins others does.
+    #[test]
+    fn how_far_a_thread_was_published_is_read_again_for_its_first_subscriber() {
+        let hub = Hub::new();
+        let thread = Uuid::new_v4();
+        let completed = |seq| {
+            let mut event = started(seq, "it", "agent_message");
+            event.event_type = "item.completed".to_owned();
+            event
+        };
+        hub.publish(thread, &[completed(1)]);
+        let (first, _queue, _closer) = ClientSink::new(Uuid::new_v4(), 16);
+        hub.subscribe_begin(thread, &first);
+        assert!(!hub.knows_published(thread));
+
+        hub.seed_published(thread, 2);
+        let (second, _queue, _closer) = ClientSink::new(Uuid::new_v4(), 16);
+        hub.subscribe_begin(thread, &second);
+        assert!(hub.knows_published(thread));
+    }
+
+    /// With nobody listening a delta wakes nothing and waits for nobody; the
+    /// one who subscribes then has it from `caught_up`, and hears the next.
+    #[test]
+    fn a_delta_asks_for_a_flush_only_when_somebody_hears_it() {
+        let hub = Hub::new();
+        let thread = Uuid::new_v4();
+        hub.publish(thread, &[started(1, "it", "agent_message")]);
+        hub.delta(thread, "it", &DeltaKind::Text, 0, "un");
+        assert!(hub.flush_wanted().now_or_never().is_none());
+
+        let (sink, mut queue, _closer) = ClientSink::new(Uuid::new_v4(), 16);
+        let mut next = || match queue.try_recv() {
+            Some(Outbound::Text(text)) => Some(serde_json::from_str::<ServerMsg>(&text).unwrap()),
+            _ => None,
+        };
+        let ticket = hub.subscribe_begin(thread, &sink);
+        hub.subscribe_finish(thread, &sink, ticket, 1);
+        let Some(ServerMsg::CaughtUp(caught_up)) = next() else {
+            panic!("no caught_up");
+        };
+        assert_eq!(caught_up.open_items[0].text, "un");
+
+        hub.delta(thread, "it", &DeltaKind::Text, 2, "der");
+        hub.delta(thread, "it", &DeltaKind::Text, 5, "stood");
+        assert!(hub.flush_wanted().now_or_never().is_some());
+        hub.flush_deltas();
+        let Some(ServerMsg::Delta(delta)) = next() else {
+            panic!("no delta");
+        };
+        assert_eq!((delta.offset, delta.text.as_str()), (2, "derstood"));
+        assert!(next().is_none());
+        assert!(hub.flush_wanted().now_or_never().is_none(), "nothing waits");
     }
 
     #[test]

@@ -22,6 +22,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
+use axum::serve::ListenerExt as _;
 use nanode_proto::ErrorCode;
 use nanode_sandbox::SandboxProvider;
 use sqlx::PgPool;
@@ -399,6 +400,13 @@ impl Service {
     /// shutdown token) is triggered.
     pub async fn serve(self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
         let token = self.core.shutdown.clone();
+        // Frames are small and somebody waits for each: none is held back
+        // until the one before it is acknowledged (Nagle's algorithm).
+        let listener = listener.tap_io(|stream| {
+            if let Err(e) = stream.set_nodelay(true) {
+                tracing::debug!(error = %e, "could not set TCP_NODELAY");
+            }
+        });
         // The peer's address, for the request limit.
         let app = self
             .router

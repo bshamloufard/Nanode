@@ -1885,26 +1885,24 @@ impl Core {
         Ok(report)
     }
 
-    /// Run [`Core::tick`] every `tick_interval`, and forward coalesced
-    /// deltas every `delta_flush_interval`, until shutdown. When a tick
-    /// finds nothing due and no socket is open, both stop until
+    /// Run [`Core::tick`] every `tick_interval` until shutdown. When a tick
+    /// finds nothing due and no socket is open, it stops until
     /// [`Core::poke`] (any request) or until the next `warm` thread ages,
     /// so an idle service makes no query and can be put to sleep. Beside
-    /// them, the sweep's own timer ([`Core::sweep_timer`]).
+    /// it, the sweep's own timer ([`Core::sweep_timer`]) and the forwarding
+    /// of deltas ([`Core::forward_deltas`]).
     pub fn spawn_background(&self) -> tokio::task::JoinHandle<()> {
         let core = self.clone();
         let sweeps = self.clone().sweep_timer();
+        let deltas = self.clone().forward_deltas();
         let reaper = async move {
             let mut tick = tokio::time::interval(core.config.tick_interval.max(Duration::from_millis(100)));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut flush = tokio::time::interval(core.tunables.delta_flush_interval);
-            flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<Option<DueThreads>>();
             let mut ticking = false;
             loop {
                 tokio::select! {
                     () = core.shutdown.cancelled() => break,
-                    _ = flush.tick() => core.hub.flush_deltas(),
                     _ = tick.tick(), if !ticking => {
                         ticking = true;
                         let (c, tx) = (core.clone(), done_tx.clone());
@@ -1921,6 +1919,7 @@ impl Core {
                     }
                     Some(done) = done_rx.recv() => {
                         ticking = false;
+                        core.hub.forget_unwatched();
                         let Some(due) = done else { continue };
                         if due.due > 0 || !core.hub.is_idle() {
                             continue;
@@ -1940,8 +1939,27 @@ impl Core {
             }
         };
         tokio::spawn(async move {
-            tokio::join!(reaper, sweeps);
+            tokio::join!(reaper, sweeps, deltas);
         })
+    }
+
+    /// Forward coalesced deltas when there are some, at most once every
+    /// `delta_flush_interval`, until shutdown: a delta after a pause goes at
+    /// once, and nothing runs while none come.
+    async fn forward_deltas(self) {
+        let mut may_flush = tokio::time::interval(self.tunables.delta_flush_interval);
+        may_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let forward = async {
+            loop {
+                self.hub.flush_wanted().await;
+                may_flush.tick().await;
+                self.hub.flush_deltas();
+            }
+        };
+        tokio::select! {
+            () = self.shutdown.cancelled() => {}
+            () = forward => {}
+        }
     }
 
     /// Start the sweep `sweep_first_after` the start and then every
