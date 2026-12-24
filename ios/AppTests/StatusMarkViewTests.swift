@@ -65,6 +65,47 @@ import UIKit
         #expect(films(view)["home"] != nil)
     }
 
+    /// Made ahead or as it is shown, a film is the same.
+    @Test func aFilmMadeAheadIsTheSame() async throws {
+        LineFilm.prepare()
+        await LineFilm.preparing?.value
+        var bytes = 0
+        for state in StatusMarkState.allCases where !state.isStill {
+            for (size, helpers) in [(LineSize.row, 0), (.panel, 0), (.panel, 1), (.panel, 5)] {
+                let film = LineFilm.act(state, helpers: helpers, size: size), old = OldFilm(state, helpers: helpers, size: size)
+                #expect(film.lines == old.lines && film.dots == old.dots, "\(state)")
+                #expect(film.times == old.times && film.duration == old.duration, "\(state)")
+                bytes += film.lines.count
+            }
+        }
+        print("MEASURED drawings in all films:", bytes)
+    }
+
+    @Test func aStillDrawingIsTheSame() {
+        for state in StatusMarkState.allCases {
+            for (size, helpers) in [(LineSize.row, 0), (.panel, 0), (.panel, 1), (.panel, 5), (.row, 2)] {
+                let still = LineFilm.still(state, helpers: helpers, size: size), act = state.act
+                let old = act.drawing(act.isEnd ? act.length : act.still, helpers: helpers)
+                #expect(still.line == size.line(old) && still.dots == size.dots(old), "\(state)")
+            }
+        }
+    }
+
+    /// Prints what a film costs. Run it optimised.
+    @Test func howLongAFilmTakes() {
+        for state in [StatusMarkState.think, .read, .write, .look, .work, .help, .done] {
+            let start = ContinuousClock.now
+            let film = OldFilm(state, helpers: 2, size: .panel)
+            let made = ContinuousClock.now - start
+            let again = ContinuousClock.now
+            for _ in 0..<100 {
+                let act = state.act, still = act.drawing(act.isEnd ? act.length : act.still, helpers: 2)
+                _ = (LineSize.panel.line(still), LineSize.panel.dots(still))
+            }
+            print("MEASURED film \(state): \(made), \(film.lines.count) drawings; still \((ContinuousClock.now - again) / 100)")
+        }
+    }
+
     @Test func outOfSightItStops() throws {
         try #require(!UIAccessibility.isReduceMotionEnabled)
         let view = mark(.think)
@@ -74,5 +115,28 @@ import UIKit
         #expect(!films(view).isEmpty)
         view.removeFromSuperview()
         #expect(films(view).isEmpty)
+    }
+}
+
+/// How a film was made before.
+private struct OldFilm {
+    var lines: [CGPath] = [], dots: [CGPath] = []
+    var times: [NSNumber] = []
+    let duration: CFTimeInterval
+
+    init(_ state: StatusMarkState, helpers: Int, size: LineSize) {
+        let act = state.act
+        let moments = (0..<Int(act.length)).flatMap { act.isBending(Double($0)) ? [Double($0), Double($0) + 0.5] : [Double($0)] }
+        duration = act.length / 12
+        var last: LineDrawing?
+        for n in moments {
+            let next = act.drawing(n, helpers: helpers)
+            guard next != last else { continue }
+            lines.append(size.line(next))
+            dots.append(size.dots(next, after: last))
+            times.append(NSNumber(value: n / act.length))
+            last = next
+        }
+        times.append(1)
     }
 }
