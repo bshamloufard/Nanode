@@ -87,7 +87,7 @@ private struct GlassSheet<Item: Identifiable, Page: View>: ViewModifier {
             .fullScreenCover(isPresented: Binding(get: { shown != nil }, set: { if !$0 { (shown, item) = (nil, nil) } })) {
                 GlassPage(isOpen: item != nil, look: look, leave: { item = nil }, gone: { show(nil) }) {
                     if let up = item ?? shown {
-                        ZStack { page(up).id(up.id).transition(.words) }.animation(Motion.swapIn, value: up.id)
+                        PageSwap(up.id) { page(up) }
                     }
                 }
             }

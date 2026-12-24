@@ -28,7 +28,7 @@ struct SettingsSheet: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
+            PageSwap(path.last) {
                 if let page = path.last {
                     self.page(page)
                         .toolbar {
@@ -38,13 +38,10 @@ struct SettingsSheet: View {
                         }
                         .accessibilityAction(.escape, goBack)
                         .simultaneousGesture(swipeBack)
-                        .id(page)
-                        .transition(.words)
                 } else {
-                    index.transition(.words)
+                    index
                 }
             }
-            .animation(Motion.swapIn, value: path)
             .leaves()
         }
         .environment(\.settingsPath, $path)
