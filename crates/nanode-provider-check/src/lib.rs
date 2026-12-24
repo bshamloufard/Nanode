@@ -1,7 +1,6 @@
 //! The provider check: the thirteen steps of "The provider check" in
 //! `docs/contracts/sandbox-provider.md`, against any
-//! [`SandboxProvider`] with its [`ProviderCheckHooks`]
-//! (`docs/specs/p0-local-and-check.md`).
+//! [`SandboxProvider`] with its [`ProviderCheckHooks`].
 //!
 //! The check serves its own control plane ([`control_plane`]) on a listener
 //! it is given; the daemon in the machine dials the separate
