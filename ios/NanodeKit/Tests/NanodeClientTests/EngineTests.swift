@@ -104,6 +104,49 @@ struct Harness {
         await engine.stop()
     }
 
+    @Test func aReplayIsStoredAndShownABatchAtATime() async throws {
+        let h = try await Harness { $0.replayBatch = 4 }
+        let tid = h.server.addThread(events: 12)
+        try h.storeFirst(2, of: tid)
+        let (engine, updates) = h.engine()
+        await engine.open(tid)
+        await engine.start()
+        try await h.waitLive(engine)
+        try await eventually("caught up") {
+            updates.all.contains { if case .live = $0 { true } else { false } }
+        }
+        let batches = updates.all.compactMap { update -> [Int64]? in
+            if case .eventsAppended(tid, let events) = update { events.map(\.seq) } else { nil }
+        }
+        #expect(batches == [[3, 4, 5, 6], [7, 8, 9, 10], [11, 12]])
+        #expect(try h.storedSeqs(tid) == Array(1...12))
+        await engine.stop()
+    }
+
+    /// Nothing is shown, or counted as applied, that the store did not take.
+    @Test func aBatchTheStoreRefusesIsReplayedAgain() async throws {
+        let h = try await Harness { $0.replayBatch = 4 }
+        let tid = h.server.addThread(events: 10)
+        try h.storeFirst(2, of: tid)
+        let (engine, updates) = h.engine()
+        await engine.open(tid)
+        h.store.failAfterEventInsert = true
+        await engine.start()
+        try await eventually("waiting to reconnect") {
+            if case .waiting = await engine.connectionState { true } else { false }
+        }
+        #expect(updates.appended.isEmpty)
+        #expect(await engine.snapshot(threadID: tid)?.lastApplied == 2)
+        #expect(try h.storedSeqs(tid) == [1, 2])
+        h.store.failAfterEventInsert = false
+        try await h.reconnect(engine)
+        try await h.waitLive(engine, tid)
+        #expect(h.server.subscribes(tid) == [2, 2])
+        try await eventually("shown once") { updates.appended.map(\.seq) == Array(3...10) }
+        #expect(try h.storedSeqs(tid) == Array(1...10))
+        await engine.stop()
+    }
+
     @Test func aDropMidStreamResumesAndTheItemEndsWithItsFinalText() async throws {
         let h = try await Harness()
         let tid = h.server.addThread(events: 3)
@@ -205,7 +248,9 @@ struct Harness {
         // Caught up with nothing held: the newest page is fetched by itself.
         try await eventually("newest page") { try h.storedSeqs(tid) == Array(1...10) }
         #expect(await engine.snapshot(threadID: tid)?.events.map(\.seq) == Array(1...10))
-        #expect(updates.all.contains { if case .eventsPrepended(_, let e, false) = $0 { e.count == 10 } else { false } })
+        try await eventually("shown") {
+            updates.all.contains { if case .eventsPrepended(_, let e, false) = $0 { e.count == 10 } else { false } }
+        }
         #expect(try await engine.verify(tid).ok)
         await engine.stop()
     }

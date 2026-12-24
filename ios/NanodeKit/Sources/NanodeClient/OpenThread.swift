@@ -14,8 +14,9 @@ final class OpenThread {
     let ordinal: Int
     var log: ThreadLog
 
-    /// Events applied during a replay, for the interface in one piece.
-    var unsent: [Event] = []
+    /// Events of the replay that continue the log, received and not yet
+    /// stored: nothing is applied, or shown, before it is stored.
+    private(set) var replayed: [Event] = []
 
     /// The pages a `resync` asked for are being fetched.
     var isResyncing = false
@@ -46,6 +47,24 @@ final class OpenThread {
         resubscribeTimer = nil
         streamingTimer?.cancel()
         streamingTimer = nil
+    }
+
+    // MARK: - The replay
+
+    /// Keep `event` to be stored with others when it is the next one of a
+    /// replay; false for any other event.
+    func holdReplayed(_ event: Event) -> Bool {
+        guard log.phase == .replaying, let last = replayed.last?.seq ?? log.lastApplied, event.seq == last + 1 else {
+            return false
+        }
+        replayed.append(event)
+        return true
+    }
+
+    /// The events held, for storing; none are held after.
+    func takeReplayed() -> [Event] {
+        defer { replayed.removeAll() }
+        return replayed
     }
 
     // MARK: - What the interface is told

@@ -27,8 +27,8 @@ public struct EngineOptions: Sendable {
     /// Past this many missing events a `resync` drops the thread's stored
     /// events and subscribes from the latest instead of paging.
     public var resyncDropThreshold: Int64 = 5000
-    /// While a subscription replays, events are emitted in batches of up to
-    /// this many (and at `caught_up`).
+    /// While a subscription replays, events are stored, applied and emitted
+    /// in batches of up to this many (and at `caught_up`).
     public var replayBatch = 200
     /// How long ``SyncEngine/openTerminal(threadID:terminalID:cols:rows:)``
     /// waits for `term.attached`: a little past the server's own 90 s, so
@@ -515,7 +515,7 @@ public actor SyncEngine {
         for open in openThreads.values {
             open.resubscribeTimer?.cancel()
             open.resubscribeTimer = nil
-            flushAppend(open)
+            applyReplayed(open)
             open.log.disconnected()
         }
         // A send with no ack goes again after the next `ready`.
@@ -627,7 +627,7 @@ public actor SyncEngine {
     /// Ask for the thread's events after those applied. Nothing when it was
     /// closed, or a wait to ask again is running.
     private func subscribe(_ open: OpenThread) {
-        guard live, conn != nil, isOpen(open), open.resubscribeTimer == nil else { return }
+        guard live, conn != nil, isOpen(open), open.resubscribeTimer == nil, applyReplayed(open) else { return }
         sendOp(open.log.subscribeMessage())
     }
 
@@ -672,37 +672,50 @@ public actor SyncEngine {
         return try? thread.jsonData()
     }
 
+    /// An event is stored, then applied, then shown: the interface never has
+    /// what a relaunch would not. During a replay that is done for a batch.
     private func onEvent(_ event: Event) {
         guard let open = openThreads[event.threadID] else { return }
+        if open.holdReplayed(event) {
+            if open.replayed.count >= options.replayBatch { applyReplayed(open) }
+            return
+        }
+        guard applyReplayed(open) else { return }
         switch open.log.outcome(of: event) {
-        case .applied:
-            do {
-                try store.apply(event: event, lastApplied: event.seq)
-            } catch {
-                notStored(error)
-                return
-            }
-            _ = open.log.onEvent(event)
-            if case .itemCompleted(let item) = event.body {
-                open.changedTexts = open.changedTexts.filter { $0.itemID != item.id }
-            }
-            open.unsent.append(event)
-            if open.log.phase != .replaying || open.unsent.count >= options.replayBatch { flushAppend(open) }
-            if Self.liveTypes.contains(event.type) { emitLive(open) }
-        case .gap:
-            flushAppend(open)
-            resubscribe(open)
-        case .duplicate, .ignored:
-            break
+        case .applied: apply([event], to: open)
+        case .gap: resubscribe(open)
+        case .duplicate, .ignored: break
         }
     }
 
-    /// The store did not take events, so they are not applied: connect again,
-    /// which replays them from the server.
-    private func notStored(_ error: any Error) {
-        emit(.failure(context: "store.apply", .store(error)))
-        conn?.close(code: CloseCode.normal)
-        connectionLost(connID)
+    /// Store, apply and show the part of a replay received so far. False
+    /// when the store did not take it (``apply(_:to:)``).
+    @discardableResult
+    private func applyReplayed(_ open: OpenThread) -> Bool {
+        let events = open.takeReplayed()
+        return events.isEmpty || apply(events, to: open)
+    }
+
+    /// Store events that continue the thread's log, in one transaction, then
+    /// apply and show them. When the store does not take them nothing is
+    /// applied, and the socket is closed: connecting again replays them.
+    @discardableResult
+    private func apply(_ events: [Event], to open: OpenThread) -> Bool {
+        do {
+            try store.apply(events: events, threadID: open.id)
+        } catch {
+            emit(.failure(context: "store.apply", .store(error)))
+            conn?.close(code: CloseCode.normal)
+            connectionLost(connID)
+            return false
+        }
+        open.log.applyPage(events)
+        for case .itemCompleted(let item) in events.lazy.map(\.body) {
+            open.changedTexts = open.changedTexts.filter { $0.itemID != item.id }
+        }
+        emit(.eventsAppended(threadID: open.id, events: events))
+        if events.contains(where: { Self.liveTypes.contains($0.type) }) { emitLive(open) }
+        return true
     }
 
     /// The event types that change what ``EngineUpdate/live(threadID:terminals:desktop:tasks:)`` carries.
@@ -715,19 +728,13 @@ public actor SyncEngine {
         emit(.live(threadID: open.id, terminals: log.terminals, desktop: log.desktop, tasks: log.tasks))
     }
 
-    private func flushAppend(_ open: OpenThread) {
-        guard !open.unsent.isEmpty else { return }
-        emit(.eventsAppended(threadID: open.id, events: open.unsent))
-        open.unsent.removeAll()
-    }
-
     private func onCaughtUp(_ caughtUp: CaughtUp) {
         // While a new `subscribe` is out (or about to go), a `caught_up` is
         // the old subscription's: the new one sends its own.
-        guard let open = openThreads[caughtUp.threadID], open.log.phase != .subscribing, open.resubscribeTimer == nil
+        guard let open = openThreads[caughtUp.threadID], open.log.phase != .subscribing, open.resubscribeTimer == nil,
+            applyReplayed(open)
         else { return }
         let outcome = open.log.onCaughtUp(caughtUp)
-        flushAppend(open)
         if case .gap = outcome {
             resubscribe(open)
             return
@@ -781,9 +788,8 @@ public actor SyncEngine {
     }
 
     private func onResync(_ resync: Resync, connection id: Int) {
-        guard let open = openThreads[resync.threadID] else { return }
+        guard let open = openThreads[resync.threadID], applyReplayed(open) else { return }
         let plan = open.log.onResync(resync)
-        flushAppend(open)
         if plan.missing > options.resyncDropThreshold {
             // Too many to fetch: start again from the latest event.
             open.log.resetToLatest()
@@ -1037,15 +1043,24 @@ public actor SyncEngine {
 
     /// Close a thread: unsubscribe and drop it from memory.
     public func close(_ tid: UUIDString) {
-        guard let open = letGo(tid) else { return }
+        guard let open = openThreads[tid] else { return }
+        applyReplayed(open)
+        letGo(tid)
         if live { sendOp(.unsubscribe(ThreadRef(threadID: tid))) }
-        flushAppend(open)
     }
 
     /// Whether `open` is still the open thread of its id: one can be closed,
     /// and opened again, while work for it waits.
     private func isOpen(_ open: OpenThread) -> Bool {
         openThreads[open.id] === open
+    }
+
+    /// An open thread with everything received applied, also what a replay
+    /// has brought and ``onEvent(_:)`` has not stored yet.
+    private func upToDate(_ tid: UUIDString) -> OpenThread? {
+        guard let open = openThreads[tid] else { return nil }
+        applyReplayed(open)
+        return open
     }
 
     /// Forget an open thread and stop its timers; nil when it was not open.
@@ -1107,8 +1122,7 @@ public actor SyncEngine {
 
     /// An open thread as the engine holds it now (`nil` when not open).
     public func snapshot(threadID tid: UUIDString) -> ThreadSnapshot? {
-        guard let open = openThreads[tid] else { return nil }
-        flushAppend(open)
+        guard let open = upToDate(tid) else { return nil }
         return snapshot(of: open)
     }
 
@@ -1476,9 +1490,9 @@ public actor SyncEngine {
     /// follows. Returns the list as the engine now holds it.
     @discardableResult
     public func refreshTasks(_ tid: UUIDString) async throws -> [BackgroundTask] {
-        let askedAfter = openThreads[tid]?.log.lastApplied
+        let askedAfter = upToDate(tid)?.log.lastApplied
         let list = try await api.tasks(tid)
-        guard let open = openThreads[tid] else { return list.tasks.map { BackgroundTask(info: $0) } }
+        guard let open = upToDate(tid) else { return list.tasks.map { BackgroundTask(info: $0) } }
         open.log.replaceTasks(list.tasks, askedAfter: askedAfter)
         emitLive(open)
         return open.log.tasks
@@ -1500,7 +1514,7 @@ public actor SyncEngine {
     @discardableResult
     public func stopTask(threadID tid: UUIDString, taskID: String) async throws -> BackgroundTask {
         let stopped = try await api.stopTask(tid, taskID: taskID)
-        guard let open = openThreads[tid] else { return BackgroundTask(info: stopped.task) }
+        guard let open = upToDate(tid) else { return BackgroundTask(info: stopped.task) }
         open.log.updateTask(stopped.task)
         emitLive(open)
         return open.log.task(id: taskID) ?? BackgroundTask(info: stopped.task)
