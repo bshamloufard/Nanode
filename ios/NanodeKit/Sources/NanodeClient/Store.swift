@@ -67,8 +67,13 @@ public final class Store: @unchecked Sendable {
         let base = try root ?? defaultRoot()
         let file = base.appendingPathComponent(config.cacheKey, isDirectory: true)
             .appendingPathComponent("\(userID.rawValue).sqlite")
+        try removeFiles(of: file)
+    }
+
+    /// Delete a database and the files SQLite keeps beside it.
+    private static func removeFiles(of database: URL) throws {
         for suffix in ["", "-wal", "-shm", "-journal"] {
-            let path = file.path + suffix
+            let path = database.path + suffix
             if FileManager.default.fileExists(atPath: path) { try FileManager.default.removeItem(atPath: path) }
         }
     }
@@ -310,11 +315,12 @@ public final class Store: @unchecked Sendable {
     public func prepend(threadID: UUIDString, events: [Event], positionIfEmpty: Int64? = nil) throws -> Bool {
         let sorted = events.filter { $0.threadID == threadID }.sorted { $0.seq < $1.seq }
         guard let top = sorted.last else { return false }
-        var run: [Event] = [top]
+        var run = [top]
         for event in sorted.dropLast().reversed() {
-            guard event.seq == run[0].seq - 1 else { break }
-            run.insert(event, at: 0)
+            guard let lowest = run.last, event.seq == lowest.seq - 1 else { break }
+            run.append(event)
         }
+        run.reverse()
         return try locked { db in
             try db.transaction {
                 try db.run("INSERT OR IGNORE INTO threads (id) VALUES (?)", [.text(threadID.rawValue)])
@@ -417,16 +423,7 @@ public final class Store: @unchecked Sendable {
 
     /// Replace a row's thread, body and state, keeping its place.
     public func updateOutbox(_ row: OutboxRow) throws {
-        let (kind, body) = try Self.encodeKind(row.kind)
-        try locked { db in
-            _ = try db.run(
-                """
-                UPDATE outbox SET thread_id = ?, kind = ?, body = ?, state = ?, error_code = ?, error_message = ?
-                WHERE client_msg_id = ?
-                """,
-                [.text(row.threadID.rawValue), .text(kind), .text(body)] + Self.stateValues(row.state)
-                    + [.text(row.clientMsgID)])
-        }
+        try updateOutbox([row])
     }
 
     /// Replace several rows in one transaction (all or none).
@@ -539,12 +536,7 @@ public final class Store: @unchecked Sendable {
             db.close()
         }
         db = nil
-        guard let url else { return }
-        let fm = FileManager.default
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let file = URL(fileURLWithPath: url.path + suffix)
-            if fm.fileExists(atPath: file.path) { try fm.removeItem(at: file) }
-        }
+        if let url { try Self.removeFiles(of: url) }
     }
 
     /// Whether ``wipe()`` was called.

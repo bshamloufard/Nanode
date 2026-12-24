@@ -900,7 +900,7 @@ public actor SyncEngine {
     /// Keep `thread` if its `rev` is higher than the one held (a `deleting`
     /// one is removed). Returns whether the list changed.
     @discardableResult
-    private func applyServerThread(_ thread: NanodeThread, raw: Data?) -> Bool {
+    private func applyServerThread(_ thread: NanodeThread, raw: @autoclosure () -> Data?) -> Bool {
         if thread.state == .deleting {
             let known = threads[thread.id] != nil || openThreads[thread.id] != nil
             removeThread(thread.id, emitList: false)
@@ -910,7 +910,7 @@ public actor SyncEngine {
         threads[thread.id] = thread
         if listInFlight { addedDuringList.insert(thread.id) }
         do {
-            try store.upsertThread(thread, raw: raw)
+            try store.upsertThread(thread, raw: raw())
         } catch {
             emit(.failure(context: "store.thread", .store(error)))
         }
