@@ -207,7 +207,7 @@ struct NewThreadView: View {
                 .foregroundStyle(Palette.text)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, Layout.rowPadding)
-                .frame(minHeight: 48)
+                .frame(minHeight: Layout.choiceRow)
             ForEach(Array(state.recent.enumerated()), id: \.element.id) { index, row in
                 Button { selectThread(row.id) } label: { RecentRow(row: row) }
                     .buttonStyle(.row())
@@ -262,6 +262,6 @@ private struct RecentRow: View {
                 .lineLimit(1)
         }
         .padding(.horizontal, Layout.rowPadding)
-        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: Layout.choiceRow, alignment: .leading)
     }
 }

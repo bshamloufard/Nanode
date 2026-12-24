@@ -21,14 +21,12 @@ struct MachineFoot: View {
     let enlarge: () -> Void
     let rest: () -> Void
 
-    private static let height: CGFloat = 48
-
     var body: some View {
         ZStack {
             if let shell {
                 TerminalFoot(terminal: shell).transition(.focus)
             } else {
-                HStack(spacing: 10) {
+                HStack(spacing: Spacing.sm) {
                     leading
                     middle.frame(maxWidth: .infinity)
                     trailing
@@ -36,7 +34,7 @@ struct MachineFoot: View {
                 .transition(.focus)
             }
         }
-        .frame(height: Self.height)
+        .frame(height: Layout.barButton)
         .padding(.horizontal, Layout.edge)
         .animation(Motion.swapIn, value: asking)
         .animation(Motion.swapIn, value: isDriving)
@@ -72,7 +70,7 @@ struct MachineFoot: View {
             let isLarge = isTurned || motion.isWhole
             Button(action: enlarge) {
                 Glyph(isLarge ? "arrow.up.right.and.arrow.down.left" : "arrow.down.left.and.arrow.up.right", color: Palette.onPrimary)
-                    .frame(width: Self.height, height: Self.height)
+                    .frame(width: Layout.barButton, height: Layout.barButton)
                     .background(Palette.text, in: .circle)
             }
             .buttonStyle(.press(.icon))
@@ -103,14 +101,14 @@ struct MachineFoot: View {
         }
         .animation(Motion.swapIn, value: title)
         .frame(maxWidth: .infinity)
-        .frame(height: Self.height)
+        .frame(height: Layout.barButton)
         .contentShape(.capsule)
     }
 
     private func round(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Glyph(symbol)
-                .frame(width: Self.height, height: Self.height)
+                .frame(width: Layout.barButton, height: Layout.barButton)
                 .background(Palette.fillQuiet, in: .circle)
                 .navGlass(in: .circle, interactive: true)
         }

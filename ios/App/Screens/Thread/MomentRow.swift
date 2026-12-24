@@ -24,8 +24,7 @@ struct MomentRow: View {
 
     private var row: some View {
         words
-            .type(.callout, weight: .regular)
-            .lineSpacing(2)
+            .type(.callout, weight: .regular, leading: .row)
             .textRenderer(TurningChevron(isOpen: isOpen))
             .lineLimit(lines)
             .multilineTextAlignment(.leading)

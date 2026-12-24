@@ -42,7 +42,7 @@ struct HeldMessageView: View {
                         Label("Copy", systemImage: "doc.on.doc")
                             .type(.headline)
                             .foregroundStyle(Palette.text)
-                            .frame(minWidth: 140, minHeight: 48, alignment: .leading)
+                            .frame(minWidth: 140, minHeight: Layout.choiceRow, alignment: .leading)
                             .contentShape(.rect)
                     }
                     .buttonStyle(.press())

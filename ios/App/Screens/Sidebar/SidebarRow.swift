@@ -17,7 +17,7 @@ final class SidebarRow: UIButton {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        layer.cornerRadius = 15
+        layer.cornerRadius = Radius.sidebarRow
         titleView.adjustsFontForContentSizeCategory = true
         titleView.lineBreakMode = .byClipping
         addSubview(titleView)
@@ -102,11 +102,13 @@ final class SidebarRow: UIButton {
         titleView.alpha = 1
     }
 
+    /// Its lines have a fixed height, so past these the words stop growing.
+    static let largestText: CGFloat = 23
+    private static let largestLargeText: CGFloat = 30
+
     private static func font(_ style: Style) -> UIFont {
-        let font = UIFont.systemFont(
-            ofSize: style.isLarge ? 24 : 17, weight: style.isLarge || style == .heading ? .medium : .regular)
-        return UIFontMetrics(forTextStyle: style.isLarge ? .title2 : .body)
-            .scaledFont(for: font, maximumPointSize: style.isLarge ? 30 : 23)
+        if style.isLarge { return TypeStyle.place.uiFont(weight: .medium, maximum: largestLargeText) }
+        return TypeStyle.headline.uiFont(weight: style == .heading ? .medium : .regular, maximum: largestText)
     }
 
     private static func icon(_ style: Style) -> UIImage? {

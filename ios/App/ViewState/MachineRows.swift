@@ -46,7 +46,7 @@ nonisolated struct MachineRows: Sendable, Equatable {
     var tallRoom: CGFloat { size.height - 144 - safeTop - rowHeight / 2 }
     /// The bar's top, and that of the keys over it while the user drives.
     var barTop: CGFloat { size.height - 86 }
-    var keysTop: CGFloat { barTop - 48 }
+    var keysTop: CGFloat { barTop - Layout.barButton }
     /// The screen's top and height while the user drives. The keyboard
     /// takes the trackpad's room, and more where it must.
     var nearTop: CGFloat { safeTop + 90 }

@@ -90,7 +90,7 @@ private struct MachineRowLabel: View {
                 .lineLimit(1)
                 .fixedSize()
                 .modifier(Lead(row: row, motion: motion, growth: 0.412))
-                .padding(.leading, 16)
+                .padding(.leading, Spacing.l)
             Spacer(minLength: Spacing.xxl)
             if let value {
                 words(value)
@@ -102,8 +102,8 @@ private struct MachineRowLabel: View {
             }
         }
         .foregroundStyle(Palette.text)
-        .padding(.leading, 28)
-        .padding(.trailing, 24)
+        .padding(.leading, Layout.machineEdge)
+        .padding(.trailing, Layout.machineTrailing)
         .frame(maxHeight: .infinity)
         .animation(Motion.swapIn, value: value)
     }
@@ -183,7 +183,7 @@ struct BehindRow: ViewModifier {
         let rows = motion.rows, gap = rows.gap(under: row), isSeen = rows.share(row) > 0.003
         let band = Band(from: gap.lowerBound - 14, to: gap.upperBound + 14)
         ZStack(alignment: .topLeading) {
-            Self.ground
+            Palette.pit
             Group {
                 if row == .screen {
                     content
@@ -200,9 +200,6 @@ struct BehindRow: ViewModifier {
         .accessibilityHidden(motion.open != row || rows.asks.goal == 1)
         .accessibilitySortPriority(row.priority - 1)
     }
-
-    /// All the work stands on this, dark as the screen behind the glass.
-    static let ground = Color(red: 11 / 255, green: 11 / 255, blue: 12 / 255)
 }
 
 /// The stretch of the screen that a gap shows.

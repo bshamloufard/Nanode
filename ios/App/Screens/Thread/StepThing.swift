@@ -35,7 +35,7 @@ private struct StepGlanceLine: View {
             .foregroundStyle(line.isQuiet ? Palette.textTertiary : Palette.textStrong)
             .lineLimit(line.isCode ? 1 : 12)
             .multilineTextAlignment(.leading)
-            .padding(.horizontal, Spacing.m + Spacing.xxs)
+            .padding(.horizontal, Spacing.ml)
             .padding(.vertical, 3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(line.tone.background ?? .clear)

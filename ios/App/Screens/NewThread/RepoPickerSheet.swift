@@ -46,7 +46,7 @@ struct RepoPickerSheet: View {
                     .type(.headline)
                     .foregroundStyle(Palette.textSecondary)
                     .padding(.horizontal, Layout.edge)
-                    .frame(minHeight: 48)
+                    .frame(minHeight: Layout.choiceRow)
             }
         }
         .allowsHitTesting(!isChosen)
@@ -60,7 +60,7 @@ struct RepoPickerSheet: View {
             .autocorrectionDisabled()
             .submitLabel(.search)
             .padding(.horizontal, Layout.edge)
-            .frame(minHeight: 48)
+            .frame(minHeight: Layout.choiceRow)
     }
 
     /// The check goes over to it first, and then the page. What is chosen

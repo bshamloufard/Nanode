@@ -205,6 +205,8 @@ targets:
       - path: App/Screens/Machine/ScreenCamera.swift
       # The machine's side: how its rows part, what they show, what is said.
       - path: App/DesignSystem/Tokens.swift
+      - path: App/DesignSystem/Motion.swift
+      - path: App/DesignSystem/Typography.swift
       - path: App/ViewState/MachineRows.swift
       - path: App/ViewState/MachineWork.swift
       - path: App/ViewState/MachineStory.swift

@@ -63,7 +63,7 @@ struct ComposerBar<Accessories: View>: View {
             }
         }
         .soft(cover == .whole ? 1 : 0)
-        .animation(cover == .whole ? .easeOut(duration: 0.1) : Motion.swapIn, value: cover == .whole)
+        .animation(cover == .whole ? Motion.cover : Motion.swapIn, value: cover == .whole)
         .allowsHitTesting(cover == .none)
         .padding(Layout.barInset)
         .floatingBar()
@@ -112,8 +112,7 @@ private struct ComposerField: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
-        let font = UIFontMetrics(forTextStyle: .body)
-            .scaledFont(for: .systemFont(ofSize: TypeStyle.body.size, weight: .regular))
+        let font = TypeStyle.body.uiFont()
         view.font = font
         view.adjustsFontForContentSizeCategory = true
         view.textColor = UIColor(Palette.text)

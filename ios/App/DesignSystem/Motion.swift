@@ -74,6 +74,18 @@ enum Motion {
     /// The composer making way for a question's answers.
     static let answers = Spring(duration: 2 * .pi / 11, bounce: 0)
 
+    /// What covered something, gone from it at once.
+    static let cover: Animation = .easeOut(duration: 0.1)
+
+    /// What came by itself and goes by itself: the toast, the string.
+    static let leave: Animation = .easeOut(duration: 0.3)
+
+    /// How long the words of a decision must have stood before a tap on it
+    /// counts: a tap meant for what was there before must never approve
+    /// something, or take control. A guard, not a matter of taste: it is
+    /// never shortened, by Reduce Motion or otherwise.
+    static let guardDelay: Duration = .milliseconds(500)
+
     /// A page that was got ready out of sight, coming into it.
     static let reveal: Animation = .easeOut(duration: 0.2)
 

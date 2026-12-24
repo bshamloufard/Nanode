@@ -18,15 +18,14 @@ struct Said: View {
             HStack(spacing: Spacing.s) {
                 if isBusy { Spinner() }
                 Text(text)
-                    .type(.rowTitle, weight: .regular)
-                    .lineSpacing(3)
+                    .type(.rowTitle, weight: .regular, leading: .prose)
                     .foregroundStyle(Palette.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let retry { Button("Try again", action: retry).buttonStyle(.action(.secondary, size: .small)) }
         }
         .padding(.leading, CodeBehind.textX)
-        .padding(.trailing, 24)
+        .padding(.trailing, Layout.machineTrailing)
         .padding(.top, Spacing.m)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -42,7 +41,7 @@ private struct RowScroll<Content: View>: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) { content }
                 .padding(.leading, CodeBehind.textX)
-                .padding(.trailing, 24)
+                .padding(.trailing, Layout.machineTrailing)
         }
         .scrollIndicators(.hidden)
         .contentMargins(.bottom, motion.rows.hidden(row) + Spacing.xl, for: .scrollContent)
@@ -215,11 +214,11 @@ struct FilesPage: View {
             if let path { self.path = Self.parent(of: path) } else { stepID = nil }
         } label: {
             HStack(spacing: 0) {
-                Glyph("chevron.left", size: .small).frame(width: CodeBehind.textX - 28, alignment: .leading)
+                Glyph("chevron.left", size: .small).frame(width: CodeBehind.textX - Layout.machineEdge, alignment: .leading)
                 Text(DisplayText.name(place)).type(.rowTitle, weight: .regular).lineLimit(1).truncationMode(.head)
-                Spacer(minLength: 24)
+                Spacer(minLength: Layout.machineTrailing)
             }
-            .padding(.leading, 28)
+            .padding(.leading, Layout.machineEdge)
             .frame(height: Layout.tapTarget)
             .contentShape(.rect)
         }
@@ -441,8 +440,7 @@ struct PowerPage: View {
                 Text(cost).type(.sum).monospacedDigit().accessibilityLabel("Cost so far, \(cost)")
             }
             Text(power.explanation)
-                .type(.rowTitle, weight: .regular)
-                .lineSpacing(3)
+                .type(.rowTitle, weight: .regular, leading: .prose)
                 .foregroundStyle(Palette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, Spacing.s)

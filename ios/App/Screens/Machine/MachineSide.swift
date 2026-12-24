@@ -112,7 +112,7 @@ struct MachineSide: View, Equatable {
         .onChange(of: asking) { _, now in rows.change { $0.setAsks(now, still: $1) } }
         .task(id: asking) {
             hasStood = false
-            guard asking, (try? await Task.sleep(for: .milliseconds(500))) != nil else { return }
+            guard asking, (try? await Task.sleep(for: Motion.guardDelay)) != nil else { return }
             hasStood = true
         }
         .onChange(of: keyboard) { _, height in lift(height) }
@@ -400,7 +400,7 @@ private struct MachineTitle: View {
                     .transition(.words)
             }
         }
-        .padding(.horizontal, 28)
+        .padding(.horizontal, Layout.machineEdge)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
         .modifier(TitlePlace(motion: motion))
@@ -459,7 +459,7 @@ private struct TakeControlWarning: View {
             .foregroundStyle(Palette.textSecondary)
         }
         .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, 28)
+        .padding(.horizontal, Layout.machineEdge)
         .modifier(WarningPlace(motion: motion))
         .allowsHitTesting(false)
     }

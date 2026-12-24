@@ -603,7 +603,7 @@ private final class CodeTextView: UITextView {
         cover.layer.removeAllAnimations()
         rows.ensureLayout(for: textContainer)
         cover.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(0, lastLine.maxY - top))
-        cover.backgroundColor = UIColor(BehindRow.ground)
+        cover.backgroundColor = UIColor(Palette.pit)
         cover.alpha = 1
         addSubview(cover)
         UIView.animate(withDuration: 0.42, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) {
@@ -792,7 +792,7 @@ private struct CodeMetrics {
         baselineLift = ((lineHeight - font.lineHeight) / 2).rounded()
     }
 
-    var right: CGFloat { look == .page ? Layout.pageMargin : 24 }
+    var right: CGFloat { look == .page ? Layout.pageMargin : Layout.machineTrailing }
     /// Where a sign stands, and how far the code is from there.
     private var signX: CGFloat { look == .page ? Layout.pageMargin : 39 - advance / 2 }
     private var signGap: CGFloat { look == .page ? 2 * advance : Self.codeX - signX }

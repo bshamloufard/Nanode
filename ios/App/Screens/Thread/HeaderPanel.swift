@@ -271,7 +271,7 @@ private struct PanelContent: View {
             }
             .multilineTextAlignment(.center)
             .padding(.horizontal, Spacing.m)
-            .padding(.bottom, 14)
+            .padding(.bottom, Spacing.ml)
             ForEach(WorkSort.allCases, id: \.self) { sort in
                 TallyRow(
                     sort: sort, count: tally.counts[sort], none: run.isCut ? "not loaded" : run.end == nil ? "not yet" : "nothing",
@@ -363,10 +363,10 @@ private struct TallyRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 14) {
+            HStack(spacing: Spacing.ml) {
                 Text(sort.name).type(.body)
                 Spacer(minLength: 0)
-                HStack(spacing: Spacing.xs + Spacing.xxs) {
+                HStack(spacing: Spacing.snug) {
                     Text(count?.text ?? none)
                         .foregroundStyle(count == nil ? Palette.textFaint : count?.isTrouble == true ? Tone.failed.color : Palette.textSecondary)
                     if let count, count.added > 0 || count.removed > 0 { LineCounts(added: count.added, removed: count.removed) }
@@ -376,9 +376,9 @@ private struct TallyRow: View {
                 .lineLimit(1)
             }
             .foregroundStyle(count == nil ? Palette.textFaint : Palette.text)
-            .padding(.horizontal, 14)
+            .padding(.horizontal, Spacing.ml)
             .frame(minHeight: 46)
-            .background(isOn ? Palette.fill : .clear, in: .rect(cornerRadius: 15, style: .continuous))
+            .background(isOn ? Palette.fill : .clear, in: .rounded(Radius.sidebarRow))
             .contentShape(.rect)
         }
         .buttonStyle(.press(.row, dimsWhenDisabled: false))
@@ -416,7 +416,7 @@ private struct LengthPicker: View {
         }
         .background { Thumb(folding: page.folding, count: Self.names.count) }
         .padding(3)
-        .background(.black.opacity(0.28), in: .capsule)
+        .background(Palette.trough, in: .capsule)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("How much to show")
     }

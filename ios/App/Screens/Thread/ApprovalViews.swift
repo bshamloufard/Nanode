@@ -136,7 +136,7 @@ struct AnswerBar<Composer: View>: View {
     /// stood before a tap counts: Approve stands where Stop was, and a tap
     /// meant for one must never do the other.
     static var wordsAfter: Duration { .milliseconds(440) }
-    static var takesTapsAfter: Duration { wordsAfter + .milliseconds(500) }
+    static var takesTapsAfter: Duration { wordsAfter + Motion.guardDelay }
 
     @State private var asked: (id: String, since: ContinuousClock.Instant)?
     /// The answers stand there, or are on their way back into the composer.
@@ -158,7 +158,7 @@ struct AnswerBar<Composer: View>: View {
                 }
                 // It stands for the round button until it is where that is.
                 .opacity(covers ? 1 : 0)
-                .animation(covers ? nil : .easeOut(duration: 0.1), value: covers)
+                .animation(covers ? nil : Motion.cover, value: covers)
                 .allowsHitTesting(covers)
         }
         .animation(reduceMotion ? nil : .spring(Motion.answers), value: isAsking)

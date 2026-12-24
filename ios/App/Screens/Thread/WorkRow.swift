@@ -128,8 +128,7 @@ struct StoryLine: View {
         Button { action?() } label: {
             ZStack(alignment: .topLeading) {
                 words
-                    .type(.rowTitle, weight: .regular)
-                    .lineSpacing(3)
+                    .type(.rowTitle, weight: .regular, leading: .prose)
                     .textRenderer(TurningChevron(isOpen: isOpen))
                     .animation(Motion.disclose, value: isOpen)
                     .multilineTextAlignment(.leading)
@@ -369,7 +368,7 @@ struct LineCounts: View {
     let removed: Int
 
     var body: some View {
-        HStack(spacing: Spacing.xs + Spacing.xxs) {
+        HStack(spacing: Spacing.snug) {
             if added > 0 { Text("+\(added)").foregroundStyle(Tone.done.color) }
             if removed > 0 { Text("−\(removed)").foregroundStyle(Tone.failed.color) }
         }

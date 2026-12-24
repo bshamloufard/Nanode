@@ -29,7 +29,7 @@ struct LandmarkRow: View {
                 compaction(before: before, after: after)
             case .pushed(let repo, let branch, let commits):
                 VStack(spacing: Spacing.xs) {
-                    HStack(spacing: Spacing.s - Spacing.xxs) {
+                    HStack(spacing: Spacing.snug) {
                         Text("Pushed to \(branch)")
                             .type(.label)
                             .foregroundStyle(Palette.textSecondary)
@@ -62,7 +62,7 @@ struct LandmarkRow: View {
     /// the agent that now holds less of it, which is worth a line right
     /// across the page.
     private func compaction(before: Int64, after: Int64) -> some View {
-        VStack(spacing: Spacing.s - Spacing.xxs) {
+        VStack(spacing: Spacing.snug) {
             HStack(spacing: Spacing.m) {
                 RowDivider(inset: 0)
                 Text("Conversation compacted")
@@ -72,8 +72,7 @@ struct LandmarkRow: View {
                 RowDivider(inset: 0)
             }
             Text("The agent summarized \(Self.size(before)) tokens into \(Self.size(after)) and carried on.")
-                .type(.caption)
-                .lineSpacing(2)
+                .type(.caption, leading: .row)
                 .foregroundStyle(Palette.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }

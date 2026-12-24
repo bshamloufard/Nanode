@@ -38,9 +38,9 @@ struct MarkdownText: View {
         case (.item, .item): Spacing.s
         case (.heading, _): Spacing.s
         case (_, .heading): Spacing.xl
-        case (.paragraph, .item): Spacing.s + Spacing.xxs
+        case (.paragraph, .item): Spacing.sm
         case (.rule, _), (_, .rule): Spacing.l
-        default: Spacing.m + Spacing.xxs
+        default: Spacing.ml
         }
     }
 }
@@ -100,8 +100,7 @@ private struct MarkdownLine: View {
 
     var body: some View {
         Text(MarkdownBlocks.inline(text, code: .system(size: codeSize, weight: weight, design: .monospaced)))
-            .type(style, weight: weight)
-            .lineSpacing(5)
+            .type(style, weight: weight, leading: .reading)
             .foregroundStyle(color)
             .tint(Palette.text)
             .textSelection(.enabled)
@@ -165,12 +164,11 @@ private struct CodeBlock: View {
     var body: some View {
         ScrollView(.horizontal) {
             Text(code)
-                .type(.mono)
-                .lineSpacing(4)
+                .type(.mono, leading: .code)
                 .foregroundStyle(Palette.textStrong)
                 .textSelection(.enabled)
                 .fixedSize()
-                .padding(.vertical, Spacing.m + Spacing.xxs)
+                .padding(.vertical, Spacing.ml)
                 .padding(.leading, Spacing.l)
                 // The first line ends clear of the copy button.
                 .padding(.trailing, Layout.tapTarget)
@@ -255,13 +253,12 @@ private struct MarkdownTable: View {
             Text(MarkdownBlocks.inline(
                 rows[row].indices.contains(column) ? rows[row][column] : "",
                 code: .system(size: codeSize, design: .monospaced)))
-                .type(.callout, weight: isHeader ? .semibold : .regular)
-                .lineSpacing(3)
+                .type(.callout, weight: isHeader ? .semibold : .regular, leading: .prose)
                 .foregroundStyle(isHeader || column == 0 ? Palette.text : Palette.textStrong)
                 .tint(Palette.text)
                 .textSelection(.enabled)
         }
-        .padding(.vertical, Spacing.s + Spacing.xxs)
+        .padding(.vertical, Spacing.sm)
     }
 }
 

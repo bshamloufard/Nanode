@@ -152,7 +152,7 @@ extension View {
     /// tone's glyph goes before it, in the tone's colour, and the words
     /// keep their own grey. Nil marks nothing.
     func flagged(_ tone: Tone?) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: Spacing.xs + Spacing.xxs) {
+        HStack(alignment: .firstTextBaseline, spacing: Spacing.snug) {
             if let tone {
                 Image(systemName: tone.flagSymbol)
                     .imageScale(.small)

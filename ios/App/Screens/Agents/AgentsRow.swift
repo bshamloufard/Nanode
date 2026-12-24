@@ -124,8 +124,7 @@ private struct AgentRow: View {
             // Enough for a row, and not the whole of a long answer laid
             // out to be cut.
             Text(DisplayText.text(MarkdownBlocks.words(String(result.prefix(280)))))
-                .type(.subtitle)
-                .lineSpacing(2)
+                .type(.subtitle, leading: .row)
                 .foregroundStyle(Palette.textTertiary)
                 .multilineTextAlignment(.leading)
                 .lineLimit(2)

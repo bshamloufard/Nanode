@@ -25,8 +25,8 @@ final class SidebarTools: UIView {
         let magnifier = UIImageView(image: UIImage(systemName: "magnifyingglass",
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .medium)))
         magnifier.tintColor = UIColor(Palette.textSecondary)
-        let leading = UIView(frame: CGRect(x: 0, y: 0, width: 42, height: 48))
-        magnifier.center = CGPoint(x: 24, y: 24)
+        let leading = UIView(frame: CGRect(x: 0, y: 0, width: 42, height: Layout.barButton))
+        magnifier.center = CGPoint(x: Layout.barButton / 2, y: Layout.barButton / 2)
         leading.addSubview(magnifier)
         search.leftView = leading
         search.leftViewMode = .always
@@ -36,7 +36,7 @@ final class SidebarTools: UIView {
         ])
         search.textColor = foreground
         search.tintColor = foreground
-        search.font = UIFontMetrics.default.scaledFont(for: .systemFont(ofSize: 17), maximumPointSize: 23)
+        search.font = TypeStyle.headline.uiFont(maximum: SidebarRow.largestText)
         search.adjustsFontForContentSizeCategory = true
         search.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         search.autocapitalizationType = .none
@@ -50,10 +50,10 @@ final class SidebarTools: UIView {
         create.setImage(UIImage(systemName: "square.and.pencil",
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .medium)), for: .normal)
         create.backgroundColor = foreground
-        create.layer.cornerRadius = 24
+        create.layer.cornerRadius = Layout.barButton / 2
 
         let stack = UIStackView(arrangedSubviews: [pill(account), pill(search), create])
-        stack.spacing = 10
+        stack.spacing = Spacing.sm
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         addSubview(alert)
@@ -84,7 +84,7 @@ final class SidebarTools: UIView {
     private func pill(_ control: UIControl) -> UIView {
         let glass = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
         glass.cornerConfiguration = .capsule()
-        glass.contentView.layer.cornerRadius = 24
+        glass.contentView.layer.cornerRadius = Layout.barButton / 2
         glass.contentView.backgroundColor = UIColor(Palette.fillQuiet)
         control.translatesAutoresizingMaskIntoConstraints = false
         glass.contentView.addSubview(control)

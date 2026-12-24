@@ -47,7 +47,7 @@ private struct PulledForNews: ViewModifier {
                 guard freed != nil, !isLoading else { return }
                 // Even news that was there at once is heard.
                 try? await Task.sleep(for: .seconds(0.9))
-                if !Task.isCancelled { withAnimation(.easeOut(duration: 0.3)) { freed = nil } }
+                if !Task.isCancelled { withAnimation(Motion.leave) { freed = nil } }
             }
     }
 

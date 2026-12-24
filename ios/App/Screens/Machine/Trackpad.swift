@@ -20,7 +20,7 @@ struct Trackpad: View {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            Color.white.opacity(0.045)
+            Palette.padFill
                 .contentShape(.rect)
                 .overlay {
                     if showsLegend { legend.transition(.opacity) }
@@ -37,7 +37,7 @@ struct Trackpad: View {
                 .buttonStyle(.press())
                 .padding([.leading, .bottom], Spacing.m)
         }
-        .clipShape(.rounded(34))
+        .clipShape(.rounded(Radius.pad))
     }
 
     private var legend: some View {

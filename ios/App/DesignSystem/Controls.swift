@@ -37,7 +37,7 @@ extension View {
             frame(width: diameter, height: diameter)
                 .background(Palette.text, in: .circle)
         case .fill:
-            frame(width: 36, height: 36)
+            frame(width: Layout.control, height: Layout.control)
                 .background(Palette.fill, in: .circle)
                 .frame(width: Layout.tapTarget, height: Layout.tapTarget)
                 .contentShape(.rect)
@@ -125,7 +125,7 @@ extension IconButton where Label == Glyph {
 /// The three-bar menu glyph (16, 16 and 10 pt bars).
 struct MenuGlyph: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.xs + Spacing.xxs) {
+        VStack(alignment: .leading, spacing: Spacing.snug) {
             bar(16)
             bar(10)
         }
@@ -151,7 +151,7 @@ struct SendButton: View {
         Button(action: action) {
             Glyph(stops ? "stop.fill" : "arrow.up", color: enabled ? Palette.onPrimary : Palette.textFaint)
                 .fontWeight(.bold)
-                .frame(width: 36, height: 36)
+                .frame(width: Layout.control, height: Layout.control)
                 .background(enabled ? Palette.text : Palette.fill, in: .circle)
                 // The spring is for its size alone: a colour that goes past
                 // its goal is gone for a moment.
@@ -176,7 +176,7 @@ extension View {
     func chip(isOn: Bool = false) -> some View {
         foregroundStyle(isOn ? Palette.text : Palette.textStrong)
             .padding(.horizontal, Spacing.m)
-            .frame(height: 36)
+            .frame(height: Layout.control)
             .background(isOn ? Palette.fillStrong : Palette.fill, in: .capsule)
             .frame(minHeight: Layout.tapTarget)
             .contentShape(.rect)
@@ -225,7 +225,7 @@ struct ChipLabel: View {
     }
 
     private var content: some View {
-        HStack(spacing: Spacing.s - Spacing.xxs) {
+        HStack(spacing: Spacing.snug) {
             if let systemImage {
                 Image(systemName: systemImage).icon(.small)
             }
@@ -266,7 +266,7 @@ struct FloatingPill: View {
             }
             .foregroundStyle(Palette.text)
             .padding(.horizontal, Spacing.m)
-            .frame(height: 36)
+            .frame(height: Layout.control)
             .navGlass(in: .capsule, interactive: true)
             .frame(minHeight: Layout.tapTarget)
         }
@@ -339,7 +339,7 @@ extension View {
         foregroundStyle(latched ? Palette.onPrimary : Palette.text)
             .padding(.horizontal, Spacing.xxs)
             .frame(maxWidth: .infinity)
-            .frame(height: Layout.keyCap)
+            .frame(height: Layout.control)
             .background(latched ? Palette.text : isOn ? Palette.fillStrong : Palette.fill, in: .rounded(Radius.inset))
             .frame(minHeight: Layout.tapTarget)
     }
@@ -378,7 +378,7 @@ struct ArrowKey: View {
     nonisolated private static let repeatInterval: Duration = .milliseconds(100)
     /// From the pad's bottom to the key's top: 8 pt to the drawn cap, plus
     /// the 4 pt of target around it.
-    nonisolated private static let padLift: CGFloat = Spacing.s + (Layout.tapTarget - Layout.keyCap) / 2
+    nonisolated private static let padLift: CGFloat = Spacing.s + (Layout.tapTarget - Layout.control) / 2
 
     var body: some View {
         Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
@@ -513,7 +513,7 @@ struct KeyRow<Keys: View>: View {
     @ViewBuilder var keys: Keys
 
     var body: some View {
-        HStack(spacing: Spacing.s - Spacing.xxs) { keys }
+        HStack(spacing: Spacing.snug) { keys }
             .frame(height: Layout.tapTarget)
     }
 }

@@ -34,7 +34,7 @@ struct ChangesCard: View {
     }
 
     private func line(
-        opens path: String?, padding: CGFloat = Spacing.s - Spacing.xxs, @ViewBuilder label: () -> some View
+        opens path: String?, padding: CGFloat = Spacing.snug, @ViewBuilder label: () -> some View
     ) -> some View {
         Button { open(path) } label: {
             label()

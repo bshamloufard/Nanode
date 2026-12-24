@@ -97,7 +97,7 @@ private struct PointerMark: View {
             Text("You")
                 .type(.caption, weight: .semibold)
                 .foregroundStyle(Palette.onPrimary)
-                .padding(.horizontal, Spacing.s - Spacing.xxs)
+                .padding(.horizontal, Spacing.snug)
                 .padding(.vertical, Spacing.xxs)
                 .background(Tone.user.color, in: .capsule)
                 .fixedSize()

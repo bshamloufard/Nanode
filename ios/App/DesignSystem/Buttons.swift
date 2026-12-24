@@ -102,8 +102,8 @@ struct ActionButtonStyle: ButtonStyle {
         var height: CGFloat {
             switch self {
             case .large: 52
-            case .regular: 44
-            case .small: 36
+            case .regular: Layout.tapTarget
+            case .small: Layout.control
             }
         }
 

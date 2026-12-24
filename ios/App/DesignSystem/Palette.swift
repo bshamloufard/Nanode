@@ -102,6 +102,9 @@ nonisolated enum Palette {
     /// One step nearer than a card: a text field, the user's own words, a
     /// thumbnail's plate.
     static let raised = Color(grey: 0.25)
+    /// What the work on the machine's side stands on, behind the glass:
+    /// dark as a screen that is off.
+    static let pit = Color(red: 11 / 255, green: 11 / 255, blue: 12 / 255)
 
     // MARK: Text
     //
@@ -128,6 +131,8 @@ nonisolated enum Palette {
     // whatever is there. For controls and lines that must work on every place and on
     // glass, where a solid grey would be wrong on all but one of them.
 
+    /// The trackpad: a surface to touch, with nothing on it to read.
+    static let padFill = Color.white.opacity(0.045)
     /// A pressed or selected row, a panel inside a card or a sheet.
     static let fillQuiet = Color.white.opacity(0.06)
     /// Chips, keys, secondary buttons.
@@ -139,6 +144,11 @@ nonisolated enum Palette {
     /// Smokes the one piece of glass that floats over pictures: a card's
     /// grey.
     static let shade = card.opacity(0.75)
+    /// The groove a thumb slides in, on glass.
+    static let trough = Color.black.opacity(0.28)
+    /// The grey laid over what is out of focus, as a white level: Core
+    /// Animation takes it premultiplied, at each place's own opacity.
+    static let glassGrey: CGFloat = 12 / 255
 
     // MARK: A diff's rows
     //

@@ -138,7 +138,7 @@ private struct ChoiceLabel<End: View>: View {
         }
         .padding(.horizontal, Layout.edge)
         .padding(.vertical, Spacing.xs)
-        .frame(minHeight: 48)
+        .frame(minHeight: Layout.choiceRow)
         .contentShape(.rect)
     }
 }

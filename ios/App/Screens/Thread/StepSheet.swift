@@ -341,8 +341,7 @@ private struct EvidenceExcerpt: View {
 
     var body: some View {
         Text(text)
-            .type(.monoSmall)
-            .lineSpacing(3)
+            .type(.monoSmall, leading: .prose)
             .foregroundStyle(Palette.textStrong)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Spacing.m)

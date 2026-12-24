@@ -67,7 +67,7 @@ final class BackdropView: UIView {
             veil.contents = Veil.image(progress)
         case .even:
             blur.radius = progress * 8
-            veil.backgroundColor = UIColor(white: Self.grey, alpha: 0.44 * progress).cgColor
+            veil.backgroundColor = UIColor(white: Palette.glassGrey, alpha: 0.44 * progress).cgColor
         case .rising:
             blur.radius = progress * 11
             veil.opacity = Float(progress)
@@ -76,7 +76,6 @@ final class BackdropView: UIView {
 
     /// The blur's radius at the left edge, as a share of the width.
     private static let softness: CGFloat = 50 / 664
-    private static let grey: CGFloat = 12 / 255
 
     /// How the radius falls across the width, as opacity: to about a quarter at the right.
     private static let slope = Strip.image { x in (0, 1 - 0.73 * x) }
@@ -85,7 +84,7 @@ final class BackdropView: UIView {
     private static let rise = Strip.image(isUpright: true) { y in (0, 0.35 + 0.65 * low(y)) }
     private static let shade = Strip.image(isUpright: true) { y in
         let cover = 0.3 + 0.32 * low(y)
-        return (grey * cover, cover)
+        return (Palette.glassGrey * cover, cover)
     }
     private static func low(_ y: CGFloat) -> CGFloat { ((y - 0.22) / 0.58).unit }
 }

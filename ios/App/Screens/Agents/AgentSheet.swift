@@ -109,8 +109,7 @@ struct AgentSheet: View {
             Blind {
                 if taskOpen {
                     Text(DisplayText.text(prompt))
-                        .type(.callout, weight: .regular)
-                        .lineSpacing(3)
+                        .type(.callout, weight: .regular, leading: .prose)
                         .foregroundStyle(Palette.textStrong)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)

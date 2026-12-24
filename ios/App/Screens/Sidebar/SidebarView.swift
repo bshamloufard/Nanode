@@ -45,12 +45,12 @@ final class SidebarView: UIView {
         tools.search.addAction(UIAction { [weak self] _ in self?.onSearch?() }, for: .editingDidBegin)
 
         tools.translatesAutoresizingMaskIntoConstraints = false
-        let bottom = tools.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor, constant: -6)
+        let bottom = tools.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor, constant: -Spacing.snug)
         bottom.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            tools.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
-            tools.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-            tools.heightAnchor.constraint(equalToConstant: 48),
+            tools.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Layout.edge),
+            tools.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Layout.edge),
+            tools.heightAnchor.constraint(equalToConstant: Layout.barButton),
             tools.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -38),
             bottom
         ])

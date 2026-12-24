@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// The prototype's type ramp, in points at the default Dynamic Type size.
 /// Each size scales with Dynamic Type relative to a text style, so the
@@ -80,6 +81,41 @@ enum TypeStyle {
     }
 }
 
+/// The room added between the lines of words that wrap. Smaller words and
+/// shorter texts take less.
+enum Leading: CGFloat {
+    /// A few small lines in a row or a log.
+    case row = 2
+    /// Sentences.
+    case prose = 3
+    /// A block of code in an answer.
+    case code = 4
+    /// The answer itself, read for minutes.
+    case reading = 5
+}
+
+extension TypeStyle {
+    /// The style for a UIKit view, which keeps to Dynamic Type as `type(_:)`
+    /// does. `maximum` stops it growing where its line has a fixed height.
+    func uiFont(weight: UIFont.Weight = .regular, maximum: CGFloat? = nil) -> UIFont {
+        let font = UIFont.systemFont(ofSize: size, weight: weight), metrics = UIFontMetrics(forTextStyle: uiTextStyle)
+        return maximum.map { metrics.scaledFont(for: font, maximumPointSize: $0) } ?? metrics.scaledFont(for: font)
+    }
+
+    private var uiTextStyle: UIFont.TextStyle {
+        switch relativeTo {
+        case .largeTitle: .largeTitle
+        case .title2: .title2
+        case .title3: .title3
+        case .subheadline: .subheadline
+        case .callout: .callout
+        case .footnote: .footnote
+        case .caption: .caption1
+        default: .body
+        }
+    }
+}
+
 private struct ScaledFont: ViewModifier {
     @ScaledMetric private var size: CGFloat
     private let weight: Font.Weight
@@ -105,6 +141,11 @@ extension View {
     /// the size may not: a size that is not on the ramp is a new style.
     func type(_ style: TypeStyle, weight: Font.Weight? = nil) -> some View {
         modifier(ScaledFont(style: style, weight: weight))
+    }
+
+    /// The same for words that may run over more than one line.
+    func type(_ style: TypeStyle, weight: Font.Weight? = nil, leading: Leading) -> some View {
+        type(style, weight: weight).lineSpacing(leading.rawValue)
     }
 }
 

@@ -39,7 +39,7 @@ struct OriginChip: View {
 
     var body: some View {
         Button { open(origin.threadID) } label: {
-            HStack(spacing: Spacing.s - Spacing.xxs) {
+            HStack(spacing: Spacing.snug) {
                 Image(systemName: "arrow.turn.left.up")
                     .icon(.micro)
                     .foregroundStyle(Palette.textTertiary)

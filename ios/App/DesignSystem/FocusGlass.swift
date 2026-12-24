@@ -56,7 +56,7 @@ final class FocusGlass: UIView {
         blur.softness = Strip.image(length: Int(bounds.height), isUpright: true) { (0, soft($0)) }
         veil.contents = Strip.image(length: Int(bounds.height), isUpright: true) { y in
             let cover = 0.5 * soft(y)
-            return (12 / 255 * cover, cover)
+            return (Palette.glassGrey * cover, cover)
         }
     }
 }

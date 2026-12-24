@@ -20,6 +20,9 @@ import UIKit
 nonisolated enum Radius {
     /// Key caps, code wells, thumbnails: the smallest things with corners.
     static let inset: CGFloat = 10
+    /// A row that lies on glass with no card around it: history's rows, and
+    /// what a run came to in the header's panel.
+    static let sidebarRow: CGFloat = 15
     /// Rows that highlight, and panels inside a card or a sheet.
     static let row: CGFloat = 16
     /// Cards, the machine's screen and its trackpad.
@@ -27,18 +30,26 @@ nonisolated enum Radius {
     /// Floating glass bars. A one-row bar is as tall as twice this at most,
     /// so it reads as a capsule; a taller bar keeps the same corners.
     static let bar: CGFloat = 28
+    /// The trackpad: the largest thing with corners.
+    static let pad: CGFloat = 34
     /// A panel while it is away from its place.
     static let sheet: CGFloat = 40
     /// A panel at rest: the display's own corners.
     static let display: CGFloat = 60
 }
 
-/// Spacing, on a 4 pt grid.
+/// Spacing: a 4 pt grid, and between its small steps the halves.
 nonisolated enum Spacing {
     static let xxs: CGFloat = 2
     static let xs: CGFloat = 4
+    /// A symbol and its word, two keys, a line and the line that explains it.
+    static let snug: CGFloat = 6
     static let s: CGFloat = 8
+    /// Controls side by side, and a list under the words that announce it.
+    static let sm: CGFloat = 10
     static let m: CGFloat = 12
+    /// One block of an answer and the next, and inside what holds code.
+    static let ml: CGFloat = 14
     static let l: CGFloat = 16
     static let xl: CGFloat = 20
     static let xxl: CGFloat = 28
@@ -61,8 +72,13 @@ nonisolated enum Layout {
 
     /// The smallest thing a finger is asked to hit.
     static let tapTarget: CGFloat = 44
-    /// A key of a key row as drawn, inside its tap target.
-    static let keyCap: CGFloat = 36
+    /// A chip, a key or a small button as drawn, inside its tap target.
+    static let control: CGFloat = 36
+    /// The round and long buttons of the panels' bottom bars, history's and
+    /// the machine's.
+    static let barButton: CGFloat = 48
+    /// One of the things to choose from, and a field among them.
+    static let choiceRow: CGFloat = 48
     /// A round control on a panel's bottom row (the thread list's account
     /// and new-thread buttons): the large action button's height.
     static let largeControl: CGFloat = 52
@@ -84,6 +100,11 @@ nonisolated enum Layout {
     /// text lands on `edge` and its highlight reaches past it.
     static let rowPadding: CGFloat = 12
     static let rowInset: CGFloat = edge - rowPadding
+
+    /// Where the words on the machine's side start.
+    static let machineEdge: CGFloat = 28
+    /// Where they end.
+    static let machineTrailing: CGFloat = 24
 }
 
 /// The two shadows: under a floating bar, and under a sheet or a panel.

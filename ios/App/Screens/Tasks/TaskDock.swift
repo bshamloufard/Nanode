@@ -75,7 +75,7 @@ struct TaskDock: View {
             }
             .padding(.leading, Spacing.m)
             .padding(.trailing, Spacing.l)
-            .frame(height: 36)
+            .frame(height: Layout.control)
             .navGlass(in: .capsule, interactive: true)
             .frame(minHeight: Layout.tapTarget)
             .contentShape(.rect)

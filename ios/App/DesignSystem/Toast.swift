@@ -49,7 +49,7 @@ struct ToastHost: ViewModifier {
                 AccessibilityNotification.Announcement(toast.text).post()
                 try? await Task.sleep(for: duration)
                 guard !Task.isCancelled else { return }
-                withAnimation(.easeOut(duration: 0.3)) { visible = nil }
+                withAnimation(Motion.leave) { visible = nil }
             }
     }
 }

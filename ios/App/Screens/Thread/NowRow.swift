@@ -129,8 +129,7 @@ struct NowRow: View {
         if case .ended(let end) = state {
             if case .failed(let message) = end.outcome {
                 Text(message)
-                    .type(.subtitle)
-                    .lineSpacing(2)
+                    .type(.subtitle, leading: .row)
                     .foregroundStyle(Palette.textStrong)
                     .textSelection(.enabled)
                     .multilineTextAlignment(.leading)
@@ -233,7 +232,7 @@ private extension AnyTransition {
     /// is usually a blink away, so it waits to see that nothing follows.
     static var filler: AnyTransition {
         .asymmetric(
-            insertion: .opacity.animation(.easeOut(duration: 0.3).delay(0.7)),
+            insertion: .opacity.animation(Motion.leave.delay(0.7)),
             removal: .opacity.animation(Motion.swapOut))
     }
 }

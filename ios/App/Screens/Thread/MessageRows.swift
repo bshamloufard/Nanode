@@ -20,7 +20,7 @@ private struct AskBubble<Above: View, Below: View>: View {
 
     var body: some View {
         let words = MessageBubble.Words(text: text, isUsers: isUsers, isDropped: isDropped, isOpen: isOpen)
-        VStack(alignment: .trailing, spacing: Spacing.s - Spacing.xxs) {
+        VStack(alignment: .trailing, spacing: Spacing.snug) {
             above
             MessageBubble(words: words, open: open)
                 .onGeometryChange(for: CGSize.self, of: \.size) { size = $0 }
@@ -77,8 +77,7 @@ private struct FoldedText: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
             Text(text)
-                .type(.body)
-                .lineSpacing(3)
+                .type(.body, leading: .prose)
                 .foregroundStyle(isDropped ? Palette.textSecondary : Palette.text)
                 .strikethrough(isDropped, color: Palette.textFaint)
                 .folded(to: mayFold ? Self.lines : nil, isOpen: isOpen) { hidesMore = $0 }
@@ -150,8 +149,7 @@ struct TriggerRow: View {
                     Blind {
                         if promptOpen, let prompt = state.prompt {
                             Text(prompt)
-                                .type(.subtitle)
-                                .lineSpacing(3)
+                                .type(.subtitle, leading: .prose)
                                 .foregroundStyle(Palette.textSecondary)
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
