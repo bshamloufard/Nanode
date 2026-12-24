@@ -14,6 +14,10 @@ workspace = true
 name = "nanode-control"
 path = "src/main.rs"
 
+[[bench]]
+name = "hot_path"
+harness = false
+
 [dependencies]
 nanode-proto = { path = "../nanode-proto" }
 nanode-sandbox = { path = "../nanode-sandbox" }
