@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::files;
 use crate::process::{self, Capture, Failure, Stdout};
 use crate::users::Runner;
 
@@ -54,24 +55,7 @@ pub fn write_here(request: &WriteFiles) -> std::io::Result<()> {
         let path = request.dir.join(&file.path);
         let parent = path.parent().unwrap_or(&request.dir);
         std::fs::create_dir_all(parent)?;
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let tmp = parent.join(format!(".{name}.{}", uuid::Uuid::new_v4()));
-        let result = (|| {
-            let mut out = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            out.write_all(file.text.as_bytes())?;
-            out.sync_all()?;
-            std::fs::rename(&tmp, &path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            result?;
-        }
+        files::replace(&path, 0o666, |out| out.write_all(file.text.as_bytes()))?;
     }
     Ok(())
 }

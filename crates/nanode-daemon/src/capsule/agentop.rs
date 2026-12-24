@@ -24,6 +24,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use super::archive::{self, PackRequest, UnpackRequest};
 use super::git::Git;
+use crate::files;
 use crate::process::Running;
 use crate::users::Runner;
 
@@ -350,27 +351,11 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
                 io::copy(input, &mut file)?;
                 file.sync_all()?;
             } else {
-                let parent = path.parent().unwrap_or(Path::new("/"));
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let tmp = parent.join(format!(".{name}.{}", uuid::Uuid::new_v4().simple()));
-                let result = (|| {
-                    let mut file = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(&tmp)?;
-                    io::copy(input, &mut file)?;
-                    file.set_permissions(std::fs::Permissions::from_mode(*mode))?;
-                    file.sync_all()?;
-                    std::fs::rename(&tmp, path)
-                })();
-                if result.is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                result?;
+                files::replace(path, 0o600, |file| {
+                    io::copy(input, file)?;
+                    // Exactly this mode, whatever the umask.
+                    file.set_permissions(std::fs::Permissions::from_mode(*mode))
+                })?;
             }
             answer(out, &json!({}))
         }

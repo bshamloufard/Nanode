@@ -1,7 +1,7 @@
 //! The daemon's files: the boot file it consumes, the session token it
 //! keeps, and its single-instance lock.
 
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,6 @@ use anyhow::Context;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt;
 use url::Url;
 use uuid::Uuid;
 
@@ -173,68 +172,52 @@ pub async fn save_control_url(home: &Path, url: &Url) -> io::Result<()> {
     write_private(&control_url_path(home), url.as_str().as_bytes()).await
 }
 
-/// Writes a root-only file (mode 0600) durably: to a new file beside it,
-/// synced, renamed over the old one, and the directory synced, so a daemon
-/// or machine that dies at any moment leaves either the old content or the
-/// new one, and never loses the rename.
+/// Writes a root-only file (mode 0600) durably, off the runtime's workers;
+/// see [`replace`].
 async fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::other("a private file needs a directory"))?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.{}", Uuid::new_v4()));
-    let result = async {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .await?;
-        file.write_all(bytes).await?;
-        file.sync_all().await?;
-        drop(file);
-        tokio::fs::rename(&tmp, path).await
-    }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return result;
-    }
-    // The rename is durable only once the directory entry is on disk.
-    tokio::fs::File::open(dir).await?.sync_all().await
+    let (path, bytes) = (path.to_owned(), bytes.to_owned());
+    tokio::task::spawn_blocking(move || write_atomic(&path, &bytes, 0o600)).await?
 }
 
-/// Writes a file durably and atomically with `mode`, blocking: to a new
-/// file beside it, synced, renamed over the old one, and the directory
-/// synced. For small files the daemon must not lose (`state.json`).
+/// Writes a small file the daemon must not lose (`state.json`), blocking;
+/// see [`replace`].
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
-    use std::io::Write;
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::other("a file needs a directory"))?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.{}", Uuid::new_v4()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
+    replace(path, mode, |file| file.write_all(bytes))
+}
+
+/// Replaces the file at `path` whole and durably: what `write` puts into a
+/// new file beside it (made with `mode`, less the umask) is synced, renamed
+/// over the old entry, and the directory synced. A process or machine that
+/// dies at any moment leaves either the old content or the new one, and
+/// never loses the rename; an old entry that is a symbolic link is
+/// replaced, not followed.
+pub fn replace(
+    path: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::other(format!(
+            "{} is not a file's path",
+            path.display()
+        )));
+    };
+    let tmp = dir.join(format!(".{}.{}", name.to_string_lossy(), Uuid::new_v4()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+        .and_then(|mut file| {
+            write(&mut file)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return result;
+        return written;
     }
+    // The rename is durable only once the directory entry is on disk.
     std::fs::File::open(dir)?.sync_all()
 }
 
@@ -306,6 +289,20 @@ mod tests {
         assert!(try_lock(home.path()).expect("lock").is_none());
         drop(first);
         assert!(try_lock(home.path()).expect("lock").is_some());
+    }
+
+    #[test]
+    fn a_replacement_that_fails_leaves_the_old_file_and_nothing_else() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("state.json");
+        write_atomic(&path, b"old", 0o600).expect("write");
+        let failed = replace(&path, 0o600, |file| {
+            file.write_all(b"half")?;
+            Err(io::Error::other("no more"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&path).expect("read"), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
     }
 
     #[tokio::test]
