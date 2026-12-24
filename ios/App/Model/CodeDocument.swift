@@ -1,4 +1,4 @@
-import SwiftUI
+import Foundation
 
 // Reading code: a file, a diff, an artifact's text. One reader for all of
 // them: a text view that scrolls down, on a page that scrolls sideways when
@@ -12,7 +12,7 @@ import SwiftUI
 // mark.
 
 /// What a line says, which picks its colours.
-nonisolated enum CodeTone: Sendable, Hashable {
+nonisolated enum CodeTone: Sendable, Hashable, CaseIterable {
     case plain
     /// A diff's line that stayed as it was.
     case context
@@ -41,33 +41,6 @@ extension CodeTone {
         switch self {
         case .context, .added, .removed, .command: true
         case .plain, .hunk, .header, .output: false
-        }
-    }
-
-    var foreground: Color {
-        switch self {
-        case .plain, .context, .added, .removed: Palette.textStrong
-        case .header, .command: Palette.text
-        case .hunk, .output: Palette.textTertiary
-        }
-    }
-
-    /// The colour of the line's sign ("+", "-"), where it has one.
-    var sign: Color? {
-        switch self {
-        case .added: Tone.done.color
-        case .removed: Tone.failed.color
-        case .command: Palette.textFaint
-        case .plain, .context, .hunk, .header, .output: nil
-        }
-    }
-
-    var background: Color? {
-        switch self {
-        case .plain, .context, .header, .command, .output: nil
-        case .added: Palette.rowAdded
-        case .removed: Palette.rowRemoved
-        case .hunk: Palette.card
         }
     }
 }
@@ -288,5 +261,29 @@ nonisolated struct CodeDocument: Sendable {
 
     func tone(ofLine line: Int) -> CodeTone {
         tones.indices.contains(line) ? tones[line] : .plain
+    }
+
+    /// How many of its first lines read and look just as `old`'s do, where
+    /// both are what commands printed: more of it leaves them as they were.
+    func linesKept(from old: CodeDocument) -> Int {
+        for one in [self, old] where one.numbered || one.tones.isEmpty || !one.spans.isEmpty || !one.headings.isEmpty { return 0 }
+        var a = text, b = old.text
+        // Lines that are whole in both: each ends in both with its newline.
+        var kept = a.withUTF8 { a in
+            b.withUTF8 { b in
+                var lines = 0, i = 0
+                let shared = min(a.count, b.count)
+                while i < shared, a[i] == b[i] {
+                    if a[i] == 0x0A { lines += 1 }
+                    i += 1
+                }
+                return lines
+            }
+        }
+        kept = zip(tones, old.tones).prefix(kept).prefix { $0 == $1 }.count
+        // A colour that came or went over the same words.
+        let inks = zip(inks, old.inks).prefix { $0 == $1 }.count
+        for one in [self, old] where inks < one.inks.count { kept = min(kept, one.line(at: one.inks[inks].location)) }
+        return kept
     }
 }

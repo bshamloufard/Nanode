@@ -4,7 +4,11 @@ import UIKit
 /// Draws a diff's row tints across the whole page, not only under the text.
 /// TextKit calls it on the main thread, where the text view sets it.
 nonisolated final class CodeLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
-    nonisolated(unsafe) var document: CodeDocument?
+    nonisolated(unsafe) var document: CodeDocument? {
+        didSet { hasTints = document?.tones.contains { tints[$0] != nil } ?? false }
+    }
+    /// Whether any row of it is tinted, for what is asked with every draw.
+    nonisolated(unsafe) private var hasTints = false
     /// Each tone's row tint.
     nonisolated(unsafe) var tints: [CodeTone: CGColor] = [:]
     /// How wide a row is drawn: the page, or the screen when it is wider.
@@ -28,8 +32,7 @@ nonisolated final class CodeLayoutManager: NSLayoutManager, NSLayoutManagerDeleg
 
     override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: CGPoint) {
         super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
-        guard let document, document.tones.contains(where: { self.tints[$0] != nil }),
-              let context = UIGraphicsGetCurrentContext() else { return }
+        guard let document, hasTints, let context = UIGraphicsGetCurrentContext() else { return }
         let width = pageWidth
         enumerateLineFragments(forGlyphRange: glyphsToShow) { rect, _, _, range, _ in
             let line = document.line(at: self.characterIndexForGlyph(at: range.location))
