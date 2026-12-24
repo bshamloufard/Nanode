@@ -151,12 +151,27 @@ impl Drop for Fixture {
                 .map(|s| s.sid)
                 .collect();
             let group = meta.pgid.filter(|g| signallable(*g));
-            for member in machine_members(group, &sessions) {
-                if signallable(member.pgrp) {
-                    let _ = killpg(Pid::from_raw(member.pgrp), Signal::SIGKILL);
-                }
+            end_all(group, &sessions);
+        }
+    }
+}
+
+/// Ends every process of a machine. One pass is not enough: a daemon that
+/// was just started puts its programs in groups of their own only after a
+/// moment, and one missed runs on after the test.
+fn end_all(group: Option<i32>, sessions: &[i32]) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let members = machine_members(group, sessions);
+        if members.is_empty() {
+            return;
+        }
+        for member in members {
+            if signallable(member.pgrp) {
+                let _ = killpg(Pid::from_raw(member.pgrp), Signal::SIGKILL);
             }
         }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
