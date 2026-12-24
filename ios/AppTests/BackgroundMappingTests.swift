@@ -347,13 +347,13 @@ struct TaskRowsTests {
     }
 
     @Test func durationsHaveATenthUnderTenSecondsAndHoursPastOne() {
-        #expect(ThreadMapper.taskDuration(400) == "0.4s")
-        #expect(ThreadMapper.taskDuration(5_000) == "5.0s")
-        #expect(ThreadMapper.taskDuration(9_960) == "9.9s")
-        #expect(ThreadMapper.taskDuration(42_000) == "42s")
-        #expect(ThreadMapper.taskDuration(223_706) == "3m 43s")
-        #expect(ThreadMapper.taskDuration(3_600_000) == "1h")
-        #expect(ThreadMapper.taskDuration(3_720_000) == "1h 2m")
+        #expect(Formats.taskDuration(400) == "0.4s")
+        #expect(Formats.taskDuration(5_000) == "5.0s")
+        #expect(Formats.taskDuration(9_960) == "9.9s")
+        #expect(Formats.taskDuration(42_000) == "42s")
+        #expect(Formats.taskDuration(223_706) == "3m 43s")
+        #expect(Formats.taskDuration(3_600_000) == "1h")
+        #expect(Formats.taskDuration(3_720_000) == "1h 2m")
     }
 
     @Test func runningOldestFirstEndedNewestFirst() {

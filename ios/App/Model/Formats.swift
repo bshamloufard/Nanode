@@ -1,7 +1,7 @@
 import Foundation
 
-/// The settings' figures, written for people, and the dollars typed into
-/// a budget read back as integers. Money stays in integer micro-dollars:
+/// Figures written for people, and the dollars typed into a budget read
+/// back as integers. Money stays in integer micro-dollars:
 /// no floating point touches a stored value.
 nonisolated enum Formats {
     // MARK: Money
@@ -129,6 +129,34 @@ nonisolated enum Formats {
         return String(format: "%d:%02d", s / 60, s % 60)
     }
 
+    /// How long a recording is: "0:07", "72:30".
+    static func recordingLength(_ seconds: Int64) -> String {
+        "\(seconds / 60):\(String(format: "%02d", Int(seconds % 60)))"
+    }
+
+    /// How long a turn or a helper took: "840ms", "42s", "3m 43s".
+    static func shortDuration(_ ms: Int64) -> String {
+        if ms < 1000 { return "\(ms)ms" }
+        let seconds = ms / 1000
+        if seconds < 60 { return "\(seconds)s" }
+        return "\(seconds / 60)m \(seconds % 60)s"
+    }
+
+    /// How long a task ran: "5.0s", "42s", "3m 43s", "1h 2m". A tenth under
+    /// ten seconds, where a test run's time matters to the tenth, and hours
+    /// for a long build or a server.
+    static func taskDuration(_ ms: Int64) -> String {
+        let ms = max(0, ms)
+        if ms < 10_000 {
+            let tenths = ms / 100
+            return "\(tenths / 10).\(tenths % 10)s"
+        }
+        let seconds = ms / 1000
+        if seconds < 3600 { return shortDuration(ms) }
+        let minutes = seconds % 3600 / 60
+        return minutes == 0 ? "\(seconds / 3600)h" : "\(seconds / 3600)h \(minutes)m"
+    }
+
     static func plural(_ n: Int64, _ word: String) -> String { "\(n) \(word)\(n == 1 ? "" : "s")" }
 
     /// "+38 −4": lines put in and taken out. A count of nothing is not said.
@@ -142,6 +170,17 @@ nonisolated enum Formats {
     /// "1.4 GB", "12 KB".
     static func bytes(_ n: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: max(0, n), countStyle: .file)
+    }
+
+    /// A file's size where a row has little room, in units of 1,024:
+    /// "840 B", "12 KB", "1.4 MB". The system's (`bytes`) counts in 1,000.
+    static func fileSize(_ bytes: Int64) -> String {
+        if bytes < 1024 { return "\(bytes) B" }
+        let kb = Double(bytes) / 1024
+        if kb < 1024 { return String(format: "%.0f KB", kb) }
+        let mb = kb / 1024
+        if mb < 1024 { return String(format: "%.1f MB", mb) }
+        return String(format: "%.1f GB", mb / 1024)
     }
 
     /// "1.2M tokens", "840 tokens".
@@ -176,6 +215,15 @@ nonisolated enum Formats {
         if seconds < 86_400 { return "\(plural(seconds / 3_600, "hour")) ago" }
         if seconds < 86_400 * 60 { return "\(plural(seconds / 86_400, "day")) ago" }
         return date.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    /// The same in a row of the thread list: "now", "4m", "2h", "3d".
+    static func shortAgo(_ date: Date, now: Date) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
+        if seconds < 60 { return "now" }
+        if seconds < 3600 { return "\(seconds / 60)m" }
+        if seconds < 86_400 { return "\(seconds / 3600)h" }
+        return "\(seconds / 86_400)d"
     }
 
     /// When something in a thread happened: "Today 2:05 PM", "Yesterday
