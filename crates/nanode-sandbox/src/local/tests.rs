@@ -4,11 +4,19 @@
 //! `crates/nanode-daemon/tests/provider_check_local.rs`.
 
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::time::Instant;
 use uuid::Uuid;
 
+use super::machine::*;
+use super::procs::*;
 use super::*;
-use crate::types::{sandbox_key, standard_labels};
+use crate::types::{EXEC_OUTPUT_CAP, sandbox_key, standard_labels};
 
 /// Generous: the machine running the tests may be busy.
 const DEADLINE: Duration = Duration::from_secs(30);
