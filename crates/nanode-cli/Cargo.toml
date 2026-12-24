@@ -37,5 +37,10 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 pty-process.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "stream"
+harness = false

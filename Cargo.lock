@@ -1561,6 +1561,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "criterion",
  "futures-util",
  "nanode-proto",
  "pty-process",
