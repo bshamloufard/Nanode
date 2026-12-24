@@ -22,6 +22,7 @@ struct Harness {
         api = APIClient(config: server.config, auth: auth, http: server.httpTransport, clock: clock)
         self.store = try store ?? Store()
         options.streamingInterval = .zero
+        options.readDelay = .zero
         configure(&options)
         try await auth.signIn(email: "dev@example.test", password: "pw-dev")
     }
@@ -771,19 +772,91 @@ struct Harness {
         await engine.start()
         try await h.waitLive(engine)
         for seq: Int64 in [3, 7, 5, 9, 2] { await engine.markRead(threadID: tid, seq: seq) }
-        try await eventually("read") {
-            h.server.httpTransport.requests.filter { $0.url?.path.hasSuffix("/read") == true }
-                .compactMap { $0.httpBody.flatMap { try? NanodeJSON.decode(MarkReadRequest.self, from: $0) }?.seq }
-                .last == 9
-        }
-        let seqs = h.server.httpTransport.requests.filter { $0.url?.path.hasSuffix("/read") == true }
-            .compactMap { $0.httpBody.flatMap { try? NanodeJSON.decode(MarkReadRequest.self, from: $0) }?.seq }
+        try await eventually("read") { h.server.reads.last == 9 }
+        let seqs = h.server.reads
         // Never backwards, never twice; a lower one after a higher is not sent.
         #expect(seqs == seqs.sorted() && Set(seqs).count == seqs.count)
         #expect(seqs.first == 3)
         await engine.markRead(threadID: tid, seq: 4)
         await settle()
-        #expect(h.server.httpTransport.requests.filter { $0.url?.path.hasSuffix("/read") == true }.count == seqs.count)
+        #expect(h.server.reads == seqs)
+        await engine.stop()
+    }
+
+    /// A turn of many events is one request a second, not one an event.
+    @Test func aReadPositionWaitsForAHigherOne() async throws {
+        let h = try await Harness { $0.readDelay = .seconds(1) }
+        let tid = h.server.addThread(events: 9)
+        let (engine, _) = h.engine()
+        await engine.start()
+        try await h.waitLive(engine)
+        for seq: Int64 in [3, 5, 7] { await engine.markRead(threadID: tid, seq: seq) }
+        try await eventually("the delay") { h.clock.deadlines.contains(.seconds(1)) }
+        await settle()
+        #expect(h.server.reads.isEmpty)
+        // The wait is not begun again by each one, or a busy thread would
+        // never be read.
+        h.clock.advance(by: .milliseconds(600))
+        await engine.markRead(threadID: tid, seq: 8)
+        h.clock.advance(by: .milliseconds(400))
+        try await eventually("the highest") { h.server.reads == [8] }
+        await engine.markRead(threadID: tid, seq: 9)
+        try await eventually("a second delay") { h.clock.deadlines.contains(.seconds(1)) }
+        #expect(h.server.reads == [8])
+        h.clock.advance(by: .seconds(1))
+        try await eventually("the last one") { h.server.reads == [8, 9] }
+        await engine.stop()
+    }
+
+    @Test func leavingSendsTheReadPositionAtOnce() async throws {
+        let h = try await Harness { $0.readDelay = .seconds(1) }
+        let closed = h.server.addThread(events: 4)
+        let open = h.server.addThread(events: 6)
+        let (engine, _) = h.engine()
+        await engine.open(closed)
+        await engine.start()
+        try await h.waitLive(engine, closed)
+        await engine.markRead(threadID: closed, seq: 4)
+        await engine.close(closed)
+        try await eventually("closing") { h.server.reads == [4] }
+        await engine.open(open)
+        await engine.markRead(threadID: open, seq: 6)
+        await engine.setForeground(false)
+        try await eventually("the background") { h.server.reads == [4, 6] }
+        await engine.stop()
+    }
+
+    /// With no way to the server, it goes with the next connection.
+    @Test func aReadPositionNotTakenGoesWithTheNextConnection() async throws {
+        let h = try await Harness { $0.readDelay = .seconds(1) }
+        let tid = h.server.addThread(events: 4)
+        h.server.update { $0.readFailures = 3 }
+        let (engine, _) = h.engine()
+        await engine.start()
+        try await h.waitLive(engine)
+        await engine.markRead(threadID: tid, seq: 4)
+        await engine.setForeground(false)
+        try await eventually("a first try") { h.server.reads == [4] }
+        await h.tick(3)
+        #expect(h.server.reads == [4, 4, 4])
+        await engine.setForeground(true)
+        try await eventually("taken") { h.server.reads == [4, 4, 4, 4] }
+        await engine.stop()
+    }
+
+    /// The list does not call a thread unread while its position waits.
+    @Test func aThreadReadHereIsReadInTheListAtOnce() async throws {
+        let h = try await Harness { $0.readDelay = .seconds(1) }
+        let tid = h.server.addThread(events: 4)
+        let (engine, updates) = h.engine()
+        await engine.start()
+        try await h.waitLive(engine)
+        #expect(await engine.currentThreads().first?.lastReadSeq == 0)
+        await engine.markRead(threadID: tid, seq: 4)
+        try await eventually("read") {
+            if case .threads(let list)? = updates.all.last { list.first?.lastReadSeq == 4 } else { false }
+        }
+        #expect(h.server.reads.isEmpty)
         await engine.stop()
     }
 }

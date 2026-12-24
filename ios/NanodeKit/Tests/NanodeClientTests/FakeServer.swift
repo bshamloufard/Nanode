@@ -176,6 +176,12 @@ final class FakeServer: Sendable {
         return event
     }
 
+    /// The positions of every `PUT …/read` that came, in order.
+    var reads: [Int64] {
+        httpTransport.requests.filter { $0.url?.path.hasSuffix("/read") == true }
+            .compactMap { $0.httpBody.flatMap { try? NanodeJSON.decode(MarkReadRequest.self, from: $0) }?.seq }
+    }
+
     func itemStarted(_ tid: UUIDString, _ itemID: String) {
         state.withLock { $0.openItems[tid, default: []].append(OpenItem(itemID: itemID, kind: .text, text: "")) }
         append(tid, "item.started", ["item": ["id": .string(itemID), "kind": "agent_message", "title": "Message", "text": ""]])

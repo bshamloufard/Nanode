@@ -303,10 +303,7 @@ extension Harness {
         let (engine, _) = h.engine()
         await engine.start()
         try await h.waitLive(engine)
-        @Sendable func reads() -> [Int64] {
-            h.server.httpTransport.requests.filter { $0.url?.path.hasSuffix("/read") == true }
-                .compactMap { $0.httpBody.flatMap { try? NanodeJSON.decode(MarkReadRequest.self, from: $0) }?.seq }
-        }
+        @Sendable func reads() -> [Int64] { h.server.reads }
         await engine.markRead(threadID: tid, seq: 5)
         try await eventually("first") { reads() == [5] }
         await h.tick(3)

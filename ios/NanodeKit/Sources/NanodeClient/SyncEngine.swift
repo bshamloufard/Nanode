@@ -18,6 +18,9 @@ public struct EngineOptions: Sendable {
     /// At most one streaming update per thread this often (30 a second).
     /// Zero: every delta at once.
     public var streamingInterval: Duration = .milliseconds(34)
+    /// How long a read position waits for a higher one before it is sent
+    /// (``SyncEngine/markRead(threadID:seq:)``). Zero: at once.
+    public var readDelay: Duration = .seconds(1)
     /// Events loaded into memory when a thread opens.
     public var openEventsLimit = 400
     /// Events per page of ``SyncEngine/loadOlder(_:)``.
@@ -86,11 +89,8 @@ public actor SyncEngine {
     private var sendAttempt = 0
     private var outboxRetry: (at: Duration, task: Task<Void, Never>)?
 
-    // How far threads are read, asked and sent.
-    private var pendingRead: [UUIDString: Int64] = [:]
-    private var readOut: [UUIDString: Int64] = [:]
-    private var readInFlight: Set<UUIDString> = []
-    private var readSent: [UUIDString: Int64] = [:]
+    /// How far threads are read; kept when one is closed.
+    private var reads: [UUIDString: ReadMark] = [:]
 
     // Lifecycle.
     private var started = false
@@ -206,6 +206,7 @@ public actor SyncEngine {
         authListener?.cancel()
         authListener = nil
         for open in openThreads.values { open.cancelTimers() }
+        for tid in reads.keys { reads[tid]?.cancelTimer() }
         outboxRetry?.task.cancel()
         outboxRetry = nil
         if ended == nil { setState(.idle) }
@@ -227,6 +228,7 @@ public actor SyncEngine {
             guard foreground else { return }
             foreground = false
             sendOp(.presence(Presence(state: .background)))
+            for tid in reads.keys { leaveRead(tid) }
             stopLoop(code: CloseCode.normal)
             if ended == nil { setState(.idle) }
             pumpOutbox()
@@ -597,6 +599,8 @@ public actor SyncEngine {
         }
         scheduleRefreshTimer()
         pumpOutbox()
+        // What was not taken before, or not sent.
+        for tid in reads.keys { sendRead(tid) }
     }
 
     func sendOp(_ message: ClientMessage) {
@@ -972,6 +976,8 @@ public actor SyncEngine {
         if listInFlight { removedDuringList.insert(tid) }
         let known = threads.removeValue(forKey: tid) != nil
         let wasOpen = letGo(tid) != nil
+        reads[tid]?.cancelTimer()
+        reads[tid] = nil
         let rows = keepOutbox ? [] : outbox.rows(of: tid)
         for row in rows { outbox.remove(row.clientMsgID) }
         do {
@@ -987,9 +993,13 @@ public actor SyncEngine {
 
     /// The thread list: the server's (archived included, `deleting` left
     /// out), and threads created here and not yet acknowledged, newest
-    /// activity first.
+    /// activity first. One read here is read, though the server may not
+    /// know it yet.
     public func currentThreads() -> [NanodeThread] {
         var all = threads
+        for (tid, mark) in reads {
+            if let known = all[tid]?.lastReadSeq, mark.highest > known { all[tid]?.lastReadSeq = mark.highest }
+        }
         for row in outbox.rows {
             guard case .createThread(let body) = row.kind, all[row.threadID] == nil else { continue }
             let title =
@@ -1047,6 +1057,7 @@ public actor SyncEngine {
         applyReplayed(open)
         letGo(tid)
         if live { sendOp(.unsubscribe(ThreadRef(threadID: tid))) }
+        leaveRead(tid)
     }
 
     /// Whether `open` is still the open thread of its id: one can be closed,
@@ -1419,41 +1430,74 @@ public actor SyncEngine {
     }
 
     /// Mark the thread read up to `seq` (`PUT …/read`), coalesced: the
-    /// highest `seq` asked wins and one request is out per thread.
+    /// highest `seq` asked within ``EngineOptions/readDelay`` wins and one
+    /// request is out per thread. Closing the thread and going to the
+    /// background send at once what still waits; what ``stop()`` finds
+    /// waiting goes with the next connection.
     public func markRead(threadID tid: UUIDString, seq: Int64) {
-        let done = Swift.max(
-            threads[tid]?.lastReadSeq ?? 0, readSent[tid] ?? 0, readOut[tid] ?? 0, pendingRead[tid] ?? 0)
-        if seq > done { pendingRead[tid] = seq }
-        // A `seq` left from a failure goes with the next call too.
-        guard pendingRead[tid] != nil, !readInFlight.contains(tid) else { return }
-        readInFlight.insert(tid)
-        Task { await self.flushReads(tid) }
+        let thread = threads[tid]
+        let known = thread?.lastReadSeq ?? 0
+        let before = max(known, reads[tid]?.highest ?? 0)
+        reads[tid, default: ReadMark()].ask(seq, known: known)
+        scheduleRead(tid)
+        // The list's unread mark goes now, not when the server answers.
+        if let last = thread?.lastSeq, before < last, seq >= last { emitThreads() }
     }
 
-    /// One request out per thread; a `seq` counts as sent only once the
-    /// server took it. A failure puts it back and tries again (three times,
-    /// with backoff), then waits for the next ``markRead(threadID:seq:)``.
-    private func flushReads(_ tid: UUIDString) async {
+    /// Send what waits after the delay. A `seq` left from a failure goes too.
+    private func scheduleRead(_ tid: UUIDString) {
+        guard let mark = reads[tid], mark.waiting != nil, !mark.isSending, mark.timer == nil else { return }
+        guard options.readDelay > .zero else {
+            sendRead(tid)
+            return
+        }
+        let clock = clock
+        let delay = options.readDelay
+        reads[tid]?.timer = Task {
+            do { try await clock.sleep(for: delay) } catch { return }
+            self.sendRead(tid)
+        }
+    }
+
+    /// Send what waits now. While a request is out, its end sees to it.
+    private func sendRead(_ tid: UUIDString) {
+        guard reads[tid]?.isSending == false, let seq = reads[tid]?.take() else { return }
+        reads[tid]?.isSending = true
+        Task { await self.sendRead(tid, seq) }
+    }
+
+    /// The thread, or the app, is left: what waits is sent now.
+    private func leaveRead(_ tid: UUIDString) {
+        reads[tid]?.isLeft = true
+        sendRead(tid)
+    }
+
+    /// A `seq` counts as sent only once the server took it. A failure puts it
+    /// back and tries again (three times, with backoff), then waits for the
+    /// next ``markRead(threadID:seq:)`` or connection.
+    private func sendRead(_ tid: UUIDString, _ first: Int64) async {
         var failed = 0
-        while let seq = pendingRead.removeValue(forKey: tid) {
-            readOut[tid] = seq
+        var next: Int64? = first
+        while let seq = next {
             do {
                 try await api.markRead(tid, seq: seq)
-                readOut[tid] = nil
-                readSent[tid] = Swift.max(readSent[tid] ?? 0, seq)
+                reads[tid]?.accepted()
                 failed = 0
+                guard reads[tid]?.isLeft == true else { break }
             } catch {
-                readOut[tid] = nil
                 let apiError = error as? APIError ?? .network(error)
                 emit(.failure(context: "threads.read", apiError))
-                if apiError.isPermanent { continue }
-                pendingRead[tid] = Swift.max(pendingRead[tid] ?? 0, seq)
-                failed += 1
-                guard failed < 3 else { break }
-                do { try await clock.sleep(for: backoff(failed - 1)) } catch { break }
+                reads[tid]?.refused(mayPass: !apiError.isPermanent)
+                if !apiError.isPermanent {
+                    failed += 1
+                    guard failed < 3 else { break }
+                    do { try await clock.sleep(for: backoff(failed - 1)) } catch { break }
+                }
             }
+            next = reads[tid]?.take()
         }
-        readInFlight.remove(tid)
+        reads[tid]?.isSending = false
+        if failed == 0 { scheduleRead(tid) }
     }
 
     /// Archive (or unarchive) a thread.
