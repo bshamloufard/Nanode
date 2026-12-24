@@ -1,6 +1,5 @@
 //! The local provider: each machine is a directory and a process group on
-//! this computer (`docs/specs/p0-local-and-check.md`, and "Local" in
-//! `docs/contracts/sandbox-provider.md`). There is no isolation whatsoever;
+//! this computer ("Local" in `docs/contracts/sandbox-provider.md`). There is no isolation whatsoever;
 //! it exists for development and tests.
 //!
 //! A machine is `<root>/<key>/`, holding `meta.json` (key, labels, state,
@@ -87,6 +86,8 @@
 
 mod exec;
 mod machine;
+#[cfg(target_os = "linux")]
+mod proc_stat;
 mod procs;
 mod proxy;
 mod run_log;
@@ -111,7 +112,7 @@ use self::machine::{
     Machine, Meta, StoredState, daemon_running, lock_file, remove_machine_dir, validate_name,
 };
 use self::procs::{
-    Procs, cont_procs, derive_state, kill_procs, live_group, machine_procs, our_sessions, stop_procs,
+    Procs, cont_procs, derive_state, kill_procs, live_group, machine_procs, running_group, stop_procs,
 };
 use self::start::end_sessions;
 use crate::types::{
@@ -342,23 +343,13 @@ impl SandboxProvider for LocalProvider {
         let machine = self.machine(sandbox)?;
         let _lock = machine.lock().await?;
         let mut meta = machine.read_meta().await?;
-        let pgid = match (meta.state, live_group(&meta).await) {
-            (StoredState::Running, Some(pgid)) => pgid,
-            _ => {
-                return Err(ProviderError::fatal(format!(
-                    "machine is not running (state {:?})",
-                    derive_state(&meta).await
-                )));
-            }
-        };
+        let pgid = running_group(&meta).await?;
         machine.write_boot_file(boot).await?;
         if daemon_running(&machine).await {
             tracing::info!(machine = %machine.name(), "daemon already running; boot file written");
             return Ok(());
         }
-        let spawned = self.spawn_daemon(&machine, &mut meta, pgid).await;
-        machine.write_meta(&meta).await?;
-        spawned
+        self.spawn_daemon(&machine, &mut meta, pgid).await
     }
 
     async fn get(&self, sandbox: &SandboxRef) -> Result<SandboxInfo, ProviderError> {
@@ -398,9 +389,7 @@ impl SandboxProvider for LocalProvider {
             // The machine stopped by itself; what its daemons left running
             // ends with it.
             end_sessions(&machine, &mut meta).await?;
-            meta.state = StoredState::Stopped;
-            meta.pgid = None;
-            meta.pgid_start = None;
+            meta.mark_stopped();
             machine.write_meta(&meta).await?;
             self.record_run(&sandbox.id, false).await?;
             return Ok(PauseKind::Disk);
@@ -411,11 +400,7 @@ impl SandboxProvider for LocalProvider {
         }
         // Repeated on a paused machine too, to catch a process that joined
         // the machine after the first signal.
-        let procs = Procs {
-            group: Some(pgid),
-            sessions: our_sessions(&meta).await,
-        };
-        if !stop_procs(&procs).await? {
+        if !stop_procs(&Procs::running(pgid, &meta).await).await? {
             tracing::warn!(machine = %machine.name(), pgid, "processes did not all stop in time");
             return Err(ProviderError::transient());
         }
@@ -440,20 +425,14 @@ impl SandboxProvider for LocalProvider {
         let outcome = match live {
             Some(pgid) => {
                 if meta.state == StoredState::Paused {
-                    let procs = Procs {
-                        group: Some(pgid),
-                        sessions: our_sessions(&meta).await,
-                    };
-                    cont_procs(&procs).await?;
+                    cont_procs(&Procs::running(pgid, &meta).await).await?;
                     meta.state = StoredState::Running;
                     machine.write_meta(&meta).await?;
                 }
                 if daemon_running(&machine).await {
                     ResumeOutcome::Memory
                 } else {
-                    let spawned = self.spawn_daemon(&machine, &mut meta, pgid).await;
-                    machine.write_meta(&meta).await?;
-                    spawned?;
+                    self.spawn_daemon(&machine, &mut meta, pgid).await?;
                     ResumeOutcome::Restarted
                 }
             }
@@ -465,9 +444,7 @@ impl SandboxProvider for LocalProvider {
                 meta.pgid = Some(pgid);
                 meta.pgid_start = start;
                 machine.write_meta(&meta).await?;
-                let spawned = self.spawn_daemon(&machine, &mut meta, pgid).await;
-                machine.write_meta(&meta).await?;
-                spawned?;
+                self.spawn_daemon(&machine, &mut meta, pgid).await?;
                 ResumeOutcome::Restarted
             }
         };
@@ -544,15 +521,7 @@ impl SandboxProvider for LocalProvider {
         let machine = self.machine(sandbox)?;
         let lock = machine.lock().await?;
         let meta = machine.read_meta().await?;
-        let pgid = match (meta.state, live_group(&meta).await) {
-            (StoredState::Running, Some(pgid)) => pgid,
-            _ => {
-                return Err(ProviderError::fatal(format!(
-                    "machine is not running (state {:?})",
-                    derive_state(&meta).await
-                )));
-            }
-        };
+        let pgid = running_group(&meta).await?;
         self.run_program(&machine, pgid, spec, lock).await
     }
 
@@ -603,9 +572,7 @@ impl ProviderCheckHooks for LocalProvider {
         let _lock = machine.lock().await?;
         let mut meta = machine.read_meta().await?;
         kill_procs(&machine_procs(&meta).await).await?;
-        meta.state = StoredState::Stopped;
-        meta.pgid = None;
-        meta.pgid_start = None;
+        meta.mark_stopped();
         meta.sessions.clear();
         machine.write_meta(&meta).await?;
         self.record_run(&sandbox.id, false).await?;

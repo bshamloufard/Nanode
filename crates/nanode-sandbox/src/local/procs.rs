@@ -11,6 +11,8 @@ use nix::unistd::Pid;
 use tokio::time::Instant;
 
 use super::machine::{Meta, Session, StoredState};
+#[cfg(target_os = "linux")]
+use super::proc_stat::ProcStat;
 use crate::types::{ProviderError, SandboxState};
 
 /// How long an operation waits for processes to stop, die or appear.
@@ -20,7 +22,7 @@ pub(super) const SETTLE_DEADLINE: Duration = Duration::from_secs(20);
 /// stopped again.
 const STOP_ATTEMPT: Duration = Duration::from_millis(500);
 
-/// How long `create` waits for a concurrent `create` of the same key.
+/// Between two looks at the machine's processes.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub(super) async fn derive_state(meta: &Meta) -> SandboxState {
@@ -51,6 +53,17 @@ pub(super) async fn live_group(meta: &Meta) -> Option<i32> {
     group_alive(pgid).await.then_some(pgid)
 }
 
+/// [`live_group`] of a machine that must be running.
+pub(super) async fn running_group(meta: &Meta) -> Result<i32, ProviderError> {
+    match (meta.state, live_group(meta).await) {
+        (StoredState::Running, Some(pgid)) => Ok(pgid),
+        _ => Err(ProviderError::fatal(format!(
+            "machine is not running (state {:?})",
+            derive_state(meta).await
+        ))),
+    }
+}
+
 /// Whether `pgid` may be signalled at all: not init's, not a whole-system
 /// id, and not the group of this very process.
 pub(super) fn signallable(pgid: i32) -> bool {
@@ -62,13 +75,11 @@ fn is_our_group(pgid: i32, start: Option<u64>) -> bool {
     if !signallable(pgid) {
         return false;
     }
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pgid}/stat")) else {
+    let Some(leader) = ProcStat::read(pgid) else {
         // The leader is gone (see the module doc's known limits).
         return false;
     };
-    matches!(parse_stat(&stat), Some((_, pgrp)) if pgrp == pgid)
-        && start.is_some()
-        && parse_start_time(&stat) == start
+    leader.group == pgid && start.is_some() && leader.start == start
 }
 
 /// Without `/proc` the leader's start time cannot be read.
@@ -81,10 +92,10 @@ fn is_our_group(pgid: i32, _start: Option<u64>) -> bool {
 pub(super) async fn leader_start_time(pid: i32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let stat = tokio::fs::read_to_string(format!("/proc/{pid}/stat"))
+        tokio::task::spawn_blocking(move || ProcStat::read(pid))
             .await
-            .ok()?;
-        parse_start_time(&stat)
+            .ok()??
+            .start
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -96,8 +107,7 @@ pub(super) async fn leader_start_time(pid: i32) -> Option<u64> {
 /// The provider's own session, which is never signalled.
 #[cfg(target_os = "linux")]
 pub(super) fn own_session() -> Option<i32> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    parse_session(&stat)
+    ProcStat::own().map(|me| me.session)
 }
 
 /// Whether `session` is still the one a daemon was started in: an id above
@@ -109,10 +119,7 @@ pub(super) fn is_our_session(session: Session) -> bool {
     if sid <= 1 || Some(sid) == own_session() {
         return false;
     }
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{sid}/stat")) else {
-        return false;
-    };
-    parse_session(&stat) == Some(sid) && parse_start_time(&stat) == Some(session.start)
+    ProcStat::read(sid).is_some_and(|leader| leader.session == sid && leader.start == Some(session.start))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -175,6 +182,14 @@ pub(super) struct Procs {
 }
 
 impl Procs {
+    /// Those of a machine whose group `pgid` was just seen alive.
+    pub(super) async fn running(pgid: i32, meta: &Meta) -> Self {
+        Self {
+            group: Some(pgid),
+            sessions: our_sessions(meta).await,
+        }
+    }
+
     /// Their live members.
     pub(super) async fn members(&self) -> Vec<Member> {
         if self.group.is_none() && self.sessions.is_empty() {
@@ -289,49 +304,31 @@ where
 }
 
 /// Whether any process of the group is alive (a zombie is not).
+#[cfg(target_os = "linux")]
 pub(super) async fn group_alive(pgid: i32) -> bool {
-    !group_members(pgid).await.is_empty()
+    tokio::task::spawn_blocking(move || !group_members(pgid).is_empty())
+        .await
+        .unwrap_or(false)
+}
+
+/// Without `/proc`, a group is alive while it can be signalled.
+#[cfg(not(target_os = "linux"))]
+pub(super) async fn group_alive(pgid: i32) -> bool {
+    killpg(Pid::from_raw(pgid), None).is_ok()
+}
+
+/// The live processes of a group.
+#[cfg(target_os = "linux")]
+pub(super) fn group_members(pgid: i32) -> Vec<ProcStat> {
+    let mut members = ProcStat::all_live();
+    members.retain(|p| p.group == pgid);
+    members
 }
 
 /// Whether every live process of the group is stopped.
 #[cfg(test)]
-pub(super) async fn group_stopped(pgid: i32) -> bool {
-    group_members(pgid)
-        .await
-        .iter()
-        .all(|(_, state)| matches!(state, 'T' | 't'))
-}
-
-/// The live processes of a group with their state letter from `/proc`.
-#[cfg(target_os = "linux")]
-async fn group_members(pgid: i32) -> Vec<(i32, char)> {
-    tokio::task::spawn_blocking(move || proc_group_members(pgid))
-        .await
-        .unwrap_or_default()
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn proc_group_members(pgid: i32) -> Vec<(i32, char)> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let mut members = Vec::new();
-    for entry in entries.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
-            continue;
-        };
-        // Gone between listing and reading: skip.
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        if let Some((state, pgrp)) = parse_stat(&stat)
-            && pgrp == pgid
-            && !matches!(state, 'Z' | 'X' | 'x')
-        {
-            members.push((pid, state));
-        }
-    }
-    members
+pub(super) fn group_stopped(pgid: i32) -> bool {
+    group_members(pgid).iter().all(|p| is_stopped(p.state))
 }
 
 /// The live processes in group `group` or in one of `sessions`, every
@@ -340,103 +337,40 @@ pub(super) fn proc_group_members(pgid: i32) -> Vec<(i32, char)> {
 #[cfg(target_os = "linux")]
 pub(super) fn machine_members(group: Option<i32>, sessions: &[i32]) -> Vec<Member> {
     use std::collections::{HashMap, HashSet};
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    // Every live process: (member, parent, session).
-    let mut all: Vec<(Member, i32, i32)> = Vec::new();
-    for entry in entries.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
-            continue;
-        };
-        // Gone between listing and reading: skip.
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        let (Some((state, pgrp)), Some(ppid), Some(sid)) =
-            (parse_stat(&stat), parse_parent(&stat), parse_session(&stat))
-        else {
-            continue;
-        };
-        if !matches!(state, 'Z' | 'X' | 'x') {
-            all.push((Member { pid, state, pgrp }, ppid, sid));
-        }
-    }
+    let all = ProcStat::all_live();
     let mut children: HashMap<i32, Vec<usize>> = HashMap::new();
     let mut in_session: HashMap<i32, Vec<usize>> = HashMap::new();
-    for (i, (_, ppid, sid)) in all.iter().enumerate() {
-        children.entry(*ppid).or_default().push(i);
-        in_session.entry(*sid).or_default().push(i);
+    for (i, process) in all.iter().enumerate() {
+        children.entry(process.parent).or_default().push(i);
+        in_session.entry(process.session).or_default().push(i);
     }
     let mut todo: Vec<usize> = (0..all.len())
-        .filter(|&i| Some(all[i].0.pgrp) == group || sessions.contains(&all[i].2))
+        .filter(|&i| Some(all[i].group) == group || sessions.contains(&all[i].session))
         .collect();
     let mut found: HashSet<usize> = HashSet::new();
     while let Some(i) = todo.pop() {
         if !found.insert(i) {
             continue;
         }
-        let (member, _, sid) = all[i];
-        todo.extend(children.get(&member.pid).into_iter().flatten().copied());
-        if sid == member.pid {
-            todo.extend(in_session.get(&sid).into_iter().flatten().copied());
+        let process = all[i];
+        todo.extend(children.get(&process.pid).into_iter().flatten().copied());
+        if process.session == process.pid {
+            todo.extend(in_session.get(&process.pid).into_iter().flatten().copied());
         }
     }
     let me = i32::try_from(std::process::id()).unwrap_or(-1);
     let mut members: Vec<Member> = found
         .into_iter()
-        .map(|i| all[i].0)
+        .map(|i| Member {
+            pid: all[i].pid,
+            state: all[i].state,
+            pgrp: all[i].group,
+        })
         // Never the provider itself or a group it may not signal.
         .filter(|m| m.pid > 1 && m.pid != me && signallable(m.pgrp))
         .collect();
     members.sort_unstable_by_key(|m| m.pid);
     members
-}
-
-/// Field 4 (`ppid`) of a `/proc/<pid>/stat` line.
-#[cfg(target_os = "linux")]
-fn parse_parent(stat: &str) -> Option<i32> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(1)?.parse().ok()
-}
-
-/// Field 6 (`session`) of a `/proc/<pid>/stat` line.
-#[cfg(target_os = "linux")]
-pub(super) fn parse_session(stat: &str) -> Option<i32> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    // State, parent, group, session.
-    rest.split_whitespace().nth(3)?.parse().ok()
-}
-
-/// The state letter and process group from a `/proc/<pid>/stat` line. The
-/// command name is in parentheses and may contain anything, so fields are
-/// counted from the last `)`.
-#[cfg(target_os = "linux")]
-pub(super) fn parse_stat(stat: &str) -> Option<(char, i32)> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    let mut fields = rest.split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    let _ppid = fields.next()?;
-    let pgrp = fields.next()?.parse().ok()?;
-    Some((state, pgrp))
-}
-
-/// Field 22 (`starttime`) of a `/proc/<pid>/stat` line.
-#[cfg(target_os = "linux")]
-pub(super) fn parse_start_time(stat: &str) -> Option<u64> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    // Fields 3.. follow the name; field 22 is the 20th of them.
-    rest.split_whitespace().nth(19)?.parse().ok()
-}
-
-/// Without `/proc`, a group is alive while it can be signalled, and its
-/// stopped state cannot be observed.
-#[cfg(not(target_os = "linux"))]
-async fn group_members(pgid: i32) -> Vec<(i32, char)> {
-    match killpg(Pid::from_raw(pgid), None) {
-        Ok(()) => vec![(pgid, 'T')],
-        Err(_) => Vec::new(),
-    }
 }
 
 /// Without `/proc`, sessions are not used (the daemon joins the machine's

@@ -41,6 +41,15 @@ pub(super) struct Meta {
     pub(super) sessions: Vec<Session>,
 }
 
+impl Meta {
+    /// The machine is stopped: no process group stands for it any more.
+    pub(super) fn mark_stopped(&mut self) {
+        self.state = StoredState::Stopped;
+        self.pgid = None;
+        self.pgid_start = None;
+    }
+}
+
 /// A daemon's session: its id (its placeholder leader's process id) and
 /// the leader's start time, to tell it from a later session with that id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

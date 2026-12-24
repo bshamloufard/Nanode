@@ -1,6 +1,5 @@
-//! The Daytona v0 adapter (`provider = "daytona"`). See
-//! `docs/specs/p0-daytona.md` and the "Daytona v0" section of
-//! `docs/contracts/sandbox-provider.md`.
+//! The Daytona v0 adapter (`provider = "daytona"`). See the "Daytona v0"
+//! section of `docs/contracts/sandbox-provider.md`.
 //!
 //! Plain `reqwest` with rustls against Daytona's REST API; no vendor SDK.
 //! The adapter holds configuration and an HTTP client and nothing else:
@@ -80,7 +79,7 @@ pub const RESERVED_PORTS: [u16; 4] = [2280, 22220, 22222, 33333];
 /// with its firewall (`NANODE_FIREWALL_CLOSED_PORTS`); root and the
 /// sandbox's own user, which the adapter drives the machine as, still reach
 /// them.
-pub const AGENT_CLOSED_PORTS: [u16; 4] = [2280, 22220, 22222, 33333];
+pub const AGENT_CLOSED_PORTS: [u16; 4] = RESERVED_PORTS;
 
 /// The longest auto-archive interval Daytona takes, in minutes (30 days).
 /// A container's auto-archive cannot be turned off: `0` asks for this

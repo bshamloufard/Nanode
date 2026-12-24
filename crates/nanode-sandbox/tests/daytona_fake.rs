@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nanode_fakes::daytona::{FakeDaytona, FakeDaytonaConfig, Fault};
+use nanode_fakes::wait::eventually;
 use nanode_sandbox::daytona::{DaytonaConfig, DaytonaProvider, Deadlines, SandboxClass};
 use nanode_sandbox::{
     BOOT_FILE_PATH, BootFile, ExecSpec, Isolation, PauseKind, ProviderCheckHooks, ProviderError,
@@ -129,13 +130,32 @@ fn exec(argv: &[&str], user: Option<&str>) -> ExecSpec {
     }
 }
 
-/// Polls `check` until it holds, for at most 30 seconds.
-async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !check() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+/// How long a test waits for something the sandbox does in its own time.
+const LIMIT: Duration = Duration::from_secs(30);
+
+/// Waits until the stand-in daemon has started `times` times in all.
+async fn daemon_started(env: &Env, sb: &SandboxRef, times: usize) {
+    eventually(
+        &format!("start {times} of the stand-in daemon"),
+        LIMIT,
+        async || {
+            env.fake
+                .host_path(&sb.id, "/var/lib/nanode/stand-in-daemon.log")
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .is_some_and(|s| s.lines().count() == times)
+        },
+    )
+    .await;
+}
+
+/// Waits until process `pid` has died.
+async fn process_died(pid: u32) {
+    eventually(
+        "the process to die with the machine",
+        LIMIT,
+        async || !matches!(proc_state(pid), Some(s) if s != 'Z'),
+    )
+    .await;
 }
 
 /// The single-letter state of a process in `/proc`, if it exists.
@@ -370,36 +390,20 @@ async fn stop_then_resume_reports_restarted_and_starts_the_daemon_again_fake_onl
     let env = Env::new().await;
     let sb = env.create().await;
     env.p.start_daemon(&sb, &boot()).await.expect("start daemon");
-    eventually("the stand-in daemon to run", || {
-        env.fake
-            .host_path(&sb.id, "/var/lib/nanode/stand-in-daemon.log")
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .is_some_and(|s| s.lines().count() == 1)
-    })
-    .await;
+    daemon_started(&env, &sb, 1).await;
     let (_, pid) = env.sh(&sb, "sleep 1000 >/dev/null 2>&1 & echo $!").await;
     let pid: u32 = pid.trim().parse().expect("pid");
 
     env.p.force_stop(&sb).await.expect("force stop");
     assert_eq!(env.p.get(&sb).await.expect("get").state, SandboxState::Stopped);
-    eventually(
-        "the process to die with the machine",
-        || !matches!(proc_state(pid), Some(s) if s != 'Z'),
-    )
-    .await;
+    process_died(pid).await;
 
     let fresh = boot();
     assert_eq!(env.p.resume(&sb, &fresh).await, Ok(ResumeOutcome::Restarted));
     assert_eq!(env.p.get(&sb).await.expect("get").state, SandboxState::Running);
     assert_eq!(live_daemons(&env.fake, &sb.id), 1);
     assert_eq!(env.fake.count("session_exec"), 2);
-    eventually("the daemon to run again", || {
-        env.fake
-            .host_path(&sb.id, "/var/lib/nanode/stand-in-daemon.log")
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .is_some_and(|s| s.lines().count() == 2)
-    })
-    .await;
+    daemon_started(&env, &sb, 2).await;
     let written =
         std::fs::read(env.fake.host_path(&sb.id, BOOT_FILE_PATH).expect("path")).expect("boot file");
     let written: BootFile = serde_json::from_slice(&written).expect("boot json");
@@ -1144,13 +1148,7 @@ async fn a_container_is_stopped_for_pause_and_restarted_on_resume_fake_only() {
     let env = container_env().await;
     let sb = env.p.create(&spec("container")).await.expect("create");
     env.p.start_daemon(&sb, &boot()).await.expect("start daemon");
-    eventually("the stand-in daemon to run", || {
-        env.fake
-            .host_path(&sb.id, "/var/lib/nanode/stand-in-daemon.log")
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .is_some_and(|s| s.lines().count() == 1)
-    })
-    .await;
+    daemon_started(&env, &sb, 1).await;
     let (code, _) = env.sh(&sb, "echo kept > marker.txt").await;
     assert_eq!(code, 0);
     let (_, pid) = env.sh(&sb, "sleep 1000 >/dev/null 2>&1 & echo $!").await;
@@ -1164,11 +1162,7 @@ async fn a_container_is_stopped_for_pause_and_restarted_on_resume_fake_only() {
     );
     assert_eq!(env.fake.count("stop"), 1);
     assert_eq!(env.p.get(&sb).await.expect("get").state, SandboxState::Stopped);
-    eventually(
-        "the process to die with the stop",
-        || !matches!(proc_state(pid), Some(s) if s != 'Z'),
-    )
-    .await;
+    process_died(pid).await;
     // Idempotent: a stopped container is left as it is.
     assert_eq!(env.p.pause(&sb).await, Ok(PauseKind::Disk));
     assert_eq!(env.fake.count("stop"), 1);
@@ -1188,13 +1182,7 @@ async fn a_container_is_stopped_for_pause_and_restarted_on_resume_fake_only() {
     assert_eq!((code, text.trim()), (0, "kept"));
     assert_eq!(live_daemons(&env.fake, &sb.id), 1);
     assert_eq!(env.fake.count("session_exec"), 2);
-    eventually("the daemon to run again", || {
-        env.fake
-            .host_path(&sb.id, "/var/lib/nanode/stand-in-daemon.log")
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .is_some_and(|s| s.lines().count() == 2)
-    })
-    .await;
+    daemon_started(&env, &sb, 2).await;
     let written =
         std::fs::read(env.fake.host_path(&sb.id, BOOT_FILE_PATH).expect("path")).expect("boot file");
     let written: BootFile = serde_json::from_slice(&written).expect("boot json");

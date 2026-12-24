@@ -7,9 +7,9 @@ use std::process::Stdio;
 use tokio::process::Command;
 
 use super::machine::{Machine, Meta, Session};
-use super::procs::{
-    Procs, SETTLE_DEADLINE, kill_procs, leader_start_time, our_sessions, parse_session, wait_until,
-};
+#[cfg(target_os = "linux")]
+use super::proc_stat::ProcStat;
+use super::procs::{Procs, SETTLE_DEADLINE, kill_procs, leader_start_time, our_sessions, wait_until};
 use super::{LocalProvider, io_fatal};
 use crate::types::ProviderError;
 
@@ -50,9 +50,10 @@ impl LocalProvider {
     }
 
     /// Starts the daemon, in a session of its own where `setsid` exists
-    /// (see the module doc), and records that session in `meta` (the caller
-    /// writes it). Sessions of earlier daemons with nothing but their
-    /// placeholder left are ended and forgotten first.
+    /// (see the module doc), and records that session. Sessions of earlier
+    /// daemons with nothing but their placeholder left are ended and
+    /// forgotten first, which is recorded even when the daemon does not
+    /// start.
     pub(super) async fn spawn_daemon(
         &self,
         machine: &Machine,
@@ -60,6 +61,17 @@ impl LocalProvider {
         pgid: i32,
     ) -> Result<(), ProviderError> {
         prune_sessions(meta).await;
+        let spawned = self.spawn_daemon_process(machine, meta, pgid).await;
+        machine.write_meta(meta).await?;
+        spawned
+    }
+
+    async fn spawn_daemon_process(
+        &self,
+        machine: &Machine,
+        meta: &mut Meta,
+        pgid: i32,
+    ) -> Result<(), ProviderError> {
         let log = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -69,11 +81,8 @@ impl LocalProvider {
             .map_err(|e| io_fatal("opening daemon.log", e))?
             .into_std()
             .await;
-        let log_err = log.try_clone().map_err(|e| io_fatal("opening daemon.log", e))?;
         #[cfg(target_os = "linux")]
         {
-            let log_out = log.try_clone().map_err(|e| io_fatal("opening daemon.log", e))?;
-            let log_err = log.try_clone().map_err(|e| io_fatal("opening daemon.log", e))?;
             // The child is not a group leader, so `setsid` makes it a
             // session's leader without forking: its id is the session's.
             let mut cmd = Command::new("setsid");
@@ -83,7 +92,7 @@ impl LocalProvider {
                 .arg(&self.config.daemon_bin)
                 .arg("--boot-file")
                 .arg(machine.boot_file());
-            self.daemon_command(&mut cmd, machine, log_out, log_err);
+            self.daemon_command(&mut cmd, machine, &log)?;
             match cmd.spawn() {
                 Ok(child) => {
                     let sid = child
@@ -95,11 +104,7 @@ impl LocalProvider {
                     // Until `setsid` has run, the child is in the provider's
                     // own session, out of reach of `pause`.
                     let led = wait_until(SETTLE_DEADLINE, || async move {
-                        tokio::fs::read_to_string(format!("/proc/{sid}/stat"))
-                            .await
-                            .ok()
-                            .and_then(|stat| parse_session(&stat))
-                            == Some(sid)
+                        ProcStat::read(sid).is_some_and(|p| p.session == sid)
                     })
                     .await;
                     drop(child);
@@ -122,7 +127,7 @@ impl LocalProvider {
         }
         let mut cmd = Command::new(&self.config.daemon_bin);
         cmd.arg("--boot-file").arg(machine.boot_file());
-        self.daemon_command(&mut cmd, machine, log, log_err);
+        self.daemon_command(&mut cmd, machine, &log)?;
         cmd.process_group(pgid);
         let child = cmd.spawn().map_err(|e| {
             ProviderError::fatal(format!(
@@ -140,9 +145,13 @@ impl LocalProvider {
         &self,
         cmd: &mut Command,
         machine: &Machine,
-        log: std::fs::File,
-        log_err: std::fs::File,
-    ) {
+        log: &std::fs::File,
+    ) -> Result<(), ProviderError> {
+        let output = || {
+            log.try_clone()
+                .map(Stdio::from)
+                .map_err(|e| io_fatal("opening daemon.log", e))
+        };
         cmd.current_dir(machine.workspace())
             .env_clear()
             .envs(self.base_env(machine))
@@ -165,8 +174,9 @@ impl LocalProvider {
                     .map(|u| ("NANODE_AGENT_USER", u.as_str())),
             )
             .stdin(Stdio::null())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(log_err));
+            .stdout(output()?)
+            .stderr(output()?);
+        Ok(())
     }
 }
 

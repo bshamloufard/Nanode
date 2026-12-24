@@ -14,6 +14,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::machine::*;
+use super::proc_stat::ProcStat;
 use super::procs::*;
 use super::*;
 use crate::types::{EXEC_OUTPUT_CAP, sandbox_key, standard_labels};
@@ -114,12 +115,10 @@ impl Fixture {
             if !environ.split(|b| *b == 0).any(|kv| kv == home.as_bytes()) {
                 continue;
             }
-            if let Some((state, _)) = std::fs::read_to_string(entry.path().join("stat"))
-                .ok()
-                .and_then(|stat| parse_stat(&stat))
-                && !matches!(state, 'Z' | 'X' | 'x')
+            if let Some(process) = ProcStat::read(pid)
+                && !matches!(process.state, 'Z' | 'X' | 'x')
             {
-                found.push((pid, state));
+                found.push((pid, process.state));
             }
         }
         found
@@ -265,10 +264,7 @@ async fn pause_stops_every_process_and_resume_continues_them() {
         SandboxState::Paused
     );
     let pgid = fx.pgid(&m);
-    assert!(
-        group_stopped(pgid).await,
-        "pause returns once every process is stopped"
-    );
+    assert!(group_stopped(pgid), "pause returns once every process is stopped");
     let frozen = fx.counter_len(&m);
 
     // `exec` never resumes a machine.
@@ -317,7 +313,7 @@ async fn exec_on_a_paused_machine_fails_and_leaves_it_paused() {
         fx.provider.get(&m).await.expect("get").state,
         SandboxState::Paused
     );
-    assert!(group_stopped(fx.pgid(&m)).await);
+    assert!(group_stopped(fx.pgid(&m)));
     assert!(!fx.machine_dir(&m).join("workspace/ran.txt").exists());
 }
 
@@ -574,10 +570,7 @@ async fn destroy_leaves_no_process_behind() {
     let home = fx.home_processes(&m);
     assert!(home.len() >= 3, "the placeholders and the daemon: {home:?}");
     fx.provider.destroy(&m).await.expect("destroy");
-    assert!(
-        proc_group_members(pgid).is_empty(),
-        "no process is left in the group"
-    );
+    assert!(group_members(pgid).is_empty(), "no process is left in the group");
     assert_eq!(fx.home_processes(&m), [], "no process of the machine is left");
     assert!(!fx.machine_dir(&m).exists());
     assert_eq!(fx.provider.get(&m).await, Err(ProviderError::NotFound));
@@ -739,8 +732,9 @@ async fn init_and_the_providers_own_group_are_never_signalled() {
 #[test]
 fn start_times_parse() {
     let stat = "7 (a) b) S 1 7 7 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 123456 2000000 100";
-    assert_eq!(parse_start_time(stat), Some(123_456));
-    assert_eq!(parse_start_time("7 (x) S 1"), None);
+    assert_eq!(ProcStat::parse(stat).expect("a stat line").start, Some(123_456));
+    let cut = ProcStat::parse("7 (x) S 1 7 7 0 -1").expect("the start of a stat line");
+    assert_eq!(cut.start, None);
 }
 
 #[tokio::test]
@@ -774,9 +768,11 @@ async fn bad_names_and_foreign_refs_are_refused() {
 
 #[test]
 fn stat_lines_parse_with_odd_command_names() {
-    assert_eq!(parse_stat("42 (a) b) T 1 77 77 0"), Some(('T', 77)));
-    assert_eq!(parse_stat("7 (sleep) S 1 7 7 0 -1"), Some(('S', 7)));
-    assert_eq!(parse_stat("garbage"), None);
+    let odd = ProcStat::parse("42 (a) b) T 1 77 77 0").expect("a stat line");
+    assert_eq!((odd.pid, odd.state, odd.group), (42, 'T', 77));
+    let plain = ProcStat::parse("7 (sleep) S 1 7 7 0 -1").expect("a stat line");
+    assert_eq!((plain.pid, plain.state, plain.group), (7, 'S', 7));
+    assert_eq!(ProcStat::parse("garbage"), None);
 }
 
 /// A daemon whose programs run in process groups of their own, as the
@@ -809,10 +805,7 @@ async fn a_daemons_programs_in_groups_of_their_own_are_paused_resumed_and_ended(
     let groups: Vec<i32> = fx
         .home_processes(&m)
         .iter()
-        .filter_map(|(pid, _)| {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            parse_stat(&stat).map(|(_, pgrp)| pgrp)
-        })
+        .filter_map(|(pid, _)| ProcStat::read(*pid).map(|p| p.group))
         .collect();
     assert!(
         groups.iter().filter(|g| **g != pgid).count() >= 3,
@@ -910,7 +903,7 @@ async fn a_terminal_in_a_session_made_later_is_paused_resumed_and_ended() {
     let sessions: Vec<i32> = fx
         .home_processes(&m)
         .iter()
-        .filter_map(|(pid, _)| parse_session(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?))
+        .filter_map(|(pid, _)| ProcStat::read(*pid).map(|p| p.session))
         .collect();
     assert!(
         sessions.iter().any(|s| !recorded.contains(s)),
@@ -948,7 +941,7 @@ fn a_machines_processes_hold_what_is_below_them_and_the_sessions_they_lead() {
     let pid = i32::try_from(child.id()).expect("pid");
     let mut found = Vec::new();
     for _ in 0..200 {
-        let me = parse_session(&std::fs::read_to_string("/proc/self/stat").expect("stat")).expect("session");
+        let me = own_session().expect("session");
         // Seeded with this process's own session: the provider's own
         // process and group are left out, what is below is found.
         found = machine_members(None, &[me]);
@@ -996,10 +989,7 @@ async fn a_session_with_only_its_placeholder_left_is_ended_at_the_next_start() {
     assert_ne!(sessions[0], first);
     assert!(
         wait_until(DEADLINE, || async {
-            std::fs::read_to_string(format!("/proc/{}/stat", first.sid))
-                .ok()
-                .and_then(|stat| parse_stat(&stat))
-                .is_none_or(|(state, _)| matches!(state, 'Z' | 'X'))
+            ProcStat::read(first.sid).is_none_or(|p| matches!(p.state, 'Z' | 'X'))
         })
         .await,
         "the old placeholder was ended"
@@ -1043,8 +1033,9 @@ async fn a_session_not_the_providers_is_never_signalled() {
 
 #[test]
 fn sessions_parse() {
-    assert_eq!(parse_session("42 (a) b) T 1 77 78 0"), Some(78));
-    assert_eq!(parse_session("7 (x) S 1"), None);
+    let stat = ProcStat::parse("42 (a) b) T 1 77 78 0").expect("a stat line");
+    assert_eq!(stat.session, 78);
+    assert_eq!(ProcStat::parse("7 (x) S 1"), None);
 }
 
 /// The keys and changes of the run log, in order.
