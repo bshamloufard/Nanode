@@ -171,7 +171,7 @@ nonisolated struct MachineRows: Sendable, Equatable {
         }
         // The screen does not grow like this: it turns.
         let grows = up && hold.row != MachineRow.screen.rawValue && gaps[hold.row] > 0.999
-        return (gaps, min(1, max(0, hold.whole + ((grows ? left * room : 0) - back) / fall)))
+        return (gaps, (hold.whole + ((grows ? left * room : 0) - back) / fall).unit)
     }
 
     private static func widest(_ shares: [CGFloat]) -> MachineRow {

@@ -181,14 +181,14 @@ final class ThreadPage {
     func look(_ kind: Part.Kind, of row: TimelineRowState) -> Look? {
         let open = row.run.map { folding.share(.run($0)) } ?? 1
         var look = Look()
-        if row.folds { look = Look(share: smooth(0.2, 1, open), sharpness: smooth(0.26, 0.5, open)) }
+        if row.folds { look = Look(share: open.smooth(0.2, 1), sharpness: open.smooth(0.26, 0.5)) }
         switch kind {
         case .summary:
             guard row.summary != nil else { return nil }
-            look = Look(share: 1 - look.share, sharpness: 1 - smooth(0, 0.24, open))
+            look = Look(share: 1 - look.share, sharpness: 1 - open.smooth(0, 0.24))
             look.gap = row.foldedGap * look.share
         case .story:
-            look.gap = row.folds ? row.gap * look.share : row.foldedGap + (row.gap - row.foldedGap) * smooth(0.2, 1, open)
+            look.gap = row.folds ? row.gap * look.share : row.foldedGap + (row.gap - row.foldedGap) * open.smooth(0.2, 1)
         case .steps:
             guard case .entry(.work(let work)) = row.content else { return nil }
             if !work.isLive { look.share *= folding.share(.stretch(work.id)) }
@@ -239,12 +239,6 @@ extension ThreadPage: FoldingPage {
         isPinched = false
         hold.letGo()
     }
-}
-
-/// How far `x` is from `start` to `end`, eased at both.
-nonisolated func smooth(_ start: CGFloat, _ end: CGFloat, _ x: CGFloat) -> CGFloat {
-    let t = min(1, max(0, (x - start) / (end - start)))
-    return t * t * (3 - 2 * t)
 }
 
 /// Two fingers that fold the page and unfold it.

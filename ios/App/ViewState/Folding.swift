@@ -22,8 +22,8 @@ final class Folding {
         /// How far it is open at a length.
         func share(at length: CGFloat) -> CGFloat {
             switch self {
-            case .run: min(1, max(0, length))
-            case .stretch: min(1, max(0, length - 1))
+            case .run: length.unit
+            case .stretch: (length - 1).unit
             case .part: 0
             }
         }

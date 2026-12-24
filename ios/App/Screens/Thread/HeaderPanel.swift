@@ -33,15 +33,8 @@ private struct GivesWay: ViewModifier, Animatable {
         set { open = newValue }
     }
 
-    func body(content: Content) -> some View { content.opacity(1 - ramp(0, 0.5, open)) }
+    func body(content: Content) -> some View { content.opacity(1 - open.ramp(0, 0.5)) }
 }
-
-/// How far `x` is from `start` to `end`.
-private func ramp(_ start: CGFloat, _ end: CGFloat, _ x: CGFloat) -> CGFloat {
-    min(1, max(0, (x - start) / (end - start)))
-}
-
-private func mix(_ from: CGFloat, _ to: CGFloat, _ share: CGFloat) -> CGFloat { from + (to - from) * share }
 
 // MARK: - The glass
 
@@ -133,17 +126,17 @@ private struct GrowingGlass<Content: View, Title: View>: View, Animatable {
     private static var opened: CGFloat { 10 }
 
     var body: some View {
-        let inset = mix(Self.closed, Self.opened, open)
+        let inset = CGFloat.mix(Self.closed, Self.opened, open)
         let width = max(0, room - 2 * inset), full = max(0, room - 2 * Self.opened)
-        let line = mix(LineSize.header.box.width, LineSize.panel.box.width, open)
-        let shape = RoundedRectangle(cornerRadius: mix(capHeight / 2, 36, open), style: .continuous)
+        let line = CGFloat.mix(LineSize.header.box.width, LineSize.panel.box.width, open)
+        let shape = RoundedRectangle(cornerRadius: .mix(capHeight / 2, 36, open), style: .continuous)
         ZStack(alignment: .topLeading) {
             if isOpen || open > 0.02 {
                 ScrollView { content }
                     .scrollBounceBehavior(.basedOnSize)
                     .scrollIndicators(.hidden)
                     .frame(width: full, height: height)
-                    .soft(1 - ramp(0.42, 0.95, open), blur: 9)
+                    .soft(1 - open.ramp(0.42, 0.95), blur: 9)
                     .offset(x: (width - full) / 2)
                     .allowsHitTesting(isOpen)
             }
@@ -155,20 +148,20 @@ private struct GrowingGlass<Content: View, Title: View>: View, Animatable {
                     .contentShape(.rect)
             }
             .buttonStyle(.press())
-            .soft(ramp(0, 0.4, open), blur: 6)
+            .soft(open.ramp(0, 0.4), blur: 6)
             .allowsHitTesting(!isOpen)
             // It stays for VoiceOver, to close the panel with.
             .accessibilityHint(hint)
             StatusMark(state: cap.mark, size: .panel, width: line, helpers: cap.helpers, owner: cap.threadID)
                 .offset(
-                    x: mix(Spacing.s, (width - line) / 2, open),
-                    y: mix((capHeight - LineSize.header.box.height) / 2, 20, open))
+                    x: .mix(Spacing.s, (width - line) / 2, open),
+                    y: .mix((capHeight - LineSize.header.box.height) / 2, 20, open))
                 .allowsHitTesting(false)
         }
-        .frame(width: width, height: mix(capHeight, height, open), alignment: .topLeading)
+        .frame(width: width, height: .mix(capHeight, height, open), alignment: .topLeading)
         .clipShape(shape)
         .navGlass(in: shape, interactive: !isOpen)
-        .offset(y: mix(Layout.edgeVertical, Layout.edgeVertical - 5, open))
+        .offset(y: .mix(Layout.edgeVertical, Layout.edgeVertical - 5, open))
     }
 }
 

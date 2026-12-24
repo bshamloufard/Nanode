@@ -56,9 +56,9 @@ struct ShimmerText: View {
     private static let band: [Gradient.Stop] = {
         let samples = 12
         return (0...samples).map { i in
-            let t = Double(i) / Double(samples)
+            let t = CGFloat(i) / CGFloat(samples)
             let rise = 1 - abs(2 * t - 1)
-            return Gradient.Stop(color: Palette.text.opacity(rise * rise * (3 - 2 * rise)), location: t)
+            return Gradient.Stop(color: Palette.text.opacity(rise.smooth(0, 1)), location: t)
         }
     }()
 }

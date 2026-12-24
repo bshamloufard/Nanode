@@ -134,7 +134,7 @@ final class SidebarRow: UIButton {
     /// Soften text at the status bar without blurring the status bar itself.
     func soften(visibleCenterY: CGFloat) {
         guard !titleView.bounds.isEmpty else { return }
-        let amount = min(1, max(0, (61 - visibleCenterY) / 25))
+        let amount = ((61 - visibleCenterY) / 25).unit
         guard softTitle != nil || (amount > 0 && visibleCenterY > -20) else { return }
         if softTitle == nil {
             let label = titleView

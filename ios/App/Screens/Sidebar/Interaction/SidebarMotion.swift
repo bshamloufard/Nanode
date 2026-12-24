@@ -11,7 +11,7 @@ struct SidebarMotion {
     private var list = Fade()
     private var tools = Fade()
 
-    var progress: CGFloat { min(1, max(0, position)) }
+    var progress: CGFloat { position.unit }
     var listOpacity: CGFloat { list.value }
     var toolsOpacity: CGFloat { tools.value }
     var needsFrames: Bool { spring != nil || list.isRunning || tools.isRunning }
@@ -38,7 +38,7 @@ struct SidebarMotion {
         guard isDragging, width > 0 else { return }
         let raw = origin + translation / Self.travel(width: width)
         let excess = max(0, raw - 1)
-        position = min(1, max(0, raw)) + excess / (1 + 2.4 * excess)
+        position = raw.unit + excess / (1 + 2.4 * excess)
         updateVisibility()
     }
 
@@ -144,8 +144,7 @@ struct SidebarMotion {
         mutating func advance(by dt: TimeInterval) {
             guard isRunning else { return }
             elapsed = min(elapsed + dt, duration)
-            let t = CGFloat(elapsed / duration)
-            let eased = t * t * (3 - 2 * t)
+            let eased = CGFloat(elapsed / duration).smooth(0, 1)
             value = from + ((visible ? 1 : 0) - from) * eased
         }
     }

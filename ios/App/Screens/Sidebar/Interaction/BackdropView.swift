@@ -89,7 +89,7 @@ final class BackdropView: UIView {
         let cover = 0.3 + 0.32 * low(y)
         return (grey * cover, cover)
     }
-    private static func low(_ y: CGFloat) -> CGFloat { min(1, max(0, (y - 0.22) / 0.58)) }
+    private static func low(_ y: CGFloat) -> CGFloat { ((y - 0.22) / 0.58).unit }
 }
 
 /// The same for SwiftUI, which may animate how far it has come.
@@ -109,7 +109,7 @@ struct Mist: View, Animatable {
         let look: BackdropView.Look
 
         func makeUIView(context: Context) -> BackdropView { BackdropView(look) }
-        func updateUIView(_ view: BackdropView, context: Context) { view.progress = min(1, max(0, open)) }
+        func updateUIView(_ view: BackdropView, context: Context) { view.progress = open.unit }
     }
 }
 
@@ -120,16 +120,11 @@ private enum Veil {
     static func image(_ p: CGFloat) -> CGImage? {
         let rise = 1 - exp(-p * 25)
         return Strip.image { x in
-            let cover = 1 - smoothstep(0.50, 0.70 + 0.28 * p, x)
-            let density = 0.26 + 0.34 * p + 0.045 * p * (1 - smoothstep(0, 0.20, x))
-            let light = max(0, 6.6 * rise + 18 * p * (1 - x * 1.75)) * (1 - smoothstep(0.46, 0.63, x))
+            let cover = 1 - x.smooth(0.50, 0.70 + 0.28 * p)
+            let density = 0.26 + 0.34 * p + 0.045 * p * (1 - x.smooth(0, 0.20))
+            let light = max(0, 6.6 * rise + 18 * p * (1 - x * 1.75)) * (1 - x.smooth(0.46, 0.63))
             return (light / 255, rise * (0.09 + (density - 0.09) * cover))
         }
-    }
-
-    private static func smoothstep(_ from: CGFloat, _ to: CGFloat, _ x: CGFloat) -> CGFloat {
-        let t = min(1, max(0, (x - from) / (to - from)))
-        return t * t * (3 - 2 * t)
     }
 }
 
