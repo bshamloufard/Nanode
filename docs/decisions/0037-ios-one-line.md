@@ -2,7 +2,7 @@
 
 Date: 2026-12-22. Status: the look is the owner's; how it is built is
 provisional (the agent that built it). Built in five parts
-([spec](../specs/ios-one-line.md)); this grows with them.
+([spec](../ios/one-line.md)); this grows with them.
 
 The owner's five points: blur means "not now"; one line and two dots say
 what the agent is doing; the thread is words; the header is the one place
@@ -67,7 +67,7 @@ took and not what it cost. The cost is still where the turn ends.
   row, and a run's sentence is a part of the first row it stands for.
 - **A question stands on the page and is answered there.** The card and the
   sheet are gone. The safety rules are section 8, rule 9 of the
-  [handoff](../ios-handoff.md); the two that are new are that the answers
+  [handoff](../ios/client.md); the two that are new are that the answers
   wait until all of the question has been on the screen, and that they take
   no tap for half a second, as Approve grows out of Stop. On the way back
   the composer takes none either, so a second tap on Approve cannot stop

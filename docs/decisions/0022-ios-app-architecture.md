@@ -14,7 +14,7 @@ and run, and changed as phases B to E find it wrong.
   at the same numbers on `127.0.0.1`.
 - The Mac has Xcode 27.2 (iOS SDK 27.2) and one simulator runtime,
   iOS 26.5.
-- `docs/ios-handoff.md` is accurate enough to design from; where it and
+- `docs/ios/client.md` is accurate enough to design from; where it and
   the code differ the code wins and the difference is listed in the
   phase report.
 

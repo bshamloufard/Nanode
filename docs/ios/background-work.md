@@ -3,13 +3,13 @@
 Background tasks, subagents, forks and threads an agent starts, in the
 app. The backend is decision
 [0026](../decisions/0026-background-work.md); what a client is told is
-[background-work-handoff.md](../background-work-handoff.md) and the
+[background-work-handoff.md](../history/background-work-handoff.md) and the
 contracts. The design, the options it weighed and the research behind it
 are in Notion, "Nanode iOS: background work, design". This page is what
 is built: every state and every string. If the two disagree, fix the
 design first, then this.
 
-Read `docs/ios-colour.md` and `docs/decisions/0022-ios-app-architecture.md`
+Read `docs/ios/colour.md` and `docs/decisions/0022-ios-app-architecture.md`
 before changing a screen, and
 [0034](../decisions/0034-ios-thread-as-a-story.md) for how a thread reads.
 On screen a subagent is a "helper".
@@ -225,7 +225,7 @@ log and a step's page share it.
   shrinks leaves it where it is.
 
 Where things are is asked for once a frame is done and not taken from
-what SwiftUI reports: [`ios-motion.md`](../ios-motion.md) says why.
+what SwiftUI reports: [`ios/motion.md`](motion.md) says why.
 
 **Text size**: the window and every sheet apply `appTextSizes()` (up to
 xxxLarge); a system sheet does not inherit the window's limit.
@@ -266,4 +266,4 @@ One meaning each; still under Reduce Motion, where the words carry it.
 ## References
 
 Web notes and Mobbin notes from the research are kept with the phase's
-report (`docs/reports/ios-phase-e.md`).
+report (`docs/history/reports/ios-phase-e.md`).

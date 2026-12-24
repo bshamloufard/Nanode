@@ -6,7 +6,7 @@ For everyone, human or agent, who changes this repository.
 
 - **Read the [design language](design-language.md).** How code, files and screens
   are written here.
-- **Read the spec.** Every task has a short spec in `docs/specs/`. It says
+- **Read the spec.** Every task has a short spec in `docs/history/specs/`. It says
   what the change does, how we will know it works, and what it must not
   break. If the spec is wrong, say so and stop; do not quietly build
   something else.

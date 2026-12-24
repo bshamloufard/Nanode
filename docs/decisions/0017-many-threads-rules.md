@@ -6,7 +6,7 @@ Phase 4 added meters, budgets, a queue and push. Its reviews found places
 where a sandbox, or one user, could cost more than the limits say. These
 are the rules chosen, each with its reason. The contracts (`data-model.md`,
 `client-protocol.md`, `daemon-protocol.md`) say the same. The findings and
-the decision on each are in `docs/reports/phase-4/`.
+the decision on each are in `docs/history/reports/phase-4/`.
 
 The principle of 0016 stands: a machine that holds the only copy of a
 user's work is never destroyed. This phase adds a second: **nothing a

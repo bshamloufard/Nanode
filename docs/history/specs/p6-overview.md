@@ -24,7 +24,7 @@ starts when they have been joined.
 
 ## The contracts
 
-Decision [0019](../decisions/0019-connectors-rules.md) gives the rules and
+Decision [0019](../../decisions/0019-connectors-rules.md) gives the rules and
 their reasons. The design is in `client-protocol.md` (`term.*`, "Binary
 frames", the files and diff routes, Secrets, Linking GitHub, Codes),
 `daemon-protocol.md` ("WebSocket framing", `term.*`, `fs.read`, `git.diff`,

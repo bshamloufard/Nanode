@@ -100,7 +100,7 @@ Joining the pieces found three more:
 
 ## Decisions made in this phase
 
-- [0016](../decisions/0016-sleep-and-capsule-rules.md): eleven rules for
+- [0016](../../decisions/0016-sleep-and-capsule-rules.md): eleven rules for
   sleep and the capsule. The principle: a machine that holds the only copy
   of a user's work is never destroyed. The cost: such a thread can keep a
   paused machine, which is billed for its disk, until someone looks.
@@ -130,7 +130,7 @@ None hides a test that fails today.
 3. The capsule's setup recipe replays `apt-get` and `npm -g` steps, which
    need root. With the agent not root (decision 0015) those steps fail on
    restore and the thread says so. This is item 6 of
-   [NEEDS_FROM_OWNER.md](../../NEEDS_FROM_OWNER.md).
+   [NEEDS_FROM_OWNER.md](../../../NEEDS_FROM_OWNER.md).
 4. The daemon's uploads and downloads ignore HTTP proxy settings.
 5. A message that arrives while a resume is being retried waits for the
    retry.

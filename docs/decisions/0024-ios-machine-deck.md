@@ -9,7 +9,7 @@ the touches and what is sent to the machine stand.
 The owner asked for the machine panel to be redone, because the desktop
 was too small to read or hit and taking control was missing half of a
 mouse and a keyboard. The design is
-[`docs/specs/ios-machine-deck.md`](../specs/ios-machine-deck.md) and its
+[`docs/history/specs/ios-machine-deck.md`](../history/specs/ios-machine-deck.md) and its
 pictures. This is what was built of it (step 1, upright), what was
 decided while building, and what was left.
 

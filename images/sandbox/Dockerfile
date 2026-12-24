@@ -64,7 +64,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 ENV LANG=en_US.UTF-8
 
-# The desktop (docs/specs/p5-desktop.md). Nothing here runs until a thread
+# The desktop (docs/history/specs/p5-desktop.md). Nothing here runs until a thread
 # asks for a screen; the daemon then starts it as the agent user.
 #   display server, window manager, VNC server: xvfb, openbox, x11vnc
 #   noVNC's pages in /usr/share/novnc, served by `nanoded desktop-bridge`

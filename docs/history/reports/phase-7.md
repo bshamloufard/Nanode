@@ -13,7 +13,7 @@ for each account, the configuration check on an empty and a broken
 `.env`, and a configuration the check calls complete. **Starting the
 service against real Daytona, Anthropic, Supabase, GitHub or Apple has
 not been done by anyone.** The first such run is the owner's, guided by
-[NEEDS_FROM_OWNER.md](../../NEEDS_FROM_OWNER.md).
+[NEEDS_FROM_OWNER.md](../../../NEEDS_FROM_OWNER.md).
 
 | Exit check | Result | Evidence |
 |---|---|---|
@@ -51,9 +51,9 @@ wakes the thread), recorded on the final commit with
   own keys account by account with costs, security in brief, what is not
   built) and `scripts/check-readme.sh`, which runs the README's command
   blocks so it cannot drift.
-- **[Architecture notes](../architecture.md)**: thirteen sections, from
+- **[Architecture notes](../../architecture.md)**: thirteen sections, from
   the life of a thread to what is fake and what is real.
-- **[iOS handoff](../ios-handoff.md)** for the track this build skipped.
+- **[iOS handoff](../../ios/client.md)** for the track this build skipped.
 - **The control plane's image** (`images/control/Dockerfile`, 66 MB, a
   non-root user, bases pinned by digest) for Railway.
 - **Who may use the service**: `NANODE_ALLOWED_USERS`, required.
@@ -95,7 +95,7 @@ has 2 high, 4 medium and 7 low findings; a second agent then
 medium, 10 low). What was decided for each is in
 [fix-decisions.md](phase-7/fix-decisions.md); the rules that came out of
 it are decision
-[0020](../decisions/0020-who-may-use-it-and-what-is-enforced.md).
+[0020](../../decisions/0020-who-may-use-it-and-what-is-enforced.md).
 
 **Three things the owner should know, because documents said otherwise
 before this phase:**
@@ -235,7 +235,7 @@ end-to-end runs, are not part of GitHub's CI; the orchestrator ran them.
 
 ## Decisions made in this phase
 
-- [0020](../decisions/0020-who-may-use-it-and-what-is-enforced.md): who
+- [0020](../../decisions/0020-who-may-use-it-and-what-is-enforced.md): who
   may use the service, what the control plane enforces and what is the
   agent's word, the provider's services inside the machine, account
   deletion, the request limit.

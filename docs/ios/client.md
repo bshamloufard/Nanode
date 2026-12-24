@@ -55,16 +55,16 @@ plane only verifies the resulting JWT.
 | iOS app | Not started. |
 
 Phases done: 0 (contracts), 1 (walking skeleton), 3 (sleep and capsule),
-4 (many threads), 5 (screen). Their reports are in `docs/reports/`. Every
+4 (many threads), 5 (screen). Their reports are in `docs/history/reports/`. Every
 exit test passed **against fakes only**: no real Daytona, Supabase,
 GitHub, Apple or model account has been used.
 
 **Phase 6** (terminals, secrets, GitHub linking, webhooks and CI
 triggers) is built, was reviewed for security and correctness, and the
-fixes the reviews called for are joined (`docs/reports/phase-6/`: the
+fixes the reviews called for are joined (`docs/history/reports/phase-6/`: the
 two reviews and `fix-decisions.md`). Its final verification run was in
 progress when this revision was written; its report will be
-`docs/reports/phase-6.md`. Like the rest, it has run against fakes only.
+`docs/history/reports/phase-6.md`. Like the rest, it has run against fakes only.
 Two review findings changed what the app must do, and this document
 follows them: GitHub linking now ends in the app (finding S3; section 6,
 Settings), and a terminal emulator must refuse some escape sequences
@@ -213,7 +213,7 @@ their executable form, and its JSON fixtures are your test vectors.
 | `docs/decisions/0018-screen-rules.md` | Rule 1 closely: what taking control of the desktop does not do |
 | `docs/decisions/0019-connectors-rules.md` | Linking GitHub (rule 2: why it ends in the app), terminals (rules 9 to 11) and secrets (rule 12) |
 | `docs/decisions/0002-durable-events-and-ephemeral-deltas.md` | Why there are two kinds of thing on the wire |
-| `docs/reports/phase-6/review-security.md` | Findings S3, S4 and S8: why linking, the terminal screen and the terminal emulator are as section 6 says |
+| `docs/history/reports/phase-6/review-security.md` | Findings S3, S4 and S8: why linking, the terminal screen and the terminal emulator are as section 6 says |
 
 Fixtures, one JSON file per case:
 
@@ -1025,7 +1025,7 @@ Routes: `POST …/desktop/live-view`, `POST …/desktop/control` and
   URL.
 
 *In the app* (decision 0024; the design is
-[`specs/ios-machine-deck.md`](specs/ios-machine-deck.md)). The live view
+[`specs/ios-machine-deck.md`](../history/specs/ios-machine-deck.md)). The live view
 is the `novnc_page` in a locked web view that **never takes a touch**.
 The app owns every touch and sends the page's noVNC object what it
 decides to: view-only until `desktop.state` says the user holds control,

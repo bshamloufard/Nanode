@@ -10,7 +10,7 @@ The design, the options it weighed and why are in Notion, "Nanode iOS:
 background work, design" (its section "What the build changed" lists
 every place the build moved away from the first draft). What is built,
 state by state and string by string, is
-[`docs/specs/ios-e-background-work.md`](../specs/ios-e-background-work.md).
+[`docs/specs/ios-e-background-work.md`](../../ios/background-work.md).
 
 ## What was built
 

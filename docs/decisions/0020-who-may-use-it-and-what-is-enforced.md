@@ -2,7 +2,7 @@
 
 Date: 2026-12-03. Status: provisional.
 
-The final security pass (`docs/reports/phase-7/security-pass.md`) read
+The final security pass (`docs/history/reports/phase-7/security-pass.md`) read
 the whole system against the plan's security list. These are the rules
 that came out of it. Some close a hole; some only say plainly what was
 never true, so that nobody relies on it.

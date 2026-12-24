@@ -1,7 +1,7 @@
 # Nanode architecture
 
 How the parts fit and why, for an engineer new to the repository and for
-the owner checking the build against [the plan](plan/build-plan.md). The
+the owner checking the build against [the plan](history/plan/build-plan.md). The
 wire formats are in [`contracts/`](contracts/README.md), which win where
 these notes differ; [decisions](decisions/README.md) are provisional
 until the owner confirms them. The notes describe the code as of
@@ -22,8 +22,8 @@ isolated parallel threads, portable state, swappable parts, few
 languages) are the test for every choice below. The iOS app is not built
 here (decision [0001](decisions/0001-backend-only-in-the-cloud.md)): the
 `nanode` command-line client speaks the same protocol and stands in for
-it, and [`ios-handoff.md`](ios-handoff.md) lists what the app must build.
-[`background-work-handoff.md`](background-work-handoff.md) adds what it
+it, and [`ios/client.md`](ios/client.md) lists what the app must build.
+[`background-work-handoff.md`](history/background-work-handoff.md) adds what it
 needs for background tasks, subagents and threads an agent starts
 (decision [0026](decisions/0026-background-work.md)).
 
@@ -474,7 +474,7 @@ estimate, marked `estimated`. Budgets are checked before each call.
 
 ## 9. The screen
 
-As built in phase 5 ([phase-5 report](reports/phase-5.md); decision
+As built in phase 5 ([phase-5 report](history/reports/phase-5.md); decision
 0018):
 
 - **Desktop on demand.** Nothing of the screen runs until a live-view
@@ -521,7 +521,7 @@ As built in phase 5 ([phase-5 report](reports/phase-5.md); decision
 Built to client-protocol.md, daemon-protocol.md, harness-pi.md,
 webhooks.md and decision [0019](decisions/0019-connectors-rules.md),
 reviewed, and the review fixes joined ([fix
-decisions](reports/phase-6/fix-decisions.md); S and C below are its
+decisions](history/reports/phase-6/fix-decisions.md); S and C below are its
 findings). Migrations `20261207000000_secrets.sql` and
 `20261207100000_github_links.sql` hold the tables.
 
@@ -606,9 +606,9 @@ line separators removed, so the log cannot close the quote (S6; rule 6).
 ## 11. Who may use it, and what is enforced (phase 7)
 
 Phase 7 was a pass over the plan's security list
-([security pass](reports/phase-7/security-pass.md)), an independent
-[review](reports/phase-7/review.md) of the code it added, and the fixes
-([decisions](reports/phase-7/fix-decisions.md)). The rules are decision
+([security pass](history/reports/phase-7/security-pass.md)), an independent
+[review](history/reports/phase-7/review.md) of the code it added, and the fixes
+([decisions](history/reports/phase-7/fix-decisions.md)). The rules are decision
 [0020](decisions/0020-who-may-use-it-and-what-is-enforced.md).
 
 **Who may use the service.** A valid Supabase token is not enough.
@@ -792,4 +792,4 @@ From the phase reports and decisions; none hides a failing test.
 Read next: [events.md](contracts/events.md),
 [data-model.md](contracts/data-model.md),
 [daemon-protocol.md](contracts/daemon-protocol.md), and the phase reports
-from [phase 7](reports/phase-7.md) back to [phase 0](reports/phase-0.md).
+from [phase 7](history/reports/phase-7.md) back to [phase 0](history/reports/phase-0.md).

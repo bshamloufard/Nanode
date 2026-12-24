@@ -6,7 +6,7 @@
 seen this code. The provider check passes against the local provider, and
 through the Daytona adapter against a fake Daytona written from Daytona's
 documentation. The first run against a real account is item 1 in
-[NEEDS_FROM_OWNER.md](../../NEEDS_FROM_OWNER.md).
+[NEEDS_FROM_OWNER.md](../../../NEEDS_FROM_OWNER.md).
 
 | Exit check | Result | Evidence |
 |---|---|---|

@@ -112,7 +112,7 @@ Found while joining the parts and by the end-to-end tests, and fixed:
 
 ## Decisions made in this phase
 
-- [0019](../decisions/0019-connectors-rules.md): twelve rules for
+- [0019](../../decisions/0019-connectors-rules.md): twelve rules for
   connectors, terminals and secrets. Rules 2, 6, 7, 8, 10 and 12 were
   rewritten after the reviews.
 - Contract changes: the GitHub routes and the linking steps; secrets

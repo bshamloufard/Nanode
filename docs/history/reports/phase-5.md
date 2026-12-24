@@ -86,7 +86,7 @@ The ones worth knowing about:
   which is a different feature. The client protocol now says plainly
   what taking control does and does not do, the iOS handoff will ask for
   a warning on that screen, and the choice is item 10 of
-  [NEEDS_FROM_OWNER.md](../../NEEDS_FROM_OWNER.md).
+  [NEEDS_FROM_OWNER.md](../../../NEEDS_FROM_OWNER.md).
 - **Medium: a web page could reach the live view.** The bridge decided
   who may connect by comparing two headers the page itself controls. Any
   page open in the agent's browser could have read the desktop, and
@@ -146,7 +146,7 @@ Found while joining and testing, not by the reviews:
 
 ## Decisions made in this phase
 
-- [0018](../decisions/0018-screen-rules.md): nine rules for the screen.
+- [0018](../../decisions/0018-screen-rules.md): nine rules for the screen.
   The principle: the desktop is the agent's own, and the only things that
   reach it from outside are a URL the owner asked for and the owner's own
   requests.

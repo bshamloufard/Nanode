@@ -87,10 +87,10 @@ end-to-end harness did not create the user row the new foreign keys need.
 
 ## Decisions made in this phase
 
-- [0015](../decisions/0015-two-users-in-the-sandbox.md): two users in the
+- [0015](../../decisions/0015-two-users-in-the-sandbox.md): two users in the
   sandbox. The provider's own user may use sudo; the agent's user may not.
   Whether the agent should be root in its own VM is item 6 of
-  [NEEDS_FROM_OWNER.md](../../NEEDS_FROM_OWNER.md).
+  [NEEDS_FROM_OWNER.md](../../../NEEDS_FROM_OWNER.md).
 - Only branches (`refs/heads/*`) can be pushed through the git proxy.
 - The token the proxy uses for GitHub never asks for the `workflows`
   permission, so the agent cannot change CI to get around the

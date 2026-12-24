@@ -23,7 +23,7 @@ side, a side that is mostly empty, anything that moves once work is over.
 The sidebar, the thread's type and spacing, the bubbles, the composer and
 the colours stay.
 
-Every rule in [`ios-handoff.md`](../ios-handoff.md), section 8, stays, and
+Every rule in [`ios/client.md`](client.md), section 8, stays, and
 so does rule 7 of decision 0036. Approve takes no tap until its word has
 stood for half a second and the whole question has been on the screen.
 

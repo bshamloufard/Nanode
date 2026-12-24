@@ -1,7 +1,7 @@
 # Spec: the machine panel, redone as "Deck"
 
 > Replaced on 2026-12-16, except for the camera and the input, by
-> [decision 0035](../decisions/0035-ios-machine-is-a-block.md). Kept for
+> [decision 0035](../../decisions/0035-ios-machine-is-a-block.md). Kept for
 > the record.
 
 A redesign of the iOS app's machine panel (watching the agent's desktop,
@@ -11,7 +11,7 @@ agent reviews. The pictures in
 before writing code, and again when checking your work. Where a picture
 and this text disagree, this text wins; say so in your report.
 
-Read first: [`docs/ios-colour.md`](../ios-colour.md) (the colour rules
+Read first: [`docs/ios-colour.md`](../../ios/colour.md) (the colour rules
 bind everything here), `docs/decisions/0022-ios-app-architecture.md`,
 `docs/ios-handoff.md` sections 6 (Terminal, Desktop) and 8 (items 1 to
 3, 6 and 7), and the code this replaces:

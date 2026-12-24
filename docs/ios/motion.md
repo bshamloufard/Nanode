@@ -89,7 +89,7 @@ what lands, leaves and unfolds in a thread.
 ## What lands, leaves and unfolds
 
 How a thread reads is decision
-[0034](decisions/0034-ios-thread-as-a-story.md); the times and curves are
+[0034](../decisions/0034-ios-thread-as-a-story.md); the times and curves are
 in `DesignSystem/Motion.swift`.
 
 10. **Out, then in.** What gives way is gone before what replaces it
@@ -130,7 +130,7 @@ in `DesignSystem/Motion.swift`.
     is turned or in the user's hands: `MachineRows` works out every place
     from them, each a damped value that can be turned round on its way.
     With Reduce Motion they are where they belong at once
-    ([decision 0037](decisions/0037-ios-one-line.md)).
+    ([decision 0037](../decisions/0037-ios-one-line.md)).
 
 17. **A sheet is the page going soft, then words.** `glassSheet`, not
     `.sheet`: the page behind stays where it is, and its words come once it
@@ -196,7 +196,7 @@ iOS draws and moves it, from pictures of two states, for two seconds at
 most and at a rate of its own choosing: nothing loops, and the app is not
 asked. Each of these was a fault in a recording first
 (`ios/Widget/LiveParts.swift`, decision
-[0036](decisions/0036-ios-live-activity.md)).
+[0036](../decisions/0036-ios-live-activity.md)).
 
 - **A view is known again** only by an identity that is a string or a
   number. Any other counts as new with every update.

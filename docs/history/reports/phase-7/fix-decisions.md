@@ -4,7 +4,7 @@ The orchestrator's decisions on the [security pass](security-pass.md).
 "Fix" means fixed in this phase by an agent that did not write the code,
 with a test that fails without the fix. Where a fix changes what a client
 or an operator sees, the contract was changed first. The rules are in
-[decision 0020](../../decisions/0020-who-may-use-it-and-what-is-enforced.md).
+[decision 0020](../../../decisions/0020-who-may-use-it-and-what-is-enforced.md).
 
 | # | Decision | Who |
 |---|---|---|

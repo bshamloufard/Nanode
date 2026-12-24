@@ -2,7 +2,7 @@
 
 This has run on real Supabase, Railway, Daytona and Anthropic accounts
 since 2026-12-04, once each by hand
-([reports/real-services-2026-12-04.md](reports/real-services-2026-12-04.md));
+([reports/real-services-2026-12-04.md](history/reports/real-services-2026-12-04.md));
 the GitHub App and Apple push have still run against fakes only.
 [NEEDS_FROM_OWNER.md](../NEEDS_FROM_OWNER.md) is the full list and says what
 each item blocks; [.env.example](../.env.example) lists every setting.

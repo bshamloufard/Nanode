@@ -24,7 +24,7 @@ and spent about 70% of a core doing it.
   settles** (`FullFrameRate`), and only then. Without it Core Animation
   let the settle's slow tail fall to 60 Hz.
 
-The rules, the benchmark and the numbers: [`ios-motion.md`](../ios-motion.md).
+The rules, the benchmark and the numbers: [`ios/motion.md`](../ios/motion.md).
 
 ## Left as it was
 

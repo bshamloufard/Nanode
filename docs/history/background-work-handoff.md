@@ -1,6 +1,6 @@
 # Background work: handoff for iOS wiring and UI
 
-This page hands the backend for background work to the next phase: wiring it into the iOS app and designing its UI. It says what was built, how a client uses it, how to run it, and what the UI will need. The design and its reasons are in [decision 0026](decisions/0026-background-work.md). The contracts in [`contracts/`](contracts/) are the source of truth for every field named here: [events.md](contracts/events.md), [client-protocol.md](contracts/client-protocol.md) and, for how the agent side works, [harness-pi.md](contracts/harness-pi.md). [ios-handoff.md](ios-handoff.md) is the brief for the app as a whole; this page adds to it.
+This page hands the backend for background work to the next phase: wiring it into the iOS app and designing its UI. It says what was built, how a client uses it, how to run it, and what the UI will need. The design and its reasons are in [decision 0026](../decisions/0026-background-work.md). The contracts in [`contracts/`](../contracts/) are the source of truth for every field named here: [events.md](../contracts/events.md), [client-protocol.md](../contracts/client-protocol.md) and, for how the agent side works, [harness-pi.md](../contracts/harness-pi.md). [ios-handoff.md](../ios/client.md) is the brief for the app as a whole; this page adds to it.
 
 Nothing under `ios/` was changed by this work.
 

@@ -92,7 +92,7 @@ and `cargo test -p nanode-daemon` pass.
 
 What the reviews changed in this spec
 ([decisions](../reports/phase-5/fix-decisions.md)); the contract
-([harness-pi.md](../contracts/harness-pi.md), "Screen tools on the
+([harness-pi.md](../../contracts/harness-pi.md), "Screen tools on the
 socket") is the law.
 
 - Item 1: a tab or window a page opens is reported in the next browser

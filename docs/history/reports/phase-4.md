@@ -116,7 +116,7 @@ not:
 
 ## Decisions made in this phase
 
-- [0017](../decisions/0017-many-threads-rules.md): eleven rules for many
+- [0017](../../decisions/0017-many-threads-rules.md): eleven rules for many
   threads. The principle: nothing a sandbox does can cost its user, another
   user or the operator more than the limits say.
 - Contract changes: `provider_busy` notice; `waiting_for_slot` on a thread;
@@ -166,7 +166,7 @@ None hides a test that fails today.
     The fixer did not keep the output. I then ran it 40 times with the
     processors kept busy and it passed every time. Not explained.
 12. Open from earlier phases: the agent cannot install system packages
-    (item 6 of [NEEDS_FROM_OWNER.md](../../NEEDS_FROM_OWNER.md)); the local
+    (item 6 of [NEEDS_FROM_OWNER.md](../../../NEEDS_FROM_OWNER.md)); the local
     provider's path length; the daemon ignores HTTP proxy settings.
 
 ## What a real account must confirm

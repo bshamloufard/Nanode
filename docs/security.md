@@ -35,4 +35,4 @@ their ports, which has not yet been checked on a real Daytona sandbox.
 The fake stack's local sandboxes have no isolation at all. Details and
 known gaps:
 [architecture.md](architecture.md) (sections 6, 11 and 13) and
-[reports/phase-7/security-pass.md](reports/phase-7/security-pass.md).
+[reports/phase-7/security-pass.md](history/reports/phase-7/security-pass.md).

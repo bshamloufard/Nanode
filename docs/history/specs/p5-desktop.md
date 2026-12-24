@@ -84,7 +84,7 @@ and `cargo test -p nanode-daemon` pass.
 
 What the reviews changed in this spec
 ([decisions](../reports/phase-5/fix-decisions.md)); the contract
-([daemon-protocol.md](../contracts/daemon-protocol.md), "The desktop") is
+([daemon-protocol.md](../../contracts/daemon-protocol.md), "The desktop") is
 the law.
 
 - Item 1: the bridge serves only under a secret path made per start,

@@ -8,7 +8,7 @@ take control of. Its reviews found places where the screen reached
 further than intended. These are the rules chosen, each with its reason.
 The contracts (`daemon-protocol.md`, `client-protocol.md`,
 `harness-pi.md`, `sandbox-provider.md`, `data-model.md`) say the same. The
-findings and the decision on each are in `docs/reports/phase-5/`.
+findings and the decision on each are in `docs/history/reports/phase-5/`.
 
 The principles of 0016 and 0017 stand. This phase adds a third: **the
 desktop is the agent's own, and the only things that reach it from

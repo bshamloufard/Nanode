@@ -75,8 +75,8 @@ and stops answering after expiry and after revocation.
 
 What the reviews changed in this spec
 ([decisions](../reports/phase-5/fix-decisions.md)); the contracts
-([daemon-protocol.md](../contracts/daemon-protocol.md), "Stored
-artifacts"; [client-protocol.md](../contracts/client-protocol.md), "Live
+([daemon-protocol.md](../../contracts/daemon-protocol.md), "Stored
+artifacts"; [client-protocol.md](../../contracts/client-protocol.md), "Live
 view", "Control" and "Artifacts") are the law.
 
 - Item 1: the media types a kind may have are a fixed list, signed into
