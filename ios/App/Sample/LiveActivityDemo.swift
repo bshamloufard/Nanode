@@ -18,17 +18,12 @@ import UIKit
 /// nothing feeds looks broken. The sample app without `-liveActivity` takes
 /// down one left by an app that was stopped.
 enum LiveActivityDemo {
-    private static func value(_ name: String) -> String? {
-        let arguments = ProcessInfo.processInfo.arguments
-        return arguments.firstIndex(of: name).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
-    }
-
     static func runIfRequested() {
-        guard let scene = value("-liveActivity") else {
+        guard let scene = LaunchArgument.value("-liveActivity") else {
             if AppEnvironment.current == .demo { Task { await takeDown() } }
             return
         }
-        let every = value("-liveActivityEvery").flatMap(Double.init) ?? 4
+        let every = LaunchArgument.value("-liveActivityEvery").flatMap(Double.init) ?? 4
         Task {
             do { try await play(news(scene), every: every) } catch { print("Live Activity demo:", error) }
         }
@@ -70,7 +65,7 @@ enum LiveActivityDemo {
 
     private static let lost = "Nightly build"
     private static let ids: [UUIDString] = [
-        value("-liveActivityThread").flatMap(UUIDString.init) ?? "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e01",
+        LaunchArgument.value("-liveActivityThread").flatMap(UUIDString.init) ?? "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e01",
         "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e02", "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e03",
     ]
 
@@ -101,7 +96,7 @@ enum LiveActivityDemo {
         let ask = with(thread(0, "Fix the promo code total", .asking)) {
             $0.until = Timestamp(Date())
             $0.ask = ApprovalRequested(
-                approvalID: value("-liveActivityApproval").flatMap(UUIDString.init) ?? "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e0a",
+                approvalID: LaunchArgument.value("-liveActivityApproval").flatMap(UUIDString.init) ?? "5c1f0b0a-64c1-4a0e-9a55-0d6f0a7c1e0a",
                 kind: .deploy, summary: "Put it on staging?",
                 details: ["command": "pnpm run deploy --env=staging"])
         }

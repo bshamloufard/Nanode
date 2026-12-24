@@ -59,9 +59,7 @@ final class DemoAppModel: AppModel {
         }
         showRows()
 
-        let scene = launchArguments.firstIndex(of: "-demoScene").flatMap { i in
-            launchArguments.indices.contains(i + 1) ? launchArguments[i + 1] : nil
-        } ?? "new"
+        let scene = LaunchArgument.value("-demoScene", in: launchArguments) ?? "new"
         switch scene {
         case "signin": session = .signedOut(SignInState(server: demoServer, lastEmail: nil))
         case "notallowed": session = .notAllowed(email: SampleData.account, server: SampleData.server)

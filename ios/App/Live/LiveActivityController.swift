@@ -101,7 +101,7 @@ final class LiveActivityController {
     private func register(_ token: Data, for activity: Shown) async {
         guard let server else { return }
         let body = RegisterLiveActivityRequest(
-            token: Secret(token.map { String(format: "%02x", $0) }.joined()), key: Secret(activity.attributes.key.base64EncodedString()),
+            token: Secret(token.hex), key: Secret(activity.attributes.key.base64EncodedString()),
             environment: server.environment, bundleID: Bundle.main.bundleIdentifier ?? "dev.nanode.app",
             startedAt: Timestamp(activity.attributes.began))
         do {
