@@ -242,8 +242,8 @@ final class MachineController {
                     try await api.desktopControl(threadID, holder: .agent)
                     self.handBackConfirmed(threadID)
                     return
-                } catch let error as APIError where ["thread_not_active", "desktop_unavailable", "thread_not_found"]
-                    .contains(error.code.rawValue) || error.code == .clientSignedOut
+                } catch let error as APIError
+                    where [.threadNotActive, .desktopUnavailable, .threadNotFound, .clientSignedOut].contains(error.code)
                 {
                     // Asleep, no desktop, gone or signed out: nothing holds control.
                     if error.code != .clientSignedOut { self.handBackConfirmed(threadID) }
@@ -383,14 +383,14 @@ final class MachineController {
             state.phase = .error("The machine's screen could not be opened.")
             return nil
         }
-        switch api.code.rawValue {
-        case "thread_not_active":
+        switch api.code {
+        case .threadNotActive:
             parked = true
             state.phase = .asleep
-        case "desktop_unavailable":
+        case .desktopUnavailable:
             parked = true
             state.phase = .unavailable
-        case "rate_limited":
+        case .rateLimited:
             // Six a minute per user: wait as told, and show nothing alarming.
             return api.retryAfter ?? .seconds(10)
         default:
@@ -468,10 +468,10 @@ final class MachineController {
 
     private static func controlMessage(_ error: any Error) -> String {
         guard let api = error as? APIError else { return "Control could not be changed" }
-        switch api.code.rawValue {
-        case "desktop_unavailable": return "The machine has no screen right now"
-        case "thread_not_active": return "The machine isn't running"
-        case "rate_limited": return "Too many requests; try again in a moment"
+        switch api.code {
+        case .desktopUnavailable: return "The machine has no screen right now"
+        case .threadNotActive: return "The machine isn't running"
+        case .rateLimited: return "Too many requests; try again in a moment"
         default: return api.isNetwork ? "Can't reach the server" : (api.message.isEmpty ? api.code.rawValue : api.message)
         }
     }
