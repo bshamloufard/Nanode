@@ -6,9 +6,13 @@ use std::time::Duration;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use nanode_fakes::apns::{Answer, FakeApns, FakeApnsConfig};
+use nanode_fakes::wait::eventually;
 use serde_json::{Value, json};
 
 const DEVICE: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+/// How long the fake may take to see what a client did.
+const ARRIVES: Duration = Duration::from_secs(5);
 
 struct Apns {
     fake: FakeApns,
@@ -314,14 +318,10 @@ async fn a_hanging_answer_counts_a_client_that_gives_up_and_ends_at_shutdown() {
     a.fake.answer(DEVICE, Answer::Hang);
     let gave_up = tokio::time::timeout(Duration::from_millis(300), a.send(a.push())).await;
     assert!(gave_up.is_err(), "no answer");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while a.fake.abandoned() == 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the dropped request is noticed"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    eventually("the dropped request is noticed", ARRIVES, async || {
+        a.fake.abandoned() > 0
+    })
+    .await;
     assert_eq!(a.fake.pushes()[0].status, 0);
 
     // A request still hanging is answered 503 when the fake stops.
@@ -334,11 +334,10 @@ async fn a_hanging_answer_counts_a_client_that_gives_up_and_ends_at_shutdown() {
         req = req.header(n, v);
     }
     let pending = tokio::spawn(req.send());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while a.fake.pushes().len() < 2 {
-        assert!(tokio::time::Instant::now() < deadline, "second request arrives");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    eventually("the second request arrives", ARRIVES, async || {
+        a.fake.pushes().len() == 2
+    })
+    .await;
     let started = std::time::Instant::now();
     a.fake.shutdown().await;
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -351,11 +350,10 @@ async fn a_held_answer_is_given_when_released() {
     let a = Apns::start().await;
     a.fake.answer(DEVICE, Answer::held(410, "Unregistered"));
     let release = async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while a.fake.pushes().is_empty() {
-            assert!(tokio::time::Instant::now() < deadline, "the request arrives");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        eventually("the request arrives", ARRIVES, async || {
+            !a.fake.pushes().is_empty()
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(a.fake.pushes()[0].status, 0, "still held");
         a.fake.release_held();

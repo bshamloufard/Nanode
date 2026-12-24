@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use nanode_fakes::daytona::{FakeDaytona, FakeDaytonaConfig};
+use nanode_fakes::wait::eventually_ok;
 use serde_json::{Value, json};
 
 struct Api {
@@ -54,16 +55,20 @@ impl Api {
             )
             .await;
         assert_eq!(status, 200, "{body}");
-        let id = body["id"].as_str().expect("id").to_owned();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let sb = self.sandbox(&id).await;
-            if sb["state"] == "started" {
-                return sb;
+        self.reaches(body["id"].as_str().expect("id"), "started").await
+    }
+
+    /// Waits until the sandbox is in `state`; returns it as it is then.
+    async fn reaches(&self, id: &str, state: &str) -> Value {
+        eventually_ok(state, Duration::from_secs(30), async || {
+            let sandbox = self.sandbox(id).await;
+            if sandbox["state"] == state {
+                Ok(sandbox)
+            } else {
+                Err(sandbox)
             }
-            assert!(tokio::time::Instant::now() < deadline, "never started: {sb}");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        })
+        .await
     }
 }
 
@@ -114,11 +119,7 @@ async fn names_are_unique_and_containers_cannot_pause_fake_only() {
     let pause = api.url(&format!("/sandbox/{id}/pause"));
     assert_eq!(api.call(reqwest::Method::POST, &pause, None).await.0, 200);
     assert_eq!(api.call(reqwest::Method::POST, &pause, None).await.0, 409);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while api.sandbox(id).await["state"] != "paused" {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    api.reaches(id, "paused").await;
     let execute = format!(
         "{}/{id}/process/execute",
         vm["toolboxProxyUrl"].as_str().expect("toolbox")
@@ -190,19 +191,12 @@ async fn a_containers_timers_and_pause_answers_follow_daytona_fake_only() {
     );
     assert_eq!(api.sandbox(&id).await["autoArchiveInterval"], 43200);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while api.sandbox(&id).await["state"] != "started" {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    api.reaches(&id, "started").await;
     let pause = api.url(&format!("/sandbox/{id}/pause"));
     assert_eq!(api.call(reqwest::Method::POST, &pause, None).await.0, 422);
     let stop = api.url(&format!("/sandbox/{id}/stop"));
     assert_eq!(api.call(reqwest::Method::POST, &stop, None).await.0, 200);
-    while api.sandbox(&id).await["state"] != "stopped" {
-        assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    api.reaches(&id, "stopped").await;
     assert_eq!(api.call(reqwest::Method::POST, &pause, None).await.0, 400);
     assert_eq!(api.call(reqwest::Method::POST, &stop, None).await.0, 400);
     api.fake.shutdown().await;
@@ -221,16 +215,9 @@ impl Api {
             .await;
         assert_eq!(status, 200, "{body}");
         let id = body["id"].as_str().expect("id").to_owned();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let sb = self.sandbox(&id).await;
-            if sb["state"] == "started" {
-                let toolbox = format!("{}/{id}", sb["toolboxProxyUrl"].as_str().expect("toolbox"));
-                return (id, toolbox);
-            }
-            assert!(tokio::time::Instant::now() < deadline, "never started: {sb}");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let sandbox = self.reaches(&id, "started").await;
+        let toolbox = format!("{}/{id}", sandbox["toolboxProxyUrl"].as_str().expect("toolbox"));
+        (id, toolbox)
     }
 
     async fn upload(&self, toolbox: &str, path: &str, data: &'static [u8]) -> (u16, Value) {

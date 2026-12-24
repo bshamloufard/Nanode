@@ -62,17 +62,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header};
+use axum::http::{HeaderMap, Method, StatusCode, Version, header};
 use axum::response::{IntoResponse, Response};
 use jsonwebtoken::{Algorithm, Validation};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::http::{header_str, json_response, lock, set_header, status_code};
 use crate::keys::EcKey;
-use crate::serve::{Served, serve_listener};
+pub use crate::serve::FakeError;
+use crate::serve::{Served, bind, serve_listener};
 
 /// How the fake behaves.
 #[derive(Debug, Clone)]
@@ -106,17 +107,6 @@ impl Default for FakeApnsConfig {
 
 /// The topic the fake accepts unless configured otherwise.
 pub const DEFAULT_TOPIC: &str = "dev.nanode.app";
-
-/// Why the fake could not start.
-#[derive(Debug, thiserror::Error)]
-pub enum FakeError {
-    /// Binding the port.
-    #[error("fake APNs could not start: {0}")]
-    Io(#[from] std::io::Error),
-    /// A URL that does not parse.
-    #[error("fake APNs built a bad URL: {0}")]
-    Url(#[from] url::ParseError),
-}
 
 /// What the fake answers a device token with, once its request is valid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,9 +217,7 @@ struct Shared {
 
 impl Shared {
     fn world(&self) -> MutexGuard<'_, World> {
-        self.world
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.world)
     }
 }
 
@@ -238,7 +226,7 @@ pub struct FakeApns {
     shared: Arc<Shared>,
     url: Url,
     sandbox_url: Url,
-    served: Option<Served>,
+    served: Served,
 }
 
 impl std::fmt::Debug for FakeApns {
@@ -252,10 +240,8 @@ impl std::fmt::Debug for FakeApns {
 impl FakeApns {
     /// Start serving, with a new key pair.
     pub async fn start(cfg: FakeApnsConfig) -> Result<Self, FakeError> {
-        let listener = tokio::net::TcpListener::bind(cfg.addr).await?;
-        let addr = listener.local_addr()?;
-        let url = Url::parse(&format!("http://{addr}"))?;
-        let sandbox_url = Url::parse(&format!("http://{addr}/sandbox"))?;
+        let (listener, url) = bind(cfg.addr).await?;
+        let sandbox_url = url.join("sandbox")?;
         let shared = Arc::new(Shared {
             cfg,
             key: EcKey::generate(),
@@ -275,7 +261,7 @@ impl FakeApns {
             shared,
             url,
             sandbox_url,
-            served: Some(served),
+            served,
         })
     }
 
@@ -367,9 +353,7 @@ impl FakeApns {
     /// stops.
     pub async fn shutdown(mut self) {
         self.shared.stop.cancel();
-        if let Some(served) = self.served.take() {
-            served.shutdown().await;
-        }
+        self.served.stop().await;
     }
 }
 
@@ -428,10 +412,6 @@ const SINGLE_HEADERS: &[&str] = &[
 /// The largest body read; anything above the payload limit is refused.
 const MAX_BODY_READ: usize = 64 * 1024;
 
-fn header_str(h: &HeaderMap, name: &str) -> Option<String> {
-    h.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
-}
-
 async fn handle(State(s): State<Arc<Shared>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_owned();
@@ -440,17 +420,18 @@ async fn handle(State(s): State<Arc<Shared>>, req: Request) -> Response {
         None => ("production", path.clone()),
     };
     let h = &parts.headers;
+    let text = |name| header_str(h, name).map(str::to_owned);
     let mut push = ApnsPush {
         seq: 0,
         environment,
         http2: parts.version == Version::HTTP_2,
         device_token: rest.strip_prefix("/3/device/").unwrap_or_default().to_owned(),
-        topic: header_str(h, "apns-topic"),
-        push_type: header_str(h, "apns-push-type"),
-        priority: header_str(h, "apns-priority"),
-        expiration: header_str(h, "apns-expiration"),
-        collapse_id: header_str(h, "apns-collapse-id"),
-        apns_id: header_str(h, "apns-id"),
+        topic: text("apns-topic"),
+        push_type: text("apns-push-type"),
+        priority: text("apns-priority"),
+        expiration: text("apns-expiration"),
+        collapse_id: text("apns-collapse-id"),
+        apns_id: text("apns-id"),
         token_iat: None,
         payload: None,
         payload_bytes: 0,
@@ -486,7 +467,7 @@ async fn handle(State(s): State<Arc<Shared>>, req: Request) -> Response {
     match programmed {
         None => answer(&s, push, StatusCode::OK, None, &apns_id),
         Some(Answer::Error { status, reason }) => {
-            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let status = status_code(status);
             answer(&s, push, status, Some(reason), &apns_id)
         }
         Some(Answer::Hang) => {
@@ -516,7 +497,7 @@ async fn handle(State(s): State<Arc<Shared>>, req: Request) -> Response {
             };
             let (status, reason) = tokio::select! {
                 _ = released.changed() => (
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    status_code(status),
                     reason,
                 ),
                 () = s.stop.cancelled() => (StatusCode::SERVICE_UNAVAILABLE, "Shutdown".to_owned()),
@@ -553,9 +534,7 @@ fn answer(
     record(s, push);
     if status == StatusCode::OK {
         let mut r = StatusCode::OK.into_response();
-        if let Ok(v) = HeaderValue::from_str(apns_id) {
-            r.headers_mut().insert("apns-id", v);
-        }
+        set_header(r.headers_mut(), "apns-id", apns_id);
         return r;
     }
     error_response(status, reason.as_deref(), apns_id)
@@ -569,13 +548,8 @@ fn error_response(status: StatusCode, reason: Option<&str>, apns_id: &str) -> Re
     if status == StatusCode::GONE {
         body["timestamp"] = json!(chrono::Utc::now().timestamp_millis());
     }
-    let mut r = Response::new(Body::from(body.to_string()));
-    *r.status_mut() = status;
-    r.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if let Ok(v) = HeaderValue::from_str(apns_id) {
-        r.headers_mut().insert("apns-id", v);
-    }
+    let mut r = json_response(status, &body);
+    set_header(r.headers_mut(), "apns-id", apns_id);
     r
 }
 

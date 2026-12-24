@@ -15,25 +15,22 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use nanode_e2e::{Output, Running, StoredEvent, System, system_or_skip};
+use nanode_e2e::events::{agent_messages, agent_texts, all_of, completed_items, only, output_of, tool_items};
+use nanode_e2e::procs::{self, Proc};
+use nanode_e2e::turns::{
+    AWAKE, REPO, STATE_LIMIT, TURN_LIMIT, nanode_ok, run_turn, run_turn_on, send_turn, start_run,
+};
+use nanode_e2e::{StoredEvent, System, system_or_skip};
 use nanode_fakes::anthropic::{RecordedCall, script};
+use nanode_fakes::wait::{eventually, eventually_ok};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-/// The longest a whole scripted turn may take, start-up included. Each
-/// takes seconds; this only stops a broken run from hanging.
-const TURN_LIMIT: Duration = Duration::from_secs(120);
 /// The longest one step (a client command, an event the system owes) may
 /// take on a loaded machine.
 const STEP_LIMIT: Duration = Duration::from_secs(30);
-/// The longest a thread may take to reach a state once it is due.
-const STATE_LIMIT: Duration = Duration::from_secs(60);
-/// How long a process that was ended may take to be gone.
-const GONE_LIMIT: Duration = Duration::from_secs(20);
 /// How long the tests watch for something that must not happen.
 const QUIET_WINDOW: Duration = Duration::from_secs(3);
-
-const REPO: &str = "acme/web";
 
 /// The first line of every notice the agent is given (harness-pi.md,
 /// Background tasks, Notices).
@@ -46,9 +43,6 @@ const SUBAGENT: &str = "[Nanode: you are a subagent]";
 const FORK: &str = "[Nanode: you are a fork]";
 /// The start of a failed subagent's result.
 const NO_FINAL_MESSAGE: &str = "The subagent ended without a final message";
-
-/// Intervals long enough that nothing sleeps while a test looks.
-const AWAKE: (u64, u64) = (600, 3600);
 
 // ---- Building prompts --------------------------------------------------
 
@@ -64,109 +58,6 @@ fn job(intro: &str, steps: &[&str]) -> String {
 }
 
 // ---- Driving the client ------------------------------------------------
-
-/// The thread named by the first event a `nanode … --json` printed.
-fn thread_of(out: &Output) -> Uuid {
-    out.records()
-        .ops("event")
-        .first()
-        .and_then(|r| r["event"]["thread_id"].as_str())
-        .and_then(|t| Uuid::parse_str(t).ok())
-        .unwrap_or_else(|| panic!("an event names its thread:\n{}", out.stdout()))
-}
-
-/// `nanode run --repo acme/web <args> --json <prompt>` to the end of its
-/// turn, which must complete; returns the thread and the output.
-async fn run_turn_with(sys: &System, args: &[&str], prompt: &str) -> (Uuid, Output) {
-    let mut all = vec!["run", "--repo", REPO];
-    all.extend_from_slice(args);
-    all.extend(["--json", prompt]);
-    let out = sys.run_nanode(&sys.device, &all, TURN_LIMIT).await;
-    assert_eq!(
-        out.code(),
-        0,
-        "nanode run: {}\nstdout:\n{}",
-        out.stderr,
-        out.stdout()
-    );
-    (thread_of(&out), out)
-}
-
-/// `nanode run` with `prompt` on `acme/web`, to the end of its turn.
-async fn run_turn(sys: &System, prompt: &str) -> (Uuid, Output) {
-    run_turn_with(sys, &[], prompt).await
-}
-
-/// Starts `nanode run` with `prompt` and returns the thread once its first
-/// event arrived, with the command still following the turn.
-async fn start_run(sys: &System, prompt: &str) -> (Uuid, Running) {
-    let mut run = sys.spawn_nanode(&sys.device, &["run", "--repo", REPO, "--json", prompt]);
-    let first = run
-        .wait_for(TURN_LIMIT, "the thread's first event", |r| r["op"] == "event")
-        .await;
-    let thread = first["event"]["thread_id"]
-        .as_str()
-        .and_then(|t| Uuid::parse_str(t).ok())
-        .expect("an event names its thread");
-    (thread, run)
-}
-
-/// `nanode <args> --json`, which must succeed; its first record.
-async fn nanode_ok(sys: &System, args: &[&str]) -> Value {
-    let mut all = args.to_vec();
-    all.push("--json");
-    let out = sys.run_nanode(&sys.device, &all, STEP_LIMIT).await;
-    assert_eq!(
-        out.code(),
-        0,
-        "nanode {args:?}: {}\nstdout:\n{}",
-        out.stderr,
-        out.stdout()
-    );
-    out.records()
-        .0
-        .first()
-        .cloned()
-        .unwrap_or_else(|| panic!("nanode {args:?} printed a record: {}", out.stdout()))
-}
-
-/// `nanode send`; returns the message's `seq`.
-async fn send(sys: &System, thread: Uuid, text: &str) -> i64 {
-    let sent = nanode_ok(sys, &["send", &thread.to_string(), text]).await;
-    sent["seq"].as_i64().expect("send prints its seq")
-}
-
-/// The `turn.started` the input at `seq` started.
-async fn turn_started_by(sys: &System, thread: Uuid, seq: i64, limit: Duration) -> StoredEvent {
-    sys.wait_stored_event(thread, limit, "the message's turn.started", |e| {
-        e.event_type == "turn.started"
-            && e.data["input_seqs"]
-                .as_array()
-                .is_some_and(|s| s.contains(&Value::from(seq)))
-    })
-    .await
-}
-
-/// The `turn.completed` of `turn`.
-async fn turn_completed(sys: &System, thread: Uuid, turn: Option<Uuid>, limit: Duration) -> StoredEvent {
-    sys.wait_stored_event(thread, limit, "the turn's turn.completed", |e| {
-        e.event_type == "turn.completed" && e.turn_id == turn
-    })
-    .await
-}
-
-/// Sends `text` and waits for the end of the turn it starts (at most
-/// `limit` from the send); returns that turn's events.
-async fn send_turn(sys: &System, thread: Uuid, text: &str, limit: Duration) -> Vec<StoredEvent> {
-    let seq = send(sys, thread, text).await;
-    let started = turn_started_by(sys, thread, seq, limit).await;
-    turn_completed(sys, thread, started.turn_id, limit).await;
-    sys.stored_events(thread)
-        .await
-        .into_iter()
-        .filter(|e| e.turn_id == started.turn_id)
-        .collect()
-}
 
 /// `nanode tasks <thread> --json`: the list.
 async fn tasks_list(sys: &System, thread: Uuid) -> Vec<Value> {
@@ -202,20 +93,22 @@ async fn task_output(
     nanode_ok(sys, &args).await
 }
 
-/// Waits until the task's log holds `needle`; returns the log read whole.
-async fn wait_output(sys: &System, thread: Uuid, task_id: &str, needle: &str) -> Value {
-    let deadline = Instant::now() + STEP_LIMIT;
-    loop {
+/// Waits until the task's log holds `needle`.
+async fn wait_output(sys: &System, thread: Uuid, task_id: &str, needle: &str) {
+    let what = format!("{needle:?} in the output of task {task_id}");
+    eventually_ok(&what, STEP_LIMIT, async || {
         let out = task_output(sys, thread, task_id, Some(0), None).await;
-        if out["text"].as_str().is_some_and(|t| t.contains(needle)) {
-            return out;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "task {task_id}'s output never held {needle:?}: {out}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+        let shown = out["text"].as_str().is_some_and(|t| t.contains(needle));
+        if shown { Ok(()) } else { Err(out) }
+    })
+    .await;
+}
+
+/// How many bytes the task has printed.
+async fn output_bytes(sys: &System, thread: Uuid, task_id: &str) -> u64 {
+    task_output(sys, thread, task_id, None, Some(1)).await["total_bytes"]
+        .as_u64()
+        .expect("total_bytes")
 }
 
 /// Subscribes a fresh client socket to the thread and returns its
@@ -239,59 +132,11 @@ async fn caught_up(sys: &System, thread: Uuid) -> Value {
 
 // ---- Reading the log ---------------------------------------------------
 
-/// The one event of `event_type`; panics unless there is exactly one.
-fn only<'a>(events: &'a [StoredEvent], event_type: &str) -> &'a StoredEvent {
-    let found: Vec<&StoredEvent> = events.iter().filter(|e| e.event_type == event_type).collect();
-    assert_eq!(found.len(), 1, "one {event_type}: {found:#?}");
-    found[0]
-}
-
-/// The events of `event_type`.
-fn all_of<'a>(events: &'a [StoredEvent], event_type: &str) -> Vec<&'a StoredEvent> {
-    events.iter().filter(|e| e.event_type == event_type).collect()
-}
-
-/// The completed items, as `item.completed` carries them.
-fn completed_items(events: &[StoredEvent]) -> Vec<Value> {
-    events
-        .iter()
-        .filter(|e| e.event_type == "item.completed")
-        .map(|e| e.data["item"].clone())
-        .collect()
-}
-
-/// The completed tool calls of `tool`.
-fn tool_items(events: &[StoredEvent], tool: &str) -> Vec<Value> {
-    completed_items(events)
-        .into_iter()
-        .filter(|i| i["kind"] == "tool_call" && i["tool"] == tool)
-        .collect()
-}
-
 /// The one completed tool call of `tool`.
 fn one_tool_item(events: &[StoredEvent], tool: &str) -> Value {
     let items = tool_items(events, tool);
     assert_eq!(items.len(), 1, "one {tool} item: {items:#?}");
     items[0].clone()
-}
-
-/// The agent's completed messages: `(seq, text)`.
-fn agent_messages(events: &[StoredEvent]) -> Vec<(i64, String)> {
-    events
-        .iter()
-        .filter(|e| e.event_type == "item.completed" && e.data["item"]["kind"] == "agent_message")
-        .map(|e| (e.seq, e.data["item"]["text"].as_str().unwrap_or("").to_owned()))
-        .collect()
-}
-
-/// The agent's completed messages' texts.
-fn agent_texts(events: &[StoredEvent]) -> Vec<String> {
-    agent_messages(events).into_iter().map(|(_, t)| t).collect()
-}
-
-/// An item's output text.
-fn output_of(item: &Value) -> &str {
-    item["output"]["text"].as_str().unwrap_or("")
 }
 
 /// When each of the thread's events was stored, by `seq`.
@@ -370,85 +215,15 @@ fn nonce() -> u32 {
     100_000 + (Uuid::new_v4().as_u128() % 900_000) as u32
 }
 
-/// Every process whose command line holds `needle`, as `pid: command`.
-fn processes_with(needle: &str) -> Vec<String> {
-    let me = std::process::id();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
-            if pid == me {
-                return None;
-            }
-            let raw = std::fs::read(e.path().join("cmdline")).ok()?;
-            let command = String::from_utf8_lossy(&raw).replace('\0', " ");
-            command.contains(needle).then(|| format!("{pid}: {command}"))
-        })
-        .collect()
-}
-
 /// The process whose command line holds `needle` and whose parent's does
 /// not: a task's shell, not the children it forks.
-fn task_root_pid(needle: &str) -> Option<u32> {
-    let pids: Vec<u32> = processes_with(needle)
-        .iter()
-        .filter_map(|p| p.split(':').next()?.parse().ok())
-        .collect();
-    let roots: Vec<u32> = pids
-        .iter()
-        .copied()
-        .filter(|pid| {
-            stat_field(*pid, 1)
-                .and_then(|p| p.parse().ok())
-                .is_none_or(|parent: u32| !pids.contains(&parent))
-        })
-        .collect();
+fn task_root(needle: &str) -> Option<Proc> {
+    let running = procs::running(needle);
+    let parents: Vec<i32> = running.iter().map(|p| p.pid).collect();
+    let mut roots = running;
+    roots.retain(|p| !parents.contains(&p.ppid));
     assert!(roots.len() <= 1, "one process runs {needle:?}: {roots:?}");
-    roots.first().copied()
-}
-
-/// Field `n` (0 = the state) after the command name of `/proc/<pid>/stat`.
-fn stat_field(pid: u32, n: usize) -> Option<String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(n).map(str::to_owned)
-}
-
-/// The process's state letter (`R`, `S`, `T`, …).
-fn process_state(pid: u32) -> Option<char> {
-    stat_field(pid, 0).and_then(|s| s.chars().next())
-}
-
-/// Waits until no process's command line holds `needle`.
-async fn wait_gone(needle: &str, what: &str) {
-    let deadline = Instant::now() + GONE_LIMIT;
-    loop {
-        let left = processes_with(needle);
-        if left.is_empty() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{what} still runs after {GONE_LIMIT:?}: {left:#?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// Waits until a process runs `command` (its command line ends with it:
-/// the command itself, or a shell running it), not merely names it.
-async fn wait_running(command: &str, what: &str) {
-    let deadline = Instant::now() + STEP_LIMIT;
-    while !processes_with(command)
-        .iter()
-        .any(|p| p.trim_end().ends_with(command))
-    {
-        assert!(Instant::now() < deadline, "{what} never ran");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    roots.pop()
 }
 
 /// The machine's subagent session directory.
@@ -460,18 +235,14 @@ async fn pi_agents_dir(sys: &System, thread: Uuid) -> PathBuf {
 /// Waits until no subagent of the machine runs and its session directory
 /// is empty.
 async fn wait_no_children(dir: &Path) {
-    wait_gone(&dir.display().to_string(), "a subagent's Pi").await;
-    let deadline = Instant::now() + GONE_LIMIT;
-    loop {
+    procs::wait_gone(&dir.display().to_string(), "a subagent's Pi").await;
+    eventually_ok("no subagent session is left", procs::GONE_LIMIT, async || {
         let left: Vec<PathBuf> = std::fs::read_dir(dir)
             .map(|e| e.filter_map(Result::ok).map(|e| e.path()).collect())
             .unwrap_or_default();
-        if left.is_empty() {
-            return;
-        }
-        assert!(Instant::now() < deadline, "subagent sessions are left: {left:?}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+        if left.is_empty() { Ok(()) } else { Err(left) }
+    })
+    .await;
 }
 
 // ---- Background tasks --------------------------------------------------
@@ -495,7 +266,7 @@ async fn a_notify_task_holds_the_turn_and_the_agent_is_told() {
             "recall: MARK-4321",
         ],
     );
-    let (thread, _) = run_turn(&sys, &prompt).await;
+    let thread = run_turn(&sys, &prompt).await;
     let events = sys.stored_events(thread).await;
     let done = only(&events, "turn.completed");
     assert_eq!(done.data["status"], "completed", "{}", done.data);
@@ -570,7 +341,7 @@ async fn a_notify_task_holds_the_turn_and_the_agent_is_told() {
 async fn a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stops_it() {
     let sys = system_or_skip!("a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stops_it");
     let printer = format!("seq 1 9{}", nonce());
-    let command = format!("for i in $({printer}); do echo line-$i; sleep 0.05; done");
+    let command = format!("{printer} | while read -r i; do echo line-$i; sleep 0.05; done");
     let prompt = job(
         "Start the line printer.",
         &[
@@ -581,7 +352,7 @@ async fn a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stop
             "say: The line printer is running.",
         ],
     );
-    let (thread, _) = run_turn(&sys, &prompt).await;
+    let thread = run_turn(&sys, &prompt).await;
     let events = sys.stored_events(thread).await;
     let done = only(&events, "turn.completed");
     assert_eq!(done.data["status"], "completed", "{}", done.data);
@@ -596,7 +367,7 @@ async fn a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stop
         "the turn completed while the task runs"
     );
     let task_id = started.data["task_id"].as_str().expect("task_id").to_owned();
-    assert!(!processes_with(&printer).is_empty(), "the task runs");
+    assert!(!procs::running(&printer).is_empty(), "the task runs");
 
     // The list.
     let list = tasks_list(&sys, thread).await;
@@ -610,15 +381,10 @@ async fn a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stop
     // Its output, by pages: bytes count, and each page starts where the
     // last ended.
     let full: String = (1..=20).map(|i| format!("line-{i}\n")).collect();
-    let deadline = Instant::now() + STEP_LIMIT;
-    loop {
-        let out = task_output(&sys, thread, &task_id, Some(0), Some(1)).await;
-        if out["total_bytes"].as_u64().unwrap_or(0) >= 64 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the task printed 64 bytes: {out}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    eventually("the task printed 64 bytes", STEP_LIMIT, async || {
+        output_bytes(&sys, thread, &task_id).await >= 64
+    })
+    .await;
     let first = task_output(&sys, thread, &task_id, Some(0), Some(20)).await;
     assert_eq!(first["task_id"], task_id.as_str());
     assert_eq!(first["text"], &full[..20], "{first}");
@@ -663,7 +429,7 @@ async fn a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stop
     assert_eq!(ended.data["status"], "stopped", "{}", ended.data);
     assert_eq!(ended.data["stopped_by"], "user");
     assert_eq!(ended.turn_id, None, "no turn was open");
-    wait_gone(&printer, "the stopped task").await;
+    procs::wait_gone(&printer, "the stopped task").await;
     let list = tasks_list(&sys, thread).await;
     assert_eq!(
         task_in(&list, &task_id).map(|t| t["state"].clone()),
@@ -698,7 +464,6 @@ async fn a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stop
         &sys,
         thread,
         &job("Anything new?", &["recall: was stopped by the user"]),
-        TURN_LIMIT,
     )
     .await;
     assert_eq!(agent_texts(&turn), ["recall \"was stopped by the user\": yes"]);
@@ -723,7 +488,7 @@ async fn a_notice_comes_with_the_next_tool_result_once() {
             "say: All done.",
         ],
     );
-    let (thread, _) = run_turn(&sys, &prompt).await;
+    let thread = run_turn(&sys, &prompt).await;
     let events = sys.stored_events(thread).await;
     let done = only(&events, "turn.completed");
     assert_eq!(done.data["status"], "completed", "{}", done.data);
@@ -751,7 +516,7 @@ async fn a_notice_comes_with_the_next_tool_result_once() {
     );
 
     // The next run is not told again.
-    let turn = send_turn(&sys, thread, &job("Hello again.", &["say: Hello."]), TURN_LIMIT).await;
+    let turn = send_turn(&sys, thread, &job("Hello again.", &["say: Hello."])).await;
     assert_eq!(agent_texts(&turn), ["Hello."]);
     let calls = sys.anthropic.message_calls();
     assert_eq!(calls.len(), 5);
@@ -778,7 +543,7 @@ async fn a_task_that_ends_between_turns_is_told_at_the_next_run() {
             "say: Started it.",
         ],
     );
-    let (thread, _) = run_turn(&sys, &prompt).await;
+    let thread = run_turn(&sys, &prompt).await;
     let done = only(&sys.stored_events(thread).await, "turn.completed").clone();
     assert_eq!(done.data["status"], "completed", "{}", done.data);
     let ended = sys
@@ -798,7 +563,6 @@ async fn a_task_that_ends_between_turns_is_told_at_the_next_run() {
         &sys,
         thread,
         &job("What happened to the late task?", &["recall: LATE-505"]),
-        TURN_LIMIT,
     )
     .await;
     assert_eq!(agent_texts(&turn), ["recall \"LATE-505\": yes"]);
@@ -841,7 +605,7 @@ async fn an_abort_ends_a_held_turn_and_the_task_holds_no_later_turn() {
     let abort = sys
         .run_nanode(&sys.device, &["abort", &thread.to_string()], STEP_LIMIT)
         .await;
-    assert_eq!(abort.code(), 0, "nanode abort: {}", abort.stderr);
+    abort.assert_success("nanode abort");
     let out = run.finish(STEP_LIMIT).await;
     let took = asked.elapsed();
     eprintln!("abort to the end of the run: {took:?}");
@@ -867,10 +631,10 @@ async fn an_abort_ends_a_held_turn_and_the_task_holds_no_later_turn() {
         Some(json!("running")),
         "{list:?}"
     );
-    assert!(!processes_with(&long).is_empty(), "the task's process runs");
+    assert!(!procs::running(&long).is_empty(), "the task's process runs");
 
     // The next turn ends at its own end, the task still running.
-    let turn = send_turn(&sys, thread, &job("Hello.", &["say: Hello."]), STATE_LIMIT).await;
+    let turn = send_turn(&sys, thread, &job("Hello.", &["say: Hello."])).await;
     let next = only(&turn, "turn.completed");
     assert_eq!(next.data["status"], "completed", "{}", next.data);
     assert_eq!(agent_texts(&turn), ["Hello."]);
@@ -881,7 +645,7 @@ async fn an_abort_ends_a_held_turn_and_the_task_holds_no_later_turn() {
 
     let stopped = nanode_ok(&sys, &["task", "stop", &thread.to_string(), &task_id]).await;
     assert_eq!(stopped["task"]["state"], "stopped", "{stopped}");
-    wait_gone(&long, "the stopped task").await;
+    procs::wait_gone(&long, "the stopped task").await;
     sys.stop().await;
 }
 
@@ -903,7 +667,7 @@ async fn a_secret_in_a_tasks_command_is_not_shown_to_clients() {
             STEP_LIMIT,
         )
         .await;
-    assert_eq!(set.code(), 0, "nanode secrets set: {}", set.stderr);
+    set.assert_success("nanode secrets set");
 
     let command = format!("echo \"literal={value}\"; echo \"env=${NAME}\"; {sleep}");
     let prompt = job(
@@ -916,7 +680,7 @@ async fn a_secret_in_a_tasks_command_is_not_shown_to_clients() {
             "say: Started.",
         ],
     );
-    let (thread, _) = run_turn(&sys, &prompt).await;
+    let thread = run_turn(&sys, &prompt).await;
     let events = sys.stored_events(thread).await;
     let started = only(&events, "task.started");
     let task_id = started.data["task_id"].as_str().expect("task_id").to_owned();
@@ -996,9 +760,9 @@ async fn a_secret_in_a_tasks_command_is_not_shown_to_clients() {
             STEP_LIMIT,
         )
         .await;
-    assert_eq!(stop.code(), 0, "nanode task stop: {}", stop.stderr);
+    stop.assert_success("nanode task stop");
     shown("nanode task stop --json", &stop.stdout());
-    wait_gone(&sleep, "the stopped task").await;
+    procs::wait_gone(&sleep, "the stopped task").await;
     sys.stop().await;
 }
 
@@ -1018,7 +782,7 @@ async fn a_task_does_not_keep_the_machine_awake_and_is_gone_after_sleep() {
         nanode_e2e::Options::sleepy()
     );
     sys.set_sleep_intervals(AWAKE.0, AWAKE.1).await;
-    let command = format!("for i in $({ticker}); do echo tick-$i; sleep 0.2; done");
+    let command = format!("{ticker} | while read -r i; do echo tick-$i; sleep 0.2; done");
     let prompt = job(
         "Start the ticker.",
         &[
@@ -1029,25 +793,29 @@ async fn a_task_does_not_keep_the_machine_awake_and_is_gone_after_sleep() {
             "say: The ticker runs.",
         ],
     );
-    let (thread, _) = run_turn(&sys, &prompt).await;
+    let thread = run_turn(&sys, &prompt).await;
     let started = only(&sys.stored_events(thread).await, "task.started").clone();
     let task_id = started.data["task_id"].as_str().expect("task_id").to_owned();
     wait_output(&sys, thread, &task_id, "tick-3").await;
-    let pid = task_root_pid(&ticker).expect("the task's process");
+    let pid = task_root(&ticker).expect("the task's process").pid;
 
     // 1. It prints all the while, and the machine still sleeps (warm): the
     // task is frozen, and the wake resumes the same process.
     sys.set_sleep_intervals(1, AWAKE.1).await;
     sys.wait_state(thread, "warm", STATE_LIMIT).await;
     assert_eq!(
-        process_state(pid),
+        Proc::read(pid).map(|p| p.state),
         Some('T'),
         "a warm machine's task is stopped, not ended"
     );
     sys.set_sleep_intervals(AWAKE.0, AWAKE.1).await;
-    let turn = send_turn(&sys, thread, &job("Wake up.", &["say: Awake."]), TURN_LIMIT).await;
+    let turn = send_turn(&sys, thread, &job("Wake up.", &["say: Awake."])).await;
     assert_eq!(agent_texts(&turn), ["Awake."]);
-    assert_eq!(task_root_pid(&ticker), Some(pid), "the same process runs on");
+    assert_eq!(
+        task_root(&ticker).map(|p| p.pid),
+        Some(pid),
+        "the same process runs on"
+    );
     assert!(
         all_of(&sys.stored_events(thread).await, "task.ended").is_empty(),
         "a warm sleep ends no task"
@@ -1058,26 +826,17 @@ async fn a_task_does_not_keep_the_machine_awake_and_is_gone_after_sleep() {
         Some(json!("running")),
         "{list:?}"
     );
-    let before = task_output(&sys, thread, &task_id, None, Some(1)).await["total_bytes"]
-        .as_u64()
-        .expect("total_bytes");
-    let deadline = Instant::now() + STEP_LIMIT;
-    loop {
-        let now = task_output(&sys, thread, &task_id, None, Some(1)).await["total_bytes"]
-            .as_u64()
-            .expect("total_bytes");
-        if now > before {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the task prints again after the wake");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let before = output_bytes(&sys, thread, &task_id).await;
+    eventually("the task prints again after the wake", STEP_LIMIT, async || {
+        output_bytes(&sys, thread, &task_id).await > before
+    })
+    .await;
 
     // 2. It goes cold: the machine, and the task with it, are gone.
     sys.set_sleep_intervals(1, 1).await;
     sys.wait_state(thread, "cold", STATE_LIMIT).await;
     assert!(sys.machines_of(thread).await.is_empty(), "the machine is gone");
-    wait_gone(&ticker, "the task of a machine that is gone").await;
+    procs::wait_gone(&ticker, "the task of a machine that is gone").await;
     sys.set_sleep_intervals(AWAKE.0, AWAKE.1).await;
     let cold_seq = sys.stored_events(thread).await.last().map_or(0, |e| e.seq);
     let calls_before = main_calls(&sys).len();
@@ -1091,7 +850,6 @@ async fn a_task_does_not_keep_the_machine_awake_and_is_gone_after_sleep() {
             "Is the ticker still going?",
             &["recall: the machine it ran on was replaced while this thread slept"],
         ),
-        TURN_LIMIT,
     )
     .await;
     assert_eq!(
@@ -1150,7 +908,7 @@ async fn a_task_does_not_keep_the_machine_awake_and_is_gone_after_sleep() {
     let read = task_output(&sys, thread, &task_id, Some(0), None).await;
     assert_eq!(read["state"], "lost", "{read}");
     assert_eq!(read["text"], "", "{read}");
-    assert!(processes_with(&ticker).is_empty(), "nothing runs it");
+    assert!(procs::running(&ticker).is_empty(), "nothing runs it");
     sys.stop().await;
 }
 
@@ -1177,7 +935,7 @@ async fn a_fresh_subagent_runs_and_returns_its_final_message() {
             "say: The child job is done.",
         ],
     );
-    let (thread, out) = run_turn(&sys, &prompt).await;
+    let (thread, out) = run_turn_on(&sys, &sys.device, &["--repo", REPO], &prompt).await;
     let events = sys.stored_events(thread).await;
     let done = only(&events, "turn.completed");
     assert_eq!(done.data["status"], "completed", "{}", done.data);
@@ -1278,7 +1036,7 @@ async fn two_subagents_in_one_message_run_in_parallel() {
             "say: Both parts are done.",
         ],
     );
-    let (thread, _) = run_turn(&sys, &prompt).await;
+    let thread = run_turn(&sys, &prompt).await;
     let events = sys.stored_events(thread).await;
     let done = only(&events, "turn.completed");
     assert_eq!(done.data["status"], "completed", "{}", done.data);
@@ -1369,7 +1127,7 @@ async fn a_fork_knows_what_the_parent_knew_and_cannot_fork() {
             "say: Checked.",
         ],
     );
-    let (thread, _) = run_turn(&sys, &prompt).await;
+    let thread = run_turn(&sys, &prompt).await;
     let events = sys.stored_events(thread).await;
     let done = only(&events, "turn.completed");
     assert_eq!(done.data["status"], "completed", "{}", done.data);
@@ -1420,7 +1178,7 @@ async fn a_subagent_that_fails_says_so() {
             "say: Noted.",
         ],
     );
-    let (thread, _) = run_turn(&sys, &prompt).await;
+    let thread = run_turn(&sys, &prompt).await;
     let events = sys.stored_events(thread).await;
     let done = only(&events, "turn.completed");
     assert_eq!(done.data["status"], "completed", "{}", done.data);
@@ -1467,14 +1225,14 @@ async fn an_abort_while_a_subagent_runs_ends_it() {
         e.event_type == "item.started" && e.data["item"]["agent_id"].is_string()
     })
     .await;
-    wait_running(&sleep, "the child's command").await;
+    procs::wait_running(&sleep, "the child's command").await;
     let pi_agents = pi_agents_dir(&sys, thread).await;
 
     let asked = Instant::now();
     let abort = sys
         .run_nanode(&sys.device, &["abort", &thread.to_string()], STEP_LIMIT)
         .await;
-    assert_eq!(abort.code(), 0, "nanode abort: {}", abort.stderr);
+    abort.assert_success("nanode abort");
     let out = run.finish(STEP_LIMIT).await;
     let took = asked.elapsed();
     eprintln!("abort to the end of the run: {took:?}");
@@ -1499,7 +1257,7 @@ async fn an_abort_while_a_subagent_runs_ends_it() {
     assert_eq!(child.len(), 1, "{child:#?}");
     assert_eq!(child[0]["status"], "error", "{}", child[0]);
     assert!(agent_texts(&events).is_empty(), "{:?}", agent_texts(&events));
-    wait_gone(&sleep, "the child's command").await;
+    procs::wait_gone(&sleep, "the child's command").await;
     wait_no_children(&pi_agents).await;
     sys.stop().await;
 }
@@ -1529,7 +1287,7 @@ async fn the_agent_starts_a_thread() {
             "say: Started the side job.",
         ],
     );
-    let (parent, _) = run_turn(&sys, &prompt).await;
+    let parent = run_turn(&sys, &prompt).await;
     let events = sys.stored_events(parent).await;
     let done = only(&events, "turn.completed").clone();
     assert_eq!(done.data["status"], "completed", "{}", done.data);
@@ -1610,24 +1368,17 @@ async fn the_agent_starts_a_thread() {
     assert!(output_of(&one_tool_item(&log, "bash")).contains("side-marker-3"));
 
     // Its end is pushed, for itself.
-    let deadline = Instant::now() + STATE_LIMIT;
-    loop {
-        let pushed = sys.apns.delivered().iter().any(|p| {
-            p.device_token == token
-                && p.payload
-                    .as_ref()
-                    .is_some_and(|v| v["kind"] == "turn_done" && v["thread_id"] == child.to_string().as_str())
+    let child_id = child.to_string();
+    eventually_ok("a turn_done push for the new thread", STATE_LIMIT, async || {
+        let delivered = sys.apns.delivered();
+        let pushed = delivered.iter().filter(|p| p.device_token == token).any(|p| {
+            p.payload
+                .as_ref()
+                .is_some_and(|v| v["kind"] == "turn_done" && v["thread_id"] == child_id.as_str())
         });
-        if pushed {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no turn_done push for the new thread: {:?}",
-            sys.apns.delivered()
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        if pushed { Ok(()) } else { Err(delivered) }
+    })
+    .await;
 
     // Nothing of the child's end reaches the parent's log.
     let later: Vec<StoredEvent> = sys
@@ -1688,7 +1439,7 @@ async fn spawned_threads_are_limited() {
         .collect();
     let mut steps: Vec<&str> = starts.iter().map(String::as_str).collect();
     steps.push("say: Tried five.");
-    let (parent, _) = run_turn(&sys, &job("Start five side jobs.", &steps)).await;
+    let parent = run_turn(&sys, &job("Start five side jobs.", &steps)).await;
     let events = sys.stored_events(parent).await;
     let items = tool_items(&events, "start_thread");
     assert_eq!(items.len(), 5, "{items:#?}");
@@ -1742,7 +1493,6 @@ async fn spawned_threads_are_limited() {
                 "say: Started one more.",
             ],
         ),
-        TURN_LIMIT,
     )
     .await;
     let item = one_tool_item(&turn, "start_thread");
@@ -1771,10 +1521,11 @@ async fn spawned_threads_are_limited() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_starts_a_linked_thread() {
     let sys = system_or_skip!("a_client_starts_a_linked_thread");
-    let (parent, _) = run_turn(&sys, &job("The first thread.", &["say: First."])).await;
-    let (child, _) = run_turn_with(
+    let parent = run_turn(&sys, &job("The first thread.", &["say: First."])).await;
+    let (child, _) = run_turn_on(
         &sys,
-        &["--parent", &parent.to_string()],
+        &sys.device,
+        &["--repo", REPO, "--parent", &parent.to_string()],
         &job("A linked thread.", &["say: Linked."]),
     )
     .await;

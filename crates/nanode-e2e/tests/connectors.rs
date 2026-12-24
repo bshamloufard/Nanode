@@ -1,58 +1,72 @@
-//! Phase 6's exit tests (docs/specs/p6-overview.md, "The exit tests";
-//! docs/specs/p6-e2e.md). Fake-only: every vendor is a fake (the model,
-//! Supabase Auth, GitHub and its CI, S3); Postgres, the control plane,
+//! A thread and GitHub: pull requests, CI that calls the agent back, review
+//! comments and webhooks (docs/contracts/webhooks.md; events.md,
+//! `trigger.received`).
+//!
+//! Fake-only: every vendor is a fake (the model, Supabase Auth, GitHub and
+//! its CI, S3); Postgres, the control plane,
 //! `nanoded`, Pi and git are real, the sandbox provider is the local one,
 //! and the client is the real `nanode` binary. The user's GitHub account is
 //! linked through the whole linking flow when the system starts.
 
 use std::time::Duration;
 
+use nanode_e2e::events::{agent_texts, tool_outputs};
+use nanode_e2e::turns::{AWAKE, REPO, STATE_LIMIT, TURN_LIMIT, run_turn, send_turn};
 use nanode_e2e::{
     Options, REPO_NAME, REPO_OWNER, Records, StoredEvent, System, captured_log, files_containing,
     system_or_skip,
 };
 use nanode_fakes::anthropic::script;
 use nanode_fakes::github::{CiScript, RunOrigin};
+use nanode_fakes::wait::eventually_ok;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::ChildStdin;
 use uuid::Uuid;
 
-/// The longest a whole scripted turn may take, start-up or restore
-/// included. Each takes seconds; this only stops a broken run from hanging.
-const TURN_LIMIT: Duration = Duration::from_secs(120);
-/// The longest a thread may take to reach a state once it is due.
-const STATE_LIMIT: Duration = Duration::from_secs(60);
 /// The longest webhook work may take once its delivery was answered.
 const WORK_LIMIT: Duration = Duration::from_secs(30);
 
-const REPO: &str = "acme/web";
+/// A branch the thread watches: `(branch, head_sha, pr_number,
+/// ci_failures)`.
+type Watch = (String, Option<String>, Option<i64>, i32);
 
-/// Intervals long enough that nothing sleeps while a test looks.
-const AWAKE: (u64, u64) = (600, 3600);
+/// The thread's watches, by branch.
+async fn watches(sys: &System, thread: Uuid) -> Vec<Watch> {
+    sqlx::query_as(
+        "SELECT branch, head_sha, pr_number, ci_failures FROM thread_watches \
+         WHERE thread_id = $1 ORDER BY branch",
+    )
+    .bind(thread)
+    .fetch_all(&sys.db.pool)
+    .await
+    .expect("reading the watches")
+}
 
-/// Runs `nanode run` with `prompt` on `acme/web`; returns the thread.
-async fn run_turn(sys: &System, prompt: &str) -> Uuid {
-    let out = sys
-        .run_nanode(
-            &sys.device,
-            &["run", "--repo", REPO, "--json", prompt],
-            TURN_LIMIT,
+/// Waits until `pick` holds of the thread's watches; returns them.
+async fn wait_watches(sys: &System, thread: Uuid, what: &str, pick: impl Fn(&[Watch]) -> bool) -> Vec<Watch> {
+    eventually_ok(&format!("the watches show {what}"), STATE_LIMIT, async || {
+        let seen = watches(sys, thread).await;
+        if pick(&seen) { Ok(seen) } else { Err(seen) }
+    })
+    .await
+}
+
+/// Waits until the fake GitHub's background deliveries were answered and
+/// every delivery's work after the answer is done.
+async fn settled(sys: &System) {
+    sys.github.settle().await;
+    eventually_ok("no delivery has work left", WORK_LIMIT, async || {
+        let left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM webhook_deliveries WHERE work IS NOT NULL AND processed_at IS NULL",
         )
-        .await;
-    assert_eq!(
-        out.code(),
-        0,
-        "nanode run: {}\nstdout:\n{}",
-        out.stderr,
-        out.stdout()
-    );
-    let first = out.records().ops("event").first().cloned().expect("an event");
-    first["event"]["thread_id"]
-        .as_str()
-        .and_then(|t| Uuid::parse_str(t).ok())
-        .expect("an event names its thread")
+        .fetch_one(&sys.db.pool)
+        .await
+        .expect("counting unfinished deliveries");
+        if left == 0 { Ok(()) } else { Err(left) }
+    })
+    .await;
 }
 
 /// The thread's events of `event_type`.
@@ -64,128 +78,11 @@ async fn events_of(sys: &System, thread: Uuid, event_type: &str) -> Vec<StoredEv
         .collect()
 }
 
-/// The thread's watches: `(branch, head_sha, pr_number, ci_failures)`.
-async fn watches(sys: &System, thread: Uuid) -> Vec<(String, Option<String>, Option<i64>, i32)> {
-    sqlx::query_as(
-        "SELECT branch, head_sha, pr_number, ci_failures FROM thread_watches \
-         WHERE thread_id = $1 ORDER BY branch",
-    )
-    .bind(thread)
-    .fetch_all(&sys.db.pool)
-    .await
-    .expect("reading the watches")
-}
-
 async fn delivery_rows(sys: &System) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM webhook_deliveries")
         .fetch_one(&sys.db.pool)
         .await
         .expect("counting deliveries")
-}
-
-/// Waits until the fake GitHub's background deliveries were answered and
-/// every delivery's work after the answer is done.
-async fn settled(sys: &System) {
-    sys.github.settle().await;
-    let deadline = tokio::time::Instant::now() + WORK_LIMIT;
-    loop {
-        let left: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM webhook_deliveries WHERE work IS NOT NULL AND processed_at IS NULL",
-        )
-        .fetch_one(&sys.db.pool)
-        .await
-        .expect("counting unfinished deliveries");
-        if left == 0 {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{left} deliveries still have work after {WORK_LIMIT:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-/// Waits until `pick` holds of the thread's watches; returns them.
-async fn wait_watches(
-    sys: &System,
-    thread: Uuid,
-    what: &str,
-    pick: impl Fn(&[(String, Option<String>, Option<i64>, i32)]) -> bool,
-) -> Vec<(String, Option<String>, Option<i64>, i32)> {
-    let deadline = tokio::time::Instant::now() + STATE_LIMIT;
-    loop {
-        let w = watches(sys, thread).await;
-        if pick(&w) {
-            return w;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the watches never showed {what}: {w:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-/// The agent's messages among `events`.
-fn agent_texts(events: &[StoredEvent]) -> Vec<String> {
-    events
-        .iter()
-        .filter(|e| e.event_type == "item.completed" && e.data["item"]["kind"] == "agent_message")
-        .filter_map(|e| e.data["item"]["text"].as_str().map(str::to_owned))
-        .collect()
-}
-
-/// The completed tool calls among `events`: `tool status: output`.
-fn tool_outputs(events: &[StoredEvent]) -> Vec<String> {
-    events
-        .iter()
-        .filter(|e| e.event_type == "item.completed" && e.data["item"]["kind"] == "tool_call")
-        .map(|e| {
-            format!(
-                "{} {}: {}",
-                e.data["item"]["tool"].as_str().unwrap_or(""),
-                e.data["item"]["status"].as_str().unwrap_or(""),
-                e.data["item"]["output"]["text"].as_str().unwrap_or("")
-            )
-        })
-        .collect()
-}
-
-/// Sends `text` to the thread with `nanode send` and waits for the turn it
-/// starts to complete; returns that turn's events.
-async fn send_turn(sys: &System, thread: Uuid, text: &str) -> Vec<StoredEvent> {
-    let out = sys
-        .run_nanode(
-            &sys.device,
-            &["send", &thread.to_string(), text, "--json"],
-            TURN_LIMIT,
-        )
-        .await;
-    assert_eq!(out.code(), 0, "nanode send: {}", out.stderr);
-    let seq = out
-        .records()
-        .0
-        .first()
-        .and_then(|r| r["seq"].as_i64())
-        .expect("send prints its seq");
-    let started = sys
-        .wait_stored_event(thread, TURN_LIMIT, "the message's turn.started", |e| {
-            e.event_type == "turn.started"
-                && e.data["input_seqs"]
-                    .as_array()
-                    .is_some_and(|s| s.contains(&Value::from(seq)))
-        })
-        .await;
-    sys.wait_stored_event(thread, TURN_LIMIT, "the message's turn.completed", |e| {
-        e.event_type == "turn.completed" && e.turn_id == started.turn_id
-    })
-    .await;
-    sys.stored_events(thread)
-        .await
-        .into_iter()
-        .filter(|e| e.turn_id == started.turn_id)
-        .collect()
 }
 
 /// How many times a `nanode term --json` reconnected, by its output.
@@ -301,7 +198,7 @@ async fn failing_ci_wakes_a_cold_thread() {
     let repos = sys
         .run_nanode(&sys.device, &["github", "repos", "--json"], TURN_LIMIT)
         .await;
-    assert_eq!(repos.code(), 0, "nanode github repos: {}", repos.stderr);
+    repos.assert_success("nanode github repos");
     let linked = repos.records().0.first().cloned().expect("a record");
     assert_eq!(linked["github_login"], REPO_OWNER);
     assert_eq!(
@@ -321,7 +218,7 @@ async fn failing_ci_wakes_a_cold_thread() {
     type_into(&mut keys, &format!("{code}\n")).await;
     drop(keys);
     let linked = link.finish(TURN_LIMIT).await;
-    assert_eq!(linked.code(), 0, "nanode github link: {}", linked.stderr);
+    linked.assert_success("nanode github link");
     assert_eq!(linked.records().0.last(), Some(&json!({ "linked": true })));
     // A code works once; `--code` finishes a linking started elsewhere.
     let again = sys
@@ -340,7 +237,7 @@ async fn failing_ci_wakes_a_cold_thread() {
     let linked = sys
         .run_nanode(&sys.device, &["github", "link", "--code", &code], TURN_LIMIT)
         .await;
-    assert_eq!(linked.code(), 0, "nanode github link --code: {}", linked.stderr);
+    linked.assert_success("nanode github link --code");
 
     // 1. A thread pushes a branch and opens a pull request. Its script
     // also holds the agent's reaction to the CI failure (steps 4 and 5):
@@ -798,7 +695,7 @@ async fn a_terminal_is_shared() {
             TURN_LIMIT,
         )
         .await;
-    assert_eq!(exec.code(), 0, "nanode term --exec: {}", exec.stderr);
+    exec.assert_success("nanode term --exec");
     let shown = exec.stdout();
     assert!(shown.contains("own-42") && shown.contains("exec-9"), "{shown}");
 
@@ -849,11 +746,11 @@ async fn a_secret_reaches_the_agent_only() {
             TURN_LIMIT,
         )
         .await;
-    assert_eq!(set.code(), 0, "nanode secrets set: {}", set.stderr);
+    set.assert_success("nanode secrets set");
     let list = sys
         .run_nanode(&sys.device, &["secrets", "--json"], TURN_LIMIT)
         .await;
-    assert_eq!(list.code(), 0, "nanode secrets: {}", list.stderr);
+    list.assert_success("nanode secrets");
     let listed = list.records().0.first().cloned().expect("a record");
     let names: Vec<&Value> = listed["secrets"]
         .as_array()

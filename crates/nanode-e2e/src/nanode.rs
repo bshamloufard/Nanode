@@ -50,6 +50,18 @@ impl Output {
         self.status.code().unwrap_or(-1)
     }
 
+    /// Panics unless the run of `what` succeeded, showing what it printed.
+    #[track_caller]
+    pub fn assert_success(&self, what: &str) {
+        assert_eq!(
+            self.code(),
+            0,
+            "{what}: {}\nstdout:\n{}",
+            self.stderr,
+            self.stdout()
+        );
+    }
+
     /// Stdout lines parsed as JSON (lines that are not are skipped).
     pub fn records(&self) -> Records {
         Records::parse(&self.lines)

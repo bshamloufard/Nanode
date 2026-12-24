@@ -1,4 +1,4 @@
-//! One thread as a client holds it: the events applied in `seq` order, the
+//! One thread as a client holds it: how far its events are applied, the
 //! text streamed into open items, and the newest `Thread`. Pure state, no
 //! I/O, so every rule of the client protocol is tested here
 //! (`docs/contracts/events.md`, guarantees 7 and 10; client-protocol.md,
@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 
 use nanode_proto::client::{CaughtUp, Thread};
 use nanode_proto::common::DeltaKind;
-use nanode_proto::events::{Delta, Event, ItemDetail, ItemEvent};
+use nanode_proto::events::{Delta, Event, ItemEvent};
 use nanode_proto::text::char_len;
+use serde::Deserialize as _;
 use uuid::Uuid;
 
 /// Where a subscription is in its opening sequence.
@@ -70,13 +71,35 @@ pub struct Held {
     pub base: u64,
     /// The text from `base` on.
     pub text: String,
+    /// Characters in `text`, kept so that adding to a long answer does not
+    /// count it again each time.
+    chars: u64,
 }
 
 impl Held {
+    fn new(base: u64, text: String) -> Self {
+        let chars = char_len(&text) as u64;
+        Self { base, text, chars }
+    }
+
+    fn push(&mut self, text: &str) {
+        self.text.push_str(text);
+        self.chars += char_len(text) as u64;
+    }
+
+    /// Keeps the first `chars` characters of `text`.
+    fn cut(&mut self, chars: u64) {
+        let keep = usize::try_from(chars).unwrap_or(usize::MAX);
+        if let Some((at, _)) = self.text.char_indices().nth(keep) {
+            self.text.truncate(at);
+            self.chars = chars;
+        }
+    }
+
     /// Characters of the item the client accounts for: `base` plus the
     /// length of `text`.
     pub fn len(&self) -> u64 {
-        self.base + char_len(&self.text) as u64
+        self.base + self.chars
     }
 
     /// Whether nothing is held.
@@ -91,9 +114,9 @@ pub struct ThreadLog {
     /// The thread.
     pub thread_id: Uuid,
     last_applied: Option<i64>,
-    events: Vec<Event>,
     thread: Option<Thread>,
-    open: HashMap<(String, DeltaKind), Held>,
+    /// By item id.
+    open: HashMap<String, HashMap<DeltaKind, Held>>,
     completed: HashSet<String>,
     phase: Phase,
 }
@@ -105,7 +128,6 @@ impl ThreadLog {
         Self {
             thread_id,
             last_applied: after_seq,
-            events: Vec::new(),
             thread: None,
             open: HashMap::new(),
             completed: HashSet::new(),
@@ -116,11 +138,6 @@ impl ThreadLog {
     /// The last `seq` applied, when known.
     pub fn last_applied(&self) -> Option<i64> {
         self.last_applied
-    }
-
-    /// The events applied, in `seq` order, without gaps.
-    pub fn events(&self) -> &[Event] {
-        &self.events
     }
 
     /// The newest `Thread` seen.
@@ -135,7 +152,7 @@ impl ThreadLog {
 
     /// The text held for an open item, when any.
     pub fn held(&self, item_id: &str, kind: &DeltaKind) -> Option<&Held> {
-        self.open.get(&(item_id.to_owned(), kind.clone()))
+        self.open.get(item_id)?.get(kind)
     }
 
     /// Call when a `subscribe` goes out; returns the `after_seq` it must
@@ -171,7 +188,7 @@ impl ThreadLog {
     }
 
     /// An `event`.
-    pub fn on_event(&mut self, event: Event) -> EventOutcome {
+    pub fn on_event(&mut self, event: &Event) -> EventOutcome {
         let Some(last) = self.last_applied else {
             return EventOutcome::Ignored;
         };
@@ -191,8 +208,7 @@ impl ThreadLog {
         };
         if outcome == EventOutcome::Applied {
             self.last_applied = Some(event.seq);
-            self.apply_item_effects(&event);
-            self.events.push(event);
+            self.apply_item_effects(event);
         }
         outcome
     }
@@ -211,13 +227,10 @@ impl ThreadLog {
             if self.completed.contains(&item.item_id) {
                 continue;
             }
-            self.open.insert(
-                (item.item_id.clone(), item.kind.clone()),
-                Held {
-                    base: item.text_offset,
-                    text: item.text.clone(),
-                },
-            );
+            self.open
+                .entry(item.item_id.clone())
+                .or_default()
+                .insert(item.kind.clone(), Held::new(item.text_offset, item.text.clone()));
         }
         self.phase = Phase::Live;
         EventOutcome::Applied
@@ -228,10 +241,22 @@ impl ThreadLog {
         if self.phase != Phase::Live || self.completed.contains(&delta.item_id) {
             return DeltaOutcome::Ignored;
         }
-        let held = self
+        // An item's first delta makes its entry; the many after it only
+        // look it up.
+        let known = self
             .open
-            .entry((delta.item_id.clone(), delta.kind.clone()))
-            .or_default();
+            .get_mut(&delta.item_id)
+            .and_then(|kinds| kinds.get_mut(&delta.kind));
+        let held = match known {
+            Some(held) => held,
+            None if delta.offset > 0 => return DeltaOutcome::Gap,
+            None => self
+                .open
+                .entry(delta.item_id.clone())
+                .or_default()
+                .entry(delta.kind.clone())
+                .or_default(),
+        };
         let len = held.len();
         if delta.offset > len {
             return DeltaOutcome::Gap;
@@ -239,24 +264,16 @@ impl ThreadLog {
         if delta.offset < held.base {
             // Starts before the window the client holds: everything held
             // is after it, so the delta replaces it.
-            held.base = delta.offset;
-            held.text = delta.text.clone();
+            *held = Held::new(delta.offset, delta.text.clone());
             return DeltaOutcome::Rewound;
         }
-        let keep = usize::try_from(delta.offset - held.base).unwrap_or(usize::MAX);
-        let cut = held
-            .text
-            .char_indices()
-            .nth(keep)
-            .map_or(held.text.len(), |(i, _)| i);
-        let rewound = cut < held.text.len();
-        held.text.truncate(cut);
-        held.text.push_str(&delta.text);
-        if rewound {
-            DeltaOutcome::Rewound
-        } else {
-            DeltaOutcome::Appended
+        if delta.offset < len {
+            held.cut(delta.offset - held.base);
+            held.push(&delta.text);
+            return DeltaOutcome::Rewound;
         }
+        held.push(&delta.text);
+        DeltaOutcome::Appended
     }
 
     fn apply_item_effects(&mut self, event: &Event) {
@@ -264,25 +281,12 @@ impl ThreadLog {
             // `item.started` never clears text already held.
             return;
         }
-        let Ok(ItemEvent { item }) = serde_json::from_value::<ItemEvent>(event.data.clone()) else {
+        let Ok(ItemEvent { item }) = ItemEvent::deserialize(&event.data) else {
             return;
         };
         // `item.completed` replaces whatever was accumulated.
-        self.open.retain(|(id, _), _| *id != item.id);
+        self.open.remove(&item.id);
         self.completed.insert(item.id);
-    }
-}
-
-/// The final text of an item, per delta kind, as `item.completed` gives it.
-pub fn final_text(detail: &ItemDetail) -> Option<(DeltaKind, &str)> {
-    match detail {
-        ItemDetail::AgentMessage(t) => Some((DeltaKind::Text, &t.text)),
-        ItemDetail::Reasoning(t) => Some((DeltaKind::Reasoning, &t.text)),
-        ItemDetail::ToolCall(c) => c
-            .output
-            .as_ref()
-            .map(|o| (DeltaKind::ToolOutput, o.text.as_str())),
-        ItemDetail::Unknown { .. } => None,
     }
 }
 
@@ -379,41 +383,39 @@ mod tests {
     #[test]
     fn events_apply_in_order_and_duplicates_are_dropped() {
         let mut log = live();
-        assert_eq!(log.on_event(note(1)), EventOutcome::Applied);
-        assert_eq!(log.on_event(note(2)), EventOutcome::Applied);
-        assert_eq!(log.on_event(note(2)), EventOutcome::Duplicate);
-        assert_eq!(log.on_event(note(1)), EventOutcome::Duplicate);
-        assert_eq!(log.on_event(note(3)), EventOutcome::Applied);
-        let seqs: Vec<i64> = log.events().iter().map(|e| e.seq).collect();
-        assert_eq!(seqs, [1, 2, 3]);
+        assert_eq!(log.on_event(&note(1)), EventOutcome::Applied);
+        assert_eq!(log.on_event(&note(2)), EventOutcome::Applied);
+        assert_eq!(log.on_event(&note(2)), EventOutcome::Duplicate);
+        assert_eq!(log.on_event(&note(1)), EventOutcome::Duplicate);
+        assert_eq!(log.on_event(&note(3)), EventOutcome::Applied);
+        assert_eq!(log.last_applied(), Some(3));
     }
 
     #[test]
     fn an_event_out_of_order_is_a_gap_and_is_not_applied() {
         let mut log = live();
-        log.on_event(note(1));
-        assert_eq!(log.on_event(note(3)), EventOutcome::Gap { expected: 2, got: 3 });
+        log.on_event(&note(1));
+        assert_eq!(log.on_event(&note(3)), EventOutcome::Gap { expected: 2, got: 3 });
         assert_eq!(log.last_applied(), Some(1));
         // The resubscription replays from 1; 2 then 3 apply.
         assert_eq!(log.subscribing(), Some(1));
         // Leftovers of the old subscription are neither applied as gaps
         // nor make another resubscription.
-        assert_eq!(log.on_event(note(4)), EventOutcome::Ignored);
+        assert_eq!(log.on_event(&note(4)), EventOutcome::Ignored);
         log.on_baseline(thread(2, 3));
-        assert_eq!(log.on_event(note(2)), EventOutcome::Applied);
-        assert_eq!(log.on_event(note(3)), EventOutcome::Applied);
+        assert_eq!(log.on_event(&note(2)), EventOutcome::Applied);
+        assert_eq!(log.on_event(&note(3)), EventOutcome::Applied);
         assert_eq!(log.on_caught_up(&caught_up(3, &[])), EventOutcome::Applied);
-        let seqs: Vec<i64> = log.events().iter().map(|e| e.seq).collect();
-        assert_eq!(seqs, [1, 2, 3]);
+        assert_eq!(log.last_applied(), Some(3));
     }
 
     #[test]
     fn a_next_event_from_the_old_subscription_still_applies() {
         let mut log = live();
-        log.on_event(note(1));
+        log.on_event(&note(1));
         log.subscribing();
-        assert_eq!(log.on_event(note(2)), EventOutcome::Applied);
-        assert_eq!(log.on_event(note(2)), EventOutcome::Duplicate);
+        assert_eq!(log.on_event(&note(2)), EventOutcome::Applied);
+        assert_eq!(log.on_event(&note(2)), EventOutcome::Duplicate);
     }
 
     #[test]
@@ -431,17 +433,17 @@ mod tests {
     fn subscribing_from_the_latest_starts_at_the_baseline() {
         let mut log = ThreadLog::new(tid(), None);
         assert_eq!(log.subscribing(), None);
-        assert_eq!(log.on_event(note(9)), EventOutcome::Ignored);
+        assert_eq!(log.on_event(&note(9)), EventOutcome::Ignored);
         log.on_baseline(thread(4, 9));
         assert_eq!(log.on_caught_up(&caught_up(9, &[])), EventOutcome::Applied);
-        assert_eq!(log.on_event(note(10)), EventOutcome::Applied);
+        assert_eq!(log.on_event(&note(10)), EventOutcome::Applied);
         assert_eq!(log.last_applied(), Some(10));
     }
 
     #[test]
     fn deltas_append_and_a_delta_with_a_gap_is_ignored() {
         let mut log = live();
-        log.on_event(item(1, "item.started", "it", ""));
+        log.on_event(&item(1, "item.started", "it", ""));
         assert_eq!(log.on_delta(&delta("it", 0, "Hello")), DeltaOutcome::Appended);
         assert_eq!(log.on_delta(&delta("it", 5, ", wo")), DeltaOutcome::Appended);
         // 9 held; a delta at 12 leaves a hole.
@@ -454,7 +456,7 @@ mod tests {
     #[test]
     fn a_delta_at_a_lower_offset_truncates_and_appends() {
         let mut log = live();
-        log.on_event(item(1, "item.started", "it", ""));
+        log.on_event(&item(1, "item.started", "it", ""));
         log.on_delta(&delta("it", 0, "Hello, wxyz"));
         assert_eq!(log.on_delta(&delta("it", 8, "orld")), DeltaOutcome::Rewound);
         assert_eq!(log.held("it", &DeltaKind::Text).unwrap().text, "Hello, world");
@@ -479,7 +481,7 @@ mod tests {
     fn a_delta_before_item_started_is_kept_and_item_started_does_not_clear_it() {
         let mut log = live();
         assert_eq!(log.on_delta(&delta("it", 0, "Hel")), DeltaOutcome::Appended);
-        log.on_event(item(1, "item.started", "it", ""));
+        log.on_event(&item(1, "item.started", "it", ""));
         assert_eq!(log.held("it", &DeltaKind::Text).unwrap().text, "Hel");
         assert_eq!(log.on_delta(&delta("it", 3, "lo")), DeltaOutcome::Appended);
         // A first delta past offset 0 has nothing under it.
@@ -489,9 +491,9 @@ mod tests {
     #[test]
     fn item_completed_replaces_and_later_deltas_are_ignored() {
         let mut log = live();
-        log.on_event(item(1, "item.started", "it", ""));
+        log.on_event(&item(1, "item.started", "it", ""));
         log.on_delta(&delta("it", 0, "Hel"));
-        log.on_event(item(2, "item.completed", "it", "Hello."));
+        log.on_event(&item(2, "item.completed", "it", "Hello."));
         assert!(log.held("it", &DeltaKind::Text).is_none());
         assert_eq!(log.on_delta(&delta("it", 3, "lo")), DeltaOutcome::Ignored);
     }
@@ -501,7 +503,7 @@ mod tests {
         let mut log = ThreadLog::new(tid(), Some(0));
         log.subscribing();
         log.on_baseline(thread(1, 1));
-        log.on_event(event(
+        log.on_event(&event(
             1,
             "item.started",
             json!({"item": {"id": "t1", "kind": "agent_message", "title": "Message", "text": ""}}),

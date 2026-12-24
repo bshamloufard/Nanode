@@ -23,7 +23,7 @@
 //! Errors use the Auth server's body, `{"code", "error_code", "msg"}`, and
 //! the gateway's `{"message", "hint"}` for a missing or wrong `apikey`.
 //! Where the fake guessed, the code says "Guess:". The `id_token` grant
-//! (Sign in with Apple) is not here yet: phase 1 does not use it.
+//! (Sign in with Apple) is not here: no test signs in with it.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -33,14 +33,19 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, Uri};
 use axum::response::{IntoResponse, Response};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use crate::http::{
+    header_str, json_response, lock, path_and_query, recorded_header, recorded_headers, set_header,
+    status_code,
+};
 use crate::keys::{EcKey, RsaKey, random_hex};
-use crate::serve::{Served, serve_listener};
+pub use crate::serve::FakeError;
+use crate::serve::{Served, bind, serve_listener};
 
 /// An asymmetric signing algorithm Supabase offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,17 +89,6 @@ impl Default for FakeSupabaseAuthConfig {
             addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         }
     }
-}
-
-/// Why the fake could not start.
-#[derive(Debug, thiserror::Error)]
-pub enum FakeError {
-    /// Binding the port.
-    #[error("fake Supabase Auth could not start: {0}")]
-    Io(#[from] std::io::Error),
-    /// A URL that does not parse.
-    #[error("fake Supabase Auth built a bad URL: {0}")]
-    Url(#[from] url::ParseError),
 }
 
 /// A user the fake knows.
@@ -141,11 +135,7 @@ pub struct RecordedRequest {
 impl RecordedRequest {
     /// The first value of a header (name in any case).
     pub fn header(&self, name: &str) -> Option<&str> {
-        let name = name.to_ascii_lowercase();
-        self.headers
-            .iter()
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| v.as_str())
+        recorded_header(&self.headers, name)
     }
 }
 
@@ -348,7 +338,7 @@ struct Shared {
 
 impl Shared {
     fn world(&self) -> MutexGuard<'_, World> {
-        self.world.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.world)
     }
 }
 
@@ -356,7 +346,7 @@ impl Shared {
 pub struct FakeSupabaseAuth {
     shared: Arc<Shared>,
     url: Url,
-    served: Option<Served>,
+    served: Served,
 }
 
 impl std::fmt::Debug for FakeSupabaseAuth {
@@ -378,8 +368,7 @@ fn rfc3339_now() -> String {
 impl FakeSupabaseAuth {
     /// Starts the fake with one signing key of `cfg.initial_key`.
     pub async fn start(cfg: FakeSupabaseAuthConfig) -> Result<Self, FakeError> {
-        let listener = tokio::net::TcpListener::bind(cfg.addr).await?;
-        let url = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+        let (listener, url) = bind(cfg.addr).await?;
         let issuer = format!("{url}auth/v1");
         let first = SigningKey::generate(cfg.initial_key, KeyState::InUse);
         let shared = Arc::new(Shared {
@@ -406,11 +395,7 @@ impl FakeSupabaseAuth {
         let router = Router::new().fallback(handle).with_state(shared.clone());
         let served = serve_listener(router, listener)?;
         tracing::info!(url = %url, "fake supabase auth listening");
-        Ok(Self {
-            shared,
-            url,
-            served: Some(served),
-        })
+        Ok(Self { shared, url, served })
     }
 
     /// `http://127.0.0.1:<port>/`: what `SUPABASE_URL` should be.
@@ -580,10 +565,8 @@ impl FakeSupabaseAuth {
     }
 
     /// Stops serving.
-    pub async fn shutdown(mut self) {
-        if let Some(s) = self.served.take() {
-            s.shutdown().await;
-        }
+    pub async fn shutdown(self) {
+        self.served.shutdown().await;
     }
 }
 
@@ -743,10 +726,6 @@ impl Answer {
     }
 }
 
-fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    h.get(name).and_then(|v| v.to_str().ok())
-}
-
 fn query_param(uri: &Uri, name: &str) -> Option<String> {
     let q = uri.query()?;
     url::form_urlencoded::parse(q.as_bytes())
@@ -781,32 +760,20 @@ async fn handle(
         w.requests.push(RecordedRequest {
             seq,
             method: method.to_string(),
-            path: uri
-                .path_and_query()
-                .map_or_else(|| uri.path().to_owned(), |p| p.to_string()),
-            headers: headers
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.as_str().to_owned(),
-                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                    )
-                })
-                .collect(),
+            path: path_and_query(&uri),
+            headers: recorded_headers(&headers),
             body: serde_json::from_slice(&body).unwrap_or(Value::Null),
             api_key,
             status: answer.status,
         });
     }
-    let status = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status = status_code(answer.status);
     let mut resp = match answer.body {
-        Some(b) => (status, [("content-type", "application/json")], b.to_string()).into_response(),
+        Some(b) => json_response(status, &b),
         None => status.into_response(),
     };
     for (name, value) in answer.headers {
-        if let Ok(v) = HeaderValue::from_str(&value) {
-            resp.headers_mut().insert(name, v);
-        }
+        set_header(resp.headers_mut(), name, &value);
     }
     resp
 }

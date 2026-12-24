@@ -71,12 +71,14 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use axum::http::{HeaderMap, Method, Uri};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::http::{lock, path_and_query, recorded_header, recorded_headers};
 use crate::keys::{RsaKey, b64url, random_hex};
-use crate::serve::{Served, serve_listener};
+use crate::serve::{Served, bind, serve_listener};
 
 /// API versions GitHub supports today.
 pub const API_VERSIONS: &[&str] = &["2022-11-28", "2026-03-10"];
@@ -291,13 +293,25 @@ pub struct RecordedRequest {
 }
 
 impl RecordedRequest {
+    /// A request on `surface` as it came, with nothing yet of what the fake
+    /// made of it: no credential, status 0, no body.
+    pub(crate) fn received(surface: Surface, method: &Method, uri: &Uri, headers: &HeaderMap) -> Self {
+        Self {
+            seq: 0,
+            surface,
+            method: method.to_string(),
+            path: path_and_query(uri),
+            headers: recorded_headers(headers),
+            credential: Credential::None,
+            basic_user: None,
+            status: 0,
+            body: Value::Null,
+        }
+    }
+
     /// The first value of a header (name in any case).
     pub fn header(&self, name: &str) -> Option<&str> {
-        let name = name.to_ascii_lowercase();
-        self.headers
-            .iter()
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| v.as_str())
+        recorded_header(&self.headers, name)
     }
 }
 
@@ -408,6 +422,14 @@ pub(crate) struct World {
     pub deliveries: Vec<ci::Delivery>,
 }
 
+/// Permissions as they are kept: `[("contents", "write")]` by name.
+fn owned(permissions: &[(&str, &str)]) -> BTreeMap<String, String> {
+    permissions
+        .iter()
+        .map(|(name, access)| ((*name).to_owned(), (*access).to_owned()))
+        .collect()
+}
+
 impl World {
     pub fn next(&mut self) -> u64 {
         self.next_id += 1;
@@ -418,6 +440,16 @@ impl World {
         self.repos
             .iter()
             .find(|r| r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The ids of `owner`'s repositories `names`.
+    fn repo_ids(&self, owner: &str, names: &[&str]) -> Result<Vec<u64>, FakeError> {
+        let id = |name: &&str| {
+            self.repo(owner, name)
+                .map(|r| r.id)
+                .ok_or_else(|| FakeError::NotFound(format!("repository {owner}/{name}")))
+        };
+        names.iter().map(id).collect()
     }
 
     /// The repositories an installation can reach now.
@@ -477,15 +509,15 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub fn world(&self) -> MutexGuard<'_, World> {
-        self.world.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.world)
     }
 }
 
 /// A running fake GitHub.
 pub struct FakeGitHub {
     shared: Arc<Shared>,
-    api: Option<Served>,
-    git: Option<Served>,
+    api: Served,
+    git: Served,
     _tmp: Option<tempfile::TempDir>,
 }
 
@@ -569,10 +601,8 @@ impl FakeGitHub {
             }
         };
         std::fs::create_dir_all(root.join("home"))?;
-        let api_listener = tokio::net::TcpListener::bind(cfg.api_addr).await?;
-        let git_listener = tokio::net::TcpListener::bind(cfg.git_addr).await?;
-        let api_url = Url::parse(&format!("http://{}/", api_listener.local_addr()?))?;
-        let git_url = Url::parse(&format!("http://{}/", git_listener.local_addr()?))?;
+        let (api_listener, api_url) = bind(cfg.api_addr).await?;
+        let (git_listener, git_url) = bind(cfg.git_addr).await?;
         let shared = Arc::new(Shared {
             cfg,
             root,
@@ -608,8 +638,8 @@ impl FakeGitHub {
         tracing::info!(api = %api_url, git = %git_url, "fake github listening");
         Ok(Self {
             shared,
-            api: Some(api),
-            git: Some(git),
+            api,
+            git,
             _tmp: tmp,
         })
     }
@@ -705,29 +735,14 @@ impl FakeGitHub {
         if !w.apps.iter().any(|a| a.id == app_id) {
             return Err(FakeError::NotFound(format!("app {app_id}")));
         }
-        let repo_ids = match repos {
-            None => None,
-            Some(names) => Some(
-                names
-                    .iter()
-                    .map(|n| {
-                        w.repo(account, n)
-                            .map(|r| r.id)
-                            .ok_or_else(|| FakeError::NotFound(format!("repository {account}/{n}")))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-        };
+        let repo_ids = repos.map(|names| w.repo_ids(account, names)).transpose()?;
         let id = w.next();
         w.installations.push(Installation {
             id,
             app_id,
             account: account.to_owned(),
             repos: repo_ids,
-            permissions: permissions
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
+            permissions: owned(permissions),
             created_at: Utc::now(),
         });
         Ok(id)
@@ -789,11 +804,6 @@ impl FakeGitHub {
             .repo(owner, name)
             .map(|r| r.path.clone())
             .ok_or_else(|| FakeError::NotFound(format!("repository {owner}/{name}")))
-    }
-
-    /// The bare repository's directory.
-    pub fn bare_repo_path(&self, owner: &str, name: &str) -> Option<PathBuf> {
-        self.repo_path(owner, name).ok()
     }
 
     /// Adds a commit with `files` on `branch` (made from the default
@@ -965,26 +975,11 @@ impl FakeGitHub {
             .ok_or_else(|| FakeError::NotFound(format!("installation {installation_id}")))?;
         let app_id = inst.app_id;
         let account = inst.account.clone();
-        let mut perms: BTreeMap<String, String> = permissions
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
+        let mut perms: BTreeMap<String, String> = owned(permissions);
         if perms.is_empty() {
             perms = inst.permissions.clone();
         }
-        let repo_ids = match repos {
-            None => None,
-            Some(names) => Some(
-                names
-                    .iter()
-                    .map(|n| {
-                        w.repo(&account, n)
-                            .map(|r| r.id)
-                            .ok_or_else(|| FakeError::NotFound(format!("repository {account}/{n}")))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-        };
+        let repo_ids = repos.map(|names| w.repo_ids(&account, names)).transpose()?;
         let token = new_token(app_id);
         let ttl = chrono::Duration::from_std(self.shared.cfg.token_ttl).unwrap_or(chrono::Duration::hours(1));
         w.tokens.insert(
@@ -1074,13 +1069,9 @@ impl FakeGitHub {
     }
 
     /// Stops both listeners.
-    pub async fn shutdown(mut self) {
-        if let Some(s) = self.api.take() {
-            s.shutdown().await;
-        }
-        if let Some(s) = self.git.take() {
-            s.shutdown().await;
-        }
+    pub async fn shutdown(self) {
+        self.api.shutdown().await;
+        self.git.shutdown().await;
     }
 }
 

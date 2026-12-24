@@ -41,6 +41,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::{Credential, FakeGitHub, Shared, World};
+use crate::http::{path_and_query, status_code};
 use crate::keys::random_hex;
 
 /// How long a code lives ("Generating a user access token": ten minutes).
@@ -240,20 +241,9 @@ impl FakeGitHub {
         Ok(())
     }
 
-    /// A user token for the App, as the code exchange would issue it.
-    pub fn mint_user_token(&self, app_id: u64, user_id: u64) -> String {
-        let mut w = self.shared.world();
-        issue_user_token(&mut w, app_id, user_id).0
-    }
-
     /// Every user token issued so far.
     pub fn issued_user_tokens(&self) -> Vec<String> {
         self.shared.world().user_tokens.keys().cloned().collect()
-    }
-
-    /// Every code issued so far and not yet exchanged.
-    pub fn pending_codes(&self) -> Vec<String> {
-        self.shared.world().codes.keys().cloned().collect()
     }
 }
 
@@ -320,7 +310,7 @@ fn query(uri: &Uri) -> BTreeMap<String, String> {
 
 fn page(status: u16, body: &str) -> Response {
     (
-        axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+        status_code(status),
         [("content-type", "text/html; charset=utf-8")],
         format!("<!DOCTYPE html><title>GitHub</title><p>{body}</p>\n"),
     )
@@ -392,9 +382,7 @@ pub(crate) fn web(
 }
 
 fn to_login(uri: &Uri) -> Response {
-    let back = uri
-        .path_and_query()
-        .map_or_else(|| uri.path().to_owned(), |p| p.to_string());
+    let back = path_and_query(uri);
     let encoded: String = url::form_urlencoded::byte_serialize(back.as_bytes()).collect();
     redirect(&format!("/login?return_to={encoded}"))
 }

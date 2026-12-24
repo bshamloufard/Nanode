@@ -373,7 +373,7 @@ recently viewed threads warm.
   `deltas_before_caught_up_are_ignored`,
   `a_stale_thread_patch_is_ignored`, and the rest of that file).
 - End to end, cut the network for real. The backend's own test
-  (`reconnect_misses_nothing` in `crates/nanode-e2e/tests/phase1.rs`)
+  (`reconnect_misses_nothing` in `crates/nanode-e2e/tests/turn.rs`)
   puts a TCP relay between client and server and cuts every connection
   without a close frame. `ios/EndToEnd/reconnect.sh` does the same to the
   app in a simulator: it cuts the relay, or kills the app, while text
@@ -612,7 +612,7 @@ on demand.
 **Files and diff.** Two read-only views of the thread's workspace, read
 from its running machine (`client-protocol.md`, Files;
 `daemon-protocol.md`, Files and diffs; `nanode files` and `nanode diff`
-in `crates/nanode-cli/src/cli.rs` show a client).
+in `crates/nanode-cli/src/cli/workspace.rs` show a client).
 
 - `GET …/files?path=<path>`: `path` is relative to the workspace (the
   folder that holds the thread's repositories); without it, the
@@ -954,7 +954,7 @@ and show it while refreshing.
 
 **Linking ends in the app.** The flow (`client-protocol.md`, Linking
 GitHub; decision 0019, rules 1 and 2; `nanode github link` in
-`crates/nanode-cli/src/cli.rs` is a working client):
+`crates/nanode-cli/src/cli/github.rs` is a working client):
 
 1. The user taps "Link GitHub" (or "Add repositories"). The app calls
    `GET /v1/github/install-url` with the bearer token. It answers
@@ -1060,7 +1060,7 @@ re-read `GET /v1/github/repos` after.
 
 A secret is a named value the user gives their agents, such as an API
 key (`client-protocol.md`, Secrets; decision 0019, rule 12;
-`nanode secrets` in `crates/nanode-cli/src/cli.rs`).
+`nanode secrets` in `crates/nanode-cli/src/cli/secrets.rs`).
 
 - `GET /v1/secrets` answers `{secrets: [{name, updated_at}]}`. **Values
   are never returned**, by any route; the list shows names and

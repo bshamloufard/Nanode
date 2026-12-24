@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, Uri};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use jsonwebtoken::{Algorithm, Validation};
@@ -16,6 +16,7 @@ use super::{
     API_VERSIONS, Credential, DOCS_URL, KNOWN_PERMISSIONS, Level, Pull, RecordedRequest, Repo, Shared,
     Surface, Token, World, grants, new_token, run_git,
 };
+use crate::http::{header_str, set_header, status_code};
 use crate::keys::random_hex;
 
 const PULLS_DOCS: &str = "https://docs.github.com/rest/pulls/pulls#create-a-pull-request";
@@ -86,10 +87,6 @@ impl Answer {
     }
 }
 
-fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    h.get(name).and_then(|v| v.to_str().ok())
-}
-
 fn query(uri: &Uri) -> BTreeMap<String, String> {
     uri.query()
         .map(|q| {
@@ -112,27 +109,12 @@ async fn handle(
     }
     let (credential, answer) = dispatch(&s, &method, &uri, &headers, &body).await;
     s.world().record(RecordedRequest {
-        seq: 0,
-        surface: Surface::Api,
-        method: method.to_string(),
-        path: uri
-            .path_and_query()
-            .map_or_else(|| uri.path().to_owned(), |p| p.to_string()),
-        headers: headers
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str().to_owned(),
-                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                )
-            })
-            .collect(),
         credential,
-        basic_user: None,
         status: answer.status,
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+        ..RecordedRequest::received(Surface::Api, &method, &uri, &headers)
     });
-    let status = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status = status_code(answer.status);
     let mut resp = match answer.body {
         AnswerBody::Json(v) => (
             status,
@@ -158,9 +140,7 @@ async fn handle(
     ];
     extra.extend(answer.headers);
     for (name, value) in extra {
-        if let Ok(v) = HeaderValue::from_str(&value) {
-            h.insert(name, v);
-        }
+        set_header(h, name, &value);
     }
     resp
 }
@@ -174,30 +154,18 @@ fn log_download(s: &Shared, method: &Method, uri: &Uri, headers: &HeaderMap, key
         (405, Vec::new())
     };
     s.world().record(RecordedRequest {
-        seq: 0,
-        surface: Surface::Logs,
-        method: method.to_string(),
+        // Without the query: the path alone names the log.
         path: uri.path().to_owned(),
-        headers: headers
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str().to_owned(),
-                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                )
-            })
-            .collect(),
         credential: if authorized {
             Credential::Invalid("authorization sent to a log URL".to_owned())
         } else {
             Credential::None
         },
-        basic_user: None,
         status,
-        body: Value::Null,
+        ..RecordedRequest::received(Surface::Logs, method, uri, headers)
     });
     (
-        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        status_code(status),
         [("content-type", "text/plain; charset=utf-8")],
         body,
     )

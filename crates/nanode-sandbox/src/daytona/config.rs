@@ -122,8 +122,8 @@ pub struct DaytonaConfig {
     pub daemon_path: String,
     /// Per-call deadlines.
     pub deadlines: Deadlines,
-    /// Base interval between state polls; each wait is jittered by ±20%
-    /// (`DAYTONA_POLL_INTERVAL_MS`).
+    /// The longest interval between state polls, which start quicker; each
+    /// wait is jittered by ±20% (`DAYTONA_POLL_INTERVAL_MS`).
     pub poll_interval: Duration,
     /// Prices for metering.
     pub rates: Rates,

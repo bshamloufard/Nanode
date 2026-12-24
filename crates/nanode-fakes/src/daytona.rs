@@ -47,7 +47,9 @@ use url::Url;
 pub use model::Fault;
 use model::{Snapshot, World, api_error, rate_limited, toolbox_error};
 
-use crate::serve::{Served, serve_listener};
+use crate::http::lock;
+pub use crate::serve::FakeError;
+use crate::serve::{Served, bind, serve_listener};
 
 /// The daemon path the adapter uses unless configured otherwise.
 pub const DEFAULT_DAEMON_PATH: &str = "/opt/nanode/bin/nanoded";
@@ -113,17 +115,6 @@ impl Default for FakeDaytonaConfig {
     }
 }
 
-/// Why the fake could not start.
-#[derive(Debug, thiserror::Error)]
-pub enum FakeError {
-    /// Binding, temporary directories.
-    #[error("fake Daytona could not start: {0}")]
-    Io(#[from] std::io::Error),
-    /// A URL that does not parse.
-    #[error("fake Daytona built a bad URL: {0}")]
-    Url(#[from] url::ParseError),
-}
-
 /// State shared by every handler.
 pub(crate) struct Shared {
     pub cfg: FakeDaytonaConfig,
@@ -139,7 +130,7 @@ pub(crate) struct Shared {
 impl Shared {
     /// The world, with finished transitions applied.
     pub fn world(&self) -> MutexGuard<'_, World> {
-        let mut w = self.world.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = lock(&self.world);
         w.advance(self.cfg.destroyed_linger);
         w
     }
@@ -185,7 +176,7 @@ pub struct SandboxView {
 /// A running fake Daytona.
 pub struct FakeDaytona {
     shared: Arc<Shared>,
-    served: Option<Served>,
+    served: Served,
     stop: watch::Sender<bool>,
     _tmp: Option<tempfile::TempDir>,
 }
@@ -222,8 +213,7 @@ impl FakeDaytona {
             .api_key
             .clone()
             .unwrap_or_else(|| format!("nanode-dummy-{}", uuid::Uuid::new_v4().simple()));
-        let listener = tokio::net::TcpListener::bind(cfg.addr).await?;
-        let base = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+        let (listener, base) = bind(cfg.addr).await?;
         let (stop, stopping) = watch::channel(false);
         let proxy = reqwest::Client::builder()
             .no_proxy()
@@ -257,7 +247,7 @@ impl FakeDaytona {
         tracing::info!(url = %shared.base, "fake daytona listening");
         Ok(Self {
             shared,
-            served: Some(served),
+            served,
             stop,
             _tmp: tmp,
         })
@@ -287,13 +277,11 @@ impl FakeDaytona {
     pub async fn shutdown(mut self) {
         self.kill_all();
         let _ = self.stop.send(true);
-        if let Some(s) = self.served.take() {
-            s.shutdown().await;
-        }
+        self.served.stop().await;
     }
 
     fn kill_all(&self) {
-        let mut w = self.shared.world.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = lock(&self.shared.world);
         for sb in w.sandboxes.values_mut() {
             sb.kill_processes();
         }

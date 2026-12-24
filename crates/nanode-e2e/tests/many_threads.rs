@@ -1,5 +1,8 @@
-//! Phase 4's exit tests (docs/specs/p4-overview.md, "The exit tests";
-//! docs/specs/p4-e2e.md). Fake-only: every vendor is a fake (the model,
+//! Many threads at once: the limit on running machines and the queue for a
+//! slot, what the user is told, and what each thread cost
+//! (client-protocol.md, `waiting_for_slot`, Notifications and Usage).
+//!
+//! Fake-only: every vendor is a fake (the model,
 //! Supabase Auth, GitHub, S3, Apple's push service); Postgres, the control
 //! plane, `nanoded`, Pi and git are real, the sandbox provider is the local
 //! one, and the client is the real `nanode` binary, with a socket of the
@@ -10,26 +13,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nanode_control::pricing::{MeteredUsage, PriceTable};
+use nanode_e2e::turns::{REPO, STATE_LIMIT, TURN_LIMIT, completed_after, nanode_ok, send};
 use nanode_e2e::{
     LOCAL_MACHINE_MICROS_PER_SEC, Options, REPO_NAME, REPO_OWNER, StoredEvent, System, system_or_skip,
 };
 use nanode_fakes::anthropic::{RecordedCall, Usage, script, usage_for};
 use nanode_fakes::apns::ApnsPush;
+use nanode_fakes::wait::eventually_ok;
 use nanode_proto::client::MAX_MESSAGE_TEXT_BYTES;
 use nanode_sandbox::local::{RunChange, most_running};
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
-
-const REPO: &str = "acme/web";
-
-/// The longest a single scripted turn may take, start-up included. Each
-/// takes seconds; this only stops a broken run from hanging.
-const TURN_LIMIT: Duration = Duration::from_secs(120);
-
-/// The longest a thread may take to reach a state once it is due.
-const STATE_LIMIT: Duration = Duration::from_secs(60);
 
 /// How long a test waits to show that a push did not arrive. Pushes are
 /// sent from memory right after the commit, in milliseconds.
@@ -46,14 +42,7 @@ fn marker(i: usize) -> String {
 
 /// `nanode settings set <key> <value>`.
 async fn set(sys: &System, key: &str, value: &str) {
-    let out = sys
-        .run_nanode(
-            &sys.device,
-            &["settings", "set", key, value, "--json"],
-            Duration::from_secs(30),
-        )
-        .await;
-    assert_eq!(out.code(), 0, "nanode settings set {key}: {}", out.stderr);
+    nanode_ok(sys, &["settings", "set", key, value]).await;
 }
 
 /// `POST /v1/threads` on `acme/web` with `prompt` as the first message,
@@ -75,31 +64,6 @@ async fn thread_of(sys: &System, thread: Uuid) -> Value {
     let (status, value) = sys.api(Method::GET, &format!("/v1/threads/{thread}"), None).await;
     assert_eq!(status, 200, "reading thread {thread}: {value}");
     value
-}
-
-/// `nanode send`; returns the message's `seq`.
-async fn send(sys: &System, thread: Uuid, text: &str) -> i64 {
-    let out = sys
-        .run_nanode(
-            &sys.device,
-            &["send", &thread.to_string(), text, "--json"],
-            TURN_LIMIT,
-        )
-        .await;
-    assert_eq!(out.code(), 0, "nanode send: {}", out.stderr);
-    out.records()
-        .0
-        .first()
-        .and_then(|r| r["seq"].as_i64())
-        .expect("send prints its seq")
-}
-
-/// The first `turn.completed` after `after`.
-async fn completed_after(sys: &System, thread: Uuid, after: i64, limit: Duration) -> StoredEvent {
-    sys.wait_stored_event(thread, limit, "a turn.completed", |e| {
-        e.event_type == "turn.completed" && e.seq > after
-    })
-    .await
 }
 
 /// What is left of `limit` counted from `began`; panics when nothing is.
@@ -225,18 +189,17 @@ fn ten_prompt(marker: &str) -> String {
 /// were sent" the order they reached the queue (creating a thread starts
 /// its wake in the background).
 async fn wait_placed(sys: &System, thread: Uuid) -> bool {
-    let deadline = Instant::now() + STATE_LIMIT;
-    loop {
+    eventually_ok(&format!("thread {thread} is placed"), STATE_LIMIT, async || {
         let t = thread_of(sys, thread).await;
         if t["waiting_for_slot"] == true {
-            return true;
+            Ok(true)
+        } else if t["state"] != "cold" {
+            Ok(false)
+        } else {
+            Err(t)
         }
-        if t["state"] != "cold" {
-            return false;
-        }
-        assert!(Instant::now() < deadline, "thread {thread} never placed: {t}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await
 }
 
 /// Every blob of the thread's capsules in the fake S3, decompressed where
@@ -289,8 +252,8 @@ fn foreign_files(machine_dir: &std::path::Path, others: &[&str]) -> Vec<(std::pa
 /// Each turn sleeps 3 s and makes two model calls; with four at a time,
 /// three waves of start-up, turn, one idle second and a pause cannot take
 /// much under 13 s. On the 4-CPU machine this was written on it took 16 to
-/// 18 s alone or beside the other phase 4 tests, and 24 to 25 s with the
-/// phase 1 and phase 3 tests and a second copy of phase 4 running at the
+/// 18 s alone or beside the other tests of this file, and 24 to 25 s with
+/// the turn and sleep tests and a second copy of this file running at the
 /// same time. 90 s is between three and four times that worst case: room
 /// for a loaded machine, while a slot that is never handed on fails in a
 /// minute and a half instead of hanging. That at most four ran, and that
@@ -325,7 +288,7 @@ async fn ten_threads_in_parallel() {
     let listed = sys
         .run_nanode(&sys.device, &["threads"], Duration::from_secs(30))
         .await;
-    assert_eq!(listed.code(), 0, "nanode threads: {}", listed.stderr);
+    listed.assert_success("nanode threads");
     for (i, thread) in threads.iter().enumerate() {
         let id = thread.to_string();
         let line = listed
@@ -503,15 +466,11 @@ fn pushes_to(sys: &System, token: &str) -> Vec<(String, String, i64)> {
 /// them by `seq` (the order they arrive in is not promised): exactly `n`,
 /// or the test fails.
 async fn exactly_pushes(sys: &System, token: &str, n: usize) -> Vec<(String, String, i64)> {
-    let deadline = Instant::now() + STATE_LIMIT;
-    while pushes_to(sys, token).len() < n {
-        assert!(
-            Instant::now() < deadline,
-            "{n} pushes to a device; got {:?}",
-            pushes_to(sys, token)
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    eventually_ok(&format!("{n} pushes to a device"), STATE_LIMIT, async || {
+        let got = pushes_to(sys, token);
+        if got.len() < n { Err(got) } else { Ok(()) }
+    })
+    .await;
     tokio::time::sleep(NO_PUSH_WINDOW).await;
     let mut got = pushes_to(sys, token);
     assert_eq!(got.len(), n, "exactly {n} pushes: {got:?}");
@@ -576,7 +535,7 @@ async fn approve_next(sys: &System, thread: Uuid, after: i64) {
             TURN_LIMIT,
         )
         .await;
-    assert_eq!(out.code(), 0, "nanode approve: {}", out.stderr);
+    out.assert_success("nanode approve");
 }
 
 /// A turn ending, an approval request and a pull request each reach a
@@ -754,20 +713,6 @@ fn field(usage: &Value, name: &str) -> i64 {
     usage[name]
         .as_i64()
         .unwrap_or_else(|| panic!("{name} in {usage}"))
-}
-
-/// `nanode usage <args> --json`.
-async fn usage_cli(sys: &System, args: &[&str]) -> Value {
-    let mut all = vec!["usage"];
-    all.extend_from_slice(args);
-    all.push("--json");
-    let out = sys.run_nanode(&sys.device, &all, Duration::from_secs(30)).await;
-    assert_eq!(out.code(), 0, "nanode {all:?}: {}", out.stderr);
-    out.records()
-        .0
-        .first()
-        .cloned()
-        .expect("nanode usage prints the usage")
 }
 
 /// How many of the thread's model ledger rows name no turn.
@@ -981,7 +926,7 @@ async fn usage_shows_per_thread() {
     );
 
     // 4. The account's usage, by thread.
-    let report = usage_cli(&sys, &[]).await;
+    let report = nanode_ok(&sys, &["usage"]).await;
     let rows: BTreeMap<String, Value> = report["threads"]
         .as_array()
         .expect("threads")
@@ -1024,7 +969,7 @@ async fn usage_shows_per_thread() {
             .unwrap_or_else(|| panic!("a row for {m}"));
         eprintln!("usage_shows_per_thread: {m}: {row}");
         // Its own endpoint and the thread itself agree with the row.
-        let own = usage_cli(&sys, &["--thread", &thread.to_string()]).await;
+        let own = nanode_ok(&sys, &["usage", "--thread", &thread.to_string()]).await;
         assert_eq!(&own, row, "{m}: GET /v1/threads/{{id}}/usage");
         assert_eq!(
             &thread_of(&sys, *thread).await["usage"],
@@ -1121,7 +1066,7 @@ async fn usage_shows_per_thread() {
     let shown = sys
         .run_nanode(&sys.device, &["usage"], Duration::from_secs(30))
         .await;
-    assert_eq!(shown.code(), 0, "nanode usage: {}", shown.stderr);
+    shown.assert_success("nanode usage");
     assert!(
         shown.lines.first().is_some_and(|l| l.starts_with("total: ")),
         "{}",
@@ -1142,9 +1087,9 @@ async fn usage_shows_per_thread() {
     // A period: everything is after `began`; nothing before it but what is
     // stored now.
     let from = began.to_rfc3339();
-    let since = usage_cli(&sys, &["--from", &from]).await;
+    let since = nanode_ok(&sys, &["usage", "--from", &from]).await;
     assert_eq!(since["total"], report["total"], "everything is after the start");
-    let before = usage_cli(&sys, &["--to", &from]).await;
+    let before = nanode_ok(&sys, &["usage", "--to", &from]).await;
     for name in USAGE_FIELDS {
         let want = if name == "stored_bytes" {
             field(&report["total"], name)

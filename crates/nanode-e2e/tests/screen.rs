@@ -1,5 +1,8 @@
-//! Phase 5's exit tests (docs/specs/p5-overview.md, "The exit tests";
-//! docs/specs/p5-e2e.md). Fake for every vendor (the model is scripted,
+//! The machine's screen: the agent uses it, the user watches and takes it
+//! over, and recordings of it become artifacts (daemon-protocol.md and
+//! client-protocol.md, on the desktop and artifacts).
+//!
+//! Fake for every vendor (the model is scripted,
 //! Supabase Auth, GitHub, S3 and Apple's push service are fakes) and real
 //! for the screen: a real X display (Xvfb), window manager (openbox), VNC
 //! server (x11vnc), Chromium, ffmpeg and ffprobe run on this computer under
@@ -14,25 +17,20 @@
 use std::time::Duration;
 
 use base64::Engine as _;
-use nanode_e2e::screen::{self, Frame, Proc, Vnc};
+use nanode_e2e::events::last_seq;
+use nanode_e2e::procs::{self, Proc};
+use nanode_e2e::screen::{self, Frame, Vnc};
+use nanode_e2e::system::running_as_root;
+use nanode_e2e::turns::{AWAKE, STATE_LIMIT, TURN_LIMIT, completed_after, nanode_ok, run_turn_on, send};
 use nanode_e2e::{DEFAULT_BRANCH, Options, REPO_OWNER, System, screen_or_skip, system_or_skip};
 use nanode_fakes::anthropic::script;
+use nanode_fakes::wait::eventually_ok;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-/// The longest one scripted turn may take, a browser's first start
-/// included. Turns take seconds; this only stops a broken run from hanging.
-const TURN_LIMIT: Duration = Duration::from_secs(180);
-
-/// The longest a thread may take to reach a state once it is due.
-const STATE_LIMIT: Duration = Duration::from_secs(60);
-
 /// How long a desktop state change may take to reach the event log.
 const EVENT_LIMIT: Duration = Duration::from_secs(30);
-
-/// Sleep intervals that keep a thread awake through a test.
-const AWAKE: (u64, u64) = (600, 3600);
 
 /// The desktop's size when nothing asks for another (`nanoded`'s
 /// `desktop::DEFAULT_SIZE`), which is also the recording's frame size.
@@ -51,7 +49,7 @@ const PAGE: &str = "<!doctype html>\n<html><head><title>Status page</title>\n\
 /// runs as `nobody`.
 fn options() -> Options {
     Options {
-        agent_user: nanode_e2e::system::running_as_root().then(|| "nobody".to_owned()),
+        agent_user: running_as_root().then(|| "nobody".to_owned()),
         ..Options::sleepy()
     }
 }
@@ -129,63 +127,20 @@ async fn output_of(sys: &System, thread: Uuid, after: i64, tool: &str, n: usize)
         .unwrap_or_else(|| panic!("no call {n} of {tool} after seq {after}; calls: {calls:#?}"))
 }
 
-/// `nanode run --repo acme/<repo> <prompt>`: a new thread whose first turn
-/// ends completed. Returns the thread.
+/// `nanode run` with `prompt` on `acme/<repo>`, to the end of its turn;
+/// returns the thread.
 async fn run_new(sys: &System, repo: &str, prompt: &str) -> Uuid {
-    let out = sys
-        .run_nanode(
-            &sys.device,
-            &["run", "--repo", &format!("{REPO_OWNER}/{repo}"), "--json", prompt],
-            TURN_LIMIT,
-        )
-        .await;
-    assert_eq!(
-        out.code(),
-        0,
-        "nanode run: {}\nstdout:\n{}",
-        out.stderr,
-        out.stdout()
-    );
-    let first = out.records().ops("event").first().cloned().expect("an event");
-    first["event"]["thread_id"]
-        .as_str()
-        .and_then(|t| Uuid::parse_str(t).ok())
-        .expect("an event names its thread")
+    let repo = format!("{REPO_OWNER}/{repo}");
+    run_turn_on(sys, &sys.device, &["--repo", &repo], prompt).await.0
 }
 
-/// `nanode send` and waits for the turn it starts to complete. Returns the
-/// message's `seq`.
-async fn send_turn(sys: &System, thread: Uuid, prompt: &str) -> i64 {
-    let out = sys
-        .run_nanode(
-            &sys.device,
-            &["send", &thread.to_string(), prompt, "--json"],
-            TURN_LIMIT,
-        )
-        .await;
-    assert_eq!(out.code(), 0, "nanode send: {}", out.stderr);
-    let seq = out
-        .records()
-        .0
-        .first()
-        .and_then(|r| r["seq"].as_i64())
-        .expect("send prints its seq");
-    let done = sys
-        .wait_stored_event(thread, TURN_LIMIT, "a turn.completed", |e| {
-            e.event_type == "turn.completed" && e.seq > seq
-        })
-        .await;
+/// Sends `prompt` and waits for the turn it starts, which must complete.
+/// Returns the message's `seq`.
+async fn send_and_complete(sys: &System, thread: Uuid, prompt: &str) -> i64 {
+    let seq = send(sys, thread, prompt).await;
+    let done = completed_after(sys, thread, seq, TURN_LIMIT).await;
     assert_eq!(done.data["status"], "completed", "{:?}", done.data);
     seq
-}
-
-/// `nanode <args> --json` on the system's device; its one record.
-async fn cli(sys: &System, args: &[&str]) -> Value {
-    let mut all: Vec<&str> = args.to_vec();
-    all.push("--json");
-    let out = sys.run_nanode(&sys.device, &all, Duration::from_secs(90)).await;
-    assert_eq!(out.code(), 0, "nanode {args:?}: {}", out.stderr);
-    out.records().0.first().cloned().unwrap_or(Value::Null)
 }
 
 /// The newest `desktop.state` event of the thread, waiting until `pick`
@@ -204,15 +159,11 @@ async fn desktop_state_after(
     .seq
 }
 
-fn last_seq(events: &[nanode_e2e::StoredEvent]) -> i64 {
-    events.last().map_or(0, |e| e.seq)
-}
-
 /// The thread's one machine directory and its process group.
 async fn machine_of(sys: &System, thread: Uuid) -> (std::path::PathBuf, Option<i32>) {
     let machine = sys.only_machine(thread).await;
     let dir = sys.machine_dir(&machine);
-    let group = screen::machine_group(&dir);
+    let group = procs::machine_group(&dir);
     (dir, group)
 }
 
@@ -221,10 +172,10 @@ fn list(procs: &[Proc]) -> String {
 }
 
 /// The directories the machine's running browser holds outside the
-/// machine (see [`screen::browser_temp_dirs`]); there is one.
+/// machine (see [`procs::browser_temp_dirs`]); there is one.
 fn browser_dirs(dir: &std::path::Path, group: Option<i32>) -> Vec<std::path::PathBuf> {
-    let running = screen::screen_processes(dir, group);
-    let dirs = screen::browser_temp_dirs(&running);
+    let running = procs::screen_processes(dir, group);
+    let dirs = procs::browser_temp_dirs(&running);
     assert!(!dirs.is_empty(), "the browser's directories:{}", list(&running));
     dirs
 }
@@ -244,7 +195,7 @@ fn assert_gone(dirs: &[std::path::PathBuf]) {
 async fn stop_and_check_clean(sys: System) {
     let dir = sys.dir();
     sys.stop().await;
-    let left = screen::processes_of(&dir, None);
+    let left = procs::processes_of(&dir, None);
     assert!(left.is_empty(), "processes left behind:{}", list(&left));
     assert!(!dir.exists(), "{} is left behind", dir.display());
 }
@@ -392,13 +343,13 @@ async fn the_agent_sends_a_video() {
     );
 
     // The client lists it and downloads it through the API.
-    let listed = cli(&sys, &["artifacts", &thread.to_string()]).await;
+    let listed = nanode_ok(&sys, &["artifacts", &thread.to_string()]).await;
     assert_eq!(listed["artifact_id"], artifact_id.as_str(), "{listed}");
     assert_eq!(listed["kind"], "video");
     let downloads = sys.dir().join("downloads");
     std::fs::create_dir_all(&downloads).expect("a download directory");
     let file = downloads.join("video.mp4");
-    let got = cli(
+    let got = nanode_ok(
         &sys,
         &[
             "artifact",
@@ -489,13 +440,13 @@ async fn the_agent_sends_a_video() {
     // The recorder and the server are gone; the desktop and browser stay
     // until the thread pauses.
     let (dir, group) = machine_of(&sys, thread).await;
-    let screen_procs = screen::screen_processes(&dir, group);
+    let screen_procs = procs::screen_processes(&dir, group);
     assert!(
         !screen_procs.iter().any(|p| p.screen_part() == Some("recorder")),
         "no recorder after stop:{}",
         list(&screen_procs)
     );
-    let left = screen::processes_of(&dir, group);
+    let left = procs::processes_of(&dir, group);
     assert!(
         !left.iter().any(|p| p.cmdline.contains("http.server")),
         "the agent stopped its server:{}",
@@ -505,7 +456,7 @@ async fn the_agent_sends_a_video() {
     let outside = browser_dirs(&dir, group);
     sys.set_sleep_intervals(1, AWAKE.1).await;
     sys.wait_state(thread, "warm", STATE_LIMIT).await;
-    let left = screen::screen_processes(&dir, group);
+    let left = procs::screen_processes(&dir, group);
     assert!(
         left.is_empty(),
         "nothing of the screen after the pause:{}",
@@ -528,21 +479,17 @@ const FORM: &str = "data:text/html,<title>Form</title><input id=note aria-label=
                     onfocus=onblur=f;f()</script>";
 
 /// Waits until the viewer sees the form green: the page has the keyboard,
-/// so keys that reach the browser go to the field. Each frame is a round
-/// trip to the VNC server, which paces the wait.
+/// so keys that reach the browser go to the field.
 async fn until_form_has_keyboard(vnc: &mut Vnc) {
-    let deadline = Instant::now() + EVENT_LIMIT;
-    loop {
-        let frame = vnc.frame().await.expect("a frame");
-        let colour = page_colour(&frame);
-        if colour == 'G' {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the page never had the keyboard (the form shows {colour:?})"
-        );
-    }
+    eventually_ok(
+        "the page has the keyboard",
+        EVENT_LIMIT,
+        async || match page_colour(&vnc.frame().await.expect("a frame")) {
+            'G' => Ok(()),
+            colour => Err(colour),
+        },
+    )
+    .await;
 }
 
 /// The base64 PNGs of every image the model was sent in a tool result.
@@ -620,7 +567,7 @@ fn viewer_endpoints(live_view: &str) -> Endpoints {
 
 /// Whether the live view's page still answers.
 async fn page_answers(url: &str) -> bool {
-    let http = reqwest::Client::builder().no_proxy().build().expect("a client");
+    let http = nanode_e2e::http_client();
     match http.get(url).send().await {
         Ok(response) => response.status().is_success(),
         Err(_) => false,
@@ -657,11 +604,11 @@ async fn the_user_takes_control() {
 
     // The client asks for a live view; the URL answers with noVNC's page.
     let mark = last_seq(&sys.stored_events(thread).await);
-    let view = cli(&sys, &["live-view", &thread.to_string()]).await;
+    let view = nanode_ok(&sys, &["live-view", &thread.to_string()]).await;
     assert_eq!(view["kind"], "novnc_page", "{view}");
     let url = view["url"].as_str().expect("a URL").to_owned();
     assert!(url.starts_with("http://127.0.0.1:"), "the local provider's proxy");
-    let http = reqwest::Client::builder().no_proxy().build().expect("a client");
+    let http = nanode_e2e::http_client();
     let page = http.get(&url).send().await.expect("the page");
     assert_eq!(page.status(), 200);
     assert!(
@@ -720,7 +667,7 @@ async fn the_user_takes_control() {
     vnc.frame().await.expect("a frame");
 
     // The user takes control, through the CLI as the phone would.
-    let control = cli(&sys, &["control", &thread.to_string(), "user"]).await;
+    let control = nanode_ok(&sys, &["control", &thread.to_string(), "user"]).await;
     assert_eq!(control["holder"], "user");
     let user_seq = desktop_state_after(&sys, thread, mark, "desktop.state control user", |d| {
         d["control"] == "user" && d["running"] == true
@@ -749,7 +696,7 @@ async fn the_user_takes_control() {
     // The agent's next look shows the text; its click is refused, its
     // screenshot is not.
     let shot_calls_before = sys.anthropic.message_calls().len();
-    let after = send_turn(
+    let after = send_and_complete(
         &sys,
         thread,
         &format!(
@@ -805,7 +752,7 @@ async fn the_user_takes_control() {
 
     // Hand back: the viewer's keys are dropped again, the agent's click
     // works and the field holds what the user typed and nothing more.
-    let control = cli(&sys, &["control", &thread.to_string(), "agent"]).await;
+    let control = nanode_ok(&sys, &["control", &thread.to_string(), "agent"]).await;
     assert_eq!(control["holder"], "agent");
     let agent_seq = desktop_state_after(&sys, thread, user_seq, "desktop.state control agent", |d| {
         d["control"] == "agent" && d["running"] == true
@@ -815,7 +762,7 @@ async fn the_user_takes_control() {
     vnc.type_text("late").await.expect("keys");
     vnc.frame().await.expect("a frame");
     let value = json!({ "expression": "document.getElementById('note').value" }).to_string();
-    let after = send_turn(
+    let after = send_and_complete(
         &sys,
         thread,
         &format!(
@@ -858,7 +805,7 @@ async fn the_user_takes_control() {
         "the live view's WebSocket no longer opens"
     );
     assert!(vnc.closed_within(EVENT_LIMIT).await, "the open viewer was cut");
-    let left = screen::screen_processes(&dir, group);
+    let left = procs::screen_processes(&dir, group);
     assert!(
         left.is_empty(),
         "nothing of the screen after the pause:{}",
@@ -893,13 +840,13 @@ async fn nothing_runs_without_a_screen_task() {
     )
     .await;
     let (plain_dir, plain_group) = machine_of(&sys, plain).await;
-    let plain_procs = screen::processes_of(&plain_dir, plain_group);
+    let plain_procs = procs::processes_of(&plain_dir, plain_group);
     assert!(
         plain_procs.iter().any(|p| p.name.starts_with("nanoded")),
         "the machine's processes are found (its daemon at least):{}",
         list(&plain_procs)
     );
-    let screen_procs = screen::screen_processes(&plain_dir, plain_group);
+    let screen_procs = procs::screen_processes(&plain_dir, plain_group);
     assert!(
         screen_procs.is_empty(),
         "no screen without a screen task:{}",
@@ -925,7 +872,7 @@ async fn nothing_runs_without_a_screen_task() {
     let calls = tool_calls(&sys, used, 0).await;
     assert!(calls.iter().all(|(_, status, _)| status == "ok"), "{calls:#?}");
     let (used_dir, used_group) = machine_of(&sys, used).await;
-    let running = screen::screen_processes(&used_dir, used_group);
+    let running = procs::screen_processes(&used_dir, used_group);
     let parts: std::collections::BTreeSet<&str> = running.iter().filter_map(Proc::screen_part).collect();
     eprintln!(
         "{NAME}: while the screen thread is idle its machine runs:{}",
@@ -935,7 +882,7 @@ async fn nothing_runs_without_a_screen_task() {
         assert!(parts.contains(part), "the {part} runs:{}", list(&running));
     }
     if let Some(agent) = sys.agent_user() {
-        let wrong: Vec<Proc> = running.iter().filter(|p| p.uid != agent.uid).cloned().collect();
+        let wrong: Vec<Proc> = running.iter().filter(|p| p.uid() != agent.uid).cloned().collect();
         assert!(
             wrong.is_empty(),
             "every screen process is {}'s:{}",
@@ -944,7 +891,7 @@ async fn nothing_runs_without_a_screen_task() {
         );
     }
     // The other thread's machine still runs none of it.
-    let screen_procs = screen::screen_processes(&plain_dir, plain_group);
+    let screen_procs = procs::screen_processes(&plain_dir, plain_group);
     assert!(
         screen_procs.is_empty(),
         "the screen is the other machine's:{}",
@@ -964,7 +911,7 @@ async fn nothing_runs_without_a_screen_task() {
     sys.wait_state(plain, "warm", STATE_LIMIT).await;
     sys.wait_state(used, "warm", STATE_LIMIT).await;
     for (thread, dir, group) in [(plain, &plain_dir, plain_group), (used, &used_dir, used_group)] {
-        let left = screen::screen_processes(dir, group);
+        let left = procs::screen_processes(dir, group);
         assert!(
             left.is_empty(),
             "thread {thread}: nothing of a screen after the pause:{}",
