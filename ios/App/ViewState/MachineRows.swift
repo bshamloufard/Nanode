@@ -66,8 +66,9 @@ nonisolated struct MachineRows: Sendable, Equatable {
     }
     /// How much of the open row's page is out of sight.
     func hidden(_ row: MachineRow) -> CGFloat {
+        guard whole.value > 0 else { return tallRoom - room }
         let gap = gap(under: row)
-        return tallRoom - max(room, whole.value > 0 ? gap.upperBound - gap.lowerBound : 0)
+        return tallRoom - max(room, gap.upperBound - gap.lowerBound)
     }
 
     mutating func fit(_ size: CGSize, safeTop: CGFloat) {

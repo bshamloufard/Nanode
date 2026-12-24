@@ -14,7 +14,7 @@ struct TerminalPage: View {
         ZStack(alignment: .topLeading) {
             if let shell {
                 TerminalScreen(terminal: shell)
-                    .frame(height: max(0, motion.rows.tallRoom - motion.rows.lift.goal))
+                    .frame(height: max(0, motion.tallRoom - motion.lift))
                     .transition(.words)
             } else if let document, !document.text.isEmpty {
                 RowCode(document: document, row: .terminal, motion: motion, isLive: isLive, startsAtEnd: true)

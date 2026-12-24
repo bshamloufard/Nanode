@@ -55,6 +55,21 @@ struct MachineRowsTests {
         #expect(abs(rows.gap(under: .terminal).upperBound - (874 - 92)) < 0.01)
     }
 
+    /// The pages behind the rows are laid out by these.
+    @Test func thePagesStandStillWhileTheRowsPart() {
+        var rows = rows()
+        let still = MachineRow.allCases.map(rows.hidden), room = rows.room, tallRoom = rows.tallRoom
+        #expect(Set(still) == [tallRoom - room])
+        rows.part(at: .terminal)
+        while !rows.isAtRest {
+            rows.step(1.0 / 120)
+            #expect(MachineRow.allCases.map(rows.hidden) == still && rows.room == room && rows.tallRoom == tallRoom)
+        }
+        // Grown, all of the open one is in sight.
+        rows.setWhole(true, still: true)
+        #expect(rows.hidden(.terminal) < 1 && rows.hidden(.files) == still[0])
+    }
+
     @Test func theScreenTurnsInsteadOfGrowing() {
         var rows = rows(open: .screen)
         rows.pull(rows.hold(.screen), by: -500)

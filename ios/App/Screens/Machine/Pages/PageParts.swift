@@ -44,7 +44,7 @@ struct RowScroll<Content: View>: View {
                 .padding(.trailing, Layout.machineTrailing)
         }
         .scrollIndicators(.hidden)
-        .contentMargins(.bottom, motion.rows.hidden(row) + Spacing.xl, for: .scrollContent)
+        .contentMargins(.bottom, motion.hidden(row) + Spacing.xl, for: .scrollContent)
     }
 }
 
