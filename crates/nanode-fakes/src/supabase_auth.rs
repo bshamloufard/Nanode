@@ -23,7 +23,7 @@
 //! Errors use the Auth server's body, `{"code", "error_code", "msg"}`, and
 //! the gateway's `{"message", "hint"}` for a missing or wrong `apikey`.
 //! Where the fake guessed, the code says "Guess:". The `id_token` grant
-//! (Sign in with Apple) is not here yet: phase 1 does not use it.
+//! (Sign in with Apple) is not here: no test signs in with it.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

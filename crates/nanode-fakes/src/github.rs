@@ -422,6 +422,14 @@ pub(crate) struct World {
     pub deliveries: Vec<ci::Delivery>,
 }
 
+/// Permissions as they are kept: `[("contents", "write")]` by name.
+fn owned(permissions: &[(&str, &str)]) -> BTreeMap<String, String> {
+    permissions
+        .iter()
+        .map(|(name, access)| ((*name).to_owned(), (*access).to_owned()))
+        .collect()
+}
+
 impl World {
     pub fn next(&mut self) -> u64 {
         self.next_id += 1;
@@ -432,6 +440,16 @@ impl World {
         self.repos
             .iter()
             .find(|r| r.owner.eq_ignore_ascii_case(owner) && r.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The ids of `owner`'s repositories `names`.
+    fn repo_ids(&self, owner: &str, names: &[&str]) -> Result<Vec<u64>, FakeError> {
+        let id = |name: &&str| {
+            self.repo(owner, name)
+                .map(|r| r.id)
+                .ok_or_else(|| FakeError::NotFound(format!("repository {owner}/{name}")))
+        };
+        names.iter().map(id).collect()
     }
 
     /// The repositories an installation can reach now.
@@ -717,29 +735,14 @@ impl FakeGitHub {
         if !w.apps.iter().any(|a| a.id == app_id) {
             return Err(FakeError::NotFound(format!("app {app_id}")));
         }
-        let repo_ids = match repos {
-            None => None,
-            Some(names) => Some(
-                names
-                    .iter()
-                    .map(|n| {
-                        w.repo(account, n)
-                            .map(|r| r.id)
-                            .ok_or_else(|| FakeError::NotFound(format!("repository {account}/{n}")))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-        };
+        let repo_ids = repos.map(|names| w.repo_ids(account, names)).transpose()?;
         let id = w.next();
         w.installations.push(Installation {
             id,
             app_id,
             account: account.to_owned(),
             repos: repo_ids,
-            permissions: permissions
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
+            permissions: owned(permissions),
             created_at: Utc::now(),
         });
         Ok(id)
@@ -801,11 +804,6 @@ impl FakeGitHub {
             .repo(owner, name)
             .map(|r| r.path.clone())
             .ok_or_else(|| FakeError::NotFound(format!("repository {owner}/{name}")))
-    }
-
-    /// The bare repository's directory.
-    pub fn bare_repo_path(&self, owner: &str, name: &str) -> Option<PathBuf> {
-        self.repo_path(owner, name).ok()
     }
 
     /// Adds a commit with `files` on `branch` (made from the default
@@ -977,26 +975,11 @@ impl FakeGitHub {
             .ok_or_else(|| FakeError::NotFound(format!("installation {installation_id}")))?;
         let app_id = inst.app_id;
         let account = inst.account.clone();
-        let mut perms: BTreeMap<String, String> = permissions
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect();
+        let mut perms: BTreeMap<String, String> = owned(permissions);
         if perms.is_empty() {
             perms = inst.permissions.clone();
         }
-        let repo_ids = match repos {
-            None => None,
-            Some(names) => Some(
-                names
-                    .iter()
-                    .map(|n| {
-                        w.repo(&account, n)
-                            .map(|r| r.id)
-                            .ok_or_else(|| FakeError::NotFound(format!("repository {account}/{n}")))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            ),
-        };
+        let repo_ids = repos.map(|names| w.repo_ids(&account, names)).transpose()?;
         let token = new_token(app_id);
         let ttl = chrono::Duration::from_std(self.shared.cfg.token_ttl).unwrap_or(chrono::Duration::hours(1));
         w.tokens.insert(

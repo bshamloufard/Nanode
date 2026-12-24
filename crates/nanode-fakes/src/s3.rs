@@ -225,34 +225,6 @@ impl FakeS3 {
         world.types.remove(key);
     }
 
-    /// The `Content-Type` an object was put with, if one was sent.
-    pub fn object_type(&self, key: &str) -> Option<String> {
-        self.shared.world().types.get(key).cloned()
-    }
-
-    /// Delete an object directly. True when it was there.
-    pub fn delete_object(&self, key: &str) -> bool {
-        let mut world = self.shared.world();
-        world.types.remove(key);
-        world.objects.remove(key).is_some()
-    }
-
-    /// Flip the first byte of an object, keeping its size. True when it was
-    /// there and not empty.
-    pub fn corrupt_object(&self, key: &str) -> bool {
-        let mut world = self.shared.world();
-        let Some(body) = world.objects.get(key) else {
-            return false;
-        };
-        if body.is_empty() {
-            return false;
-        }
-        let mut bytes = body.to_vec();
-        bytes[0] ^= 0xff;
-        world.objects.insert(key.to_owned(), Bytes::from(bytes));
-        true
-    }
-
     /// Every key, in order.
     pub fn keys(&self) -> Vec<String> {
         self.shared.world().objects.keys().cloned().collect()
@@ -261,11 +233,6 @@ impl FakeS3 {
     /// Every request so far.
     pub fn requests(&self) -> Vec<S3Request> {
         self.shared.world().requests.clone()
-    }
-
-    /// Forget the requests so far.
-    pub fn clear_requests(&self) {
-        self.shared.world().requests.clear();
     }
 
     /// Move the fake's clock forward (or back) by `by` from now on, to

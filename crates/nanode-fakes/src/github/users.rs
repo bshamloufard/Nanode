@@ -241,20 +241,9 @@ impl FakeGitHub {
         Ok(())
     }
 
-    /// A user token for the App, as the code exchange would issue it.
-    pub fn mint_user_token(&self, app_id: u64, user_id: u64) -> String {
-        let mut w = self.shared.world();
-        issue_user_token(&mut w, app_id, user_id).0
-    }
-
     /// Every user token issued so far.
     pub fn issued_user_tokens(&self) -> Vec<String> {
         self.shared.world().user_tokens.keys().cloned().collect()
-    }
-
-    /// Every code issued so far and not yet exchanged.
-    pub fn pending_codes(&self) -> Vec<String> {
-        self.shared.world().codes.keys().cloned().collect()
     }
 }
 
