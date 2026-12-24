@@ -6,11 +6,20 @@
 //! means (the run waits for background tasks, goes on on the user's key,
 //! or ends), and the background tasks' notices within a run.
 
-use chrono::Utc;
-use nanode_proto::Harness;
-use nanode_proto::daemon::{ClaudePlanGetResult, ClaudePlanReportParams};
+use std::path::PathBuf;
+use std::time::Duration;
 
-use super::*;
+use chrono::Utc;
+use nanode_proto::daemon::{ClaudePlanGetResult, ClaudePlanReportParams, DaemonCall};
+use nanode_proto::events::NoticeLevel;
+use nanode_proto::{ErrorInfo, Harness, Secret, codes};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use super::inputs::Cmd;
+use super::launch::agent_home;
+use super::requests::Purpose;
+use super::{Core, Internal};
 use crate::claude::{self, BeforeRun, Heard, Permission, RunEnd, Translator, Why};
 use crate::harness::{Process, Running};
 
