@@ -1,4 +1,3 @@
-import QuartzCore
 import SwiftUI
 
 /// How far everything in a thread is open: the one place that knows.
@@ -277,68 +276,4 @@ protocol FoldingPage: AnyObject {
     /// Makes a change and has the page follow it.
     func follow(_ change: () -> Void)
     func letGo()
-}
-
-/// A spring that goes to its goal without passing it, a frame at a time.
-nonisolated struct Damped: Sendable, Equatable {
-    private(set) var value: CGFloat
-    private var speed: CGFloat
-    var goal: CGFloat
-    private let pace: CGFloat
-
-    init(_ value: CGFloat, speed: CGFloat = 0, goal: CGFloat = 0, pace: CGFloat) {
-        self.value = value
-        self.speed = speed
-        self.goal = goal
-        self.pace = pace
-    }
-
-    var isAtRest: Bool { value == goal && speed == 0 }
-
-    /// There at once, and staying.
-    mutating func jump(to value: CGFloat) {
-        (self.value, goal, speed) = (value, value, 0)
-    }
-
-    /// On its way from where it is, with the speed it has or is given.
-    mutating func go(to goal: CGFloat, speed: CGFloat? = nil, still: Bool = false) {
-        if still { return jump(to: goal) }
-        self.goal = goal
-        if let speed { self.speed = speed }
-    }
-
-    mutating func step(_ seconds: CGFloat) {
-        let left = value - goal, pull = speed + pace * left
-        let decay = exp(-pace * seconds)
-        value = goal + (left + pull * seconds) * decay
-        speed = (speed - pace * pull * seconds) * decay
-        if abs(value - goal) < 0.001, abs(speed) < 0.02 { (value, speed) = (goal, 0) }
-    }
-}
-
-/// The display's frames, at its full rate, for as long as this is held.
-@MainActor
-final class Frames {
-    private var link: CADisplayLink?
-    private var last: CFTimeInterval = 0
-    private let step: (_ seconds: CGFloat) -> Void
-
-    init(_ step: @escaping (_ seconds: CGFloat) -> Void) {
-        self.step = step
-        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
-        link.preferredFrameRateRange = .full
-        link.add(to: .main, forMode: .common)
-        self.link = link
-    }
-
-    func stop() {
-        link?.invalidate()
-        link = nil
-    }
-
-    @objc private func tick(_ link: CADisplayLink) {
-        let seconds = last == 0 ? link.duration : min(link.targetTimestamp - last, 1 / 30)
-        last = link.targetTimestamp
-        step(seconds)
-    }
 }

@@ -250,6 +250,9 @@ targets:
       - path: App/DesignSystem/StatusMark/LineRig.swift
       - path: App/DesignSystem/StatusMark/StatusMark.swift
       - path: App/DesignSystem/StatusMark/StatusMarkStill.swift
+      # What moves by hand: the easing, and a frame at a time.
+      - path: App/DesignSystem/Motion/Easing.swift
+      - path: App/DesignSystem/Motion/Frames.swift
       - path: App/DesignSystem/FrameRate.swift
       - path: App/DesignSystem/Loops.swift
       - path: App/DesignSystem/Palette.swift
