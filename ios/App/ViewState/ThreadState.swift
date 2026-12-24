@@ -22,6 +22,9 @@ nonisolated struct ThreadScreenState: Identifiable, Sendable, Equatable {
     var isLoadingOlder: Bool
     /// Older events exist before `entries.first`.
     var hasOlder: Bool
+    /// They were asked for and did not come. Who asks by itself waits then,
+    /// for a scroll up to them or a new connection.
+    var olderFailed = false
     /// The composer's model chip; nil hides it (no models known yet).
     var model: ThreadModelState? = nil
     /// The machine's background tasks: the dock and the Tasks sheet.
@@ -40,6 +43,9 @@ nonisolated enum ThreadArrival: Sendable, Equatable {
 }
 
 nonisolated extension ThreadScreenState {
+    /// The events before the first one can be asked for unprompted.
+    var mayAskForOlder: Bool { hasOlder && !isLoadingOlder && !olderFailed }
+
     func agent(_ id: String) -> AgentState? {
         for case .agents(let fanOut) in entries.reversed() {
             if let agent = fanOut.agents.first(where: { $0.id == id }) { return agent }

@@ -28,6 +28,10 @@ nonisolated struct OpenThread {
         case none
         case more
         case loading
+        /// They were asked for and did not come. Only a scroll up to them or
+        /// a new connection asks again: the run's panel, which wants them
+        /// all, would otherwise ask without end while the phone is offline.
+        case failed
     }
 
     // MARK: What was asked for here
@@ -96,6 +100,14 @@ nonisolated struct OpenThread {
             timeline.prepend(events)
             older = hasOlder ? .more : .none
 
+        case .olderEventsFailed(id):
+            guard older == .loading else { return false }
+            older = .failed
+
+        case .connection(.connected):
+            guard older == .failed else { return false }
+            older = .more
+
         case .streaming(id, let text): hold([text])
         case .streamingTexts(id, let texts): hold(texts)
         case .outbox(id, let rows): outbox = rows
@@ -113,9 +125,9 @@ nonisolated struct OpenThread {
         for text in texts { streaming[text.itemID, default: [:]][text.kind] = text.text }
     }
 
-    /// Whether the events before the first one are to be asked for now.
+    /// Someone wants the events before the first one: whether to ask.
     mutating func startLoadingOlder() -> Bool {
-        guard older == .more else { return false }
+        guard older == .more || older == .failed else { return false }
         older = .loading
         return true
     }

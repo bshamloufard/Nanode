@@ -42,7 +42,7 @@ struct PanelContent: View {
         .contentShape(.rect)
         .onTapGesture(perform: close)
         // The counts want the whole run.
-        .task(id: run.isCut && !state.isLoadingOlder) { if run.isCut, !state.isLoadingOlder { loadOlder() } }
+        .task(id: run.isCut && state.mayAskForOlder) { if run.isCut, state.mayAskForOlder { loadOlder() } }
     }
 
     /// What the thread's last row says: the panel stands over it.

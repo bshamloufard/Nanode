@@ -34,6 +34,8 @@ nonisolated struct ThreadInputs: Sendable {
     var connection: ConnectionState
     var isLoadingOlder: Bool
     var hasOlder: Bool
+    /// They were asked for and did not come.
+    var olderFailed = false
     /// Pending approvals the user has already answered here, and whether
     /// they approved: the card stops offering buttons until the log says
     /// how it ended.
@@ -352,6 +354,7 @@ nonisolated enum ThreadMapper {
             connection: input.connection,
             isLoadingOlder: input.isLoadingOlder,
             hasOlder: input.hasOlder,
+            olderFailed: input.olderFailed,
             model: model(thread: thread, models: input.models, change: input.modelChange),
             tasks: tasks(input),
             origin: origin(of: thread, listed: listed, needsDecision: input.needsDecision, now: now))

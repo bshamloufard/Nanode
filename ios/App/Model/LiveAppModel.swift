@@ -465,6 +465,7 @@ final class LiveAppModel: AppModel {
             sidebar.connection = connection
             newThread.connection = connection
             terminals.setConnected(connection == .live)
+            _ = take(update)
             if thread != nil { redrawThread() }
 
         case .threads(let list):
@@ -762,6 +763,7 @@ final class LiveAppModel: AppModel {
             connection: connection,
             isLoadingOlder: current.older == .loading,
             hasOlder: current.older != .none,
+            olderFailed: current.older == .failed,
             answeredApprovals: current.answered,
             expiredArtifacts: current.expiredArtifacts,
             thumbnails: thumbnails.files,

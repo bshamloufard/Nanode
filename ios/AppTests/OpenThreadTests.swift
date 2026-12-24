@@ -78,4 +78,47 @@ struct OpenThreadTests {
         #expect(open.older == .none)
         #expect(open.startLoadingOlder() == false)
     }
+
+    @Test func thatOlderEventsDidNotComeIsNotTheEndOfAsking() throws {
+        var log = Log()
+        try log.startTurn()
+        var open = opened(log, hasOlder: true)
+        #expect(open.startLoadingOlder() == true)
+        #expect(open.apply(.olderEventsFailed(threadID: Log.threadID)) == true)
+        // The spinner stops, and a scroll up to them asks again.
+        #expect(open.older == .failed)
+        #expect(open.startLoadingOlder() == true)
+        // One that comes late, after they did, changes nothing.
+        #expect(open.apply(.eventsPrepended(threadID: Log.threadID, events: [], hasOlder: true)) == true)
+        #expect(open.apply(.olderEventsFailed(threadID: Log.threadID)) == false)
+        #expect(open.older == .more)
+    }
+
+    /// The run's panel asks by itself, each time it may.
+    @Test func whileTheyDoNotComeNothingAsksByItself() throws {
+        var log = Log()
+        try log.startTurn()
+        var open = opened(log, hasOlder: true)
+        var asked = 0
+        func offerToPanel() {
+            for _ in 0..<5 {
+                var inputs = log.inputs()
+                inputs.hasOlder = open.older != .none
+                inputs.isLoadingOlder = open.older == .loading
+                inputs.olderFailed = open.older == .failed
+                guard ThreadMapper.screen(inputs, now: log.now).mayAskForOlder, open.startLoadingOlder() else { return }
+                asked += 1
+                #expect(open.apply(.olderEventsFailed(threadID: Log.threadID)) == true)
+            }
+        }
+        offerToPanel()
+        #expect(asked == 1)
+        // A new connection is worth another try, and only one.
+        #expect(open.apply(.connection(.connecting)) == false)
+        offerToPanel()
+        #expect(asked == 1)
+        #expect(open.apply(.connection(.connected)) == true)
+        offerToPanel()
+        #expect(asked == 2)
+    }
 }
