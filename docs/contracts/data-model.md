@@ -87,6 +87,10 @@ Notes on `threads`:
   daemon events and daemon reports (`status`, deltas) do not move it.
   Moving it with no turn open moves the client's `pauses_at`, so `rev`
   too.
+- No index holds `last_activity_at`, `rev` or `last_seq`. Every event moves
+  them, and an update that touches no indexed column writes no index entry
+  (`threads` keeps room on its pages for this, `fillfactor`). A user's
+  threads are found by `user_id` and sorted.
 - The client's `pauses_at` and `shuts_down_at` are not stored: they are
   worked out from the row and the user's settings, by the reaper's rules
   (`GREATEST(last_used_at, state_since) + idle_to_warm_secs` while
