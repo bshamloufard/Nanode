@@ -213,6 +213,7 @@ targets:
       - path: App/ViewState/MachineStory.swift
       - path: App/ViewState/MachineViewState.swift
       - path: App/Model/MachineController.swift
+      - path: App/Screens/Machine/Pages/Made.swift
       # The thread mapper and the view state it draws (background work).
       - path: App/Model/ThreadMapper.swift
       - path: App/Model/TaskSampler.swift
@@ -254,6 +255,8 @@ targets:
       - path: App/DesignSystem/StatusMark/LineRig.swift
       - path: App/DesignSystem/StatusMark/StatusMark.swift
       - path: App/DesignSystem/StatusMark/StatusMarkStill.swift
+      # Reading code, and the glass over it.
+      - path: App/Model/CodeDocument.swift
       # What moves by hand: the easing, and a frame at a time.
       - path: App/DesignSystem/Motion/Easing.swift
       - path: App/DesignSystem/Motion/Frames.swift

@@ -68,18 +68,3 @@ struct PlainRow: View {
         .contentShape(.rect)
     }
 }
-
-/// A document that is made off the main thread, and the last one until it is.
-struct Made<ID: Equatable>: ViewModifier {
-    let id: ID
-    @Binding var document: CodeDocument?
-    let make: () async -> CodeDocument?
-
-    func body(content: Content) -> some View {
-        content.task(id: id) {
-            let made = await make()
-            guard !Task.isCancelled else { return }
-            withAnimation(Motion.swapIn) { document = made }
-        }
-    }
-}
