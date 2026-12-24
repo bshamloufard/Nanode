@@ -44,9 +44,7 @@ final class BackdropView: UIView {
             dimmer.compositingFilter = "darkenBlendMode"
             layer.addSublayer(dimmer)
         }
-        for layer in [dimmer, veil] {
-            layer.actions = ["contents": NSNull(), "backgroundColor": NSNull(), "bounds": NSNull(), "position": NSNull(), "opacity": NSNull()]
-        }
+        for layer in [dimmer, veil] { layer.stopImplicitAnimations() }
         layer.addSublayer(veil)
     }
 

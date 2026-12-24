@@ -40,7 +40,7 @@ private final class MachineGlassView: UIView {
         isUserInteractionEnabled = false
         blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(blur)
-        veil.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "opacity": NSNull()]
+        veil.stopImplicitAnimations()
         layer.addSublayer(veil)
     }
 

@@ -13,7 +13,7 @@ final class FocusGlass: UIView {
         blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         blur.radius = 3
         addSubview(blur)
-        veil.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        veil.stopImplicitAnimations()
         layer.addSublayer(veil)
     }
 
