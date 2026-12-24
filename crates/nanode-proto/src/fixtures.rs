@@ -489,7 +489,7 @@ fn every_enum_is_listed() {
         include_str!("capsule.rs"),
         include_str!("client/http.rs"),
         include_str!("client/live.rs"),
-        include_str!("client/mod.rs"),
+        include_str!("client.rs"),
         include_str!("client/ws.rs"),
         include_str!("codes.rs"),
         include_str!("common.rs"),
