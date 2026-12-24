@@ -43,7 +43,7 @@ struct TaskDock: View {
                 .scrollIndicators(.hidden)
                 .scrollClipDisabled()
                 .frame(height: Layout.tapTarget)
-                .transition(.opacity.combined(with: .offset(y: Spacing.s)))
+                .transition(.pill(reduced: reduceMotion))
             }
         }
         .animation(Motion.pop(reduced: reduceMotion), value: chips.map(\.id))

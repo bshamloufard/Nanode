@@ -134,7 +134,7 @@ struct TaskOutputView: View {
                 .disabled(loadingEarlier || reach != .live)
                 .padding(.leading, Layout.pageMargin)
                 .padding(.top, Spacing.xs)
-                .transition(.opacity.combined(with: .offset(y: -Spacing.s)))
+                .transition(.pill(from: .top, reduced: reduceMotion))
             }
         }
         .overlay(alignment: .bottomTrailing) {
@@ -145,7 +145,7 @@ struct TaskOutputView: View {
                 .accessibilityHint("Goes to the end of the output and follows it")
                 .padding(.trailing, Layout.pageMargin)
                 .padding(.bottom, Spacing.xs)
-                .transition(.opacity.combined(with: .offset(y: Spacing.s)))
+                .transition(.pill(reduced: reduceMotion))
             }
         }
         .animation(Motion.pop(reduced: reduceMotion), value: following)

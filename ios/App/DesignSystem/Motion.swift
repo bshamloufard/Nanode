@@ -38,6 +38,12 @@ enum Motion {
         reduced ? (1, 0) : (0.9, 16)
     }
 
+    /// How far a pill over a page moves as it comes and goes; with Reduce
+    /// Motion it only fades.
+    static func pillRise(reduced: Bool) -> CGFloat {
+        reduced ? 0 : Spacing.s
+    }
+
     /// The release of a press.
     static let pressRelease: Animation = .spring(duration: 0.3, bounce: 0.5)
     static let pressDown: Animation = .easeOut(duration: 0.12)
@@ -135,6 +141,12 @@ extension AnyTransition {
         .asymmetric(
             insertion: .opacity.animation(Motion.swapIn.delay(Motion.refitDuration)),
             removal: .opacity.animation(Motion.swapOut))
+    }
+
+    /// A pill over a page: it comes a little way out of the page's edge.
+    static func pill(from edge: VerticalEdge = .bottom, reduced: Bool) -> AnyTransition {
+        let rise = Motion.pillRise(reduced: reduced)
+        return .opacity.combined(with: .offset(y: edge == .bottom ? rise : -rise))
     }
 
     /// A pop for cards that arrive (the prototype's tern-pop).

@@ -108,7 +108,7 @@ struct TimelineList: View, Equatable {
                 if !page.follows {
                     IconButton("arrow.down", label: "Go to the end", surface: .smokedGlass) { page.goToEnd(still: reduceMotion) }
                         .padding(.bottom, Spacing.xs)
-                        .transition(.opacity.combined(with: .offset(y: Spacing.s)))
+                        .transition(.pill(reduced: reduceMotion))
                 }
             }
             // Of the arrow alone, and not of the page it stands over.

@@ -255,7 +255,7 @@ private struct ReadingPage: View {
                     if !following, isLive {
                         FloatingPill("Latest", systemImage: "arrow.down") { following = true }
                             .padding(.trailing, Layout.pageMargin)
-                            .transition(.opacity.combined(with: .offset(y: Spacing.s)))
+                            .transition(.pill(reduced: reduceMotion))
                     }
                 }
                 .animation(Motion.pop(reduced: reduceMotion), value: following)

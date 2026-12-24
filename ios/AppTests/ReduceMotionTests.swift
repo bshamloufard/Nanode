@@ -14,4 +14,9 @@ struct ReduceMotionTests {
         #expect(Motion.toastAway(reduced: true) == (scale: 1, rise: 0))
         #expect(Motion.toastAway(reduced: false) == (scale: 0.9, rise: 16))
     }
+
+    @Test func aPillOnlyFades() {
+        #expect(Motion.pillRise(reduced: true) == 0)
+        #expect(Motion.pillRise(reduced: false) == 8)
+    }
 }
