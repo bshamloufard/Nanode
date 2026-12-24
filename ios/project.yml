@@ -268,6 +268,7 @@ targets:
       - path: App/Model/LoopbackReceiver.swift
       - path: App/ViewState/SettingsState.swift
       - path: App/ViewState/NewThreadState.swift
+      - path: App/ViewState/ProviderCopy.swift
     dependencies:
       - package: NanodeKit
         product: NanodeProto
