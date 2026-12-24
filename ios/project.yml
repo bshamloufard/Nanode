@@ -139,7 +139,7 @@ targets:
       - path: App/Model/ShellWords.swift
       - path: App/Model/StepOutcome.swift
       - path: App/Model/StepWords.swift
-      - path: App/Model/Syntax.swift
+      - path: App/Model/Syntax
       - path: App/Model/ToolReading.swift
       - path: App/Model/TurnReading.swift
       - path: App/Model/Verb.swift
@@ -198,7 +198,7 @@ targets:
       - path: App/Model/TerminalOutputFilter.swift
       - path: App/Model/DisplayText.swift
       - path: App/Model/ImageCheck.swift
-      - path: App/Model/Syntax.swift
+      - path: App/Model/Syntax
       - path: App/ViewState/CommonState.swift
       - path: App/ViewState/MachinePowerState.swift
       - path: App/ViewState/ModelChoice.swift
