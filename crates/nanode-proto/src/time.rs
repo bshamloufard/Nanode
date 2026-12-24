@@ -23,6 +23,8 @@ pub mod ts {
     use chrono::{DateTime, Utc};
     use serde::{Deserialize, Deserializer, Serializer};
 
+    use crate::tagged::Text;
+
     /// Write the canonical form.
     pub fn serialize<S: Serializer>(t: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&super::format_ts(t))
@@ -30,7 +32,7 @@ pub mod ts {
 
     /// Read any RFC 3339 time.
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DateTime<Utc>, D::Error> {
-        let s = String::deserialize(deserializer)?;
+        let Text(s) = Text::deserialize(deserializer)?;
         super::parse_ts(&s).map_err(serde::de::Error::custom)
     }
 }
@@ -40,6 +42,8 @@ pub mod ts {
 pub mod ts_opt {
     use chrono::{DateTime, Utc};
     use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::tagged::Text;
 
     /// Write the canonical form; `None` is skipped by the field attribute.
     pub fn serialize<S: Serializer>(t: &Option<DateTime<Utc>>, serializer: S) -> Result<S::Ok, S::Error> {
@@ -53,8 +57,8 @@ pub mod ts_opt {
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<DateTime<Utc>>, D::Error> {
-        match Option::<String>::deserialize(deserializer)? {
-            Some(s) => super::parse_ts(&s).map(Some).map_err(serde::de::Error::custom),
+        match Option::<Text<'de>>::deserialize(deserializer)? {
+            Some(Text(s)) => super::parse_ts(&s).map(Some).map_err(serde::de::Error::custom),
             None => Ok(None),
         }
     }

@@ -3,8 +3,7 @@
 //! the rule for which events the daemon may write.
 
 use chrono::{DateTime, Utc};
-use serde::de::Error as _;
-use serde::ser::Error as _;
+use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -16,6 +15,7 @@ use crate::common::{
     TurnStatus, TurnUsage,
 };
 use crate::macros::null_default;
+use crate::tagged::{Payload, TaggedUnion, read_fields, write_unknown};
 
 /// A durable event as it is stored and forwarded (events.md, Envelope).
 ///
@@ -51,7 +51,7 @@ impl std::fmt::Debug for Event {
             .field("ts", &self.ts)
             .field("type", &self.event_type)
             .field("turn_id", &self.turn_id)
-            .field("data_bytes", &crate::macros::json_len(&self.data))
+            .field("data_bytes", &crate::json::encoded_len(&self.data).unwrap_or(0))
             .finish()
     }
 }
@@ -78,9 +78,9 @@ impl Event {
 
     /// The typed view of `type` and `data`. An unknown type is
     /// [`EventData::Unknown`]; a known type whose `data` does not match is an
-    /// error.
+    /// error. Copies only what the typed view keeps.
     pub fn parse(&self) -> Result<EventData, serde_json::Error> {
-        EventData::from_parts(&self.event_type, self.data.clone())
+        EventData::from_parts_ref(&self.event_type, &self.data)
     }
 }
 
@@ -340,35 +340,54 @@ impl Item {
 
 impl Serialize for Item {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let (kind, payload) = self.detail.to_parts().map_err(S::Error::custom)?;
-        let mut object = match payload {
-            Value::Object(map) => map,
-            Value::Null => Map::new(),
-            _ => return Err(S::Error::custom("item payload is not an object")),
-        };
-        object.insert("id".into(), Value::String(self.id.clone()));
-        object.insert("kind".into(), Value::String(kind));
-        object.insert("title".into(), Value::String(self.title.clone()));
-        object.serialize(serializer)
+        #[derive(Serialize)]
+        struct Fields<'a> {
+            id: &'a str,
+            kind: &'a str,
+            title: &'a str,
+            #[serde(flatten)]
+            detail: Payload<'a, ItemDetail>,
+        }
+        let (id, title) = (&self.id, &self.title);
+        if let ItemDetail::Unknown { tag, payload } = &self.detail {
+            return write_unknown(
+                &[("id", id), ("kind", tag), ("title", title)],
+                payload,
+                serializer,
+            );
+        }
+        Fields {
+            id,
+            kind: self.kind(),
+            title,
+            detail: Payload(&self.detail),
+        }
+        .serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for Item {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut object = Map::<String, Value>::deserialize(deserializer)?;
-        let mut take = |field: &'static str| match object.remove(field) {
-            Some(Value::String(s)) => Ok(s),
-            Some(_) => Err(D::Error::invalid_type(
-                serde::de::Unexpected::Other("non-string"),
-                &field,
-            )),
-            None => Err(D::Error::missing_field(field)),
-        };
-        let id = take("id")?;
-        let kind = take("kind")?;
-        let title = take("title")?;
-        let detail = ItemDetail::from_parts(&kind, Value::Object(object)).map_err(D::Error::custom)?;
-        Ok(Self { id, title, detail })
+        deserializer.deserialize_map(ItemVisitor)
+    }
+}
+
+struct ItemVisitor;
+
+impl<'de> Visitor<'de> for ItemVisitor {
+    type Value = Item;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, object: A) -> Result<Item, A::Error> {
+        let ([id, kind, title], detail) = read_fields(object, ["id", "kind", "title"])?;
+        Ok(Item {
+            id: id.into_owned(),
+            title: title.into_owned(),
+            detail: ItemDetail::read(&kind, detail.into_deserializer())?,
+        })
     }
 }
 
@@ -498,7 +517,7 @@ pub struct PushDefaultBranchDetails {
 impl PushDefaultBranchDetails {
     /// Read from an approval's `details`.
     pub fn from_details(details: &Map<String, Value>) -> Result<Self, serde_json::Error> {
-        serde_json::from_value(Value::Object(details.clone()))
+        Self::deserialize(details)
     }
 
     /// As an approval's `details`.

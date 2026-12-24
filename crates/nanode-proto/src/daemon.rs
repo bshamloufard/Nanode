@@ -19,8 +19,10 @@ use crate::common::{
 };
 use crate::events::{Event, EventData, TriggerSource, empty_object, object_or_empty};
 use crate::frame::{FrameError, FrameKind};
-use crate::macros::{Empty, null_as_empty, null_default};
+use crate::json::encoded_len;
+use crate::macros::{Empty, null_default};
 use crate::secret::Secret;
+use crate::tagged::{Payload, TaggedUnion};
 
 /// WebSocket close codes the control plane uses on the daemon socket
 /// (daemon-protocol.md, Handshake).
@@ -320,7 +322,7 @@ impl std::fmt::Debug for DaemonEvent {
             .field("ts", &self.ts)
             .field("type", &self.event_type)
             .field("turn_id", &self.turn_id)
-            .field("data_bytes", &crate::macros::json_len(&self.data))
+            .field("data_bytes", &encoded_len(&self.data).unwrap_or(0))
             .finish()
     }
 }
@@ -343,9 +345,9 @@ impl DaemonEvent {
         })
     }
 
-    /// The typed view of `type` and `data`.
+    /// The typed view of `type` and `data`. Copies only what it keeps.
     pub fn parse(&self) -> Result<EventData, serde_json::Error> {
-        EventData::from_parts(&self.event_type, self.data.clone())
+        EventData::from_parts_ref(&self.event_type, &self.data)
     }
 
     /// The stored event, with its `seq` and a `ts` no later than the append's
@@ -490,10 +492,8 @@ pub struct ControlRequest {
 }
 
 /// The size of a call's params as written; 0 when they cannot be written.
-fn params_len<E>(parts: Result<(String, Value), E>) -> usize {
-    parts
-        .map(|(_, params)| crate::macros::json_len(&params))
-        .unwrap_or(0)
+fn params_len<C: TaggedUnion>(call: &C) -> usize {
+    encoded_len(&Payload(call)).unwrap_or(0)
 }
 
 impl std::fmt::Debug for DaemonRequest {
@@ -502,7 +502,7 @@ impl std::fmt::Debug for DaemonRequest {
             .field("id", &self.id)
             .field("key", &self.key)
             .field("method", &self.call.tag())
-            .field("params_bytes", &params_len(self.call.to_parts()))
+            .field("params_bytes", &params_len(&self.call))
             .finish()
     }
 }
@@ -512,15 +512,27 @@ impl std::fmt::Debug for ControlRequest {
         f.debug_struct("ControlRequest")
             .field("id", &self.id)
             .field("method", &self.call.tag())
-            .field("params_bytes", &params_len(self.call.to_parts()))
+            .field("params_bytes", &params_len(&self.call))
             .finish()
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// Either request as it is written.
+#[derive(Serialize)]
+#[serde(bound(serialize = "C: TaggedUnion"))]
+struct RequestFields<'a, C> {
+    id: RequestId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a str>,
+    method: &'a str,
+    params: Payload<'a, C>,
+}
+
+/// Either request as it is read.
+#[derive(Deserialize)]
 struct RawRequest {
     id: RequestId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     key: Option<String>,
     method: String,
     #[serde(default = "empty_object", deserialize_with = "object_or_empty")]
@@ -529,12 +541,11 @@ struct RawRequest {
 
 impl Serialize for DaemonRequest {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let (method, params) = self.call.to_parts().map_err(serde::ser::Error::custom)?;
-        RawRequest {
+        RequestFields {
             id: self.id,
-            key: Some(self.key.clone()),
-            method,
-            params,
+            key: Some(&self.key),
+            method: self.call.tag(),
+            params: Payload(&self.call),
         }
         .serialize(serializer)
     }
@@ -555,12 +566,11 @@ impl<'de> Deserialize<'de> for DaemonRequest {
 
 impl Serialize for ControlRequest {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let (method, params) = self.call.to_parts().map_err(serde::ser::Error::custom)?;
-        RawRequest {
+        RequestFields {
             id: self.id,
             key: None,
-            method,
-            params,
+            method: self.call.tag(),
+            params: Payload(&self.call),
         }
         .serialize(serializer)
     }
@@ -597,7 +607,13 @@ impl std::fmt::Debug for Response {
         f.debug_struct("Response")
             .field("id", &self.id)
             .field("ok", &self.ok)
-            .field("result_bytes", &self.result.as_ref().map(crate::macros::json_len))
+            .field(
+                "result_bytes",
+                &self
+                    .result
+                    .as_ref()
+                    .map(|result| encoded_len(result).unwrap_or(0)),
+            )
             .field("error_code", &self.error.as_ref().map(|e| e.code.as_str()))
             .finish()
     }
@@ -636,7 +652,10 @@ impl Response {
 
     /// The result as the type its method returns; `{}` when absent.
     pub fn result_as<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
-        serde_json::from_value(null_as_empty(self.result.clone().unwrap_or(Value::Null)))
+        match &self.result {
+            None | Some(Value::Null) => T::deserialize(Map::new()),
+            Some(result) => T::deserialize(result),
+        }
     }
 }
 
@@ -1160,7 +1179,7 @@ pub const METHODS_WITH_RESULT: &[&str] = &[
 /// not know passes the value through unchanged.
 pub fn check_result(method: &str, result: &Value) -> Result<Value, serde_json::Error> {
     fn re<T: Serialize + DeserializeOwned>(v: &Value) -> Result<Value, serde_json::Error> {
-        serde_json::to_value(serde_json::from_value::<T>(v.clone())?)
+        serde_json::to_value(T::deserialize(v)?)
     }
     match method {
         "capsule.begin" => re::<CapsuleBeginResult>(result),

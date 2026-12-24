@@ -60,14 +60,20 @@ fn all_fixtures() -> Vec<(String, Value)> {
         .collect()
 }
 
-/// Read `json` as `T`, write it back, and require the same JSON.
+/// Read `json` as `T`, write it back, and require the same JSON: as a JSON
+/// value, and as text both with sorted keys (a tag after some of its fields)
+/// and as this crate writes it (the tag first).
 fn roundtrip<T: DeserializeOwned + Serialize>(json: &Value) -> Result<T, String> {
     let typed: T = serde_json::from_value(json.clone()).map_err(|e| format!("read: {e}"))?;
-    let back = serde_json::to_value(&typed).map_err(|e| format!("write: {e}"))?;
-    if &back != json {
-        return Err(format!(
-            "written back differently:\n  fixture: {json}\n  written: {back}"
-        ));
+    let written = serde_json::to_string(&typed).map_err(|e| format!("write: {e}"))?;
+    let read_text = |text: &str| serde_json::from_str::<T>(text).map_err(|e| format!("read text: {e}"));
+    for message in [&typed, &read_text(&json.to_string())?, &read_text(&written)?] {
+        let back = serde_json::to_value(message).map_err(|e| format!("write: {e}"))?;
+        if &back != json {
+            return Err(format!(
+                "written back differently:\n  fixture: {json}\n  written: {back}"
+            ));
+        }
     }
     Ok(typed)
 }
@@ -76,6 +82,10 @@ fn roundtrip<T: DeserializeOwned + Serialize>(json: &Value) -> Result<T, String>
 fn check_event_data(event_type: &str, data: &Value) -> Result<EventData, String> {
     let typed =
         EventData::from_parts(event_type, data.clone()).map_err(|e| format!("data of {event_type}: {e}"))?;
+    let borrowed = EventData::from_parts_ref(event_type, data).map_err(|e| format!("borrowed: {e}"))?;
+    if borrowed != typed {
+        return Err(format!("{event_type} read from borrowed data differs"));
+    }
     let (t, d) = typed.to_parts().map_err(|e| e.to_string())?;
     if t != event_type || &d != data {
         return Err(format!(

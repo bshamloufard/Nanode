@@ -6,7 +6,7 @@
 //! - [`tagged_union!`]: a message whose type is named by a tag (`op`, `t`,
 //!   `type`, `method`, `kind`). Unknown tags are kept with their payload.
 //!   [`internally_tagged!`] adds serde for the form where the tag is a field of
-//!   the same object.
+//!   the same object. How both read and write is in [`crate::tagged`].
 
 /// An enumerated string with a catch-all variant that keeps the original text.
 macro_rules! string_enum {
@@ -87,8 +87,8 @@ macro_rules! string_enum {
 
         impl<'de> ::serde::Deserialize<'de> for $name {
             fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let value = <String as ::serde::Deserialize>::deserialize(deserializer)?;
-                Ok(Self::from(value))
+                let value = <$crate::tagged::Text<'de> as ::serde::Deserialize>::deserialize(deserializer)?;
+                Ok(Self::from(&*value.0))
             }
         }
     };
@@ -133,7 +133,7 @@ macro_rules! tagged_union {
                     Self::Unknown { tag, payload } => f
                         .debug_struct("Unknown")
                         .field("tag", tag)
-                        .field("payload_bytes", &$crate::macros::json_len(payload))
+                        .field("payload_bytes", &$crate::json::encoded_len(payload).unwrap_or(0))
                         .finish(),
                 }
             }
@@ -153,31 +153,49 @@ macro_rules! tagged_union {
 
             /// Build the typed value from a tag and its payload. A known tag
             /// whose payload does not match its type is an error; an unknown
-            /// tag is not.
+            /// tag is not. `null` reads as `{}` for a known tag.
             pub fn from_parts(tag: &str, payload: ::serde_json::Value) -> Result<Self, ::serde_json::Error> {
-                match tag {
-                    $( $tag => Ok(Self::$variant(::serde_json::from_value($crate::macros::null_as_empty(payload))?)), )+
-                    _ => Ok(Self::Unknown { tag: tag.to_owned(), payload }),
+                if payload.is_null() && Self::KNOWN.contains(&tag) {
+                    return $crate::tagged::TaggedUnion::read(tag, ::serde_json::Map::new());
                 }
+                $crate::tagged::TaggedUnion::read(tag, payload)
+            }
+
+            /// [`Self::from_parts`] from a borrowed payload: copies only what
+            /// the typed value keeps.
+            pub fn from_parts_ref(tag: &str, payload: &::serde_json::Value) -> Result<Self, ::serde_json::Error> {
+                if payload.is_null() && Self::KNOWN.contains(&tag) {
+                    return $crate::tagged::TaggedUnion::read(tag, ::serde_json::Map::new());
+                }
+                $crate::tagged::TaggedUnion::read(tag, payload)
             }
 
             /// The tag and payload, for writing.
             pub fn to_parts(&self) -> Result<(String, ::serde_json::Value), ::serde_json::Error> {
+                let payload = ::serde_json::to_value($crate::tagged::Payload(self))?;
+                Ok((self.tag().to_owned(), payload))
+            }
+        }
+
+        impl $crate::tagged::TaggedUnion for $name {
+            fn read<'de, D: ::serde::Deserializer<'de>>(tag: &str, payload: D) -> Result<Self, D::Error> {
+                match tag {
+                    $( $tag => <$payload as ::serde::Deserialize>::deserialize(payload).map(Self::$variant), )+
+                    _ => Ok(Self::Unknown {
+                        tag: tag.to_owned(),
+                        payload: ::serde::Deserialize::deserialize(payload)?,
+                    }),
+                }
+            }
+
+            fn write_payload<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 #[cfg(test)]
                 if !matches!(self, Self::Unknown { .. }) {
                     $crate::coverage::record(stringify!($name), self.tag());
                 }
                 match self {
-                    $( Self::$variant(payload) => Ok(($tag.to_owned(), ::serde_json::to_value(payload)?)), )+
-                    Self::Unknown { tag, payload } => Ok((tag.clone(), payload.clone())),
-                }
-            }
-
-            /// The tag and payload, for writing, consuming the value.
-            pub fn into_parts(self) -> Result<(String, ::serde_json::Value), ::serde_json::Error> {
-                match self {
-                    Self::Unknown { tag, payload } => Ok((tag, payload)),
-                    known => known.to_parts(),
+                    $( Self::$variant(payload) => ::serde::Serialize::serialize(payload, serializer), )+
+                    Self::Unknown { payload, .. } => ::serde::Serialize::serialize(payload, serializer),
                 }
             }
         }
@@ -187,62 +205,32 @@ macro_rules! tagged_union {
 /// Serde for a [`tagged_union!`] whose tag is a field of the object itself.
 macro_rules! internally_tagged {
     ($name:ident, $field:literal) => {
-        impl $name {
-            /// The JSON field that holds the tag.
-            pub const TAG_FIELD: &'static str = $field;
-        }
-
         impl ::serde::Serialize for $name {
             fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                use ::serde::ser::Error as _;
-                let (tag, payload) = self.to_parts().map_err(S::Error::custom)?;
-                let mut object = match payload {
-                    ::serde_json::Value::Object(map) => map,
-                    ::serde_json::Value::Null => ::serde_json::Map::new(),
-                    _ => {
-                        return Err(S::Error::custom(concat!(
-                            stringify!($name),
-                            " payload is not an object"
-                        )));
-                    }
+                #[derive(::serde::Serialize)]
+                struct Message<'a> {
+                    #[serde(rename = $field)]
+                    tag: &'a str,
+                    #[serde(flatten)]
+                    payload: $crate::tagged::Payload<'a, $name>,
+                }
+                if let Self::Unknown { tag, payload } = self {
+                    return $crate::tagged::write_unknown(&[($field, tag)], payload, serializer);
+                }
+                let message = Message {
+                    tag: self.tag(),
+                    payload: $crate::tagged::Payload(self),
                 };
-                object.insert($field.to_owned(), ::serde_json::Value::String(tag));
-                ::serde::Serialize::serialize(&object, serializer)
+                ::serde::Serialize::serialize(&message, serializer)
             }
         }
 
         impl<'de> ::serde::Deserialize<'de> for $name {
             fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                use ::serde::de::Error as _;
-                let mut object =
-                    <::serde_json::Map<String, ::serde_json::Value> as ::serde::Deserialize>::deserialize(
-                        deserializer,
-                    )?;
-                let tag = match object.remove($field) {
-                    Some(::serde_json::Value::String(tag)) => tag,
-                    Some(_) => return Err(D::Error::custom(concat!("`", $field, "` is not a string"))),
-                    None => return Err(D::Error::missing_field($field)),
-                };
-                Self::from_parts(&tag, ::serde_json::Value::Object(object)).map_err(D::Error::custom)
+                $crate::tagged::read_internally_tagged($field, deserializer)
             }
         }
     };
-}
-
-/// The size of a JSON value as written, for `Debug` impls that must not
-/// print the value itself.
-pub(crate) fn json_len(value: &serde_json::Value) -> usize {
-    serde_json::to_vec(value).map(|v| v.len()).unwrap_or(0)
-}
-
-/// A known tag with no payload fields may arrive as `null` or absent; its
-/// payload struct reads `{}`.
-pub(crate) fn null_as_empty(value: serde_json::Value) -> serde_json::Value {
-    if value.is_null() {
-        serde_json::Value::Object(serde_json::Map::new())
-    } else {
-        value
-    }
 }
 
 /// For `#[serde(default, deserialize_with = ...)]` fields: `null` reads as the

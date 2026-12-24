@@ -40,7 +40,9 @@ pub mod common;
 pub mod daemon;
 pub mod events;
 pub mod frame;
+pub mod json;
 pub mod secret;
+mod tagged;
 pub mod text;
 pub mod time;
 
