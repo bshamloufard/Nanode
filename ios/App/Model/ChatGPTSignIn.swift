@@ -1,4 +1,3 @@
-import AuthenticationServices
 import Foundation
 import NanodeClient
 import NanodeProto
@@ -26,13 +25,23 @@ final class ChatGPTSignIn {
     var onRefused: (APIError) -> Void = { _ in }
 
     private var api: APIClient?
-    private var receiver: LoopbackReceiver?
-    private var session: ASWebAuthenticationSession?
-    private var sheetAnchor: SheetAnchor?
+    private let makeReceiver: () -> any ReceivesSignIn
+    private var receiver: (any ReceivesSignIn)?
+    private let openSheet: OpensSignInSheet
+    /// Closes the sheet, while one is open.
+    private var closeSheet: (@MainActor () -> Void)?
     private var expiry: Task<Void, Never>?
     /// Bumped by every start and end, so a late answer of an old sign-in
     /// changes nothing.
     private var generation = 0
+
+    init(
+        openSheet: @escaping OpensSignInSheet = SystemSignInSheet.open,
+        receiver: @escaping () -> any ReceivesSignIn = { LoopbackReceiver() }
+    ) {
+        makeReceiver = receiver
+        self.openSheet = openSheet
+    }
 
     func attach(api: APIClient?) {
         cancel()
@@ -49,7 +58,7 @@ final class ChatGPTSignIn {
         generation += 1
         let mine = generation
         state = ChatGPTSignInState(phase: .starting)
-        let receiver = LoopbackReceiver()
+        let receiver = makeReceiver()
         self.receiver = receiver
         Task {
             do {
@@ -103,26 +112,12 @@ final class ChatGPTSignIn {
     }
 
     private func open(_ url: URL, generation mine: Int, deadline: Date) {
-        guard let scene = GitHubLinker.windowScene() else {
-            finish(message: "The sign-in sheet did not open. Try again.", error: true)
-            return
-        }
-        let anchor = SheetAnchor(
-            fallback: scene.keyWindow ?? scene.windows.first ?? ASPresentationAnchor(windowScene: scene))
-        // The callback scheme is never used: OpenAI returns to the loopback
-        // listener, and the sheet is closed from here when it does.
-        let session = ASWebAuthenticationSession(url: url, callback: .customScheme("nanode")) { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.sheetClosed(generation: mine) }
-        }
-        sheetAnchor = anchor
-        session.presentationContextProvider = anchor
-        // Safari's cookies: a user signed in to ChatGPT there is not asked again.
-        session.prefersEphemeralWebBrowserSession = false
-        self.session = session
         state = ChatGPTSignInState(phase: .browser)
         armExpiry(generation: mine, deadline: deadline)
-        if !session.start() {
-            self.session = nil
+        // The callback's address is never used: OpenAI returns to the loopback
+        // listener, and the sheet is closed from here when it does.
+        closeSheet = openSheet(url) { [weak self] _ in self?.sheetClosed(generation: mine) }
+        if closeSheet == nil {
             finish(message: "The sign-in sheet did not open. Try again.", error: true)
         }
     }
@@ -144,15 +139,15 @@ final class ChatGPTSignIn {
 
     // MARK: Finishing
 
-    private func waitForCallback(_ receiver: LoopbackReceiver, expected: String, generation mine: Int) {
+    private func waitForCallback(_ receiver: any ReceivesSignIn, expected: String, generation mine: Int) {
         Task {
             guard let callback = await receiver.callback(), mine == self.generation else { return }
             // Out of `.browser` first: closing the sheet below must not
             // read as the user closing it.
             self.state = ChatGPTSignInState(phase: .finishing)
             receiver.stop()
-            self.session?.cancel()
-            self.session = nil
+            self.closeSheet?()
+            self.closeSheet = nil
             self.expiry?.cancel()
             if let error = callback.value("error") {
                 self.finish(message: Self.refusal(error), error: true)
@@ -232,9 +227,8 @@ final class ChatGPTSignIn {
     }
 
     private func end() {
-        session?.cancel()
-        session = nil
-        sheetAnchor = nil
+        closeSheet?()
+        closeSheet = nil
         receiver?.stop()
         receiver = nil
         expiry?.cancel()
