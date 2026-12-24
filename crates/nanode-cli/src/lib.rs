@@ -11,6 +11,7 @@
 //! - [`api::Api`]: the HTTP API; [`session::Sessions`]: Supabase sign-in.
 //! - [`output::Printer`]: output for people or `--json`.
 //! - [`term`]: a terminal in a thread's machine.
+//! - [`tty`]: the caller's own terminal, and prompts on it.
 //! - [`cli`]: the commands.
 
 pub mod api;
@@ -21,3 +22,4 @@ pub mod log;
 pub mod output;
 pub mod session;
 pub mod term;
+pub mod tty;

@@ -1563,6 +1563,7 @@ dependencies = [
  "clap",
  "futures-util",
  "nanode-proto",
+ "pty-process",
  "reqwest",
  "rustls",
  "serde",

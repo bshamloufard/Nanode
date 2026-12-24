@@ -41,6 +41,7 @@ use uuid::Uuid;
 use crate::api::Api;
 use crate::client::{SILENCE_LIMIT, Ws, backoff, connect, refresh_delay, send, send_fresh_token};
 use crate::output::json_line;
+use crate::tty;
 
 /// The key that leaves an interactive terminal: Ctrl-], as in telnet.
 pub const ESCAPE: u8 = 0x1d;
@@ -74,7 +75,7 @@ pub struct TermOptions {
 pub async fn run(api: Api, options: TermOptions) -> anyhow::Result<ExitCode> {
     let interactive = options.exec.is_none() && std::io::stdin().is_terminal();
     let raw = if interactive {
-        Some(RawMode::enter()?)
+        Some(tty::Changed::raw()?)
     } else {
         None
     };
@@ -366,7 +367,7 @@ impl Term {
 
     fn size(&self) -> (u16, u16) {
         if self.raw {
-            tty_size().unwrap_or(DEFAULT_SIZE)
+            tty::size().unwrap_or(DEFAULT_SIZE)
         } else {
             DEFAULT_SIZE
         }
@@ -441,46 +442,6 @@ fn read_stdin() -> mpsc::Receiver<Vec<u8>> {
         }
     });
     rx
-}
-
-/// Runs `stty` on the controlling terminal and returns what it printed.
-fn stty(args: &[&str]) -> anyhow::Result<String> {
-    let tty = std::fs::File::open("/dev/tty").context("opening /dev/tty")?;
-    let out = std::process::Command::new("stty")
-        .args(args)
-        .stdin(tty)
-        .output()
-        .context("running stty")?;
-    if !out.status.success() {
-        bail!("stty {} failed", args.join(" "));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-}
-
-/// The controlling terminal's `(cols, rows)`.
-fn tty_size() -> Option<(u16, u16)> {
-    let size = stty(&["size"]).ok()?;
-    let (rows, cols) = size.split_once(' ')?;
-    Some((cols.trim().parse().ok()?, rows.trim().parse().ok()?))
-}
-
-/// The caller's terminal in raw mode, without echo, until dropped.
-struct RawMode {
-    saved: String,
-}
-
-impl RawMode {
-    fn enter() -> anyhow::Result<Self> {
-        let saved = stty(&["-g"])?;
-        stty(&["raw", "-echo"])?;
-        Ok(Self { saved })
-    }
-}
-
-impl Drop for RawMode {
-    fn drop(&mut self) {
-        let _ = stty(&[&self.saved]);
-    }
 }
 
 /// Turns bytes that arrive in pieces into text without breaking a

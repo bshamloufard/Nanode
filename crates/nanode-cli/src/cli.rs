@@ -25,6 +25,7 @@ use crate::log::{DeltaOutcome, ThreadLog};
 use crate::output::{self, Printer, json_line, line};
 use crate::session::Sessions;
 use crate::term::TermOptions;
+use crate::tty;
 
 /// Exit status of `run` when the turn failed.
 pub const EXIT_FAILED: u8 = 2;
@@ -420,7 +421,7 @@ async fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
                 Some(p) => p.clone(),
                 None => match std::env::var("NANODE_PASSWORD") {
                     Ok(p) if !p.is_empty() => p,
-                    _ => prompt_password()?,
+                    _ => prompt_password().await?,
                 },
             };
             let mut s = sessions.lock().await;
@@ -657,7 +658,7 @@ async fn secrets_command(ctx: &Ctx, action: SecretsAction) -> anyhow::Result<Exi
         }
         SecretsAction::Set { name } => {
             check_secret_name(&name)?;
-            let value = read_secret_value(&name)?;
+            let value = read_secret_value(&name).await?;
             ctx.api.put_secret(&name, value).await?;
             ctx.print(&json!({ "name": name, "saved": true }), |v| {
                 format!("Saved {}.", v["name"].as_str().unwrap_or(""))
@@ -686,9 +687,9 @@ fn check_secret_name(name: &str) -> anyhow::Result<()> {
 /// A secret's value from standard input: typed without echo when it is a
 /// terminal, else read to its end. One final newline is dropped, so
 /// `echo value | nanode secrets set NAME` sets `value`.
-fn read_secret_value(name: &str) -> anyhow::Result<nanode_proto::Secret> {
+async fn read_secret_value(name: &str) -> anyhow::Result<nanode_proto::Secret> {
     let value = if std::io::stdin().is_terminal() {
-        prompt_hidden(&format!("Value of {name}: "))?
+        tty::prompt_hidden(&format!("Value of {name}: ")).await?
     } else {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
@@ -1046,39 +1047,12 @@ fn extension_for(mime: &str) -> &'static str {
     }
 }
 
-fn prompt_password() -> anyhow::Result<String> {
-    let password = prompt_hidden("Password: ")?;
+async fn prompt_password() -> anyhow::Result<String> {
+    let password = tty::prompt_hidden("Password: ").await?;
     if password.is_empty() {
         bail!("no password given");
     }
     Ok(password)
-}
-
-/// Asks on standard error and reads one line, without echo when standard
-/// input is a terminal.
-fn prompt_hidden(prompt: &str) -> anyhow::Result<String> {
-    let stdin = std::io::stdin();
-    let tty = stdin.is_terminal();
-    eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
-    // Turn echo off while the password is typed.
-    let stty = |arg: &str| {
-        std::process::Command::new("stty")
-            .arg(arg)
-            .stdin(std::fs::File::open("/dev/tty").map_or_else(|_| std::process::Stdio::null(), Into::into))
-            .status()
-    };
-    if tty {
-        let _ = stty("-echo");
-    }
-    let mut answer = String::new();
-    let read = stdin.lock().read_line(&mut answer);
-    if tty {
-        let _ = stty("echo");
-        eprintln!();
-    }
-    read.context("reading standard input")?;
-    Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 /// What deleting the account does, for the user to read before they
