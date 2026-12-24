@@ -151,14 +151,6 @@ tagged_union! {
     }
 }
 
-impl EventData {
-    /// Whether this is one of the two input types (`message.user`,
-    /// `trigger.received`).
-    pub fn is_input(&self) -> bool {
-        is_input_type(self.tag())
-    }
-}
-
 /// Whether an event type is an input (events.md, Conversation).
 pub fn is_input_type(event_type: &str) -> bool {
     matches!(event_type, "message.user" | "trigger.received")
@@ -519,16 +511,6 @@ impl PushDefaultBranchDetails {
     pub fn from_details(details: &Map<String, Value>) -> Result<Self, serde_json::Error> {
         Self::deserialize(details)
     }
-
-    /// As an approval's `details`.
-    pub fn to_details(&self) -> Map<String, Value> {
-        let mut map = Map::new();
-        map.insert("repo".into(), Value::String(self.repo.clone()));
-        map.insert("ref".into(), Value::String(self.git_ref.clone()));
-        map.insert("old_sha".into(), Value::String(self.old_sha.clone()));
-        map.insert("new_sha".into(), Value::String(self.new_sha.clone()));
-        map
-    }
 }
 
 /// `git.pushed`: one ref update GitHub accepted from a push that went
@@ -774,31 +756,9 @@ pub struct OpenItem {
     pub text_offset: u64,
 }
 
-/// The only event types the daemon may append (events.md, What the daemon may write).
-pub const DAEMON_WRITABLE_TYPES: &[&str] = &[
-    "turn.started",
-    "turn.completed",
-    "item.started",
-    "item.completed",
-    "input.consumed",
-    "input.cancelled",
-    "context.compacted",
-    "notice",
-    "terminal.opened",
-    "terminal.closed",
-    "desktop.state",
-    "task.started",
-    "task.ended",
-];
-
-/// Whether the daemon may append an event of this type.
-pub fn daemon_may_write(event_type: &str) -> bool {
-    DAEMON_WRITABLE_TYPES.contains(&event_type)
-}
-
 /// What a daemon event's `turn_id` must be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TurnIdRule {
+enum TurnIdRule {
     /// A new turn's id: absent from the log so far, with no turn open.
     NewTurn,
     /// The open turn.
@@ -809,9 +769,9 @@ pub enum TurnIdRule {
     Absent,
 }
 
-/// The `turn_id` rule for a type the daemon may write, or `None` for any
-/// other type.
-pub fn daemon_turn_rule(event_type: &str) -> Option<TurnIdRule> {
+/// The `turn_id` rule for each type the daemon may write (events.md, What the
+/// daemon may write), or `None` for any other type.
+fn daemon_turn_rule(event_type: &str) -> Option<TurnIdRule> {
     Some(match event_type {
         "turn.started" => TurnIdRule::NewTurn,
         "turn.completed" | "item.started" | "item.completed" | "context.compacted" => TurnIdRule::OpenTurn,
@@ -882,18 +842,28 @@ mod tests {
     }
 
     #[test]
-    fn allowlist_matches_rules() {
-        for t in DAEMON_WRITABLE_TYPES {
-            assert!(daemon_turn_rule(t).is_some(), "{t}");
-            assert!(EventData::KNOWN.contains(t), "{t}");
-        }
-        assert!(!daemon_may_write("message.user"));
-        assert!(!daemon_may_write("approval.requested"));
-        assert!(!daemon_may_write("git.pushed"));
-        assert!(!daemon_may_write("thread.spawned"));
-        assert!(daemon_may_write("task.started"));
-        assert!(daemon_may_write("task.ended"));
-        assert_eq!(daemon_turn_rule("thread.state"), None);
+    fn the_daemon_may_write_these_types_and_no_other() {
+        let writable = [
+            "turn.started",
+            "input.consumed",
+            "input.cancelled",
+            "turn.completed",
+            "item.started",
+            "item.completed",
+            "context.compacted",
+            "notice",
+            "terminal.opened",
+            "terminal.closed",
+            "desktop.state",
+            "task.started",
+            "task.ended",
+        ];
+        let allowed: Vec<_> = EventData::KNOWN
+            .iter()
+            .filter(|t| daemon_turn_rule(t).is_some())
+            .collect();
+        assert_eq!(allowed, writable.iter().collect::<Vec<_>>());
+        assert_eq!(daemon_turn_rule("future.type"), None);
     }
 
     #[test]
@@ -1044,9 +1014,9 @@ mod tests {
             old_sha: "1a2b".into(),
             new_sha: "9c1e".into(),
         };
-        assert_eq!(
-            PushDefaultBranchDetails::from_details(&d.to_details()).unwrap(),
-            d
-        );
+        let Value::Object(details) = serde_json::to_value(&d).unwrap() else {
+            panic!("not an object")
+        };
+        assert_eq!(PushDefaultBranchDetails::from_details(&details).unwrap(), d);
     }
 }

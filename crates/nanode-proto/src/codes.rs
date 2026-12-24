@@ -373,26 +373,6 @@ impl ErrorCode {
             _ => return None,
         })
     }
-
-    /// The HTTP status the model proxy or the git proxy answers with this code
-    /// (daemon-protocol.md, Codes), or `None`.
-    pub fn proxy_http_status(&self) -> Option<u16> {
-        use ErrorCode::*;
-        Some(match self {
-            Unauthorized | ProxyUnauthorized => 401,
-            BudgetExceeded => 402,
-            ThreadNotRunning | ModelAccountMissing => 403,
-            RepoNotAttached => 404,
-            GithubError => 502,
-            _ => return None,
-        })
-    }
-
-    /// Whether the daemon may retry a request that failed with this code
-    /// under the same `key` (daemon-protocol.md, Codes: only `internal`).
-    pub fn is_retryable_daemon_error(&self) -> bool {
-        matches!(self, ErrorCode::Internal)
-    }
 }
 
 /// The `ng` line the git proxy writes in `report-status` for a ref update
@@ -423,7 +403,6 @@ mod tests {
         assert_eq!(ErrorCode::ThreadNotFound.client_http_status(), Some(404));
         assert_eq!(ErrorCode::PayloadTooLarge.client_http_status(), Some(413));
         assert_eq!(ErrorCode::DaemonLost.client_http_status(), None);
-        assert_eq!(ErrorCode::BudgetExceeded.proxy_http_status(), Some(402));
         assert_eq!(ErrorCode::from("future_code").client_http_status(), None);
     }
 
