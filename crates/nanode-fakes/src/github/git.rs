@@ -12,11 +12,11 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt};
-use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use super::{Credential, Level, RecordedRequest, Shared, Surface, grants};
+use crate::http::{header_str, status_code};
 
 pub(crate) fn router(s: Arc<Shared>) -> Router {
     Router::new().fallback(handle).with_state(s)
@@ -29,13 +29,9 @@ enum Service {
     ReceivePack,
 }
 
-fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    h.get(name).and_then(|v| v.to_str().ok())
-}
-
 fn text(status: u16, body: &str) -> Response {
     (
-        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        status_code(status),
         [("content-type", "text/plain; charset=utf-8")],
         body.to_owned(),
     )
@@ -82,49 +78,13 @@ async fn handle(
         let (credential, resp) = super::users::web(&s, &method, &uri, &headers, &bytes)
             .unwrap_or_else(|| (Credential::None, text(404, "Not Found\n")));
         s.world().record(RecordedRequest {
-            seq: 0,
-            surface: Surface::Web,
-            method: method.to_string(),
-            path: uri
-                .path_and_query()
-                .map_or_else(|| uri.path().to_owned(), |p| p.to_string()),
-            headers: headers
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.as_str().to_owned(),
-                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                    )
-                })
-                .collect(),
             credential,
-            basic_user: None,
             status: resp.status().as_u16(),
-            body: Value::Null,
+            ..RecordedRequest::received(Surface::Web, &method, &uri, &headers)
         });
         return resp;
     }
-    let mut record = RecordedRequest {
-        seq: 0,
-        surface: Surface::Git,
-        method: method.to_string(),
-        path: uri
-            .path_and_query()
-            .map_or_else(|| uri.path().to_owned(), |p| p.to_string()),
-        headers: headers
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str().to_owned(),
-                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                )
-            })
-            .collect(),
-        credential: Credential::None,
-        basic_user: None,
-        status: 0,
-        body: Value::Null,
-    };
+    let mut record = RecordedRequest::received(Surface::Git, &method, &uri, &headers);
     let resp = serve(&s, &method, &uri, &headers, body, &mut record).await;
     record.status = resp.status().as_u16();
     s.world().record(record);
@@ -383,7 +343,7 @@ async fn cgi(
         let v = v.trim();
         if k.eq_ignore_ascii_case("status") {
             if let Some(code) = v.split_whitespace().next().and_then(|c| c.parse::<u16>().ok()) {
-                status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                status = status_code(code);
             }
         } else if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(k.trim().as_bytes()),

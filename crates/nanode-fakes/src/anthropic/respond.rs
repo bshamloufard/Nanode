@@ -1,11 +1,12 @@
 //! Errors, and the headers every answer carries.
 
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, HeaderValue};
+use axum::response::Response;
 use serde_json::json;
 
 use super::Shared;
 use super::script::{self, Failure};
+use crate::http::{json_response, set_header, status_code};
 
 /// An error the provider would answer.
 pub(super) struct ApiError {
@@ -36,16 +37,9 @@ pub(super) fn error_response(s: &Shared, e: &ApiError, request_id: &str) -> Resp
         error["details"] = json!({ "error_code": code });
     }
     let body = json!({ "type": "error", "error": error, "request_id": request_id });
-    let mut resp = (
-        StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-        [("content-type", "application/json")],
-        body.to_string(),
-    )
-        .into_response();
+    let mut resp = json_response(status_code(e.status), &body);
     let h = resp.headers_mut();
-    if let Ok(v) = HeaderValue::from_str(request_id) {
-        h.insert("request-id", v);
-    }
+    set_header(h, "request-id", request_id);
     if (e.status == 429 && e.error_code.is_none()) || e.status == 529 {
         h.insert("retry-after", HeaderValue::from(s.cfg.retry_after_secs));
     }
@@ -95,8 +89,6 @@ pub(super) fn failure_error(f: Failure) -> ApiError {
 }
 
 pub(super) fn success_headers(h: &mut HeaderMap, rid: &str) {
-    if let Ok(v) = HeaderValue::from_str(rid) {
-        h.insert("request-id", v);
-    }
+    set_header(h, "request-id", rid);
     rate_limit_headers(h, 1);
 }

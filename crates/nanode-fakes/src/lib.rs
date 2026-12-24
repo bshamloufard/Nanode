@@ -9,6 +9,7 @@ pub mod apns;
 pub mod daytona;
 pub mod executable;
 pub mod github;
+mod http;
 mod keys;
 pub mod openai;
 pub mod s3;

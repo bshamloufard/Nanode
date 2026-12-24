@@ -6,23 +6,19 @@ use std::sync::Arc;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::answer::{Answer, OpenStream, stream_answer, wait_forever};
 use super::checks::{check_headers, check_messages_body, model_rules, parse_body};
 use super::respond::{ApiError, error_response, failure_error, success_headers};
-use super::script::{self, Block, Ending, SCRIPT_OPEN};
-use super::{Endpoint, RecordedCall, Shared, header_str, usage_for};
+use super::script::{self, Block, Ending, Plan, SCRIPT_OPEN};
+use super::{Endpoint, RecordedCall, Shared, Usage, usage_for};
+use crate::http::{header_str, json_response, path_and_query, recorded_headers, set_header};
 use crate::keys::random_hex;
 
-/// The request id for one answer.
-fn request_id() -> String {
-    format!("req_fake{}", random_hex(24))
-}
-
-/// Starts a record and runs the common checks.
+/// Starts the record of a request.
 fn record(
     s: &Shared,
     endpoint: Endpoint,
@@ -30,25 +26,13 @@ fn record(
     uri: &Uri,
     headers: &HeaderMap,
     body: &Bytes,
-    request_id: &str,
 ) -> RecordedCall {
-    let seq = s.world().calls.len() as u64 + 1;
     RecordedCall {
-        seq,
+        seq: 0,
         endpoint,
         method: method.to_string(),
-        path: uri
-            .path_and_query()
-            .map_or_else(|| uri.path().to_owned(), |p| p.to_string()),
-        headers: headers
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str().to_owned(),
-                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                )
-            })
-            .collect(),
+        path: path_and_query(uri),
+        headers: recorded_headers(headers),
         body: serde_json::from_slice(body).unwrap_or(Value::Null),
         body_len: body.len(),
         key_matched: header_str(headers, "x-api-key").is_some_and(|k| s.accepts(k)),
@@ -56,14 +40,26 @@ fn record(
         stream: false,
         step: None,
         usage: None,
-        request_id: request_id.to_owned(),
+        request_id: format!("req_fake{}", random_hex(24)),
         error: None,
     }
 }
 
-fn store(s: &Shared, call: RecordedCall) {
+/// Keeps a finished record. It is numbered here, under the lock, so that no
+/// two requests answered at once get the same number.
+fn store(s: &Shared, mut call: RecordedCall) {
     let mut w = s.world();
+    call.seq = w.calls.len() as u64 + 1;
     w.calls.push(call);
+}
+
+/// Keeps the record of a refused request and answers with the error.
+fn refuse(s: &Shared, mut call: RecordedCall, e: &ApiError) -> Response {
+    call.status = e.status;
+    call.error = Some(e.message.clone());
+    let resp = error_response(s, e, &call.request_id);
+    store(s, call);
+    resp
 }
 
 /// The tool of the request's `tools` a script's `name` means: that name,
@@ -86,43 +82,28 @@ fn offered_tool(tools: Option<&Value>, name: &str) -> String {
     }
 }
 
-pub(super) async fn messages(
-    State(s): State<Arc<Shared>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let rid = request_id();
-    let mut call = record(&s, Endpoint::Messages, &method, &uri, &headers, &body, &rid);
-    let fail = |call: &mut RecordedCall, e: ApiError| {
-        call.status = e.status;
-        call.error = Some(e.message.clone());
-        let resp = error_response(&s, &e, &rid);
-        store(&s, call.clone());
-        resp
-    };
-    let version = match check_headers(&s, &headers) {
-        Ok(v) => v,
-        Err(e) => return fail(&mut call, e),
-    };
-    let parsed = match parse_body(&body) {
-        Ok(p) => p,
-        Err(e) => return fail(&mut call, e),
-    };
-    let (model, rules) = match model_rules(&s, &parsed) {
-        Ok(m) => m,
-        Err(e) => return fail(&mut call, e),
-    };
-    let (msgs, stream) = match check_messages_body(&parsed, &model, rules, &version, true) {
-        Ok(x) => x,
-        Err(e) => return fail(&mut call, e),
-    };
+/// A Messages request that passed every check, and what answers it.
+struct Accepted {
+    plan: Plan,
+    answer: Answer,
+    usage: Usage,
+}
+
+/// Checks a Messages request and plans its answer, filling in what the
+/// record says about it.
+fn accept(
+    s: &Shared,
+    headers: &HeaderMap,
+    body: &Bytes,
+    call: &mut RecordedCall,
+) -> Result<Accepted, ApiError> {
+    let version = check_headers(s, headers)?;
+    let parsed = parse_body(body)?;
+    let (model, rules) = model_rules(s, &parsed)?;
+    let (msgs, stream) = check_messages_body(&parsed, &model, rules, &version, true)?;
     call.stream = stream;
-    let mut plan = match script::plan_for(&msgs, parsed.get("system")) {
-        Ok(p) => p,
-        Err(e) => return fail(&mut call, ApiError::invalid(e.to_string())),
-    };
+    let mut plan =
+        script::plan_for(&msgs, parsed.get("system")).map_err(|e| ApiError::invalid(e.to_string()))?;
     for b in &mut plan.blocks {
         if let Block::ToolUse { name, .. } = b {
             *name = offered_tool(parsed.get("tools"), name);
@@ -130,7 +111,7 @@ pub(super) async fn messages(
     }
     call.step = plan.step;
     if let Some(f) = plan.failure {
-        return fail(&mut call, failure_error(f));
+        return Err(failure_error(f));
     }
     if let (Some(f), Some(step)) = (plan.failure_once, plan.step) {
         let script_text = msgs
@@ -139,24 +120,38 @@ pub(super) async fn messages(
             .map(script::message_text)
             .find(|t| t.contains(SCRIPT_OPEN))
             .unwrap_or_default();
-        let first = s.world().once_fired.insert((script_text, step));
-        if first {
-            return fail(&mut call, failure_error(f));
+        if s.world().once_fired.insert((script_text, step)) {
+            return Err(failure_error(f));
         }
         plan.failure_once = None;
     }
 
     let answer = Answer::build(&plan, &model);
-    let usage = usage_for(&body, &Value::Object(parsed), answer.output_bytes);
-    call.status = 200;
+    let usage = usage_for(body, &Value::Object(parsed), answer.output_bytes);
     // A stream that ends in an error or a hang reports no final usage.
     call.usage = (plan.ending == Ending::Complete || !stream).then_some(usage);
+    if !stream && let Ending::StreamError(f) = plan.ending {
+        return Err(failure_error(f));
+    }
+    Ok(Accepted { plan, answer, usage })
+}
+
+pub(super) async fn messages(
+    State(s): State<Arc<Shared>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut call = record(&s, Endpoint::Messages, &method, &uri, &headers, &body);
+    let Accepted { plan, answer, usage } = match accept(&s, &headers, &body, &mut call) {
+        Ok(accepted) => accepted,
+        Err(e) => return refuse(&s, call, &e),
+    };
+    call.status = 200;
+    let (rid, stream) = (call.request_id.clone(), call.stream);
+    store(&s, call);
     if !stream {
-        if let Ending::StreamError(f) = plan.ending {
-            return fail(&mut call, failure_error(f));
-        }
-        store(&s, call);
-        let total = plan.delay * answer.delta_count(plan.chunk) as u32;
         if plan.ending == Ending::Hang {
             wait_forever(s.stopping.clone(), None).await;
             return error_response(
@@ -165,17 +160,11 @@ pub(super) async fn messages(
                 &rid,
             );
         }
-        tokio::time::sleep(total).await;
-        let mut resp = (
-            StatusCode::OK,
-            [("content-type", "application/json")],
-            answer.message_json(&usage).to_string(),
-        )
-            .into_response();
+        tokio::time::sleep(plan.delay * answer.delta_count(plan.chunk) as u32).await;
+        let mut resp = json_response(StatusCode::OK, &answer.message_json(&usage));
         success_headers(resp.headers_mut(), &rid);
         return resp;
     }
-    store(&s, call);
     let (tx, mut rx) = mpsc::channel::<Bytes>(32);
     let open = OpenStream::new(&s.open_streams);
     tokio::spawn(async move {
@@ -203,8 +192,7 @@ pub(super) async fn count_tokens(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let rid = request_id();
-    let mut call = record(&s, Endpoint::CountTokens, &method, &uri, &headers, &body, &rid);
+    let mut call = record(&s, Endpoint::CountTokens, &method, &uri, &headers, &body);
     let result = (|| {
         let version = check_headers(&s, &headers)?;
         let parsed = parse_body(&body)?;
@@ -215,22 +203,12 @@ pub(super) async fn count_tokens(
     match result {
         Ok(tokens) => {
             call.status = 200;
+            let mut resp = json_response(StatusCode::OK, &json!({ "input_tokens": tokens }));
+            success_headers(resp.headers_mut(), &call.request_id);
             store(&s, call);
-            let mut resp = (
-                StatusCode::OK,
-                [("content-type", "application/json")],
-                json!({ "input_tokens": tokens }).to_string(),
-            )
-                .into_response();
-            success_headers(resp.headers_mut(), &rid);
             resp
         }
-        Err(e) => {
-            call.status = e.status;
-            call.error = Some(e.message.clone());
-            store(&s, call);
-            error_response(&s, &e, &rid)
-        }
+        Err(e) => refuse(&s, call, &e),
     }
 }
 
@@ -242,13 +220,9 @@ pub(super) async fn list_models(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let rid = request_id();
-    let mut call = record(&s, Endpoint::Models, &method, &uri, &headers, &Bytes::new(), &rid);
+    let mut call = record(&s, Endpoint::Models, &method, &uri, &headers, &Bytes::new());
     if let Err(e) = check_headers(&s, &headers) {
-        call.status = e.status;
-        call.error = Some(e.message.clone());
-        store(&s, call);
-        return error_response(&s, &e, &rid);
+        return refuse(&s, call, &e);
     }
     let limit = uri
         .query()
@@ -265,22 +239,15 @@ pub(super) async fn list_models(
         )
         .collect();
     call.status = 200;
-    store(&s, call);
     let body = json!({
         "data": data,
         "has_more": data.len() < s.cfg.models.len(),
         "first_id": data.first().and_then(|m| m.get("id")),
         "last_id": data.last().and_then(|m| m.get("id")),
     });
-    let mut resp = (
-        StatusCode::OK,
-        [("content-type", "application/json")],
-        body.to_string(),
-    )
-        .into_response();
-    if let Ok(v) = HeaderValue::from_str(&rid) {
-        resp.headers_mut().insert("request-id", v);
-    }
+    let mut resp = json_response(StatusCode::OK, &body);
+    set_header(resp.headers_mut(), "request-id", &call.request_id);
+    store(&s, call);
     resp
 }
 
@@ -291,11 +258,6 @@ pub(super) async fn other(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let rid = request_id();
-    let mut call = record(&s, Endpoint::Other, &method, &uri, &headers, &body, &rid);
-    let e = ApiError::new(404, "Not Found");
-    call.status = 404;
-    call.error = Some(e.message.clone());
-    store(&s, call);
-    error_response(&s, &e, &rid)
+    let call = record(&s, Endpoint::Other, &method, &uri, &headers, &body);
+    refuse(&s, call, &ApiError::new(404, "Not Found"))
 }

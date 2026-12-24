@@ -53,9 +53,10 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
-use crate::anthropic::FakeError;
+use crate::http::{json_response, lock, recorded_headers, set_header};
 use crate::keys::random_hex;
-use crate::serve::{Served, serve_listener};
+pub use crate::serve::FakeError;
+use crate::serve::{Served, bind, serve_listener};
 
 /// The text every answer says.
 pub const ANSWER_TEXT: &str = "Hello from the fake OpenAI.";
@@ -222,14 +223,14 @@ struct Shared {
 
 impl Shared {
     fn world(&self) -> MutexGuard<'_, World> {
-        self.world.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.world)
     }
 }
 
 /// A running fake OpenAI.
 pub struct FakeOpenAi {
     shared: Arc<Shared>,
-    served: Option<Served>,
+    served: Served,
 }
 
 impl std::fmt::Debug for FakeOpenAi {
@@ -247,8 +248,8 @@ fn now() -> i64 {
 impl FakeOpenAi {
     /// Starts the fake.
     pub async fn start(cfg: FakeOpenAiConfig) -> Result<Self, FakeError> {
-        let listener = tokio::net::TcpListener::bind(cfg.addr).await?;
-        let base = format!("http://{}", listener.local_addr()?);
+        let (listener, url) = bind(cfg.addr).await?;
+        let base = url.as_str().trim_end_matches('/').to_owned();
         let shared = Arc::new(Shared {
             cfg,
             base,
@@ -262,10 +263,7 @@ impl FakeOpenAi {
             .route("/oauth/revoke", post(revoke))
             .with_state(shared.clone());
         let served = serve_listener(router, listener)?;
-        Ok(Self {
-            shared,
-            served: Some(served),
-        })
+        Ok(Self { shared, served })
     }
 
     /// `http://127.0.0.1:<port>/v1`: what `OPENAI_BASE_URL` should be.
@@ -412,26 +410,19 @@ impl FakeOpenAi {
     }
 
     /// Stops serving.
-    pub async fn shutdown(mut self) {
-        if let Some(s) = self.served.take() {
-            s.shutdown().await;
-        }
+    pub async fn shutdown(self) {
+        self.served.shutdown().await;
     }
 }
 
 fn error(status: StatusCode, kind: &str, code: &str, message: &str) -> Response {
     let body = json!({"error": {"message": message, "type": kind, "code": code, "param": null}});
-    (status, [("content-type", "application/json")], body.to_string()).into_response()
+    json_response(status, &body)
 }
 
 fn oauth_error(error: &str, description: &str) -> Response {
     let body = json!({"error": error, "error_description": description});
-    (
-        StatusCode::BAD_REQUEST,
-        [("content-type", "application/json")],
-        body.to_string(),
-    )
-        .into_response()
+    json_response(StatusCode::BAD_REQUEST, &body)
 }
 
 fn bearer(headers: &HeaderMap) -> Option<String> {
@@ -518,15 +509,7 @@ async fn responses(State(s): State<Arc<Shared>>, headers: HeaderMap, body: Bytes
             bearer: token.clone(),
             plan,
             body: parsed.clone(),
-            headers: headers
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.as_str().to_owned(),
-                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
-                    )
-                })
-                .collect(),
+            headers: recorded_headers(&headers),
             status,
         });
     };
@@ -604,16 +587,9 @@ async fn responses(State(s): State<Arc<Shared>>, headers: HeaderMap, body: Bytes
                         "content": [{"type": "output_text", "text": ANSWER_TEXT}]}],
             "usage": usage,
         });
-        let mut r = (
-            StatusCode::OK,
-            [("content-type", "application/json")],
-            body.to_string(),
-        )
-            .into_response();
+        let mut r = json_response(StatusCode::OK, &body);
         for (k, v) in common {
-            if let Ok(v) = v.parse() {
-                r.headers_mut().insert(k, v);
-            }
+            set_header(r.headers_mut(), k, &v);
         }
         return r;
     }
@@ -652,9 +628,7 @@ async fn responses(State(s): State<Arc<Shared>>, headers: HeaderMap, body: Bytes
         axum::http::HeaderValue::from_static("text/event-stream"),
     );
     for (k, v) in common {
-        if let Ok(v) = v.parse() {
-            r.headers_mut().insert(k, v);
-        }
+        set_header(r.headers_mut(), k, &v);
     }
     r
 }
@@ -700,12 +674,7 @@ fn token_answer(s: &Shared, g: &Grant, nonce: Option<&str>) -> Response {
         "access_token": g.access, "refresh_token": g.refresh, "id_token": id_token(&claims),
         "token_type": "Bearer", "expires_in": s.cfg.access_ttl_secs, "scope": scope,
     });
-    (
-        StatusCode::OK,
-        [("content-type", "application/json")],
-        body.to_string(),
-    )
-        .into_response()
+    json_response(StatusCode::OK, &body)
 }
 
 async fn token(State(s): State<Arc<Shared>>, Form(f): Form<TokenForm>) -> Response {
@@ -780,12 +749,7 @@ async fn discovery(State(s): State<Arc<Shared>>) -> Response {
         "token_endpoint": format!("{}/api/accounts/oauth/token", s.base),
         "revocation_endpoint": format!("{}/oauth/revoke", s.base),
     });
-    (
-        StatusCode::OK,
-        [("content-type", "application/json")],
-        body.to_string(),
-    )
-        .into_response()
+    json_response(StatusCode::OK, &body)
 }
 
 #[derive(Deserialize)]

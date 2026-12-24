@@ -15,6 +15,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use super::procs;
+use crate::http::status_code;
 
 /// Sandbox classes that can pause with memory.
 pub fn class_can_pause(class: &str) -> bool {
@@ -355,7 +356,7 @@ fn reason(status: StatusCode) -> &'static str {
 
 /// The main API's error body (NestJS `all-exceptions.filter.ts`).
 pub fn api_error(status: u16, path: &str, message: &str) -> Response {
-    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status = status_code(status);
     let body = json!({
         "path": path, "timestamp": iso(Utc::now()), "statusCode": status.as_u16(),
         "error": reason(status), "message": message,
@@ -365,7 +366,7 @@ pub fn api_error(status: u16, path: &str, message: &str) -> Response {
 
 /// The toolbox's error body.
 pub fn toolbox_error(status: u16, path: &str, method: &str, message: &str) -> Response {
-    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status = status_code(status);
     let body = json!({
         "message": message, "path": path, "statusCode": status.as_u16(),
         "timestamp": iso(Utc::now()), "method": method, "source": "DAYTONA_DAEMON",

@@ -71,12 +71,14 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use axum::http::{HeaderMap, Method, Uri};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::http::{lock, path_and_query, recorded_header, recorded_headers};
 use crate::keys::{RsaKey, b64url, random_hex};
-use crate::serve::{Served, serve_listener};
+use crate::serve::{Served, bind, serve_listener};
 
 /// API versions GitHub supports today.
 pub const API_VERSIONS: &[&str] = &["2022-11-28", "2026-03-10"];
@@ -291,13 +293,25 @@ pub struct RecordedRequest {
 }
 
 impl RecordedRequest {
+    /// A request on `surface` as it came, with nothing yet of what the fake
+    /// made of it: no credential, status 0, no body.
+    pub(crate) fn received(surface: Surface, method: &Method, uri: &Uri, headers: &HeaderMap) -> Self {
+        Self {
+            seq: 0,
+            surface,
+            method: method.to_string(),
+            path: path_and_query(uri),
+            headers: recorded_headers(headers),
+            credential: Credential::None,
+            basic_user: None,
+            status: 0,
+            body: Value::Null,
+        }
+    }
+
     /// The first value of a header (name in any case).
     pub fn header(&self, name: &str) -> Option<&str> {
-        let name = name.to_ascii_lowercase();
-        self.headers
-            .iter()
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| v.as_str())
+        recorded_header(&self.headers, name)
     }
 }
 
@@ -477,15 +491,15 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub fn world(&self) -> MutexGuard<'_, World> {
-        self.world.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.world)
     }
 }
 
 /// A running fake GitHub.
 pub struct FakeGitHub {
     shared: Arc<Shared>,
-    api: Option<Served>,
-    git: Option<Served>,
+    api: Served,
+    git: Served,
     _tmp: Option<tempfile::TempDir>,
 }
 
@@ -569,10 +583,8 @@ impl FakeGitHub {
             }
         };
         std::fs::create_dir_all(root.join("home"))?;
-        let api_listener = tokio::net::TcpListener::bind(cfg.api_addr).await?;
-        let git_listener = tokio::net::TcpListener::bind(cfg.git_addr).await?;
-        let api_url = Url::parse(&format!("http://{}/", api_listener.local_addr()?))?;
-        let git_url = Url::parse(&format!("http://{}/", git_listener.local_addr()?))?;
+        let (api_listener, api_url) = bind(cfg.api_addr).await?;
+        let (git_listener, git_url) = bind(cfg.git_addr).await?;
         let shared = Arc::new(Shared {
             cfg,
             root,
@@ -608,8 +620,8 @@ impl FakeGitHub {
         tracing::info!(api = %api_url, git = %git_url, "fake github listening");
         Ok(Self {
             shared,
-            api: Some(api),
-            git: Some(git),
+            api,
+            git,
             _tmp: tmp,
         })
     }
@@ -1074,13 +1086,9 @@ impl FakeGitHub {
     }
 
     /// Stops both listeners.
-    pub async fn shutdown(mut self) {
-        if let Some(s) = self.api.take() {
-            s.shutdown().await;
-        }
-        if let Some(s) = self.git.take() {
-            s.shutdown().await;
-        }
+    pub async fn shutdown(self) {
+        self.api.shutdown().await;
+        self.git.shutdown().await;
     }
 }
 

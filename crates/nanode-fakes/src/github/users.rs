@@ -41,6 +41,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::{Credential, FakeGitHub, Shared, World};
+use crate::http::{path_and_query, status_code};
 use crate::keys::random_hex;
 
 /// How long a code lives ("Generating a user access token": ten minutes).
@@ -320,7 +321,7 @@ fn query(uri: &Uri) -> BTreeMap<String, String> {
 
 fn page(status: u16, body: &str) -> Response {
     (
-        axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+        status_code(status),
         [("content-type", "text/html; charset=utf-8")],
         format!("<!DOCTYPE html><title>GitHub</title><p>{body}</p>\n"),
     )
@@ -392,9 +393,7 @@ pub(crate) fn web(
 }
 
 fn to_login(uri: &Uri) -> Response {
-    let back = uri
-        .path_and_query()
-        .map_or_else(|| uri.path().to_owned(), |p| p.to_string());
+    let back = path_and_query(uri);
     let encoded: String = url::form_urlencoded::byte_serialize(back.as_bytes()).collect();
     redirect(&format!("/login?return_to={encoded}"))
 }

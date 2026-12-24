@@ -147,7 +147,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use serde_json::Value;
 use tokio::sync::watch;
@@ -159,8 +158,10 @@ pub use script::{
 };
 pub use usage::{Usage, usage_for};
 
+use crate::http::{lock, recorded_header};
 use crate::keys::random_hex;
-use crate::serve::{Served, serve_listener};
+pub use crate::serve::FakeError;
+use crate::serve::{Served, bind, serve_listener};
 
 /// The largest body the fake accepts: the Messages limit of 128 MB
 /// (`docs/research/platform.md` §8.4). Above it the answer is a plain 413,
@@ -212,17 +213,6 @@ impl Default for FakeAnthropicConfig {
     }
 }
 
-/// Why a fake could not start.
-#[derive(Debug, thiserror::Error)]
-pub enum FakeError {
-    /// Binding the port.
-    #[error("fake could not start: {0}")]
-    Io(#[from] std::io::Error),
-    /// A URL that does not parse.
-    #[error("fake built a bad URL: {0}")]
-    Url(#[from] url::ParseError),
-}
-
 /// Which endpoint a recorded call reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endpoint {
@@ -239,7 +229,7 @@ pub enum Endpoint {
 /// One request as the fake received it, and how it answered.
 #[derive(Debug, Clone)]
 pub struct RecordedCall {
-    /// Order of arrival, from 1.
+    /// Its place among the recorded requests, from 1.
     pub seq: u64,
     /// The endpoint.
     pub endpoint: Endpoint,
@@ -272,11 +262,7 @@ pub struct RecordedCall {
 impl RecordedCall {
     /// The first value of a header (name in any case).
     pub fn header(&self, name: &str) -> Option<&str> {
-        let name = name.to_ascii_lowercase();
-        self.headers
-            .iter()
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| v.as_str())
+        recorded_header(&self.headers, name)
     }
 
     /// Whether `needle` occurs in any header value or in the body.
@@ -304,17 +290,11 @@ struct Shared {
 
 impl Shared {
     fn world(&self) -> MutexGuard<'_, World> {
-        self.world.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.world)
     }
 
     fn accepts(&self, key: &str) -> bool {
-        key == self.api_key
-            || self
-                .extra_keys
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|k| k == key)
+        key == self.api_key || lock(&self.extra_keys).iter().any(|k| k == key)
     }
 }
 
@@ -322,7 +302,7 @@ impl Shared {
 pub struct FakeAnthropic {
     shared: Arc<Shared>,
     base: Url,
-    served: Option<Served>,
+    served: Served,
 }
 
 impl std::fmt::Debug for FakeAnthropic {
@@ -340,8 +320,7 @@ impl FakeAnthropic {
             .api_key
             .clone()
             .unwrap_or_else(|| format!("sk-ant-fake-{}", random_hex(32)));
-        let listener = tokio::net::TcpListener::bind(cfg.addr).await?;
-        let base = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+        let (listener, base) = bind(cfg.addr).await?;
         let (stop_tx, stopping) = watch::channel(false);
         let shared = Arc::new(Shared {
             cfg,
@@ -369,11 +348,7 @@ impl FakeAnthropic {
             let _ = stop_tx.send(true);
         });
         tracing::info!(url = %base, "fake anthropic listening");
-        Ok(Self {
-            shared,
-            base,
-            served: Some(served),
-        })
+        Ok(Self { shared, base, served })
     }
 
     /// `http://127.0.0.1:<port>/`: what `ANTHROPIC_BASE_URL` should be.
@@ -388,21 +363,13 @@ impl FakeAnthropic {
 
     /// Accept `key` too from now on, as a user's own key.
     pub fn accept_key(&self, key: &str) {
-        self.shared
-            .extra_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(key.to_owned());
+        lock(&self.shared.extra_keys).push(key.to_owned());
     }
 
     /// Stop accepting a key [`FakeAnthropic::accept_key`] added (the user
     /// revoked it).
     pub fn revoke_key(&self, key: &str) {
-        self.shared
-            .extra_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|k| k != key);
+        lock(&self.shared.extra_keys).retain(|k| k != key);
     }
 
     /// Every request so far, in order of arrival.
@@ -433,13 +400,7 @@ impl FakeAnthropic {
     }
 
     /// Stops serving; streams that hang are ended.
-    pub async fn shutdown(mut self) {
-        if let Some(s) = self.served.take() {
-            s.shutdown().await;
-        }
+    pub async fn shutdown(self) {
+        self.served.shutdown().await;
     }
-}
-
-fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    h.get(name).and_then(|v| v.to_str().ok())
 }

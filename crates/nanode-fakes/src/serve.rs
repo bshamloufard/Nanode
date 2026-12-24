@@ -7,6 +7,17 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use url::Url;
 
+/// Why a fake could not start.
+#[derive(Debug, thiserror::Error)]
+pub enum FakeError {
+    /// Binding the port, temporary directories.
+    #[error("fake could not start: {0}")]
+    Io(#[from] std::io::Error),
+    /// A URL that does not parse.
+    #[error("fake built a bad URL: {0}")]
+    Url(#[from] url::ParseError),
+}
+
 /// A router being served. Dropping it stops the server without waiting.
 #[derive(Debug)]
 pub struct Served {
@@ -35,6 +46,12 @@ impl Served {
 
     /// Stops accepting, lets requests in flight finish, and waits.
     pub async fn shutdown(mut self) {
+        self.stop().await;
+    }
+
+    /// As [`Self::shutdown`], for a fake that owns its server and cannot
+    /// give it away because it does something of its own when dropped.
+    pub(crate) async fn stop(&mut self) {
         let _ = self.stop.send(true);
         if let Some(task) = self.task.take() {
             let _ = task.await;
@@ -56,11 +73,24 @@ pub async fn serve(router: axum::Router, addr: SocketAddr) -> std::io::Result<Se
     serve_listener(router, TcpListener::bind(addr).await?)
 }
 
+/// Binds `addr` for a fake that must know its own URL before it builds its
+/// router; returns that URL, `http://<address>/`, with the listener for
+/// [`serve_listener`].
+pub(crate) async fn bind(addr: SocketAddr) -> std::io::Result<(TcpListener, Url)> {
+    let listener = TcpListener::bind(addr).await?;
+    let url = url_of(listener.local_addr()?)?;
+    Ok((listener, url))
+}
+
+fn url_of(addr: SocketAddr) -> std::io::Result<Url> {
+    Url::parse(&format!("http://{addr}/")).map_err(std::io::Error::other)
+}
+
 /// Serves `router` on a listener already bound, for a fake that must know
 /// its own URL before it builds its router.
 pub fn serve_listener(router: axum::Router, listener: TcpListener) -> std::io::Result<Served> {
     let addr = listener.local_addr()?;
-    let url = Url::parse(&format!("http://{addr}/")).map_err(std::io::Error::other)?;
+    let url = url_of(addr)?;
     let (stop, mut rx) = watch::channel(false);
     let task = tokio::spawn(async move {
         let shutdown = async move {

@@ -4,9 +4,10 @@ use axum::body::Bytes;
 use axum::http::HeaderMap;
 use serde_json::Value;
 
+use super::Shared;
 use super::models::{KNOWN_VERSIONS, ModelRules};
 use super::respond::ApiError;
-use super::{Shared, header_str};
+use crate::http::header_str;
 
 /// Headers, version and beta checks shared by both endpoints.
 pub(super) fn check_headers(s: &Shared, headers: &HeaderMap) -> Result<String, ApiError> {

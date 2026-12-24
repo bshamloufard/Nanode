@@ -53,8 +53,10 @@ use axum::response::{IntoResponse, Response};
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
+use crate::http::{lock, set_header};
 use crate::keys::random_hex;
-use crate::serve::{Served, serve_listener};
+pub use crate::serve::FakeError;
+use crate::serve::{Served, bind, serve_listener};
 
 /// How the fake behaves.
 #[derive(Debug, Clone)]
@@ -94,17 +96,6 @@ impl Default for FakeS3Config {
     }
 }
 
-/// Why the fake could not start.
-#[derive(Debug, thiserror::Error)]
-pub enum FakeError {
-    /// Binding the port.
-    #[error("fake S3 could not start: {0}")]
-    Io(#[from] std::io::Error),
-    /// A URL that does not parse.
-    #[error("fake S3 built a bad URL: {0}")]
-    Url(#[from] url::ParseError),
-}
-
 /// One request as the fake received it.
 #[derive(Debug, Clone)]
 pub struct S3Request {
@@ -141,9 +132,7 @@ struct Shared {
 
 impl Shared {
     fn world(&self) -> MutexGuard<'_, World> {
-        self.world
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.world)
     }
 
     fn now(&self) -> chrono::DateTime<chrono::Utc> {
@@ -155,7 +144,7 @@ impl Shared {
 pub struct FakeS3 {
     shared: Arc<Shared>,
     endpoint: Url,
-    served: Option<Served>,
+    served: Served,
 }
 
 impl std::fmt::Debug for FakeS3 {
@@ -169,12 +158,8 @@ impl std::fmt::Debug for FakeS3 {
 impl FakeS3 {
     /// Start serving.
     pub async fn start(cfg: FakeS3Config) -> Result<Self, FakeError> {
-        let listener = tokio::net::TcpListener::bind(cfg.addr).await?;
-        let endpoint = Url::parse(&format!(
-            "http://{}{}",
-            listener.local_addr()?,
-            cfg.prefix.trim_end_matches('/')
-        ))?;
+        let (listener, url) = bind(cfg.addr).await?;
+        let endpoint = url.join(cfg.prefix.trim_end_matches('/'))?;
         let shared = Arc::new(Shared {
             access_key_id: cfg
                 .access_key_id
@@ -198,7 +183,7 @@ impl FakeS3 {
         Ok(Self {
             shared,
             endpoint,
-            served: Some(served),
+            served,
         })
     }
 
@@ -291,10 +276,8 @@ impl FakeS3 {
     }
 
     /// Stop serving and wait for requests in flight.
-    pub async fn shutdown(mut self) {
-        if let Some(served) = self.served.take() {
-            served.shutdown().await;
-        }
+    pub async fn shutdown(self) {
+        self.served.shutdown().await;
     }
 }
 
@@ -566,9 +549,7 @@ async fn put(
     };
     drop(world);
     let mut response = StatusCode::OK.into_response();
-    if let Ok(v) = HeaderValue::from_str(&etag) {
-        response.headers_mut().insert(header::ETAG, v);
-    }
+    set_header(response.headers_mut(), "etag", &etag);
     Answer::ok(response)
 }
 
