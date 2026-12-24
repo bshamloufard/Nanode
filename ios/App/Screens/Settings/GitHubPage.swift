@@ -22,6 +22,7 @@ struct GitHubPage: View {
     @State private var confirmUnlink = false
     @State private var pasted = ""
     @FocusState private var pasteFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var linking: GitHubLinkingState { state.linking }
     private var busy: Bool { linking.phase != .idle && linking.phase != .waitingForCode }
@@ -145,7 +146,7 @@ struct GitHubPage: View {
                     .disabled(pasted.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
-        .transition(.opacity.combined(with: .move(edge: .top)))
+        .transition(.unfold(reduced: reduceMotion))
     }
 
     private func submit() {
