@@ -37,6 +37,7 @@ pub mod terminals;
 pub mod text;
 pub mod tokens;
 pub mod tunables;
+mod web_socket;
 
 // Security-boundary modules (docs/specs/p1-proxies.md).
 pub mod git_proxy;

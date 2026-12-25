@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
+use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use nanode_proto::ErrorCode;
 use nanode_proto::common::ErrorInfo;
@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use super::{Close, DELTA_MIN_BYTES, Session, Sink, send};
 use crate::hub::DaemonCmd;
+use crate::web_socket;
 
 impl Session {
     pub(super) async fn serve(
@@ -33,12 +34,7 @@ impl Session {
             Err(Close(code, reason)) => (*code, *reason),
         };
         if code != 1006 {
-            let _ = sink
-                .send(Message::Close(Some(CloseFrame {
-                    code,
-                    reason: Utf8Bytes::from_static(reason),
-                })))
-                .await;
+            web_socket::send_close(&mut sink, code, reason).await;
         }
         result
     }

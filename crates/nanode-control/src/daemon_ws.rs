@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
-use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::Response as HttpResponse;
 use chrono::Utc;
@@ -32,6 +32,7 @@ use crate::core::Core;
 use crate::hub::{ConnId, DaemonCmd, DaemonLink, next_id};
 use crate::store::{SessionCheck, StoreError, ThreadRow};
 use crate::tokens::{Claims, TokenKind};
+use crate::web_socket;
 
 /// Largest frame taken from a daemon.
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -111,15 +112,6 @@ impl From<StoreError> for Close {
     }
 }
 
-async fn close_with(mut socket: WebSocket, code: u16, reason: &'static str) {
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
-            code,
-            reason: Utf8Bytes::from_static(reason),
-        })))
-        .await;
-}
-
 /// Check the token against the thread (daemon-protocol.md, Tokens).
 async fn admit(core: &Core, token: Option<Secret>) -> Result<(Claims, ThreadRow), Close> {
     let Some(token) = token else {
@@ -194,19 +186,19 @@ async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>) {
         Ok(ok) => ok,
         Err(Close(code, reason)) => {
             tracing::info!(code, reason, "daemon connection refused");
-            close_with(socket, code, reason).await;
+            web_socket::send_close(&mut socket, code, reason).await;
             return;
         }
     };
     let hello = match tokio::time::timeout(core.tunables.hello_timeout, read_hello(&mut socket)).await {
         Ok(Ok(hello)) => hello,
         _ => {
-            close_with(socket, close::PROTOCOL_VIOLATION, "no valid hello").await;
+            web_socket::send_close(&mut socket, close::PROTOCOL_VIOLATION, "no valid hello").await;
             return;
         }
     };
     if hello.protocol != PROTOCOL_VERSION {
-        close_with(socket, close::PROTOCOL_VIOLATION, "unsupported protocol").await;
+        web_socket::send_close(&mut socket, close::PROTOCOL_VIOLATION, "unsupported protocol").await;
         return;
     }
     let (tx, rx) = mpsc::unbounded_channel();

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::core::Core;
 use crate::error::ApiError;
 use crate::hub::{ClientQueue, ClientSink, Outbound, TooManySockets};
+use crate::web_socket;
 
 /// `GET /v1/ws`. The upgrade always completes; refusals are close codes.
 pub async fn upgrade(
@@ -40,16 +41,7 @@ pub async fn upgrade(
         .on_upgrade(move |socket| run(core, socket, token, device))
 }
 
-async fn close_now(mut socket: WebSocket, code: u16, reason: &'static str) {
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
-            code,
-            reason: Utf8Bytes::from_static(reason),
-        })))
-        .await;
-}
-
-async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Option<Uuid>) {
+async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>, device: Option<Uuid>) {
     let user = match token {
         Some(token) => core.verifier.verify(token.expose()).await,
         None => Err(crate::auth::AuthError::Missing),
@@ -59,17 +51,17 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
         // Before `ensure_user`: nothing is stored for them.
         Err(crate::auth::AuthError::NotAllowed) => {
             tracing::info!("client socket refused: user not allowed");
-            close_now(socket, close::NOT_ALLOWED, "not allowed").await;
+            web_socket::send_close(&mut socket, close::NOT_ALLOWED, "not allowed").await;
             return;
         }
         Err(e) => {
             tracing::info!(error = %e, "client socket refused");
-            close_now(socket, close::UNAUTHORIZED, "unauthorized").await;
+            web_socket::send_close(&mut socket, close::UNAUTHORIZED, "unauthorized").await;
             return;
         }
     };
     let Some(device_id) = device else {
-        close_now(socket, close::BAD_REQUEST, "device_id missing or malformed").await;
+        web_socket::send_close(&mut socket, close::BAD_REQUEST, "device_id missing or malformed").await;
         return;
     };
     // Before `ensure_user`, which would make a new settings row for a user
@@ -77,22 +69,22 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
     match core.store.account_deletion(user.user_id).await {
         Ok(d) if !d.refuses(user.issued_at) => {}
         Ok(_) => {
-            close_now(socket, close::ACCOUNT_DELETING, "account deleting").await;
+            web_socket::send_close(&mut socket, close::ACCOUNT_DELETING, "account deleting").await;
             return;
         }
         Err(_) => {
-            close_now(socket, 1011, "unavailable").await;
+            web_socket::send_close(&mut socket, 1011, "unavailable").await;
             return;
         }
     }
     match core.ensure_user(user.user_id).await {
         Ok(true) => {}
         Ok(false) => {
-            close_now(socket, close::UNAUTHORIZED, "unauthorized").await;
+            web_socket::send_close(&mut socket, close::UNAUTHORIZED, "unauthorized").await;
             return;
         }
         Err(_) => {
-            close_now(socket, 1011, "unavailable").await;
+            web_socket::send_close(&mut socket, 1011, "unavailable").await;
             return;
         }
     }
@@ -109,7 +101,7 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
         Ok(Some(old)) => old.close(close::REPLACED),
         Ok(None) => {}
         Err(TooManySockets) => {
-            close_now(socket, close::TOO_MANY_CONNECTIONS, "too many connections").await;
+            web_socket::send_close(&mut socket, close::TOO_MANY_CONNECTIONS, "too many connections").await;
             return;
         }
     }
@@ -213,12 +205,7 @@ async fn write_loop(
         close::ACCOUNT_DELETING => "account deleting",
         _ => "",
     };
-    let _ = ws
-        .send(Message::Close(Some(CloseFrame {
-            code,
-            reason: Utf8Bytes::from_static(reason),
-        })))
-        .await;
+    web_socket::send_close(&mut ws, code, reason).await;
 }
 
 struct Conn {

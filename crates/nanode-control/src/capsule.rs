@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use nanode_proto::capsule::{DEFAULT_BLOB_CAP_BYTES, DEFAULT_TOTAL_CAP_BYTES};
 use nanode_proto::daemon::{
     BlobSize, CapsuleBegin, CapsuleBeginResult, CapsuleCommit, CapsuleCommitResult, MissingBlob, Restore,
 };
@@ -60,8 +61,8 @@ pub struct CapsuleLimits {
 impl Default for CapsuleLimits {
     fn default() -> Self {
         Self {
-            blob_max_bytes: 512 * 1024 * 1024,
-            capsule_max_bytes: 2 * 1024 * 1024 * 1024,
+            blob_max_bytes: DEFAULT_BLOB_CAP_BYTES,
+            capsule_max_bytes: DEFAULT_TOTAL_CAP_BYTES,
             begin_max_blobs: 2048,
             put_url_ttl: Duration::from_secs(15 * 60),
             get_url_ttl: Duration::from_secs(30 * 60),
