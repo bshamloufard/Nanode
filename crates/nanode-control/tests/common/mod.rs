@@ -28,7 +28,7 @@ use std::time::Duration;
 use nanode_control::secrets::KEY_BYTES;
 use serde_json::Value;
 
-pub use app::{CRON_SECRET, TestApp, USER_ANTHROPIC_KEY, fast_tunables, fetch};
+pub use app::{CRON_SECRET, TestApp, USER_ANTHROPIC_KEY, fast_tunables, fetch, sleepy};
 pub use blobs::{Blob, begin_of, blob, manifest_of, write_capsule};
 pub use capsules::{CapsuleScript, ScriptedCapsules, manifest};
 pub use client::ClientConn;

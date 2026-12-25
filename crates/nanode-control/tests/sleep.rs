@@ -12,7 +12,7 @@ use std::time::Duration;
 use chrono::Utc;
 use common::{
     CRON_SECRET, ClientConn, DaemonConn, GOING_AWAY, StubProvider, TestApp, eventually, fast_tunables, hello,
-    notices, status, turn_started,
+    notices, sleepy, status, turn_started,
 };
 use nanode_control::capsule::VerifyOutcome;
 use nanode_control::config::Config;
@@ -26,13 +26,6 @@ use nanode_proto::daemon::{
 };
 use serde_json::json;
 use uuid::Uuid;
-
-fn sleepy(t: &mut Tunables) {
-    t.min_idle_to_warm_secs = 0;
-    t.min_warm_to_cold_secs = 0;
-    t.capsule_write_timeout = Duration::from_secs(1);
-    t.shutdown_wait = Duration::from_millis(200);
-}
 
 async fn start(db: common::TestDb) -> TestApp {
     TestApp::start_with(db, sleepy).await

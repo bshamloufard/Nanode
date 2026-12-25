@@ -84,6 +84,15 @@ pub fn fast_tunables() -> Tunables {
     }
 }
 
+/// A thread may be put to sleep and archived at once, and a daemon that does
+/// not answer holds neither up for long.
+pub fn sleepy(t: &mut Tunables) {
+    t.min_idle_to_warm_secs = 0;
+    t.min_warm_to_cold_secs = 0;
+    t.capsule_write_timeout = Duration::from_secs(1);
+    t.shutdown_wait = Duration::from_millis(200);
+}
+
 impl TestApp {
     pub async fn start(db: TestDb) -> Self {
         Self::start_with(db, |_| {}).await
