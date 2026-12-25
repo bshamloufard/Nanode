@@ -70,10 +70,7 @@ pub fn off() -> Arc<dyn Pusher> {
 /// set, otherwise [`off`]. Says once which it is. Settings that do not
 /// work (a key that does not parse) are an error: a service that silently
 /// sent no pushes would look healthy.
-///
-/// `_http` is not used: APNs needs an HTTP/2-only client of its own
-/// ([`apns::ApnsSender`] builds one per host).
-pub fn from_config(config: &Config, _http: &reqwest::Client) -> Result<Arc<dyn Pusher>, String> {
+pub fn from_config(config: &Config) -> Result<Arc<dyn Pusher>, String> {
     let Some(settings) = &config.apns else {
         tracing::info!("push notifications are off: APNS_TEAM_ID is not set");
         return Ok(off());

@@ -24,7 +24,6 @@ use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
 use axum::serve::ListenerExt as _;
 use nanode_proto::ErrorCode;
-use nanode_sandbox::SandboxProvider;
 use sqlx::PgPool;
 
 use crate::auth::Verifier;
@@ -174,26 +173,11 @@ pub fn configured_provider_name(config: &Config) -> &'static str {
     }
 }
 
-/// The provider `Config::sandbox` names, unchecked: [`build`] makes the
-/// Daytona one with [`verified_daytona`] instead.
-pub fn configured_provider(config: &Config) -> anyhow::Result<ProviderHandle> {
-    match &config.sandbox {
-        SandboxProviderConfig::Local(local) => {
-            let cfg = local_config(local);
-            let provider: Arc<dyn SandboxProvider> = Arc::new(nanode_sandbox::local::LocalProvider::new(cfg));
-            Ok(ProviderHandle {
-                name: "local".to_owned(),
-                provider,
-            })
-        }
-        SandboxProviderConfig::Daytona => {
-            let provider =
-                nanode_sandbox::daytona::from_env().map_err(|e| anyhow::anyhow!("daytona provider: {e}"))?;
-            Ok(ProviderHandle {
-                name: "daytona".to_owned(),
-                provider: Arc::new(provider),
-            })
-        }
+/// The local provider, on `local`'s settings.
+pub fn local_provider(local: &crate::config::LocalSandboxConfig) -> ProviderHandle {
+    ProviderHandle {
+        name: "local".to_owned(),
+        provider: Arc::new(nanode_sandbox::local::LocalProvider::new(local_config(local))),
     }
 }
 
@@ -248,7 +232,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
                 )
                 .await?
             }
-            (SandboxProviderConfig::Local(_), _) => configured_provider(&config)?,
+            (SandboxProviderConfig::Local(local), _) => local_provider(local),
         },
     };
     let pool = match deps.pool {
@@ -301,7 +285,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
     };
     let push = match deps.push {
         Some(p) => p,
-        None => crate::push::from_config(&config, &http).map_err(|e| anyhow::anyhow!("push: {e}"))?,
+        None => crate::push::from_config(&config).map_err(|e| anyhow::anyhow!("push: {e}"))?,
     };
     let core = Core::new(CoreParts {
         config: config.clone(),

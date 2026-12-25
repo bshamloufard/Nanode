@@ -284,9 +284,9 @@ fn whole_config_checks(
     ));
     let sizes: Option<Vec<String>> = match &config.sandbox {
         SandboxProviderConfig::Daytona => daytona.map(|p| sizes_of(p)),
-        SandboxProviderConfig::Local(_) => crate::app::configured_provider(config)
-            .ok()
-            .map(|handle| sizes_of(handle.provider.as_ref())),
+        SandboxProviderConfig::Local(local) => {
+            Some(sizes_of(crate::app::local_provider(local).provider.as_ref()))
+        }
     };
     if let Some(sizes) = sizes
         && !sizes.contains(&config.sandbox_size)
@@ -318,7 +318,7 @@ fn whole_config_checks(
         ));
         checks.push((
             Feature::Push,
-            crate::push::from_config(config, &http)
+            crate::push::from_config(config)
                 .map(drop)
                 .map_err(|e| invalid("APNS_PRIVATE_KEY", e)),
         ));

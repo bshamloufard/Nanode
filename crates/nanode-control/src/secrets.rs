@@ -191,11 +191,6 @@ impl KeyRing {
         self.keys.keys().copied().collect()
     }
 
-    /// The version new values are sealed under.
-    pub fn current_version(&self) -> i32 {
-        self.keys.keys().next_back().copied().unwrap_or(1)
-    }
-
     /// Seal `value` as `name` of `user_id`, under the current key, with a
     /// fresh random nonce.
     pub fn seal(&self, user_id: Uuid, name: &str, value: &str) -> Result<SealedSecret, CipherError> {
@@ -492,7 +487,6 @@ mod tests {
         let old = KeyRing::new([(1, key(1))]).unwrap();
         let v1 = old.seal(user, "A", "one").unwrap();
         let both = KeyRing::new([(2, key(2)), (1, key(1))]).unwrap();
-        assert_eq!(both.current_version(), 2);
         let v2 = both.seal(user, "B", "two").unwrap();
         assert_eq!(v2.key_version, 2);
         assert_eq!(both.open(user, "A", &v1).unwrap().expose(), "one");
@@ -516,7 +510,8 @@ mod tests {
         let list = format!("1:{},3:{}", good, b64(&key(4)));
         let ring = KeyRing::from_settings(None, Some(list)).unwrap();
         assert_eq!(ring.versions(), [1, 3]);
-        assert_eq!(ring.current_version(), 3);
+        let sealed = ring.seal(Uuid::new_v4(), "A", "one").unwrap();
+        assert_eq!(sealed.key_version, 3);
         assert!(!format!("{ring:?}").contains(&good));
 
         let short = b64(&[5u8; 16]);

@@ -27,18 +27,18 @@ use crate::seams::{RepoAccess, RepoName};
 use crate::store::{CiRun, CiStep, CiWork, WatchKey};
 
 /// How much of the end of the log the trigger quotes.
-pub const LOG_TAIL: usize = 8 * 1024;
+const LOG_TAIL: usize = 8 * 1024;
 /// How much of the end of the log is fetched: more than [`LOG_TAIL`], so
 /// the quote can start at a line start. The log is read to its end, up to
 /// [`crate::github::MAX_LOG_READ`].
-pub const LOG_KEEP: usize = 2 * LOG_TAIL;
+const LOG_KEEP: usize = 2 * LOG_TAIL;
 /// The longest name from the payload or the API.
-pub const MAX_NAME: usize = 200;
+const MAX_NAME: usize = 200;
 /// The most failed jobs named.
 const MAX_JOBS_NAMED: usize = 10;
 
 /// A trigger's mark: 16 lower-case hex digits made at random.
-pub fn new_mark() -> String {
+fn new_mark() -> String {
     let mut bytes = [0u8; 8];
     rand::fill(&mut bytes);
     hex::encode(bytes)
@@ -83,12 +83,12 @@ pub fn quote_log(raw: &[u8]) -> String {
 /// mark. `jobs` are the failed jobs' names (`None` when they could not be
 /// read) and `log` the first one's log (`None` when it could not be
 /// fetched).
-pub fn trigger_for(run: &CiRun, jobs: Option<&[String]>, log: Option<&[u8]>) -> TriggerReceived {
+fn trigger_for(run: &CiRun, jobs: Option<&[String]>, log: Option<&[u8]>) -> TriggerReceived {
     trigger_with_mark(run, jobs, log, &new_mark())
 }
 
 /// [`trigger_for`] with the mark given.
-pub fn trigger_with_mark(
+fn trigger_with_mark(
     run: &CiRun,
     jobs: Option<&[String]>,
     log: Option<&[u8]>,

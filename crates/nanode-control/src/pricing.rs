@@ -323,7 +323,7 @@ impl PriceTable {
 
     /// Lay an override file's JSON over the table: each model it names
     /// replaces that model's entry whole.
-    pub fn apply_override(&mut self, json: &str) -> Result<(), PricingError> {
+    fn apply_override(&mut self, json: &str) -> Result<(), PricingError> {
         let file: OverrideFile = serde_json::from_str(json)
             .map_err(|e| PricingError::Invalid(format!("not a price table: {e}")))?;
         if let Some(usd) = file.web_search_usd_per_1000 {
@@ -353,23 +353,6 @@ impl PriceTable {
         self.models
             .get(model)
             .is_some_and(|m| m.rejects_disabled_thinking)
-    }
-
-    /// The cost of one call in micro-dollars, rounded up; 0 for a model the
-    /// table does not know. Every cache write is priced as a 5-minute write,
-    /// because [`ModelUsage`] does not split them; the model proxy uses
-    /// [`PriceTable::cost_of`].
-    pub fn cost_usd_micros(&self, model: &str, usage: &ModelUsage) -> i64 {
-        self.cost_of(
-            model,
-            &MeteredUsage {
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
-                cache_read_tokens: usage.cache_read_tokens,
-                cache_write_5m_tokens: usage.cache_write_tokens,
-                ..MeteredUsage::default()
-            },
-        )
     }
 
     /// The cost of one call in micro-dollars, rounded up, from the full
@@ -593,14 +576,7 @@ mod tests {
             t.cost_of("claude-opus-5-5", &usage(1000, 500, 2000, 100, 10)),
             14_980
         );
-        // The ledger's coarse usage prices every cache write as 5-minute.
-        let coarse = ModelUsage {
-            input_tokens: 1000,
-            output_tokens: 500,
-            cache_read_tokens: 2000,
-            cache_write_tokens: 110,
-        };
-        assert_eq!(t.cost_usd_micros("claude-opus-5-5", &coarse), 14_950);
+        // The ledger's coarse usage counts both kinds of cache write.
         assert_eq!(usage(1, 2, 3, 4, 5).model_usage().cache_write_tokens, 9);
     }
 
@@ -625,7 +601,6 @@ mod tests {
             t.cost_of("claude-unknown-1", &usage(1_000_000, 1_000_000, 0, 0, 0)),
             0
         );
-        assert_eq!(t.cost_usd_micros("claude-unknown-1", &ModelUsage::default()), 0);
     }
 
     #[test]
