@@ -123,7 +123,7 @@ pub struct AnthropicConfig {
     pub allowed_models: Vec<String>,
     /// `anthropic-beta` values the model proxy passes on
     /// (`ANTHROPIC_ALLOWED_BETAS`, comma-separated); others are dropped.
-    /// Default: [`DEFAULT_BETAS`].
+    /// Default: [`read::DEFAULT_BETAS`].
     pub allowed_betas: Vec<String>,
     /// The harness Anthropic's models run in: Claude Code (decision 0032).
     /// Not a setting; only the system tests set Pi.

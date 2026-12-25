@@ -57,7 +57,7 @@ pub(super) struct ThreadHub {
     pub(super) tasks: Vec<TaskInfo>,
     pub(super) desktop: DesktopInfo,
     /// Some item has a pending delta, and the thread is in
-    /// [`HubInner::dirty`].
+    /// [`super::HubInner::dirty`].
     pub(super) dirty: bool,
 }
 

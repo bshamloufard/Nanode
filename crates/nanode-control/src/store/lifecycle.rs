@@ -4,7 +4,7 @@
 //! The slot gate is [`Store::begin_wake`], the only move that makes a
 //! thread start holding a slot: it takes the user's transaction-scoped
 //! advisory lock (and, under `NANODE_MAX_SANDBOXES`, the lock of all
-//! slots), counts the threads that hold a slot ([`holds_slot`]: `waking`,
+//! slots), counts the threads that hold a slot ([`gate::holds_slot`]: `waking`,
 //! `active` or `pausing`, or with a machine that may be running), and
 //! either moves the thread into `waking` or queues it
 //! (`waiting_for_slot_at`). Every other move into `waking` starts from

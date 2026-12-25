@@ -55,7 +55,7 @@ impl Core {
         self.sweep_held().await.map(Some)
     }
 
-    /// The sweep (data-model.md, The reaper), with [`CoreInner::sweeping`]
+    /// The sweep (data-model.md, The reaper), with `CoreInner::sweeping`
     /// held: destroy machines carrying Nanode's label (for this
     /// environment) that the database does not know, believes destroyed,
     /// holds for an older generation, or whose thread should have none;
