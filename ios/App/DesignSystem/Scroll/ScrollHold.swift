@@ -33,7 +33,10 @@ final class ScrollHold {
         guard page.place.rows[row] == nil else { return then() }
         let first = rows.firstIndex { page.place.rows[$0] != nil } ?? 0
         let isAbove = (rows.firstIndex(of: row) ?? 0) < first
-        walk = Frames { [self] _ in
+        // It holds the walk, which holds this, and whoever asks holds it: a
+        // page left on the way must not be kept walking by its own frames.
+        walk = Frames { [weak self] _ in
+            guard let self else { return }
             page.look()
             if page.phase.isByFinger { return letGo() }
             guard page.place.rows[row] == nil, isAbove ? page.place.top > 0 : page.place.past > 0 else {

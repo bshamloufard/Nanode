@@ -22,8 +22,9 @@ struct ThreadsNearbyTests {
         return log
     }
 
-    private static func nearby(_ threads: [NanodeThread], _ log: Log, answersPick: Bool = false) -> ThreadsNearby {
-        ThreadsNearby(Log.threadID, timeline: log.timeline, in: threads, answersPick: answersPick)
+    private static func nearby(_ threads: [NanodeThread], _ log: Log, answersPick: Bool = false, after: TimeInterval = 0) -> ThreadsNearby {
+        ThreadsNearby(
+            Log.threadID, timeline: log.timeline, in: threads, answersPick: answersPick, now: log.now.addingTimeInterval(after))
     }
 
     @Test func thatThereWasAnEventIsNoReason() throws {
@@ -40,6 +41,19 @@ struct ThreadsNearbyTests {
         #expect(ThreadMapper.screen(log.inputs(thread: threads[3], threads: threads), now: log.now) == drawn)
         // But the answer to a model picked here is known by its `rev`.
         #expect(Self.nearby(threads, log, answersPick: true) != Self.nearby(Self.threads(), log, answersPick: true))
+    }
+
+    /// Its card says how long ago something happened there.
+    @Test func aStartedThreadThatIsQuietGrowsOld() throws {
+        let log = try Self.log()
+        var threads = Self.threads()
+        threads[2].lastActivityAt = Timestamp(log.now)
+        let before = Self.nearby(threads, log)
+        #expect(Self.nearby(threads, log, after: 50) == before)
+        #expect(Self.nearby(threads, log, after: 190) != before)
+        // The others' ages are not on this screen.
+        threads.remove(at: 2)
+        #expect(Self.nearby(threads, log) == Self.nearby(threads, log, after: 190))
     }
 
     @Test func whatTheScreenShowsOfThemIs() throws {

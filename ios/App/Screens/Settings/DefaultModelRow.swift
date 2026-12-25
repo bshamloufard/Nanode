@@ -13,9 +13,9 @@ struct DefaultModelRow: View {
             let current = state.models.first { $0.id == values.defaultModelID }
             let name = current?.name ?? values.defaultModelID
             VStack(spacing: 0) {
-                SettingsLinkRow(label: "Default model", detail: name, isSaving: state.saving.contains(.defaultModel)) {
-                    choosing = true
-                }
+                SettingsLinkRow(
+                    label: "Default model", detail: name, isSaving: state.saving.contains(.defaultModel),
+                    opens: .other { choosing = true })
                 .disabled(runnable.isEmpty)
                 .accessibilityLabel("Default model, \(name)")
                 if let error = state.errors[.defaultModel] {

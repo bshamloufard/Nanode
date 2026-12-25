@@ -20,7 +20,7 @@ struct SecurityPage: View {
                 SettingsButtonRow(label: "Change password") { changing = true }
             }
             SettingsSection {
-                SettingsLinkRow(label: "Delete account", destructive: true, page: .deleteAccount)
+                SettingsLinkRow(label: "Delete account", destructive: true, opens: .page(.deleteAccount))
             }
         }
         .glassSheet(isPresented: $changing) {

@@ -90,7 +90,8 @@ final class ThreadPage {
         guard let next = only(sort), let first = next.rows.first else { return }
         only = next
         follows = false
-        hold.reach(first, among: rows.map(\.id)) { [self] in
+        hold.reach(first, among: rows.map(\.id)) { [weak self] in
+            guard let self else { return }
             hold.keep(first)
             hold.show(
                 height: Part.Kind.allCases.reduce(0) { $0 + (heights[Part(row: first, kind: $1)] ?? 0) },

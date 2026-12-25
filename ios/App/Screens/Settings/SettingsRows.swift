@@ -113,14 +113,21 @@ struct SettingsLinkRow: View {
     var destructive = false
     /// What it says is on its way to the server.
     var isSaving = false
-    /// The page it opens; `open` where it is not one of settings.
-    var page: SettingsPage?
-    var open: () -> Void = {}
+    let opens: Opens
     @Environment(\.settingsPath) private var path
+
+    enum Opens {
+        case page(SettingsPage)
+        /// Something over this page.
+        case other(() -> Void)
+    }
 
     var body: some View {
         Button {
-            if let page { path.wrappedValue.append(page) } else { open() }
+            switch opens {
+            case .page(let page): path.wrappedValue.append(page)
+            case .other(let open): open()
+            }
         } label: {
             HStack(spacing: Spacing.m) {
                 if let provider {

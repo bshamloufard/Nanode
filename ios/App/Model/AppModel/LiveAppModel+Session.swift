@@ -166,7 +166,7 @@ extension LiveAppModel {
         open = nil
         needsDecision = []
         account.attach(api: nil, email: email, server: Self.storedServer(defaults).controlPlaneURL, version: Self.version)
-        thread = nil
+        putAwayThread()
         defaults.set(false, forKey: Keys.signedIn)
         defaults.removeObject(forKey: Keys.lastThread)
         sidebar.rows = []

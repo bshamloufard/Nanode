@@ -26,7 +26,7 @@ extension LiveAppModel {
         let previous = open?.id
         open = nil
         sidebar.selectedID = nil
-        thread = nil
+        putAwayThread()
         defaults.removeObject(forKey: Keys.lastThread)
         guard let engine = signedIn?.engine else { return }
         Task {

@@ -75,20 +75,20 @@ struct SettingsSheet: View {
                     ForEach(providers, id: \.self) { id in
                         let provider = state.modelAccounts.providers.first { $0.id == id }
                         SettingsLinkRow(label: ProviderCopy.name(id), detail: provider.map(ProviderCopy.summary),
-                                        flag: provider.flatMap(ProviderCopy.attention), provider: id, page: .provider(id))
+                                        flag: provider.flatMap(ProviderCopy.attention), provider: id, opens: .page(.provider(id)))
                     }
                 }
                 SettingsSection(title: "Agent") {
                     DefaultModelRow(state: state, actions: actions)
-                    SettingsLinkRow(label: "Machines", detail: machinesDetail, page: .machines)
-                    SettingsLinkRow(label: "Secrets", detail: secretsDetail, page: .secrets)
-                    SettingsLinkRow(label: "GitHub", detail: state.github.login.map { "@\($0)" }, page: .github)
+                    SettingsLinkRow(label: "Machines", detail: machinesDetail, opens: .page(.machines))
+                    SettingsLinkRow(label: "Secrets", detail: secretsDetail, opens: .page(.secrets))
+                    SettingsLinkRow(label: "GitHub", detail: state.github.login.map { "@\($0)" }, opens: .page(.github))
                         .accessibilityIdentifier("settings.github")
                 }
                 SettingsSection(title: "Account") {
-                    SettingsLinkRow(label: "Usage", detail: state.usage.total?.cost, page: .usage)
-                    SettingsLinkRow(label: "Notifications", detail: notificationsDetail, page: .notifications)
-                    SettingsLinkRow(label: "Password and security", page: .security)
+                    SettingsLinkRow(label: "Usage", detail: state.usage.total?.cost, opens: .page(.usage))
+                    SettingsLinkRow(label: "Notifications", detail: notificationsDetail, opens: .page(.notifications))
+                    SettingsLinkRow(label: "Password and security", opens: .page(.security))
                 }
             }
             .animation(Motion.disclose, value: state.modelAccounts)

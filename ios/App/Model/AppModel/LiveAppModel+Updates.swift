@@ -141,6 +141,14 @@ extension LiveAppModel {
             awaited: next.status?.taskID)
     }
 
+    /// Nothing of a thread stays when none is shown: not its screen, nor the
+    /// words that came since it was drawn.
+    func putAwayThread() {
+        thread = nil
+        liveWords?.show([:])
+        drawnFrom = nil
+    }
+
     /// The panels of the open thread's machine, as the list has the thread.
     private func tellMachine(of current: OpenThread) {
         let listed = self.listed(current.id)
@@ -149,7 +157,8 @@ extension LiveAppModel {
     }
 
     private func nearby(_ current: OpenThread) -> ThreadsNearby {
-        ThreadsNearby(current.id, timeline: current.timeline, in: threads, answersPick: current.modelChange != nil)
+        ThreadsNearby(
+            current.id, timeline: current.timeline, in: threads, answersPick: current.modelChange != nil, now: Date())
     }
 
     /// What the screen is to do for the link that opened it. An artifact is
