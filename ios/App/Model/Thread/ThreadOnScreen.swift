@@ -6,7 +6,7 @@ import NanodeSync
 /// The thread on screen: what the engine has told of it, and what the user
 /// asked of it here. It changes in place, so an event costs that event and
 /// not a copy of the log.
-nonisolated struct OpenThread {
+nonisolated struct ThreadOnScreen {
     let id: UUIDString
 
     // MARK: What the engine told

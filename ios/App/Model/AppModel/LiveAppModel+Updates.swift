@@ -142,13 +142,13 @@ extension LiveAppModel {
     }
 
     /// The panels of the open thread's machine, as the list has the thread.
-    private func tellMachine(of current: OpenThread) {
+    private func tellMachine(of current: ThreadOnScreen) {
         let listed = self.listed(current.id)
         terminals.update(threadID: current.id, terminals: nil, thread: listed)
         machine.update(threadID: current.id, thread: listed, desktop: current.desktop, connection: connection)
     }
 
-    private func nearby(_ current: OpenThread) -> ThreadsNearby {
+    private func nearby(_ current: ThreadOnScreen) -> ThreadsNearby {
         ThreadsNearby(current.id, timeline: current.timeline, in: threads, answersPick: current.modelChange != nil)
     }
 

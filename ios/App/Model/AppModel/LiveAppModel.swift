@@ -31,7 +31,7 @@ final class LiveAppModel: AppModel {
     @ObservationIgnored var updatesTask: Task<Void, Never>?
     @ObservationIgnored var threads: [NanodeThread] = []
     @ObservationIgnored var connection: ConnectionStatus = .connecting
-    @ObservationIgnored var open: OpenThread?
+    @ObservationIgnored var open: ThreadOnScreen?
     /// What of the thread list `thread` was last drawn from.
     @ObservationIgnored var drawnFrom: ThreadsNearby?
     /// Threads known, from their own log on this device, to have an

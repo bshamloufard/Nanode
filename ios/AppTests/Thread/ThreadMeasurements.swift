@@ -44,7 +44,7 @@ struct ThreadMeasurements {
     /// What a word costs, where the thread is not drawn again for it.
     @Test func takingInAWordOfALongThread() throws {
         let (log, item) = try LongThread.make(items: 3_000)
-        var open = OpenThread(id: ThreadLogBuilder.threadID)
+        var open = ThreadOnScreen(id: ThreadLogBuilder.threadID)
         _ = open.apply(.eventsAppended(threadID: open.id, events: log.events))
         func say(_ text: String) -> EngineUpdate {
             .streamingTexts(threadID: open.id, [StreamingText(itemID: item, kind: .text, text: text, base: 0)])

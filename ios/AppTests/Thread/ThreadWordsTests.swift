@@ -11,7 +11,7 @@ struct ThreadWordsTests {
     /// The thread as the app keeps it: drawn when something of it changed,
     /// and otherwise only its words taken in.
     private struct Shown {
-        var open = OpenThread(id: Log.threadID)
+        var open = ThreadOnScreen(id: Log.threadID)
         var tasks: [BackgroundTask] = []
         private var drawn: ThreadScreenState
         private var words: [String: String] = [:]

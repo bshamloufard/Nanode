@@ -6,12 +6,12 @@ import Testing
 
 /// What the thread on screen makes of the engine's updates.
 @Suite("The open thread")
-struct OpenThreadTests {
+struct ThreadOnScreenTests {
     private static let other: UUIDString = "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f99"
 
     /// Opened, and holding what `log` does.
-    private func opened(_ log: Log, hasOlder: Bool = false) -> OpenThread {
-        var open = OpenThread(id: Log.threadID)
+    private func opened(_ log: Log, hasOlder: Bool = false) -> ThreadOnScreen {
+        var open = ThreadOnScreen(id: Log.threadID)
         #expect(open.apply(.eventsAppended(threadID: Log.threadID, events: log.events)) == .screen)
         #expect(open.apply(.eventsPrepended(threadID: Log.threadID, events: [], hasOlder: hasOlder)) == .screen)
         return open
@@ -26,7 +26,7 @@ struct OpenThreadTests {
         #expect(open.apply(.eventsAppended(threadID: Log.threadID, events: Array(log.events[held...]))) == .screen)
         #expect(open.timeline == log.timeline)
 
-        var tail = OpenThread(id: Log.threadID)
+        var tail = ThreadOnScreen(id: Log.threadID)
         #expect(tail.apply(.eventsAppended(threadID: Log.threadID, events: Array(log.events[2...]))) == .screen)
         #expect(tail.apply(.eventsPrepended(threadID: Log.threadID, events: Array(log.events[..<2]), hasOlder: false)) == .screen)
         #expect(tail.timeline == log.timeline)
