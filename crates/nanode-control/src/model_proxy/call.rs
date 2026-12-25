@@ -46,8 +46,12 @@ pub(super) async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<
         return Err(body_too_large(shared.limits.max_body));
     }
     let provider = wire.provider();
-    let credential = call_credential(s, &grant, &provider).await?;
-    let raw = read_body(body, shared.limits.max_body).await?;
+    // The body arrives while the credential is read. A call without a
+    // credential is refused without waiting for its body.
+    let (credential, raw) = tokio::try_join!(call_credential(s, &grant, &provider), async {
+        Ok(read_body(body, shared.limits.max_body).await)
+    })?;
+    let raw = raw?;
     let (outbound, on_key) = bodies(raw, s, &grant, wire, credential.paid_by)?;
     if !s.prices.knows(&grant.model) {
         // Without a price the call could not be metered or held to a budget.

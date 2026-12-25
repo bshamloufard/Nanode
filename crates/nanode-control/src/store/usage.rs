@@ -1,5 +1,5 @@
 //! `usage_ledger` and the usage totals on `threads`, written together, and
-//! what is read back from them: the usage endpoints and the budgets.
+//! what is read back from them: the usage endpoints and a month's spend.
 //!
 //! Every write that adds a ledger row takes the user's row first
 //! ([`lock_owner`]): the row's foreign key to `auth.users` needs it, and a
@@ -9,16 +9,12 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use nanode_proto::ErrorCode;
-use nanode_proto::EventData;
 use nanode_proto::client::{ThreadUsage, UsageReport};
 use nanode_proto::common::{TurnUsage, Usage};
-use nanode_proto::events::{Notice, NoticeLevel};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::events::{NewEvent, append_into};
-use super::{Committed, Store, StoreResult, THREAD_COLS, ThreadRow};
+use super::{Store, StoreResult, THREAD_COLS, ThreadRow};
 use crate::metering::{GIB, STORAGE_MONTH_SECS, month_start, next_month_start};
 use crate::seams::ModelCall;
 
@@ -55,18 +51,6 @@ impl LedgerTotals {
             model_cost_usd_micros: self.cost_usd_micros,
         }
     }
-}
-
-/// A thread as the budget check reads it ([`Store::budget_state`]).
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
-pub struct BudgetState {
-    /// Model and sandbox cost so far.
-    pub spent: i64,
-    /// The thread budget whose notice was posted last (`thread:<limit>`).
-    pub thread_notice: Option<String>,
-    /// The monthly budget whose notice was posted last
-    /// (`month:<yyyy-mm>:<limit>`).
-    pub month_notice: Option<String>,
 }
 
 /// Sums of a thread's (or the deleted threads') `model` and `sandbox` rows.
@@ -119,6 +103,20 @@ const SUMS: &str = "COALESCE(sum(input_tokens) FILTER (WHERE kind = 'model'), 0)
      COALESCE(sum(cost_usd_micros) FILTER (WHERE kind = 'model'), 0)::bigint AS model_cost_usd_micros,
      COALESCE(sum(seconds) FILTER (WHERE kind = 'sandbox'), 0)::bigint AS sandbox_secs,
      COALESCE(sum(cost_usd_micros) FILTER (WHERE kind = 'sandbox'), 0)::bigint AS sandbox_cost_usd_micros";
+
+/// The user `$1`'s storage cost over `[$2, $3)` at `$4` per `$5`
+/// byte-seconds ([`Store::storage_cost`]).
+const STORAGE_COST: &str = "SELECT COALESCE(round(sum(bs) * $4::numeric / $5::numeric), 0)::bigint FROM (
+       SELECT span_bytes::numeric * extract(epoch FROM (LEAST(ts, $3) - GREATEST(span_from, $2))) AS bs
+       FROM usage_ledger
+       WHERE user_id = $1 AND kind = 'storage' AND span_bytes > 0 AND ts > $2 AND span_from < $3
+       UNION ALL
+       SELECT t.stored_bytes::numeric * extract(epoch FROM ($3 - GREATEST(l.last_ts, $2)))
+       FROM threads t
+       CROSS JOIN LATERAL (SELECT max(ts) AS last_ts FROM usage_ledger
+                           WHERE thread_id = t.id AND kind = 'storage') l
+       WHERE t.user_id = $1 AND t.stored_bytes > 0 AND l.last_ts < $3
+     ) spans WHERE bs > 0";
 
 /// Take a key-share lock on the user's row, as the ledger's foreign key
 /// would, before anything of the thread's is locked. `false` when the user
@@ -237,51 +235,40 @@ impl Store {
             "provider_request_id": call.provider_request_id,
             "started_at": nanode_proto::time::format_ts(&call.started_at),
         });
-        let thread_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM threads WHERE id = $1 AND user_id = $2)")
-                .bind(call.thread_id)
-                .bind(call.user_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        sqlx::query(
-            "INSERT INTO usage_ledger (user_id, thread_id, turn_id, kind, input_tokens, output_tokens,
-               cache_read_tokens, cache_write_tokens, cost_usd_micros, ts, meta, estimated, paid_by)
-             VALUES ($1, $2, $3, 'model', $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-        )
-        .bind(call.user_id)
-        .bind(thread_exists.then_some(call.thread_id))
-        .bind(call.turn_id)
-        .bind(call.usage.input_tokens)
-        .bind(call.usage.output_tokens)
-        .bind(call.usage.cache_read_tokens)
-        .bind(call.usage.cache_write_tokens)
-        .bind(call.cost_usd_micros)
-        .bind(call.finished_at)
-        .bind(meta)
-        .bind(call.estimated)
-        .bind(call.paid_by.as_str())
-        .execute(&mut *tx)
-        .await?;
+        // The thread's totals and the ledger's row in one statement. The row
+        // names the thread the totals went to, or none.
         let sql = format!(
-            "UPDATE threads SET
-               input_tokens = input_tokens + $2,
-               output_tokens = output_tokens + $3,
-               cache_read_tokens = cache_read_tokens + $4,
-               cache_write_tokens = cache_write_tokens + $5,
-               model_calls = model_calls + 1,
-               model_cost_usd_micros = model_cost_usd_micros + $6,
-               rev = rev + 1
-             WHERE id = $1 AND user_id = $7
-             RETURNING {THREAD_COLS}"
+            "WITH thread AS (
+               UPDATE threads SET
+                 input_tokens = input_tokens + $4,
+                 output_tokens = output_tokens + $5,
+                 cache_read_tokens = cache_read_tokens + $6,
+                 cache_write_tokens = cache_write_tokens + $7,
+                 model_calls = model_calls + 1,
+                 model_cost_usd_micros = model_cost_usd_micros + $8,
+                 rev = rev + 1
+               WHERE id = $2 AND user_id = $1
+               RETURNING {THREAD_COLS}
+             ), row AS (
+               INSERT INTO usage_ledger (user_id, thread_id, turn_id, kind, input_tokens, output_tokens,
+                 cache_read_tokens, cache_write_tokens, cost_usd_micros, ts, meta, estimated, paid_by)
+               VALUES ($1, (SELECT id FROM thread), $3, 'model', $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             )
+             SELECT * FROM thread"
         );
         let thread = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(call.user_id)
             .bind(call.thread_id)
+            .bind(call.turn_id)
             .bind(call.usage.input_tokens)
             .bind(call.usage.output_tokens)
             .bind(call.usage.cache_read_tokens)
             .bind(call.usage.cache_write_tokens)
             .bind(call.cost_usd_micros)
-            .bind(call.user_id)
+            .bind(call.finished_at)
+            .bind(meta)
+            .bind(call.estimated)
+            .bind(call.paid_by.as_str())
             .fetch_optional(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -337,43 +324,33 @@ impl Store {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> StoreResult<i64> {
-        let price = self.meter().rates().storage_micros_per_gib_month();
-        Ok(sqlx::query_scalar(
-            "SELECT COALESCE(round(sum(bs) * $4::numeric / $5::numeric), 0)::bigint FROM (
-               SELECT span_bytes::numeric * extract(epoch FROM (LEAST(ts, $3) - GREATEST(span_from, $2))) AS bs
-               FROM usage_ledger
-               WHERE user_id = $1 AND kind = 'storage' AND span_bytes > 0 AND ts > $2 AND span_from < $3
-               UNION ALL
-               SELECT t.stored_bytes::numeric * extract(epoch FROM ($3 - GREATEST(l.last_ts, $2)))
-               FROM threads t
-               CROSS JOIN LATERAL (SELECT max(ts) AS last_ts FROM usage_ledger
-                                   WHERE thread_id = t.id AND kind = 'storage') l
-               WHERE t.user_id = $1 AND t.stored_bytes > 0 AND l.last_ts < $3
-             ) spans WHERE bs > 0",
-        )
-        .bind(user_id)
-        .bind(from)
-        .bind(to)
-        .bind(price)
-        .bind(GIB * STORAGE_MONTH_SECS)
-        .fetch_one(&self.pool)
-        .await?)
+        Ok(sqlx::query_scalar(STORAGE_COST)
+            .bind(user_id)
+            .bind(from)
+            .bind(to)
+            .bind(self.meter().rates().storage_micros_per_gib_month())
+            .bind(GIB * STORAGE_MONTH_SECS)
+            .fetch_one(&self.pool)
+            .await?)
     }
 
     /// The user's spend in the calendar month (UTC) holding `at`, up to
     /// `at`: model and sandbox rows, and storage.
     pub async fn month_spend_at(&self, user_id: Uuid, at: DateTime<Utc>) -> StoreResult<i64> {
-        let start = month_start(at);
-        let rows: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(sum(cost_usd_micros), 0)::bigint FROM usage_ledger
-             WHERE user_id = $1 AND ts >= $2 AND ts < $3",
-        )
-        .bind(user_id)
-        .bind(start)
-        .bind(next_month_start(at))
-        .fetch_one(&self.pool)
-        .await?;
-        let storage = self.storage_cost(user_id, start, at).await?;
+        let sql = format!(
+            "SELECT (SELECT COALESCE(sum(cost_usd_micros), 0)::bigint FROM usage_ledger
+                     WHERE user_id = $1 AND ts >= $2 AND ts < $6),
+                    ({STORAGE_COST})"
+        );
+        let (rows, storage): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(user_id)
+            .bind(month_start(at))
+            .bind(at)
+            .bind(self.meter().rates().storage_micros_per_gib_month())
+            .bind(GIB * STORAGE_MONTH_SECS)
+            .bind(next_month_start(at))
+            .fetch_one(&self.pool)
+            .await?;
         Ok(rows.saturating_add(storage))
     }
 
@@ -445,61 +422,5 @@ impl Store {
             total: total.usage(stored_total),
             threads,
         })
-    }
-
-    /// What the budget check needs of a thread of `user_id`, read without a
-    /// lock: its spend and the budget notices it has posted. `None` when
-    /// the thread is gone or not the user's.
-    pub async fn budget_state(&self, thread_id: Uuid, user_id: Uuid) -> StoreResult<Option<BudgetState>> {
-        Ok(sqlx::query_as(
-            "SELECT model_cost_usd_micros + sandbox_cost_usd_micros AS spent,
-                    budget_notice AS thread_notice, budget_notice_month AS month_notice
-             FROM threads WHERE id = $1 AND user_id = $2",
-        )
-        .bind(thread_id)
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await?)
-    }
-
-    /// Post the `budget_exceeded` notice for a budget `period` (for example
-    /// `thread:5000000`, or `month:2026-12:5000000` with `month` set)
-    /// unless the thread already posted it. The thread budget's notice and
-    /// the month's are remembered apart.
-    pub async fn post_budget_notice(
-        &self,
-        thread_id: Uuid,
-        month: bool,
-        period: &str,
-        message: &str,
-    ) -> StoreResult<Committed> {
-        let mut tx = self.pool.begin().await?;
-        let sql = if month {
-            "UPDATE threads SET budget_notice_month = $2
-             WHERE id = $1 AND state <> 'deleting' AND budget_notice_month IS DISTINCT FROM $2"
-        } else {
-            "UPDATE threads SET budget_notice = $2
-             WHERE id = $1 AND state <> 'deleting' AND budget_notice IS DISTINCT FROM $2"
-        };
-        let marked = sqlx::query(sql)
-            .bind(thread_id)
-            .bind(period)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        let mut committed = Committed::none();
-        if marked == 1 {
-            let notice = NewEvent::control(
-                None,
-                &EventData::Notice(Notice {
-                    level: NoticeLevel::Warning,
-                    code: ErrorCode::BudgetExceeded,
-                    message: message.to_owned(),
-                }),
-            )?;
-            append_into(&mut tx, thread_id, notice, &mut committed).await?;
-        }
-        tx.commit().await?;
-        Ok(committed)
     }
 }

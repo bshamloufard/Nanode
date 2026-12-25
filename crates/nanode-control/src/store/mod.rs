@@ -15,6 +15,7 @@ mod artifacts;
 mod capsules;
 mod devices;
 mod events;
+mod gate;
 pub(crate) mod installations;
 mod lifecycle;
 mod live;
@@ -45,6 +46,7 @@ pub use artifacts::{ArtifactRow, NewStoredArtifact};
 pub use capsules::{CapsuleRecord, CapsuleRecorded, CapsuleThreadRow, CapsuleTx};
 pub use devices::PushDevice;
 pub use events::{DaemonAppend, NewEvent, Origin};
+pub use gate::{Budgets, ThreadGate};
 pub use installations::{
     FoundInstallation, FoundLink, FoundRepo, GitHubLink, LinkedInstallation, LinkedRepo,
 };
@@ -61,7 +63,7 @@ pub use settings::SettingsRow;
 pub use threads::{
     CreateOutcome, MessageOutcome, NewThread, SpawnOutcome, SpawnedThread, spawn_limit_message,
 };
-pub use usage::{BudgetState, LedgerTotals};
+pub use usage::LedgerTotals;
 pub use watches::{CiStep, MAX_WATCHES, WatchKey};
 pub use webhooks::{CiRun, CiWork, DeliveryAction, Recorded};
 

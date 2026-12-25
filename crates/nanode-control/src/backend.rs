@@ -37,26 +37,16 @@ impl StoreBackend {
     /// writes nothing and takes no lock.
     pub async fn check_budget_at(&self, grant: &ThreadGrant, now: DateTime<Utc>) -> Result<(), GateError> {
         let store = &self.core.store;
-        let settings = store.settings(grant.user_id).await.map_err(unavailable)?;
-        let Some(settings) = settings else {
-            return Ok(());
-        };
-        let (thread_limit, month_limit) = (
-            settings.thread_budget_usd_micros,
-            settings.monthly_budget_usd_micros,
-        );
-        if thread_limit <= 0 && month_limit <= 0 {
-            return Ok(());
-        }
-        let Some(state) = store
-            .budget_state(grant.thread_id, grant.user_id)
+        let Some(budgets) = store
+            .budgets(grant.thread_id, grant.user_id)
             .await
             .map_err(unavailable)?
         else {
             return Ok(());
         };
+        let (thread_limit, month_limit) = (budgets.thread_limit, budgets.month_limit);
         let mut spent_budget = None;
-        if thread_limit > 0 && state.spent >= thread_limit {
+        if thread_limit > 0 && budgets.spent >= thread_limit {
             spent_budget = Some(Spent::Thread { limit: thread_limit });
         }
         if spent_budget.is_none() && month_limit > 0 {
@@ -76,9 +66,9 @@ impl StoreBackend {
         };
         let (month, period) = (matches!(budget, Spent::Month { .. }), budget.period());
         let posted_before = if month {
-            &state.month_notice
+            &budgets.month_notice
         } else {
-            &state.thread_notice
+            &budgets.thread_notice
         };
         if posted_before.as_deref() == Some(period.as_str()) {
             return Err(GateError::BudgetExceeded);
@@ -149,7 +139,7 @@ impl ProxyBackend for StoreBackend {
         let thread = self
             .core
             .store
-            .thread(claims.thread_id)
+            .thread_gate(claims.thread_id)
             .await
             .map_err(unavailable)?
             .ok_or(GateError::Unauthorized)?;
@@ -161,24 +151,18 @@ impl ProxyBackend for StoreBackend {
         }
         // The model and git proxies serve nothing of an account being
         // deleted.
-        if self
-            .core
-            .store
-            .account_deleting(thread.user_id)
-            .await
-            .map_err(unavailable)?
-        {
+        if thread.account_deleting {
             return Err(GateError::ThreadNotRunning);
         }
         Ok(ThreadGrant {
-            thread_id: thread.id,
+            thread_id: claims.thread_id,
             user_id: thread.user_id,
-            model: thread.model.clone(),
-            effort: thread.effort.clone(),
             repo: thread.repo().map(|r| RepoName {
                 owner: r.owner,
                 name: r.name,
             }),
+            model: thread.model,
+            effort: thread.effort,
         })
     }
 
