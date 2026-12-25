@@ -130,39 +130,38 @@ targets:
     sources:
       - path: Widget
       - path: App/Live
-        excludes: [LiveActivityController.swift]
-      - path: App/Model/DisplayText.swift
-      - path: App/Model/Formats.swift
-      - path: App/Model/LineDiff.swift
-      - path: App/Model/MarkdownBlocks.swift
-      - path: App/Model/MarkdownReader.swift
-      - path: App/Model/ShellReader.swift
-      - path: App/Model/ShellWords.swift
-      - path: App/Model/StepOutcome.swift
-      - path: App/Model/StepWords.swift
-      - path: App/Model/Syntax
-      - path: App/Model/ToolReading.swift
-      - path: App/Model/TurnReading.swift
-      - path: App/Model/Verb.swift
-      - path: App/ViewState/AgentsState.swift
-      - path: App/ViewState/StartedThreadState.swift
-      - path: App/ViewState/TaskState.swift
+      - path: App/Model/Text/DisplayText.swift
+      - path: App/Model/Text/Formats.swift
+      - path: App/Model/Steps/LineDiff.swift
+      - path: App/Model/Text/MarkdownBlocks.swift
+      - path: App/Model/Text/MarkdownReader.swift
+      - path: App/Model/Steps/ShellReader.swift
+      - path: App/Model/Steps/ShellWords.swift
+      - path: App/Model/Steps/StepOutcome.swift
+      - path: App/Model/Steps/StepWords.swift
+      - path: App/Model/Code/Syntax
+      - path: App/Model/Steps/ToolReading.swift
+      - path: App/Model/Steps/TurnReading.swift
+      - path: App/Model/Steps/Verb.swift
+      - path: App/ViewState/Thread/AgentsState.swift
+      - path: App/ViewState/Thread/StartedThreadState.swift
+      - path: App/ViewState/Tasks/TaskState.swift
       - path: App/DesignSystem/Tokens/Tone.swift
       - path: App/ViewState/ConnectionStatus.swift
       - path: App/ViewState/ToastState.swift
-      - path: App/ViewState/SidebarState.swift
-      - path: App/ViewState/WorkState.swift
-      - path: App/ViewState/DiffState.swift
-      - path: App/ViewState/WorkspaceState.swift
+      - path: App/ViewState/ThreadList/SidebarState.swift
+      - path: App/ViewState/Steps/WorkState.swift
+      - path: App/ViewState/Steps/DiffState.swift
+      - path: App/ViewState/Files/WorkspaceState.swift
       - path: App/DesignSystem/Motion/Motion.swift
       - path: App/DesignSystem/Tokens/Palette.swift
       - path: App/DesignSystem/Tokens/OKLCH.swift
       - path: App/DesignSystem/Tokens/Tokens.swift
       - path: App/DesignSystem/Tokens/Typography.swift
-      - path: App/DesignSystem/StatusMark/LineActs.swift
-      - path: App/DesignSystem/StatusMark/LineLook.swift
-      - path: App/DesignSystem/StatusMark/LineRig.swift
-      - path: App/DesignSystem/StatusMark/StatusMarkStill.swift
+      - path: App/DesignSystem/StatusMark/Drawing/LineActs.swift
+      - path: App/DesignSystem/StatusMark/Drawing/LineLook.swift
+      - path: App/DesignSystem/StatusMark/Drawing/LineRig.swift
+      - path: App/DesignSystem/StatusMark/Drawing/StatusMarkStill.swift
     entitlements:
       path: Widget/NanodeWidgets.entitlements
       properties:
@@ -199,79 +198,79 @@ targets:
     platform: iOS
     sources:
       - path: AppTests
-      - path: App/Screens/Root/Panels/PanelSpring.swift
-      - path: App/Model/Formats.swift
-      - path: App/Model/TerminalOutputFilter.swift
-      - path: App/Model/DisplayText.swift
-      - path: App/Model/ImageCheck.swift
-      - path: App/Model/Syntax
+      - path: App/ViewState/PanelSpring.swift
+      - path: App/Model/Text/Formats.swift
+      - path: App/Model/Machine/TerminalOutputFilter.swift
+      - path: App/Model/Text/DisplayText.swift
+      - path: App/Model/Artifacts/ImageCheck.swift
+      - path: App/Model/Code/Syntax
       - path: App/DesignSystem/Tokens/Tone.swift
       - path: App/ViewState/ConnectionStatus.swift
       - path: App/ViewState/ToastState.swift
-      - path: App/ViewState/MachinePowerState.swift
-      - path: App/ViewState/ModelChoice.swift
-      - path: App/Screens/Machine/Terminal/TerminalResponseFilter.swift
-      - path: App/Screens/Machine/Screen/ScreenCamera.swift
+      - path: App/ViewState/Machine/MachinePowerState.swift
+      - path: App/ViewState/ThreadList/ModelChoice.swift
+      - path: App/Model/Machine/TerminalResponseFilter.swift
+      - path: App/ViewState/Machine/ScreenCamera.swift
       # The machine's side: how its rows part, what they show, what is said.
       - path: App/DesignSystem/Tokens/Tokens.swift
       - path: App/DesignSystem/Motion/Motion.swift
       - path: App/DesignSystem/Tokens/Typography.swift
-      - path: App/ViewState/MachineRows.swift
-      - path: App/ViewState/GlassHole.swift
-      - path: App/ViewState/MachineWork.swift
-      - path: App/ViewState/MachineStory.swift
-      - path: App/ViewState/MachineViewState.swift
-      - path: App/Model/MachineController.swift
-      - path: App/Screens/Machine/Pages/Made.swift
+      - path: App/ViewState/Machine/MachineRows.swift
+      - path: App/ViewState/Machine/GlassHole.swift
+      - path: App/ViewState/Machine/MachineWork.swift
+      - path: App/ViewState/Machine/MachineStory.swift
+      - path: App/ViewState/Machine/MachineViewState.swift
+      - path: App/Model/Machine/MachineController.swift
+      - path: App/DesignSystem/Code/Made.swift
       # The thread mapper and the view state it draws (background work).
       - path: App/Model/Thread
-      - path: App/Model/TaskSampler.swift
-      - path: App/Model/TaskLog.swift
-      - path: App/Model/TaskProblems.swift
-      - path: App/ViewState/AgentsState.swift
-      - path: App/ViewState/StartedThreadState.swift
-      - path: App/ViewState/TaskState.swift
-      - path: App/ViewState/SidebarState.swift
-      - path: App/ViewState/ThreadState.swift
-      - path: App/ViewState/LiveWords.swift
-      - path: App/ViewState/TimelineState.swift
-      - path: App/ViewState/TimelineLayout.swift
-      - path: App/ViewState/Folding.swift
-      - path: App/ViewState/QuestionView.swift
-      - path: App/ViewState/FileFocus.swift
-      - path: App/ViewState/DiffState.swift
-      - path: App/ViewState/WorkspaceState.swift
+      - path: App/Model/Tasks/TaskSampler.swift
+      - path: App/Model/Tasks/TaskLog.swift
+      - path: App/Model/Tasks/TaskProblems.swift
+      - path: App/ViewState/Thread/AgentsState.swift
+      - path: App/ViewState/Thread/StartedThreadState.swift
+      - path: App/ViewState/Tasks/TaskState.swift
+      - path: App/ViewState/ThreadList/SidebarState.swift
+      - path: App/ViewState/Thread/ThreadState.swift
+      - path: App/ViewState/Thread/LiveWords.swift
+      - path: App/ViewState/Thread/TimelineState.swift
+      - path: App/ViewState/Thread/TimelineLayout.swift
+      - path: App/ViewState/Thread/Folding.swift
+      - path: App/ViewState/Thread/QuestionView.swift
+      - path: App/ViewState/Files/FileFocus.swift
+      - path: App/ViewState/Steps/DiffState.swift
+      - path: App/ViewState/Files/WorkspaceState.swift
       # The agent's work in words: what a call did, what came of it, and
       # the story a stretch of them makes.
-      - path: App/ViewState/WorkState.swift
-      - path: App/Model/ToolReading.swift
-      - path: App/Model/ShellReader.swift
-      - path: App/Model/ShellWords.swift
-      - path: App/Model/Verb.swift
-      - path: App/Model/StepWords.swift
-      - path: App/Model/StepOutcome.swift
-      - path: App/Model/LineDiff.swift
-      - path: App/Model/DiffParser.swift
-      - path: App/Model/ThoughtWords.swift
-      - path: App/Model/WorkStory.swift
-      - path: App/Model/RunTally.swift
-      - path: App/Model/StepEvidence.swift
-      - path: App/Model/TurnReading.swift
-      - path: App/Model/MarkdownBlocks.swift
-      - path: App/Model/MarkdownReader.swift
+      - path: App/ViewState/Steps/WorkState.swift
+      - path: App/Model/Steps/ToolReading.swift
+      - path: App/Model/Steps/ShellReader.swift
+      - path: App/Model/Steps/ShellWords.swift
+      - path: App/Model/Steps/Verb.swift
+      - path: App/Model/Steps/StepWords.swift
+      - path: App/Model/Steps/StepOutcome.swift
+      - path: App/Model/Steps/LineDiff.swift
+      - path: App/Model/Code/DiffParser.swift
+      - path: App/Model/Story/ThoughtWords.swift
+      - path: App/Model/Story/WorkStory.swift
+      - path: App/Model/Story/RunTally.swift
+      - path: App/Model/Story/StepEvidence.swift
+      - path: App/Model/Steps/TurnReading.swift
+      - path: App/Model/Text/MarkdownBlocks.swift
+      - path: App/Model/Text/MarkdownReader.swift
       # What the Live Activity shows, from what the control plane sends it.
       - path: App/Live/LiveCard.swift
       - path: App/Live/LiveSeal.swift
       - path: App/Live/LiveHand.swift
       - path: App/Live/LiveLink.swift
       # The status mark: how the line bends, and what of it is up.
-      - path: App/DesignSystem/StatusMark/LineActs.swift
-      - path: App/DesignSystem/StatusMark/LineLook.swift
-      - path: App/DesignSystem/StatusMark/LineRig.swift
+      - path: App/DesignSystem/StatusMark/Drawing/LineActs.swift
+      - path: App/DesignSystem/StatusMark/Drawing/LineLook.swift
+      - path: App/DesignSystem/StatusMark/Drawing/LineRig.swift
       - path: App/DesignSystem/StatusMark/StatusMark.swift
-      - path: App/DesignSystem/StatusMark/StatusMarkStill.swift
+      - path: App/DesignSystem/StatusMark/Drawing/StatusMarkStill.swift
       # Reading code, and the glass over it.
-      - path: App/Model/CodeDocument.swift
+      - path: App/Model/Code/CodeDocument.swift
       - path: App/DesignSystem/Code/CodePalette.swift
       - path: App/DesignSystem/Code/CodeMetrics.swift
       - path: App/DesignSystem/Code/CodeLayoutManager.swift
@@ -285,22 +284,22 @@ targets:
       - path: App/DesignSystem/Tokens/Palette.swift
       - path: App/DesignSystem/Tokens/OKLCH.swift
       # The account: signing in on the web, keys and plans, what Settings says.
-      - path: App/Model/AccountController.swift
-      - path: App/Model/GitHubLinker.swift
-      - path: App/Model/ChatGPTSignIn.swift
-      - path: App/Model/WebSignInSheet.swift
-      - path: App/Model/LoopbackReceiver.swift
-      - path: App/ViewState/GitHubState.swift
-      - path: App/ViewState/ModelAccountsState.swift
-      - path: App/ViewState/SecretsState.swift
-      - path: App/ViewState/SettingsState.swift
-      - path: App/ViewState/UsageState.swift
-      - path: App/ViewState/NewThreadState.swift
-      - path: App/ViewState/ProviderCopy.swift
-      - path: App/Model/LaunchArgument.swift
-      - path: App/Model/Hex.swift
+      - path: App/Model/Account/AccountController.swift
+      - path: App/Model/Account/GitHubLinker.swift
+      - path: App/Model/Account/ChatGPTSignIn.swift
+      - path: App/Model/Account/WebSignInSheet.swift
+      - path: App/Model/Account/LoopbackReceiver.swift
+      - path: App/ViewState/Account/GitHubState.swift
+      - path: App/ViewState/Account/ModelAccountsState.swift
+      - path: App/ViewState/Account/SecretsState.swift
+      - path: App/ViewState/Account/SettingsState.swift
+      - path: App/ViewState/Account/UsageState.swift
+      - path: App/ViewState/ThreadList/NewThreadState.swift
+      - path: App/ViewState/Account/ProviderCopy.swift
+      - path: App/Model/AppModel/LaunchArgument.swift
+      - path: App/Model/Text/Hex.swift
       - path: App/DesignSystem/Forms/Sending.swift
-      - path: App/Screens/Tasks/TaskStopping.swift
+      - path: App/ViewState/Tasks/TaskStopping.swift
     dependencies:
       - package: NanodeKit
         product: NanodeProto
