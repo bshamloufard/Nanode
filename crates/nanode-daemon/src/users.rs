@@ -28,8 +28,9 @@ pub const AGENT_USER_FILE: &str = "/etc/nanode/agent-user";
 /// `PATH` lookup by the root daemon could find a program the agent wrote.
 pub const SETPRIV: &str = "/usr/bin/setpriv";
 
-/// Where the daemon looks for the programs it starts itself. Only root-owned system directories: a
-/// root daemon must not pick up a program the agent wrote.
+/// Where the daemon looks for the programs it starts itself. Only
+/// root-owned system directories: a root daemon must not pick up a program
+/// the agent wrote.
 pub const SYSTEM_PATH: [&str; 6] = [
     "/usr/local/sbin",
     "/usr/local/bin",

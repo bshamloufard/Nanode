@@ -12,7 +12,7 @@ use super::commands::Cmd;
 use crate::gitsetup;
 use crate::harness::{self, Launch, Running};
 use crate::settings::Settings;
-use crate::users::Runner;
+use crate::users::{AGENT_PATH, Runner};
 
 impl Core {
     /// `PATH`, `HOME`, `LANG` and `TERM` for the agent's processes.
@@ -21,7 +21,7 @@ impl Core {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         env.push((
             "PATH".to_owned(),
-            var("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_owned()),
+            var("PATH").unwrap_or_else(|| AGENT_PATH.to_owned()),
         ));
         let home = agent_home(&self.runner, &self.settings);
         env.push(("HOME".to_owned(), home.to_string_lossy().into_owned()));

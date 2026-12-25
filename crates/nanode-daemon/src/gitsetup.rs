@@ -117,6 +117,27 @@ impl GitContext {
         self.run(cwd, args, QUESTION_TIMEOUT).await
     }
 
+    /// The branch checked out in `dir`.
+    pub async fn current_branch(&self, dir: &Path) -> Result<String, String> {
+        self.branch(dir, "HEAD", "refs/heads/").await
+    }
+
+    /// The remote's default branch, as the clone recorded it.
+    pub async fn default_branch(&self, dir: &Path) -> Option<String> {
+        self.branch(dir, "refs/remotes/origin/HEAD", "refs/remotes/origin/")
+            .await
+            .ok()
+    }
+
+    /// The branch that `pointer` names, one of those under `prefix`. Never
+    /// git's short name: that is `heads/<name>` where a tag has the name too.
+    async fn branch(&self, dir: &Path, pointer: &str, prefix: &str) -> Result<String, String> {
+        let full = self.output(dir, &["symbolic-ref", pointer]).await?;
+        full.strip_prefix(prefix)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{pointer} names {full}, which is no branch"))
+    }
+
     async fn run(&self, cwd: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
         let how = Capture::reading(SMALL_OUTPUT, limit);
         let out = process::capture(self.command(cwd).args(args), how)
@@ -279,6 +300,36 @@ fn shell_words(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Git's short name of a branch is another one where a tag has the same
+    /// name.
+    #[tokio::test]
+    async fn branches_are_named_in_full_beside_tags_of_the_same_name() {
+        let git = GitContext {
+            runner: Runner::new(None),
+            env: vec![
+                ("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned()),
+                ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ],
+        };
+        let dir = tempfile::tempdir().expect("tmp");
+        let dir = dir.path();
+        let run = async |args: &[&str]| git.output(dir, args).await.expect("git");
+        run(&["init", "--quiet", "--initial-branch", "v1"]).await;
+        let id = ["-c", "user.name=t", "-c", "user.email=t@nanode.test"];
+        let commit = ["commit", "--quiet", "--allow-empty", "-m", "one"];
+        run(&[id.as_slice(), &commit].concat()).await;
+        let main = "refs/remotes/origin/main";
+        run(&["update-ref", main, "HEAD"]).await;
+        run(&["symbolic-ref", "refs/remotes/origin/HEAD", main]).await;
+        run(&["tag", "v1"]).await;
+        run(&["tag", "origin/main"]).await;
+
+        assert_eq!(git.current_branch(dir).await.as_deref(), Ok("v1"));
+        assert_eq!(git.default_branch(dir).await.as_deref(), Some("main"));
+        run(&["checkout", "--quiet", "--detach"]).await;
+        assert!(git.current_branch(dir).await.is_err(), "none is checked out");
+    }
 
     fn t(src: Option<&str>, dst: Option<&str>) -> PushTarget {
         PushTarget {

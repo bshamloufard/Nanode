@@ -71,16 +71,6 @@ impl Core {
     }
 }
 
-/// The branch `origin/HEAD` names (the remote's default branch, recorded
-/// by the clone).
-pub(super) async fn default_branch(git: &GitContext, dir: &std::path::Path) -> Option<String> {
-    let full = git
-        .output(dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-        .await
-        .ok()?;
-    full.strip_prefix("origin/").map(str::to_owned)
-}
-
 /// The code the git proxy refuses a push of anything but a branch with.
 const REF_NOT_ALLOWED: &str = "ref_not_allowed";
 
@@ -99,11 +89,12 @@ async fn check_pushes(
              work to a branch."
         )
     };
-    let default = default_branch(git, dir)
+    let default = git
+        .default_branch(dir)
         .await
         .or_else(|| repo.base_branch.clone())
         .unwrap_or_else(|| "main".to_owned());
-    let current = git.output(dir, &["symbolic-ref", "--short", "HEAD"]).await.ok();
+    let current = git.current_branch(dir).await.ok();
     let mut used = Vec::new();
     for target in targets {
         if target.dst.as_deref() == Some(gitsetup::TAGS) {

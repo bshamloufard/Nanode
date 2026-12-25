@@ -14,7 +14,6 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use super::approvals::Waiter;
-use super::pushes::default_branch;
 use super::requests::Purpose;
 use super::{Core, Internal};
 use crate::gitsetup::{self, GitContext};
@@ -152,7 +151,7 @@ impl Core {
         tokio::spawn(async move {
             let head = match head {
                 Some(head) => head,
-                None => match git.output(&dir, &["symbolic-ref", "--short", "HEAD"]).await {
+                None => match git.current_branch(&dir).await {
                     Ok(branch) => branch,
                     Err(e) => {
                         let _ = reply.send(Err(ErrorInfo::new(
@@ -165,7 +164,8 @@ impl Core {
             };
             let base = match base {
                 Some(base) => base,
-                None => default_branch(&git, &dir)
+                None => git
+                    .default_branch(&dir)
                     .await
                     .unwrap_or_else(|| "main".to_owned()),
             };
