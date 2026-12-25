@@ -6,6 +6,8 @@
 //! dropped, so the text is what a program printed without the screen's
 //! controls.
 
+use nanode_proto::text::keep_tail;
+
 /// The OSC number of a mark.
 const OSC: &[u8] = b"6973;";
 
@@ -80,33 +82,38 @@ impl Parser {
     }
 
     /// Reads `bytes` and appends what they hold to `out`.
-    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Piece>) {
-        for &b in bytes {
-            self.byte(b, out);
+    pub fn feed(&mut self, mut bytes: &[u8], out: &mut Vec<Piece>) {
+        while let Some(&b) = bytes.first() {
+            let plain = match self.state {
+                State::Normal => bytes.iter().position(|b| matches!(b, 0x1b | b'\r' | 0x07)),
+                _ => Some(0),
+            };
+            let (run, rest) = bytes.split_at(plain.unwrap_or(bytes.len()));
+            if run.is_empty() {
+                self.byte(b, out);
+                bytes = &bytes[1..];
+                continue;
+            }
+            if std::mem::take(&mut self.cr) && b != b'\n' {
+                text(out, b"\r");
+            }
+            text(out, run);
+            bytes = rest;
         }
     }
 
+    /// One byte that is not plain text.
     fn byte(&mut self, b: u8, out: &mut Vec<Piece>) {
         match self.state {
             State::Normal => match b {
                 0x1b => self.state = State::Esc,
                 b'\r' => {
                     if self.cr {
-                        text(out, b'\r');
+                        text(out, b"\r");
                     }
                     self.cr = true;
                 }
-                b'\n' => {
-                    self.cr = false;
-                    text(out, b'\n');
-                }
-                0x07 => {}
-                _ => {
-                    if std::mem::take(&mut self.cr) {
-                        text(out, b'\r');
-                    }
-                    text(out, b);
-                }
+                _ => {}
             },
             State::Esc => self.after_esc(b),
             // An ESC starts a new sequence, as in a terminal: output cut
@@ -234,11 +241,11 @@ fn parse_mark(rest: &str) -> Option<Mark> {
     }
 }
 
-fn text(out: &mut Vec<Piece>, b: u8) {
+fn text(out: &mut Vec<Piece>, bytes: &[u8]) {
     if let Some(Piece::Text(t)) = out.last_mut() {
-        t.push(b);
+        t.extend_from_slice(bytes);
     } else {
-        out.push(Piece::Text(vec![b]));
+        out.push(Piece::Text(bytes.to_vec()));
     }
 }
 
@@ -251,9 +258,13 @@ pub struct Utf8 {
 
 impl Utf8 {
     pub fn push(&mut self, bytes: &[u8]) -> String {
-        self.pending.extend_from_slice(bytes);
-        let mut out = String::new();
-        let mut rest: &[u8] = &self.pending;
+        let mut joined = std::mem::take(&mut self.pending);
+        let mut rest = bytes;
+        if !joined.is_empty() {
+            joined.extend_from_slice(bytes);
+            rest = &joined;
+        }
+        let mut out = String::with_capacity(rest.len());
         loop {
             match std::str::from_utf8(rest) {
                 Ok(s) => {
@@ -309,20 +320,10 @@ impl Tail {
     pub fn push(&mut self, s: &str) {
         self.total += s.len() as u64;
         self.text.push_str(s);
+        // Not at every push: each cut moves all that is kept.
         if self.text.len() > self.limit * 2 {
-            self.cut();
+            keep_tail(&mut self.text, self.limit);
         }
-    }
-
-    fn cut(&mut self) {
-        if self.text.len() <= self.limit {
-            return;
-        }
-        let mut from = self.text.len() - self.limit;
-        while !self.text.is_char_boundary(from) {
-            from += 1;
-        }
-        self.text.drain(..from);
     }
 
     /// The kept text, for a test.
@@ -338,7 +339,7 @@ impl Tail {
 
     /// The kept text and whether anything was cut from its front.
     pub fn take(&mut self) -> (String, bool) {
-        self.cut();
+        keep_tail(&mut self.text, self.limit);
         let text = std::mem::take(&mut self.text);
         let truncated = (text.len() as u64) < self.total;
         (text, truncated)

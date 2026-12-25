@@ -4,18 +4,16 @@
 //! user. Input marks, `restore.done` and the recipe are the core's.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use nanode_proto::Secret;
-use nanode_proto::capsule::{BlobRef, Manifest, OmittedReason};
+use nanode_proto::capsule::{BlobRef, Manifest, OmittedReason, RepoPart};
 
 use super::agentop::{Input, Op, Output};
 use super::archive::{UnpackReport, UnpackRequest};
-use super::{Ctx, git, transfer};
-
-/// The largest session file taken from a capsule.
-const MAX_SESSION_BYTES: u64 = 512 * 1024 * 1024;
+use super::nesting::is_under;
+use super::session::{rewrite_cwd, session_from};
+use super::{Ctx, git, rebuild, transfer};
 
 /// What a restore brought back, and what it could not.
 #[derive(Clone, Debug, Default)]
@@ -70,10 +68,11 @@ pub async fn restore(
         clear_leftovers(ctx).await?;
     }
     let dir = download_dir(ctx);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir(&dir).map_err(|e| format!("preparing {}: {e}", dir.display()))?;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    let made = tokio::fs::create_dir(&dir).await;
+    made.map_err(|e| format!("preparing {}: {e}", dir.display()))?;
     let result = restore_in(ctx, manifest, urls, &dir, pi_cwd, client).await;
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = tokio::fs::remove_dir_all(&dir).await;
     result
 }
 
@@ -91,19 +90,9 @@ async fn clear_leftovers(ctx: &Ctx) -> Result<(), String> {
             .await
             .map_err(|e| format!("clearing {}: {e:#}", dir.display()))?;
     }
-    ctx.git
-        .op(
-            Op::Write {
-                path: ctx.notes.clone(),
-                mode: 0o600,
-                in_place: true,
-            },
-            Input::Bytes(Vec::new()),
-            Output::Bytes(0),
-        )
+    write_file(ctx, &ctx.notes, true, Input::Bytes(Vec::new()))
         .await
-        .map_err(|e| format!("clearing the notes: {e:#}"))?;
-    Ok(())
+        .map_err(|e| format!("clearing the notes: {e}"))
 }
 
 async fn restore_in(
@@ -114,139 +103,43 @@ async fn restore_in(
     pi_cwd: impl Fn() -> PathBuf,
     client: &reqwest::Client,
 ) -> Result<Restored, String> {
-    // 1. Every blob, checked.
-    let mut sizes: BTreeMap<BlobRef, u64> = BTreeMap::new();
-    let parts = [
-        Some(&manifest.harness.session),
-        manifest.notes.as_ref(),
-        manifest.env.setup_script.as_ref(),
-    ];
-    for part in parts.into_iter().flatten() {
-        sizes.insert(part.blob.clone(), part.bytes);
-    }
-    for repo in &manifest.repos {
-        sizes.insert(repo.bundle.blob.clone(), repo.bundle.bytes);
-        if let Some(u) = &repo.untracked {
-            sizes.insert(u.blob.clone(), u.bytes);
-        }
-    }
-    if let Some(l) = &manifest.loose_files {
-        sizes.insert(l.blob.clone(), l.bytes);
-    }
-    let downloads = sizes.iter().map(|(blob, bytes)| async move {
-        let url = urls
-            .get(blob)
-            .ok_or_else(|| format!("no download URL for {blob}"))?;
-        let out = dir.join(blob.digest().as_str());
-        transfer::download(client, url.expose(), &out, blob.digest(), *bytes)
-            .await
-            .map_err(|e| format!("downloading {blob}: {e}"))
-    });
-    transfer::a_few_at_once(downloads).await?;
-    let file = |blob: &BlobRef| dir.join(blob.digest().as_str());
-    let op = |op: Op, input: Input| ctx.git.op(op, input, Output::Bytes(0));
-    let mut restored = Restored::default();
-
-    // 2. The repositories, each before those inside it.
-    let mut warnings = Vec::new();
+    let blobs = Downloads { dir };
+    // 1 and 2. The blobs, and meanwhile the repositories that lie in no
+    // other: a clone asks the remote, and needs none of the blobs. Then all
+    // are filled, each before those inside it.
     let mut repos: Vec<_> = manifest.repos.iter().collect();
     repos.sort_by(|a, b| a.path.cmp(&b.path));
+    let (inside, outer): (Vec<&RepoPart>, Vec<&RepoPart>) = repos
+        .iter()
+        .copied()
+        .partition(|repo| repos.iter().any(|other| is_under(&repo.path, &other.path)));
+    tokio::try_join!(blobs.fetch(manifest, urls, client), make_all(ctx, &outer))?;
+    let mut warnings = Vec::new();
     for repo in repos {
-        let to = git::ToRestore {
-            path: repo.path.clone(),
-            remote: repo.remote.clone(),
-            base_commit: repo.base_commit.clone(),
-            branch: repo.branch.clone(),
-            head_commit: repo.head_commit.clone(),
-            wip_index_commit: repo.wip_index_commit.clone(),
-            wip_worktree_commit: repo.wip_worktree_commit.clone(),
-        };
-        let reachable = ctx.thread_repo.as_ref().map(|t| t.remote.as_str());
-        let repo_dir = git::restore(&ctx.git, &ctx.workspace, &to, &file(&repo.bundle.blob), reachable)
-            .await
-            .map_err(|e| format!("restoring {}: {e}", repo.path))?;
-        for w in &repo.warnings {
-            warnings.push(format!("{}: {w}", repo.path));
+        if inside.contains(&repo) {
+            make_all(ctx, &[repo]).await?;
         }
-        if let Some(untracked) = &repo.untracked {
-            let done = op(
-                Op::Unpack(UnpackRequest {
-                    root: repo_dir,
-                    refuse: Vec::new(),
-                }),
-                Input::File(file(&untracked.blob)),
-            )
-            .await
-            .map_err(|e| format!("unpacking the untracked files of {}: {e:#}", repo.path))?;
-            let report: UnpackReport =
-                serde_json::from_value(done.answer).map_err(|e| format!("an unpack report: {e}"))?;
-            for r in report.refused {
-                warnings.push(format!("{}: {r}", repo.path));
-            }
-        }
+        fill(ctx, repo, &blobs, &mut warnings).await?;
     }
 
     // 3. The loose files, never into a repository.
     if let Some(loose) = &manifest.loose_files {
-        let done = op(
-            Op::Unpack(UnpackRequest {
-                root: ctx.workspace.clone(),
-                refuse: manifest.repos.iter().map(|r| r.path.clone()).collect(),
-            }),
-            Input::File(file(&loose.blob)),
-        )
-        .await
-        .map_err(|e| format!("unpacking the loose files: {e:#}"))?;
-        let report: UnpackReport =
-            serde_json::from_value(done.answer).map_err(|e| format!("an unpack report: {e}"))?;
-        warnings.extend(report.refused);
+        let refuse = manifest.repos.iter().map(|r| r.path.clone()).collect();
+        let refused = unpack(ctx, &ctx.workspace, refuse, &blobs.file(&loose.blob))
+            .await
+            .map_err(|e| format!("unpacking the loose files: {e}"))?;
+        warnings.extend(refused);
     }
 
     // 4. The notes, into the file set-up made, and the session.
     if let Some(notes) = &manifest.notes {
-        op(
-            Op::Write {
-                path: ctx.notes.clone(),
-                mode: 0o600,
-                in_place: true,
-            },
-            Input::File(file(&notes.blob)),
-        )
-        .await
-        .map_err(|e| format!("restoring the notes: {e:#}"))?;
-    }
-    let blob = file(&manifest.harness.session.blob);
-    let (name, log) = tokio::task::spawn_blocking(move || session_from(&blob))
-        .await
-        .map_err(|e| format!("the session blob: {e}"))??;
-    let cwd = pi_cwd();
-    let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
-    let (path, log) = if ctx.harness == nanode_proto::Harness::ClaudeCode {
-        // Claude Code is resumed from the transcript's path: it goes in
-        // the project directory of the directory it runs in.
-        let dir = ctx.sessions_dir.join(crate::claude::project_name(&cwd));
-        op(Op::MakeDir { path: dir.clone() }, Input::None)
+        let notes = Input::File(blobs.file(&notes.blob));
+        write_file(ctx, &ctx.notes, true, notes)
             .await
-            .map_err(|e| format!("restoring the session: {e:#}"))?;
-        (dir.join(&name), log)
-    } else {
-        // Pi resumes a session whose header names its directory.
-        (ctx.sessions_dir.join(&name), rewrite_cwd(&log, &cwd)?)
-    };
-    op(
-        Op::Write {
-            path,
-            mode: 0o600,
-            in_place: false,
-        },
-        Input::Bytes(log),
-    )
-    .await
-    .map_err(|e| format!("restoring the session: {e:#}"))?;
-
-    if let Some(script) = &manifest.env.setup_script {
-        restored.setup_script = std::fs::read(file(&script.blob)).ok();
+            .map_err(|e| format!("restoring the notes: {e}"))?;
     }
+    restore_session(ctx, blobs.file(&manifest.harness.session.blob), pi_cwd()).await?;
+
     // What the writer had to leave out whole is said, not only listed.
     for o in &manifest.omitted {
         if matches!(o.reason, OmittedReason::NotCaptured | OmittedReason::NestedRepo) {
@@ -254,82 +147,148 @@ async fn restore_in(
             warnings.push(format!("{}: not in the capsule: {why}", o.path));
         }
     }
-    restored.warnings = warnings;
-    restored.secret_files = manifest
+    let setup_script = match &manifest.env.setup_script {
+        Some(script) => tokio::fs::read(blobs.file(&script.blob)).await.ok(),
+        None => None,
+    };
+    let secret_files = manifest
         .omitted
         .iter()
         .filter(|o| o.reason == OmittedReason::SecretFile)
         .map(|o| o.path.clone())
         .collect();
-    Ok(restored)
+    Ok(Restored {
+        warnings,
+        secret_files,
+        setup_script,
+    })
 }
 
-/// The session file in a session blob: its name and bytes. The blob is
-/// root's own download; nothing of it is written anywhere by root. Blocking.
-pub fn session_from(path: &Path) -> Result<(String, Vec<u8>), String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("opening the session blob: {e}"))?;
-    let decoder = zstd::stream::Decoder::new(file).map_err(|e| format!("the session blob: {e}"))?;
-    let mut archive = tar::Archive::new(decoder);
-    let entries = archive.entries().map_err(|e| format!("the session blob: {e}"))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|e| format!("the session blob: {e}"))?;
-        if entry.header().entry_type() != tar::EntryType::Regular {
-            continue;
-        }
-        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-        let plain =
-            !name.is_empty() && !name.contains('/') && !name.starts_with('.') && name.ends_with(".jsonl");
-        if !plain {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        (&mut entry)
-            .take(MAX_SESSION_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("the session blob: {e}"))?;
-        if bytes.len() as u64 > MAX_SESSION_BYTES {
-            return Err("the session is too large".to_owned());
-        }
-        return Ok((name, bytes));
-    }
-    Err("the session blob holds no session file".to_owned())
+/// The blobs of a capsule in root's directory, each under its digest.
+struct Downloads<'a> {
+    dir: &'a Path,
 }
 
-/// The session with its header's `cwd` set to `cwd` (harness-pi.md,
-/// Launch): Pi resumes only a session whose header names the directory it
-/// starts in. An empty log stays empty.
-pub fn rewrite_cwd(log: &[u8], cwd: &Path) -> Result<Vec<u8>, String> {
-    if log.is_empty() {
-        return Ok(Vec::new());
+impl Downloads<'_> {
+    fn file(&self, blob: &BlobRef) -> PathBuf {
+        self.dir.join(blob.digest().as_str())
     }
-    let end = log.iter().position(|b| *b == b'\n').unwrap_or(log.len());
-    let mut header: serde_json::Value =
-        serde_json::from_slice(&log[..end]).map_err(|e| format!("the session header does not parse: {e}"))?;
-    if header["type"] != "session" {
-        return Err("the session has no header".to_owned());
+
+    /// Downloads every blob the manifest names and checks it.
+    async fn fetch(
+        &self,
+        manifest: &Manifest,
+        urls: &BTreeMap<BlobRef, Secret>,
+        client: &reqwest::Client,
+    ) -> Result<(), String> {
+        let mut sizes: BTreeMap<&BlobRef, u64> = BTreeMap::new();
+        let env = &manifest.env;
+        let single = [
+            Some(&manifest.harness.session),
+            manifest.notes.as_ref(),
+            env.setup_script.as_ref(),
+        ];
+        let bundles = manifest.repos.iter().map(|repo| &repo.bundle);
+        for part in single.into_iter().flatten().chain(bundles) {
+            sizes.insert(&part.blob, part.bytes);
+        }
+        let untracked = manifest.repos.iter().filter_map(|repo| repo.untracked.as_ref());
+        for part in untracked.chain(&manifest.loose_files) {
+            sizes.insert(&part.blob, part.bytes);
+        }
+        let downloads = sizes.into_iter().map(|(blob, bytes)| async move {
+            let url = urls
+                .get(blob)
+                .ok_or_else(|| format!("no download URL for {blob}"))?;
+            transfer::download(client, url.expose(), &self.file(blob), blob.digest(), bytes)
+                .await
+                .map_err(|e| format!("downloading {blob}: {e}"))
+        });
+        transfer::a_few_at_once(downloads).await
     }
-    header["cwd"] = serde_json::Value::String(cwd.to_string_lossy().into_owned());
-    let mut out = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
-    out.extend_from_slice(&log[end..]);
-    Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_header_cwd_is_rewritten_and_the_rest_kept() {
-        let log =
-            b"{\"type\":\"session\",\"version\":3,\"id\":\"t\",\"cwd\":\"/old\"}\n{\"type\":\"message\"}\n";
-        let out = rewrite_cwd(log, Path::new("/new/place")).expect("rewrite");
-        let text = String::from_utf8(out).expect("utf-8");
-        let mut lines = text.lines();
-        let header: serde_json::Value = serde_json::from_str(lines.next().expect("header")).expect("json");
-        assert_eq!(header["cwd"], "/new/place");
-        assert_eq!(header["id"], "t");
-        assert_eq!(lines.next(), Some("{\"type\":\"message\"}"));
-        assert!(text.ends_with('\n'));
-        assert!(rewrite_cwd(b"{\"type\":\"message\"}\n", Path::new("/x")).is_err());
+/// Makes repositories, one after another, with no files yet (Restoring step
+/// 2.1).
+async fn make_all(ctx: &Ctx, repos: &[&RepoPart]) -> Result<(), String> {
+    let reachable = ctx.thread_repo.as_ref().map(|t| t.remote.as_str());
+    for repo in repos {
+        rebuild::make(&ctx.git, &ctx.workspace, repo, reachable)
+            .await
+            .map_err(|e| format!("restoring {}: {e}", repo.path))?;
     }
+    Ok(())
+}
+
+/// Fills a repository that was made, its untracked files included (Restoring
+/// steps 2.2 to 2.7).
+async fn fill(
+    ctx: &Ctx,
+    repo: &RepoPart,
+    blobs: &Downloads<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    rebuild::fill(&ctx.git, &ctx.workspace, repo, &blobs.file(&repo.bundle.blob))
+        .await
+        .map_err(|e| format!("restoring {}: {e}", repo.path))?;
+    warnings.extend(repo.warnings.iter().map(|w| format!("{}: {w}", repo.path)));
+    if let Some(untracked) = &repo.untracked {
+        let root = ctx.workspace.join(&repo.path);
+        let refused = unpack(ctx, &root, Vec::new(), &blobs.file(&untracked.blob))
+            .await
+            .map_err(|e| format!("unpacking the untracked files of {}: {e}", repo.path))?;
+        warnings.extend(refused.iter().map(|r| format!("{}: {r}", repo.path)));
+    }
+    Ok(())
+}
+
+/// The session log, where the harness that starts in `cwd` finds it.
+async fn restore_session(ctx: &Ctx, blob: PathBuf, cwd: PathBuf) -> Result<(), String> {
+    let (read, cwd) = tokio::task::spawn_blocking(move || {
+        let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+        (session_from(&blob), cwd)
+    })
+    .await
+    .map_err(|e| format!("the session blob: {e}"))?;
+    let (name, log) = read?;
+    let (path, log) = if ctx.harness == nanode_proto::Harness::ClaudeCode {
+        // Claude Code is resumed from the transcript's path: it goes in
+        // the project directory of the directory it runs in.
+        let dir = ctx.sessions_dir.join(crate::claude::project_name(&cwd));
+        ctx.git
+            .ask(Op::MakeDir { path: dir.clone() })
+            .await
+            .map_err(|e| format!("restoring the session: {e:#}"))?;
+        (dir.join(&name), log)
+    } else {
+        // Pi resumes a session whose header names its directory.
+        (ctx.sessions_dir.join(&name), rewrite_cwd(&log, &cwd)?)
+    };
+    write_file(ctx, &path, false, Input::Bytes(log))
+        .await
+        .map_err(|e| format!("restoring the session: {e}"))
+}
+
+/// Writes a private file of the agent's.
+async fn write_file(ctx: &Ctx, path: &Path, in_place: bool, input: Input) -> Result<(), String> {
+    let write = Op::Write {
+        path: path.to_owned(),
+        mode: 0o600,
+        in_place,
+    };
+    let written = ctx.git.op(write, input, Output::Bytes(0)).await;
+    written.map(drop).map_err(|e| format!("{e:#}"))
+}
+
+/// Unpacks an archive into `root`, never under the paths in `refuse`; the
+/// entries refused, with the reasons.
+async fn unpack(ctx: &Ctx, root: &Path, refuse: Vec<String>, archive: &Path) -> Result<Vec<String>, String> {
+    let request = UnpackRequest {
+        root: root.to_owned(),
+        refuse,
+    };
+    let archive = Input::File(archive.to_owned());
+    let done = ctx.git.op(Op::Unpack(request), archive, Output::Bytes(0)).await;
+    let report = done.and_then(|done| done.answer::<UnpackReport>());
+    report.map(|r| r.refused).map_err(|e| format!("{e:#}"))
 }

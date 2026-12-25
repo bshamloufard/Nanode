@@ -1,4 +1,4 @@
-//! The screen tools' methods on the local socket (`docs/specs/p5-tools.md`):
+//! The screen tools' methods on the local socket:
 //! `browser.*`, `screen.*` and `record.*`. Each call runs in a task of its
 //! own, off the core's loop; the core only hands it over ([`serves`],
 //! [`Tools::call`]).
@@ -270,7 +270,7 @@ impl Tools {
                 let shot = screen::screenshot(&inner.runner, &inner.cwd, &screen)
                     .await
                     .map_err(|e| ErrorInfo::new(codes::DESKTOP_UNAVAILABLE, e))?;
-                let said = if shot.scale > 1.0 {
+                let mut said = if shot.scale > 1.0 {
                     format!(
                         "The screen, {}×{} pixels, shrunk from {}×{} (each pixel here is {:.3} on the display). \
                          Give the screen tools coordinates in this image; they are scaled for you.",
@@ -283,7 +283,6 @@ impl Tools {
                         shot.width, shot.height
                     )
                 };
-                let mut said = said;
                 self.share(params, "Screenshot", &shot.png, &mut said).await;
                 Ok(image(said, &shot.png, shot.width, shot.height))
             }

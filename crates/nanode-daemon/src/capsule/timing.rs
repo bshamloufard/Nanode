@@ -1,6 +1,6 @@
 //! How long a capsule takes: of a workspace nothing changed in, of one
-//! where a few files changed, and its restore. An ignored test that prints
-//! its numbers:
+//! where a few files changed, and its restore; and how long the git commands
+//! of one repository take. An ignored test that prints its numbers:
 //!
 //! `cargo test --release -p nanode-daemon capsule::timing -- --ignored --nocapture`
 //!
@@ -12,8 +12,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::Last;
 use super::tests::{Cloud, World};
+use super::{Last, capture};
 
 /// How long the git remote takes to answer.
 const REMOTE_WAIT: &str = "0.3";
@@ -34,7 +34,7 @@ fn script(path: &Path, text: &str) {
 
 /// A thread's workspace: a clone of 2,000 files with work in it, 40 MB of
 /// untracked files that do not compress, and a session of 20 MB.
-fn workspace() -> World {
+pub fn workspace() -> World {
     let mut world = World::new();
     world.ctx.file_cap = super::DEFAULT_FILE_CAP;
     world.ctx.total_cap = super::DEFAULT_TOTAL_CAP;
@@ -120,6 +120,20 @@ async fn a_capsule_unchanged_changed_and_restored() {
     }
     println!("capsule: unchanged takes {:.0} ms", median(unchanged));
 
+    // What of that is the repository's: its git commands, with no remote to
+    // wait for.
+    let mut captured = Vec::new();
+    for _ in 0..ROUNDS {
+        let started = Instant::now();
+        let web = capture::capture(&world.ctx.git, &world.ctx.workspace, "web", None, None).await;
+        captured.push(started.elapsed());
+        web.expect("captured");
+    }
+    println!(
+        "capsule: one repository's commands take {:.0} ms",
+        median(captured)
+    );
+
     let mut changed = Vec::new();
     for round in 0..ROUNDS {
         world.sh(
@@ -134,6 +148,11 @@ async fn a_capsule_unchanged_changed_and_restored() {
     }
     println!("capsule: changed takes {:.0} ms", median(changed));
 
+    // The remote answers late to a restore's clone as well, for which git has
+    // no setting.
+    let late =
+        format!("case \" $* \" in *\" clone \"*) sleep {REMOTE_WAIT};; esac\nexec /usr/bin/git \"$@\"");
+    script(&world.root.join("bin/git"), &late);
     let mut restored = Vec::new();
     for _ in 0..ROUNDS {
         world.sh(".", "rm -rf ws; mkdir ws; rm -f home/pi-sessions/*");

@@ -1,7 +1,11 @@
 //! Unit tests of the terminals' bookkeeping. Shells, attaches, marks and
 //! `bash.run` against the real daemon are in `tests/terminals.rs`.
 
+use nanode_proto::daemon::{ControlCall, ControlRequest, DaemonToControl, TermDetach, TermOpen};
+
+use super::terminal::MAX_QUEUED_INPUT;
 use super::*;
+use crate::sync::Budget;
 
 #[tokio::test]
 async fn the_budget_waits_for_room_and_an_ended_connection_never_blocks() {
@@ -142,7 +146,7 @@ fn test_user(test: &str) -> Result<Option<crate::users::AgentUser>, String> {
 }
 
 /// Terminals in a directory of their own, for the agent's commands.
-fn agent_terminals(test: &str) -> Option<(tempfile::TempDir, Terminals)> {
+pub fn agent_terminals(test: &str) -> Option<(tempfile::TempDir, Terminals)> {
     use std::os::unix::fs::PermissionsExt;
     let user = match test_user(test) {
         Ok(user) => user,
@@ -177,9 +181,9 @@ fn agent_terminals(test: &str) -> Option<(tempfile::TempDir, Terminals)> {
 
 /// Runs `command` as `bash.run` would; fails the test when it takes more
 /// than a minute.
-async fn run(terms: &Terminals, command: &str, timeout_secs: Option<f64>) -> agent::RunResult {
+pub async fn run(terms: &Terminals, command: &str, timeout_secs: Option<f64>) -> agent::RunResult {
     // Nobody reads the deltas, so nobody holds the command up.
-    let (deltas, _) = agent::deltas();
+    let (deltas, _) = agent::output::deltas();
     let (_cancel, cancel) = tokio::sync::watch::channel(false);
     let params = agent::RunParams {
         command: command.to_owned(),
@@ -237,7 +241,7 @@ async fn an_open_of_a_terminal_that_ended_meanwhile_answers_terminal_not_found()
     let (term, _) = terms.create_user(80, 24).expect("u1");
     // Its prompt is in the scrollback, so an open waits for room for it.
     tokio::time::timeout(Duration::from_secs(15), async {
-        while term.scrollback().is_empty() {
+        while lock(&term.data).scrollback.is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })

@@ -1,6 +1,6 @@
 //! The desktop: a virtual display, a window manager and a VNC server with a
-//! web port, started on demand as the agent user
-//! (`docs/specs/p5-desktop.md`, daemon-protocol.md `desktop.*`).
+//! web port, started on demand as the agent user (daemon-protocol.md
+//! `desktop.*`).
 //!
 //! # The seam
 //!
@@ -48,6 +48,8 @@
 //! agent whenever the desktop stops.
 
 mod bridge;
+mod input;
+mod parts;
 mod rfb;
 mod session;
 mod setup;
@@ -58,14 +60,17 @@ use std::time::{Duration, Instant};
 
 use nanode_proto::events::DesktopState;
 use nanode_proto::{ControlHolder, DesktopInfo, Secret};
+use tokio::process::Command;
 use tokio::sync::watch;
 
 pub use bridge::command as bridge_command;
-pub use setup::{Setup, find_program};
+pub use input::{Button, Input};
+pub use setup::Setup;
 
 use crate::process::{self, Capture, SMALL_OUTPUT, Stdout};
 use crate::sync::lock;
-use crate::users::Runner;
+use crate::users::{AGENT_PATH, Runner};
+use input::xdotool_args;
 use session::Session;
 
 /// The screen size when `desktop.start` names none.
@@ -138,42 +143,6 @@ impl std::fmt::Display for DesktopError {
 }
 
 impl std::error::Error for DesktopError {}
-
-/// A mouse button.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Button {
-    Left,
-    Middle,
-    Right,
-}
-
-/// One input from the agent, in display pixels.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Input {
-    /// Move the pointer.
-    Move { x: i32, y: i32 },
-    /// Press and release `button` at a point, `count` times.
-    Click {
-        x: i32,
-        y: i32,
-        button: Button,
-        count: u8,
-    },
-    /// Press `button` at `from`, move to `to`, release.
-    Drag {
-        from: (i32, i32),
-        to: (i32, i32),
-        button: Button,
-    },
-    /// Type text as key presses.
-    Type { text: String },
-    /// Press a key or a chord, in X keysym names joined by `+`
-    /// (`Return`, `ctrl+a`, `shift+Tab`).
-    Key { keys: String },
-    /// Scroll at a point: positive `dy` is down, positive `dx` is right, in
-    /// wheel steps.
-    Scroll { x: i32, y: i32, dx: i32, dy: i32 },
-}
 
 /// Told of every start, stop and change of hands, as the `desktop.state`
 /// event the daemon appends.
@@ -466,14 +435,8 @@ impl Desktop {
         let Some(screen) = screen else {
             return Err(DesktopError::Unavailable("the desktop is not running".to_owned()));
         };
-        let program = match &self.inner.setup {
-            Ok(setup) => setup.xdotool.clone(),
-            Err(_) => PathBuf::from("xdotool"),
-        };
-        let mut cmd = self.inner.runner.command(&program, &self.inner.cwd);
-        cmd.env("DISPLAY", &screen.display)
-            .env("PATH", setup::CHILD_PATH)
-            .args(xdotool_args(&input));
+        let mut cmd = self.client(&screen, "xdotool", |setup| &setup.xdotool, &self.inner.cwd);
+        cmd.args(xdotool_args(&input));
         let how = Capture {
             limit: INPUT_TIMEOUT,
             input: None,
@@ -497,19 +460,24 @@ impl Desktop {
         let Some(screen) = self.screen() else {
             return false;
         };
-        let program = match &self.inner.setup {
-            Ok(setup) => setup.xprop.clone(),
-            Err(_) => PathBuf::from("xprop"),
-        };
         // From `/`, as the desktop's own parts run: the workspace may be
         // gone, and a check that cannot start says nothing.
-        let mut cmd = self.inner.runner.command(&program, Path::new("/"));
-        cmd.env("DISPLAY", &screen.display)
-            .env("PATH", setup::CHILD_PATH)
-            .args(["-root", "_NET_CLIENT_LIST"]);
+        let mut cmd = self.client(&screen, "xprop", |setup| &setup.xprop, Path::new("/"));
+        cmd.args(["-root", "_NET_CLIENT_LIST"]);
         let how = Capture::reading(SMALL_OUTPUT, Duration::from_secs(5));
         let out = process::capture(&mut cmd, how).await;
         out.is_ok_and(|out| out.ok() && lists_no_window(&out.text()))
+    }
+
+    /// A program that talks to the running display, as the agent user: the
+    /// one `found`, or `name` when nothing was looked for
+    /// ([`Desktop::attached`]).
+    fn client(&self, screen: &Screen, name: &str, found: impl Fn(&Setup) -> &PathBuf, cwd: &Path) -> Command {
+        let setup = self.inner.setup.as_ref().ok();
+        let program = setup.map_or(Path::new(name), |setup| found(setup));
+        let mut cmd = self.inner.runner.command(program, cwd);
+        cmd.env("DISPLAY", &screen.display).env("PATH", AGENT_PATH);
+        cmd
     }
 
     /// The running desktop's screen, if any.
@@ -624,60 +592,7 @@ pub fn check_size(width: Option<u32>, height: Option<u32>) -> Result<Option<(u32
     }
 }
 
-fn button_number(button: Button) -> &'static str {
-    match button {
-        Button::Left => "1",
-        Button::Middle => "2",
-        Button::Right => "3",
-    }
-}
-
-/// The `xdotool` arguments for one input.
-fn xdotool_args(input: &Input) -> Vec<String> {
-    let s = |v: &str| v.to_owned();
-    match input {
-        Input::Move { x, y } => vec![s("mousemove"), x.to_string(), y.to_string()],
-        Input::Click { x, y, button, count } => vec![
-            s("mousemove"),
-            x.to_string(),
-            y.to_string(),
-            s("click"),
-            s("--repeat"),
-            (*count).max(1).to_string(),
-            s(button_number(*button)),
-        ],
-        Input::Drag { from, to, button } => vec![
-            s("mousemove"),
-            from.0.to_string(),
-            from.1.to_string(),
-            s("mousedown"),
-            s(button_number(*button)),
-            s("mousemove"),
-            to.0.to_string(),
-            to.1.to_string(),
-            s("mouseup"),
-            s(button_number(*button)),
-        ],
-        // `--` so that text starting with a dash is not read as an option.
-        Input::Type { text } => vec![s("type"), s("--delay"), s("12"), s("--"), text.clone()],
-        Input::Key { keys } => vec![s("key"), s("--"), keys.clone()],
-        Input::Scroll { x, y, dx, dy } => {
-            let mut args = vec![s("mousemove"), x.to_string(), y.to_string()];
-            // Wheel buttons: 4 up, 5 down, 6 left, 7 right.
-            for (steps, back, forward) in [(*dy, "4", "5"), (*dx, "6", "7")] {
-                if steps != 0 {
-                    args.extend([
-                        s("click"),
-                        s("--repeat"),
-                        steps.unsigned_abs().to_string(),
-                        s(if steps < 0 { back } else { forward }),
-                    ]);
-                }
-            }
-            args
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timing;

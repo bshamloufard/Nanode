@@ -48,8 +48,10 @@ fn fail<T>(why: impl Into<String>) -> Result<T, RfbError> {
     Err(RfbError(why.into()))
 }
 
-/// Opens both sides, then relays bytes until either side ends.
-pub async fn relay<V, S>(viewer: &mut V, server: &mut S, password: &[u8]) -> Result<(), RfbError>
+/// Opens both sides. From here on (ClientInit, ServerInit and every
+/// message) the bytes pass unchanged. Input from a viewer is accepted or
+/// ignored by the VNC server itself, by who holds control.
+pub async fn open<V, S>(viewer: &mut V, server: &mut S, password: &[u8]) -> Result<(), RfbError>
 where
     V: AsyncRead + AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
@@ -59,12 +61,7 @@ where
         .map_err(|_| RfbError("the VNC server did not finish its opening".into()))??;
     tokio::time::timeout(OPENING_TIMEOUT, accept_viewer(viewer))
         .await
-        .map_err(|_| RfbError("the viewer did not finish its opening".into()))??;
-    // From here on (ClientInit, ServerInit and every message) the bytes
-    // pass unchanged. Input from a viewer is accepted or ignored by the
-    // VNC server itself, by who holds control.
-    tokio::io::copy_bidirectional(viewer, server).await?;
-    Ok(())
+        .map_err(|_| RfbError("the viewer did not finish its opening".into()))?
 }
 
 /// The client side of the opening, with the VNC server: version 3.8 and
@@ -272,43 +269,5 @@ mod tests {
             assert_eq!(got, expect, "{}", String::from_utf8_lossy(version));
             accept.await.unwrap().expect("accepted");
         }
-    }
-
-    /// After both openings the bytes pass through unchanged, both ways.
-    #[tokio::test]
-    async fn after_the_openings_bytes_pass_unchanged() {
-        let (mut bridge_viewer, mut viewer) = tokio::io::duplex(1024);
-        let (mut bridge_server, theirs) = tokio::io::duplex(1024);
-        let server = tokio::spawn(async move {
-            let mut s = theirs;
-            // The fake server's opening, then a ServerInit-like reply.
-            s.write_all(b"RFB 003.008\n").await.unwrap();
-            let mut v = [0u8; 12];
-            s.read_exact(&mut v).await.unwrap();
-            s.write_all(&[1, SECURITY_VNC]).await.unwrap();
-            s.read_u8().await.unwrap();
-            s.write_all(&[0u8; 16]).await.unwrap();
-            let mut answer = [0u8; 16];
-            s.read_exact(&mut answer).await.unwrap();
-            s.write_all(&0u32.to_be_bytes()).await.unwrap();
-            let shared = s.read_u8().await.unwrap();
-            s.write_all(b"server-init").await.unwrap();
-            shared
-        });
-        let relay = tokio::spawn(async move { relay(&mut bridge_viewer, &mut bridge_server, b"x").await });
-        let mut greeting = [0u8; 12];
-        viewer.read_exact(&mut greeting).await.unwrap();
-        viewer.write_all(b"RFB 003.008\n").await.unwrap();
-        let mut types = [0u8; 2];
-        viewer.read_exact(&mut types).await.unwrap();
-        viewer.write_all(&[SECURITY_NONE]).await.unwrap();
-        assert_eq!(viewer.read_u32().await.unwrap(), 0);
-        viewer.write_all(&[1]).await.unwrap();
-        let mut init = [0u8; 11];
-        viewer.read_exact(&mut init).await.unwrap();
-        assert_eq!(&init, b"server-init");
-        assert_eq!(server.await.unwrap(), 1);
-        drop(viewer);
-        let _ = relay.await.unwrap();
     }
 }

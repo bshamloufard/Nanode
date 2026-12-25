@@ -159,31 +159,30 @@ async fn read_loop<R: AsyncRead + Unpin>(from: R, waiting: &Waiters, events: &br
             continue;
         }
         buf.pop();
-        let Ok(message) = serde_json::from_slice::<Value>(&buf) else {
+        let Ok(mut message) = serde_json::from_slice::<Value>(&buf) else {
             tracing::debug!("an unreadable message from the browser");
             continue;
         };
-        if let Some(id) = message.get("id").and_then(Value::as_u64) {
+        // Moved out of the message, never copied: a result may hold a
+        // picture or a whole page.
+        let mut part = |name: &str| message.get_mut(name).map(Value::take).unwrap_or_default();
+        if let Some(id) = part("id").as_u64() {
             let Some(tx) = lock(waiting).remove(&id) else {
                 continue;
             };
-            let answer = match message.get("error") {
-                Some(error) => Err(error
-                    .get("message")
-                    .and_then(Value::as_str)
+            let answer = match part("error") {
+                Value::Null => Ok(part("result")),
+                error => Err(error["message"]
+                    .as_str()
                     .unwrap_or("an error without a message")
                     .to_owned()),
-                None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
             };
             let _ = tx.send(answer);
-        } else if let Some(method) = message.get("method").and_then(Value::as_str) {
+        } else if let Value::String(method) = part("method") {
             let _ = events.send(Event {
-                session: message
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                method: method.to_owned(),
-                params: message.get("params").cloned().unwrap_or(Value::Null),
+                session: part("sessionId").as_str().map(str::to_owned),
+                method,
+                params: part("params"),
             });
         }
     }
@@ -240,6 +239,37 @@ mod tests {
         let event = events.recv().await.unwrap();
         assert_eq!(event.method, "Page.loadEventFired");
         assert_eq!(event.session.as_deref(), Some("s1"));
+    }
+
+    /// How long an answer of 8 MB (a page's accessibility tree) takes from
+    /// the pipe to the caller. Prints its number:
+    /// `cargo test --release -p nanode-daemon cdp -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "prints timings; run it by name, in release"]
+    async fn timing_a_large_answer() {
+        const ROUNDS: usize = 15;
+        let (cdp, mut reads, mut writes) = pair();
+        let node = "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"link\"},\"childIds\":[\"2\"]}";
+        let nodes = vec![node; 8_000_000 / node.len()].join(",");
+        tokio::spawn(async move {
+            for _ in 0..ROUNDS {
+                let id = read_message(&mut reads).await["id"].clone();
+                let answer = format!("{{\"id\":{id},\"result\":{{\"nodes\":[{nodes}]}}}}\0");
+                writes.write_all(answer.as_bytes()).await.expect("write");
+            }
+        });
+        let mut took = Vec::new();
+        for _ in 0..ROUNDS {
+            let started = std::time::Instant::now();
+            let tree = cdp.call(None, "Accessibility.getFullAXTree", json!({})).await;
+            took.push(started.elapsed());
+            assert!(tree.expect("a tree")["nodes"].is_array());
+        }
+        took.sort_unstable();
+        println!(
+            "browser: an answer of 8 MB takes {:.0} ms",
+            took[ROUNDS / 2].as_secs_f64() * 1e3
+        );
     }
 
     #[tokio::test]
