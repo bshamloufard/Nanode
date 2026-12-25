@@ -381,11 +381,12 @@ pub trait GitHubApi: Send + Sync {
     ) -> Result<PullRequest, GitHubError>;
 
     /// What GitHub says of `login`'s permission on the repository, asked
-    /// with the installation's token; `None` when GitHub knows no such
-    /// user or answers 404.
+    /// with a token of `installation_id`, which the caller has just read for
+    /// the repository; `None` when GitHub knows no such user or answers 404.
     async fn collaborator_permission(
         &self,
         repo: &RepoName,
+        installation_id: u64,
         login: &str,
     ) -> Result<Option<Collaborator>, GitHubError>;
 

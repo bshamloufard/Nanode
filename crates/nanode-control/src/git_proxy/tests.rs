@@ -83,6 +83,7 @@ impl GitHubApi for FakeGitHub {
     async fn collaborator_permission(
         &self,
         _repo: &RepoName,
+        _installation_id: u64,
         _login: &str,
     ) -> Result<Option<crate::seams::Collaborator>, GitHubError> {
         Err(GitHubError::NotConfigured)

@@ -942,6 +942,7 @@ impl GitHubApi for MemGitHub {
     async fn collaborator_permission(
         &self,
         repo: &RepoName,
+        _installation_id: u64,
         login: &str,
     ) -> Result<Option<Collaborator>, GitHubError> {
         self.permission_calls.fetch_add(1, Ordering::SeqCst);

@@ -182,7 +182,11 @@ async fn ask_github(
         Ok(_) => return Ok(false),
         Err(e) => return failed(e),
     }
-    match core.github.collaborator_permission(repo, login).await {
+    match core
+        .github
+        .collaborator_permission(repo, installation_id, login)
+        .await
+    {
         Ok(Some(c)) => Ok(c.can_push() && c.user_id == github_user_id),
         Ok(None) => Ok(false),
         Err(e) => failed(e),
