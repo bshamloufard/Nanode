@@ -343,6 +343,59 @@ pub(super) fn prompt_text(text: &str) -> String {
 mod tests {
     use super::*;
 
+    fn input(seq: i64) -> Waiting {
+        Waiting {
+            seq,
+            kind: InputKind::Message,
+            mode: MessageMode::Queue,
+            text: format!("text {seq}"),
+        }
+    }
+
+    #[test]
+    fn what_a_dead_harness_held_waits_again_unless_its_turn_recorded_it() {
+        let mut inputs = Inputs::default();
+        for seq in [3, 1, 2] {
+            inputs.wait(input(seq));
+        }
+        // The first starts the run, the others are queued in it.
+        let first = inputs.next().expect("an input");
+        assert_eq!(first.seq, 1);
+        inputs.hand(first, true);
+        for _ in 0..2 {
+            let next = inputs.next().expect("an input");
+            inputs.hand(next, false);
+        }
+        assert!(inputs.next().is_none() && inputs.run_due() && inputs.holds(3));
+        // Seen before the turn it starts: its fate waits for that event.
+        assert!(inputs.seen("text 1").is_none());
+        assert!(inputs.take_seen_starts().is_empty());
+        let started: Vec<i64> = inputs.take_starts().iter().map(|(seq, _)| *seq).collect();
+        assert_eq!(started, [1]);
+        assert!(!inputs.run_due());
+        assert_eq!(inputs.seen("text 2").map(|h| h.input.seq), Some(2));
+
+        assert_eq!(inputs.harness_gone(), [1]);
+        assert!(!inputs.any_handed());
+        assert_eq!(inputs.next().map(|i| i.seq), Some(3));
+        assert!(inputs.next().is_none());
+    }
+
+    #[test]
+    fn an_abort_cancels_what_waits_and_what_arrives_late() {
+        let mut inputs = Inputs::default();
+        for seq in [1, 2, 4] {
+            inputs.wait(input(seq));
+        }
+        assert_eq!(inputs.cancel_through(3, &CancelReason::User), [1, 2]);
+        assert_eq!(inputs.cancelled(3), Some(CancelReason::User));
+        assert_eq!(inputs.cancelled(4), None);
+        // An older abort that comes later takes nothing back.
+        assert!(inputs.cancel_through(2, &CancelReason::Offline).is_empty());
+        assert_eq!(inputs.cancelled(3), Some(CancelReason::User));
+        assert_eq!(inputs.next().map(|i| i.seq), Some(4));
+    }
+
     #[test]
     fn a_leading_slash_gets_a_space() {
         assert_eq!(prompt_text("/hello"), " /hello");

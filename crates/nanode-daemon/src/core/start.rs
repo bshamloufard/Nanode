@@ -76,7 +76,7 @@ pub(super) fn assemble(
 ) -> (Core, Inbox, mpsc::UnboundedSender<Msg>) {
     let Servers { forwarder, mcp } = servers;
     let (tx, rx) = mpsc::unbounded_channel();
-    let (pi_tx, pi_rx) = mpsc::channel(PI_OUTPUT_QUEUE);
+    let (harness_tx, harness_rx) = mpsc::channel(PI_OUTPUT_QUEUE);
     let (local_tx, local_rx) = mpsc::unbounded_channel();
     let (internal_tx, internal_rx) = mpsc::unbounded_channel();
     let (capsule_tx, capsule_rx) = mpsc::unbounded_channel();
@@ -221,7 +221,7 @@ pub(super) fn assemble(
         last_activity: Utc::now(),
         last_status: None,
         last_status_at: Instant::now(),
-        harness: Harness::new(pi_tx),
+        harness: Harness::new(harness_tx),
         commands: Commands::default(),
         inputs: Inputs::default(),
         setup_started: false,
@@ -292,7 +292,7 @@ pub(super) fn assemble(
     ));
     let inbox = Inbox {
         connection: rx,
-        harness: pi_rx,
+        harness: harness_rx,
         socket: local_rx,
         internal: internal_rx,
         capsules: capsule_rx,

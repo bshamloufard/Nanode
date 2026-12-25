@@ -126,7 +126,7 @@ impl Core {
         due.then(|| wanted.clone())
     }
 
-    /// Sends Pi its next command: queued commands first, then the lowest
+    /// Sends the harness its next command: queued commands first, then the lowest
     /// waiting input as a `prompt`. One command at a time.
     pub(super) fn pump(&mut self) {
         if self.commands.unanswered() || self.harness.running.is_none() {
@@ -311,6 +311,8 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
+    use nanode_proto::daemon::InputKind;
+
     use super::*;
 
     #[test]
@@ -348,5 +350,23 @@ mod tests {
         assert!(commands.unanswered());
         assert!(matches!(commands.answered(Some("1")), Some(Cmd::GetState)));
         assert!(!commands.unanswered());
+    }
+
+    #[test]
+    fn a_dead_harness_gives_back_the_prompt_it_did_not_answer() {
+        let mut commands = Commands::default();
+        let input = Waiting {
+            seq: 7,
+            kind: InputKind::Message,
+            mode: MessageMode::Queue,
+            text: "hello".to_owned(),
+        };
+        commands.sent("1".to_owned(), Cmd::Prompt(input));
+        commands.queue(Cmd::Abort);
+        commands.sent_beside("2".to_owned(), Cmd::Abort);
+        assert!(commands.prompt_in_flight());
+        assert_eq!(commands.harness_gone().map(|input| input.seq), Some(7));
+        assert!(!commands.prompt_in_flight() && !commands.abort_left());
+        assert!(commands.harness_gone().is_none());
     }
 }

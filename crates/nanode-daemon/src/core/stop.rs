@@ -43,8 +43,8 @@ impl Core {
         self.agents.refuse(UNSAFE_TO_RUN.to_owned());
         self.agents.end_all("the machine's firewall went away");
         // Its exit is handled as any other, and it is not restarted.
-        if let Some(pi) = self.harness.running.take() {
-            tokio::spawn(pi.stop(Duration::from_secs(1)));
+        if let Some(running) = self.harness.running.take() {
+            tokio::spawn(running.stop(Duration::from_secs(1)));
         }
         let message = format!("{message}; the harness is stopped");
         self.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
@@ -58,8 +58,8 @@ impl Core {
         self.cancel_approvals();
         // Before the harness: its `run_subagent` calls then end at once.
         self.agents.shutdown().await;
-        if let Some(pi) = self.harness.running.take() {
-            pi.stop(HARNESS_STOP_GRACE).await;
+        if let Some(running) = self.harness.running.take() {
+            running.stop(HARNESS_STOP_GRACE).await;
         }
         // All after the harness, so that no tool call or command starts one
         // again; none of the three needs another.
