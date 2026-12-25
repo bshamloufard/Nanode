@@ -271,4 +271,23 @@ mod tests {
             Some(now + Duration::hours(3))
         );
     }
+    #[tokio::test]
+    async fn an_event_without_a_type_is_read_past_and_text_that_is_not_json_ends_the_hold() {
+        let failed = "data: {\"type\":\"error\",\"code\":\"usage_limit_reached\"}\n";
+        for (first, is_found) in [
+            ("data: {}\n", true),
+            ("data: {\"type\":7}\n", true),
+            ("data: 7\n", true),
+            ("data: [DONE]\n", false),
+        ] {
+            let chunks =
+                [first, failed].map(|text| Ok::<_, std::io::Error>(Bytes::from_static(text.as_bytes())));
+            let mut stream = IdleTimeout::new(
+                futures_util::stream::iter(chunks),
+                std::time::Duration::from_secs(5),
+            );
+            let peeked = peek(&mut stream).await;
+            assert_eq!(peeked.failed.as_ref().is_some_and(used_up), is_found, "{first}");
+        }
+    }
 }
