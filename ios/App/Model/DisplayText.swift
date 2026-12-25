@@ -136,3 +136,10 @@ nonisolated enum DisplayText {
         return String(text.prefix(head)) + " … " + String(text.suffix(tail))
     }
 }
+
+nonisolated extension String {
+    /// At most `limit` characters, the last an ellipsis when it was cut.
+    func cut(_ limit: Int) -> String {
+        count > limit ? String(prefix(max(1, limit - 1))) + "…" : self
+    }
+}

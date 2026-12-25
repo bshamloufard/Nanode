@@ -144,10 +144,15 @@ targets:
       - path: App/Model/ToolReading.swift
       - path: App/Model/TurnReading.swift
       - path: App/Model/Verb.swift
-      - path: App/ViewState/BackgroundState.swift
-      - path: App/ViewState/CommonState.swift
+      - path: App/ViewState/AgentsState.swift
+      - path: App/ViewState/StartedThreadState.swift
+      - path: App/ViewState/TaskState.swift
+      - path: App/DesignSystem/Tokens/Tone.swift
+      - path: App/ViewState/ConnectionStatus.swift
+      - path: App/ViewState/ToastState.swift
       - path: App/ViewState/SidebarState.swift
       - path: App/ViewState/WorkState.swift
+      - path: App/ViewState/DiffState.swift
       - path: App/ViewState/WorkspaceState.swift
       - path: App/DesignSystem/Motion/Motion.swift
       - path: App/DesignSystem/Tokens/Palette.swift
@@ -200,7 +205,9 @@ targets:
       - path: App/Model/DisplayText.swift
       - path: App/Model/ImageCheck.swift
       - path: App/Model/Syntax
-      - path: App/ViewState/CommonState.swift
+      - path: App/DesignSystem/Tokens/Tone.swift
+      - path: App/ViewState/ConnectionStatus.swift
+      - path: App/ViewState/ToastState.swift
       - path: App/ViewState/MachinePowerState.swift
       - path: App/ViewState/ModelChoice.swift
       - path: App/Screens/Machine/Terminal/TerminalResponseFilter.swift
@@ -221,7 +228,9 @@ targets:
       - path: App/Model/TaskSampler.swift
       - path: App/Model/TaskLog.swift
       - path: App/Model/TaskProblems.swift
-      - path: App/ViewState/BackgroundState.swift
+      - path: App/ViewState/AgentsState.swift
+      - path: App/ViewState/StartedThreadState.swift
+      - path: App/ViewState/TaskState.swift
       - path: App/ViewState/SidebarState.swift
       - path: App/ViewState/ThreadState.swift
       - path: App/ViewState/LiveWords.swift
@@ -230,6 +239,7 @@ targets:
       - path: App/ViewState/Folding.swift
       - path: App/ViewState/QuestionView.swift
       - path: App/ViewState/FileFocus.swift
+      - path: App/ViewState/DiffState.swift
       - path: App/ViewState/WorkspaceState.swift
       # The agent's work in words: what a call did, what came of it, and
       # the story a stretch of them makes.
@@ -242,6 +252,7 @@ targets:
       - path: App/Model/StepOutcome.swift
       - path: App/Model/LineDiff.swift
       - path: App/Model/DiffParser.swift
+      - path: App/Model/ThoughtWords.swift
       - path: App/Model/WorkStory.swift
       - path: App/Model/RunTally.swift
       - path: App/Model/StepEvidence.swift
@@ -279,7 +290,11 @@ targets:
       - path: App/Model/ChatGPTSignIn.swift
       - path: App/Model/WebSignInSheet.swift
       - path: App/Model/LoopbackReceiver.swift
+      - path: App/ViewState/GitHubState.swift
+      - path: App/ViewState/ModelAccountsState.swift
+      - path: App/ViewState/SecretsState.swift
       - path: App/ViewState/SettingsState.swift
+      - path: App/ViewState/UsageState.swift
       - path: App/ViewState/NewThreadState.swift
       - path: App/ViewState/ProviderCopy.swift
       - path: App/Model/LaunchArgument.swift

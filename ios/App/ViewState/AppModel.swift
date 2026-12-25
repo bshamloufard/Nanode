@@ -1,7 +1,11 @@
 import Observation
 
-/// What the UI reads. The demo model in `Sample/` implements it today; the
-/// real model replaces it (see `AppEnvironment` in `NanodeApp.swift`).
+// View state is plain values: the UI renders them and calls closures back.
+// Nothing here knows about the network, the cache or the protocol. All types
+// are `nonisolated` and `Sendable` so a model can build them anywhere.
+
+/// What the UI reads: `LiveAppModel`, or the demo's model in `Sample/`
+/// (`AppEnvironment` in `NanodeApp.swift` chooses).
 ///
 /// Implementations are `@Observable` classes: the UI reads these properties
 /// in its views and SwiftUI tracks them. Keep `thread` separate from the

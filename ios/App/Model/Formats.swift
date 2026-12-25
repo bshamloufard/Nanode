@@ -157,7 +157,22 @@ nonisolated enum Formats {
         return minutes == 0 ? "\(seconds / 3600)h" : "\(seconds / 3600)h \(minutes)m"
     }
 
+    /// How long a step took: "4s", "1m 12s", "2h 5m". Nil under a second:
+    /// that it was quick is not news.
+    static func elapsed(_ ms: Int64) -> String? {
+        let seconds = (ms + 500) / 1_000
+        if ms < 1_000 { return nil }
+        if seconds < 60 { return "\(seconds)s" }
+        if seconds < 3_600 { return seconds % 60 == 0 ? "\(seconds / 60)m" : "\(seconds / 60)m \(seconds % 60)s" }
+        return "\(seconds / 3_600)h \((seconds % 3_600) / 60)m"
+    }
+
     static func plural(_ n: Int64, _ word: String) -> String { "\(n) \(word)\(n == 1 ? "" : "s")" }
+
+    /// "1 match", "12 matches", "No matches".
+    static func matches(_ n: Int64) -> String {
+        n == 0 ? "No matches" : n == 1 ? "1 match" : "\(n) matches"
+    }
 
     /// "+38 −4": lines put in and taken out. A count of nothing is not said.
     static func lines(added: Int, removed: Int) -> String? {

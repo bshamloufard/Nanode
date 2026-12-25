@@ -1,11 +1,7 @@
 import Foundation
 
-// Background work as the screens see it: the tasks a thread's machine
-// runs beside the agent, the subagents of one fan-out, and the threads an
-// agent started. The rules that build these are in
-// `docs/ios/background-work.md`.
-
-// MARK: - Tasks
+// The tasks a thread's machine runs beside the agent, as the screens see
+// them. The rules that build these are in `docs/ios/background-work.md`.
 
 /// How a task stands. `lost` and `timedOut` are not the command failing:
 /// the machine went away, or the task ran past its limit.
@@ -190,61 +186,4 @@ nonisolated extension TaskMomentState {
         }
         return [line, durationText].compactMap { $0 }.joined(separator: " · ")
     }
-}
-
-nonisolated extension String {
-    /// At most `limit` characters, the last an ellipsis when it was cut.
-    func cut(_ limit: Int) -> String {
-        count > limit ? String(prefix(max(1, limit - 1))) + "…" : self
-    }
-}
-
-// MARK: - Subagents
-
-/// The subagents one message of the agent started.
-nonisolated struct AgentsState: Identifiable, Sendable, Equatable {
-    var id: String
-    /// In the order the agent called them. Never reordered.
-    var agents: [AgentState]
-
-    var working: Int { agents.count { $0.status == .running } }
-}
-
-/// One subagent: a row of the timeline, and its sheet.
-nonisolated struct AgentState: Identifiable, Sendable, Equatable {
-    /// The id of the `run_subagent` call.
-    var id: String
-    var title: String
-    /// It started from a copy of the thread's context.
-    var forked: Bool
-    var status: StepStatus
-    /// What it was asked to do.
-    var prompt: String?
-    /// Its tool calls, in order.
-    var steps: [StepState]
-    /// Its last message, or why it failed, once it has ended.
-    var result: String?
-    var startedAt: Date?
-    /// "41s", once it has ended.
-    var durationText: String?
-}
-
-// MARK: - Threads an agent started
-
-/// A thread this thread's agent started, in the parent's timeline.
-nonisolated struct StartedThreadState: Identifiable, Sendable, Equatable {
-    var id: String
-    var threadID: String
-    /// The title it was given, kept for when the thread is gone.
-    var title: String
-    /// The thread as the list has it now; nil once it left the list.
-    var row: ThreadRowState?
-    /// It left the list by being archived, not deleted.
-    var archived = false
-}
-
-/// Where a thread came from: the chip under a child thread's header.
-nonisolated struct ThreadOriginState: Sendable, Equatable {
-    var threadID: String
-    var title: String
 }

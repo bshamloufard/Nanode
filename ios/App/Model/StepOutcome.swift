@@ -161,10 +161,3 @@ nonisolated enum StepOutcome {
         return failed ? nil : Result(text: "no problems", bad: false)
     }
 }
-
-nonisolated extension Formats {
-    /// "1 match", "12 matches", "No matches".
-    static func matches(_ n: Int64) -> String {
-        n == 0 ? "No matches" : n == 1 ? "1 match" : "\(n) matches"
-    }
-}
