@@ -126,7 +126,7 @@ pub struct Store {
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../supabase/migrations");
 
 /// `supabase/local/auth.sql`: Supabase's `auth` parts for a plain Postgres.
-pub const LOCAL_AUTH_SQL: &str = include_str!("../../../../supabase/local/auth.sql");
+pub const LOCAL_AUTH_SQL: &str = include_str!("../../../supabase/local/auth.sql");
 
 /// A pool for the configured database: at most `DATABASE_MAX_CONNECTIONS`,
 /// idle connections closed after `DATABASE_IDLE_TIMEOUT_SECS`, none kept open
