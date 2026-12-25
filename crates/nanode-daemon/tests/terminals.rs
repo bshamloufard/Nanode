@@ -11,42 +11,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{Cp, Reply, Sandbox, Setup, unique};
+use common::{Cp, Sandbox, Setup, running, tool};
 use nanode_proto::MessageMode;
-use nanode_proto::daemon::{ControlCall, DaemonEvent, HarnessStatus, Shutdown, TermDetach, TermResize};
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
+use nanode_proto::daemon::{ControlCall, HarnessStatus, Shutdown, TermDetach, TermResize};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-/// Pi and the agent user's settings, or a skip.
-macro_rules! pi_or_skip {
-    ($name:expr) => {
-        match (common::pi($name), agent_user()) {
-            (Some(pi), Some(env)) => (pi, env),
-            (Some(_), None) => {
-                eprintln!(
-                    "SKIPPED {}: the tests run as root and there is no user nobody",
-                    $name
-                );
-                return;
-            }
-            (None, _) => return,
-        }
-    };
-}
-
-/// The agent user's settings: `nobody` when the tests run as root, nothing
-/// otherwise (the shell then runs as the test's own user). `None` when the
-/// tests run as root and there is no `nobody`.
-fn agent_user() -> Option<Vec<(&'static str, &'static str)>> {
-    if !nix::unistd::Uid::effective().is_root() {
-        return Some(Vec::new());
-    }
-    match nix::unistd::User::from_name("nobody") {
-        Ok(Some(_)) => Some(vec![("NANODE_AGENT_USER", "nobody")]),
-        _ => None,
-    }
+/// Pi and the agent user's settings, or `None` when the test is skipped.
+fn pi_and_user(test: &str) -> Option<(PathBuf, Vec<(&'static str, &'static str)>)> {
+    Some((common::pi(test)?, common::agent_user(test)?))
 }
 
 /// A daemon with no Pi, its terminals and their shells as the agent user.
@@ -62,18 +35,14 @@ struct Machine {
 
 impl Machine {
     async fn start(test: &str, extra: &[(&'static str, &'static str)]) -> Option<Self> {
-        let Some(mut env) = agent_user() else {
-            eprintln!("SKIPPED {test}: the tests run as root and there is no user nobody");
-            return None;
-        };
+        let mut env = common::agent_user(test)?;
         env.extend_from_slice(extra);
         let mut sb = Sandbox::new(PathBuf::from("/nonexistent/pi"));
         let cp = Cp::start(&sb.git_root).await;
         sb.write_boot(&cp, "tok-boot-1");
         // With no harness there is no set-up: the workspace is made here, as
         // set-up would make it.
-        std::fs::create_dir_all(&sb.workspace).expect("workspace");
-        std::fs::set_permissions(&sb.workspace, std::fs::Permissions::from_mode(0o777)).expect("mode");
+        sb.make_open_workspace();
         let daemon = sb.spawn(&env);
         cp.wait_status(|s| s.harness == HarnessStatus::Unavailable).await;
         let shared = sb.tmp.path().join("shared");
@@ -87,13 +56,6 @@ impl Machine {
             env,
         })
     }
-}
-
-fn events_of(cp: &Cp, event_type: &str) -> Vec<DaemonEvent> {
-    unique(cp.events())
-        .into_iter()
-        .filter(|e| e.event_type == event_type)
-        .collect()
 }
 
 /// Types a line into terminal number `number`.
@@ -189,7 +151,7 @@ async fn a_user_terminal_echoes_resizes_shares_and_closes_with_its_exit_code() {
     let closed = cp.wait_event("terminal.closed", |_| true).await;
     assert_eq!(closed.data, json!({"terminal_id": "u1", "exit_code": 3}));
     cp.wait_status(|s| s.terminals.is_empty()).await;
-    assert_eq!(events_of(cp, "terminal.opened").len(), 1);
+    assert_eq!(cp.events_of("terminal.opened").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -291,10 +253,9 @@ async fn a_reconnect_keeps_the_terminal_and_its_scrollback() {
     let t = cp.term_open(None, 80, 24).await.expect("term.open");
     type_line(cp, t.number, "echo kept-$((5*5))");
     cp.wait_output(t.number, "kept-25").await;
-    let before = cp.connections();
+    let next = cp.connections() + 1;
     cp.close(1000);
-    cp.wait("a new connection", |cp| (cp.connections() > before).then_some(()))
-        .await;
+    cp.wait_connection(next).await;
     cp.wait_status(|s| s.terminals.iter().any(|t| t.terminal_id == "u1"))
         .await;
     // The attach ended with the connection; the terminal did not.
@@ -304,8 +265,8 @@ async fn a_reconnect_keeps_the_terminal_and_its_scrollback() {
     cp.wait_output(1, "kept-25").await;
     type_line(cp, 1, "echo still-$((6*6))");
     cp.wait_output(1, "still-36").await;
-    assert_eq!(events_of(cp, "terminal.opened").len(), 1);
-    assert!(events_of(cp, "terminal.closed").is_empty());
+    assert_eq!(cp.events_of("terminal.opened").len(), 1);
+    assert!(cp.events_of("terminal.closed").is_empty());
 }
 
 /// The number a shell loop keeps writing to `path` with `echo $i >`; 0
@@ -466,19 +427,6 @@ async fn settled_activity(cp: &Cp) -> chrono::DateTime<chrono::Utc> {
     cp.statuses().last().expect("a status").last_activity_at
 }
 
-/// Pids whose command line holds `needle`.
-fn running(needle: &str) -> Vec<i32> {
-    common::processes()
-        .into_iter()
-        .map(|(pid, ..)| pid)
-        .filter(|pid| {
-            std::fs::read(format!("/proc/{pid}/cmdline"))
-                .map(|c| String::from_utf8_lossy(&c).replace('\0', " ").contains(needle))
-                .unwrap_or(false)
-        })
-        .collect()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_leaves_no_process_of_any_terminal() {
     let Some(mut m) = Machine::start("shutdown_leaves_no_process_of_any_terminal", &[]).await else {
@@ -532,19 +480,15 @@ async fn a_restarted_daemon_ends_what_the_last_ones_terminals_left() {
     })
     .await;
     // Killed outright: nothing of its own is cleaned up.
-    kill(Pid::from_raw(m.daemon.pid), Signal::SIGKILL).expect("kill");
-    let _ = m.daemon.child.wait().await;
+    m.daemon.kill_alone().await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
         !running("sleep 4170011").is_empty(),
         "a program that ignores hangups outlives the daemon"
     );
-    let before = m.cp.connections();
+    let next = m.cp.connections() + 1;
     m.daemon = m.sb.spawn(&m.env);
-    m.cp.wait("the second daemon", |cp| {
-        (cp.connections() > before).then_some(())
-    })
-    .await;
+    m.cp.wait_connection(next).await;
     m.cp.wait("the leftovers to be ended", |_| {
         (running("sleep 4170011").is_empty() && running("sleep 4170012").is_empty()).then_some(())
     })
@@ -561,39 +505,19 @@ async fn a_restarted_daemon_ends_what_the_last_ones_terminals_left() {
 
 // ---- The shared shell, through the real Pi --------------------------------
 
-/// The agent's `bash` tool items, completed, in order.
-fn bash_items(cp: &Cp) -> Vec<Value> {
-    unique(cp.events())
-        .into_iter()
-        .filter(|e| e.event_type == "item.completed" && e.data["item"]["kind"] == "tool_call")
-        .map(|e| e.data["item"].clone())
-        .filter(|i| i["tool"] == "bash")
-        .collect()
-}
-
-/// Sends input `seq` and waits for its turn to end; returns the turn's
-/// last `bash` item.
+/// Runs `text` as input `seq`; the last `bash` item of its turn.
 async fn agent_runs(cp: &Cp, seq: i64, text: &str) -> Value {
-    cp.input(seq, MessageMode::Queue, text);
-    let started = cp
-        .wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
-        .await;
-    let turn = started.turn_id.expect("turn");
-    cp.wait_event("turn.completed", |e| e.turn_id == Some(turn)).await;
-    bash_items(cp)
-        .into_iter()
-        .rev()
-        .find(|i| {
-            unique(cp.events()).iter().any(|e| {
-                e.turn_id == Some(turn) && e.event_type == "item.completed" && e.data["item"]["id"] == i["id"]
-            })
-        })
-        .expect("a bash item in the turn")
+    let turn = cp.run_input(seq, text).await.turn_id;
+    let call = cp.bash_calls().into_iter().rfind(|e| e.turn_id == turn);
+    call.expect("a bash item in the turn").data["item"].clone()
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it() {
-    let (pi, env) = pi_or_skip!("the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it");
+    let Some((pi, env)) = pi_and_user("the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it")
+    else {
+        return;
+    };
     let s = Setup::start(pi, false, &env).await;
     let attach = s.cp.term_open(Some("agent"), 120, 40).await.expect("agent");
     assert!(attach.created);
@@ -658,7 +582,7 @@ async fn the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it() 
         "[a  b] single $X\nit's \"quoted\" $HOME \\n\n"
     );
     assert_eq!(
-        events_of(&s.cp, "terminal.opened").len(),
+        s.cp.events_of("terminal.opened").len(),
         1,
         "one agent terminal throughout"
     );
@@ -666,7 +590,9 @@ async fn the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shell_is_kept_between_commands_and_shared_with_the_user() {
-    let (pi, env) = pi_or_skip!("the_shell_is_kept_between_commands_and_shared_with_the_user");
+    let Some((pi, env)) = pi_and_user("the_shell_is_kept_between_commands_and_shared_with_the_user") else {
+        return;
+    };
     let s = Setup::start(pi, false, &env).await;
     let dir = s.sb.tmp.path().join("elsewhere");
     std::fs::create_dir(&dir).expect("dir");
@@ -696,28 +622,24 @@ async fn the_shell_is_kept_between_commands_and_shared_with_the_user() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
-    let (pi, env) = pi_or_skip!("abort_and_the_timeout_stop_a_command_and_the_shell_carries_on");
+    let Some((pi, env)) = pi_and_user("abort_and_the_timeout_stop_a_command_and_the_shell_carries_on") else {
+        return;
+    };
     let s = Setup::start(pi, false, &env).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 4170021; echo not-reached");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     s.cp.wait("the command to run", |_| {
         (!running("sleep 4170021").is_empty()).then_some(())
     })
     .await;
     s.cp.abort(1);
-    let done =
-        s.cp.wait_event("turn.completed", |e| e.turn_id == Some(turn))
-            .await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(
         done.data["status"],
         "aborted",
         "{}; its command: {:?}",
         done.data,
-        bash_items(&s.cp)
+        s.cp.bash_calls()
     );
     s.cp.wait("the command to stop", |_| {
         running("sleep 4170021").is_empty().then_some(())
@@ -725,17 +647,11 @@ async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
     .await;
 
     let started = Instant::now();
-    s.cp.push_replies([Reply::Tool {
-        name: "bash".into(),
-        input: json!({"command": "echo partial; sleep 4170022; echo not-reached", "timeout": 1}),
-    }]);
-    s.cp.input(2, MessageMode::Queue, "a command with a timeout");
-    let started_turn =
-        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
-            .await;
-    s.cp.wait_event("turn.completed", |e| e.turn_id == started_turn.turn_id)
-        .await;
-    let item = bash_items(&s.cp).pop().expect("the item");
+    s.cp.push_replies([tool(
+        "bash",
+        json!({"command": "echo partial; sleep 4170022; echo not-reached", "timeout": 1}),
+    )]);
+    let item = agent_runs(&s.cp, 2, "a command with a timeout").await;
     assert_eq!(item["status"], "error");
     let text = item["output"]["text"].as_str().expect("text");
     assert!(text.starts_with("partial\n"), "{text}");
@@ -747,12 +663,16 @@ async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
     // The same shell runs the next command.
     let item = agent_runs(&s.cp, 3, "BASH:echo after-$((4+4))").await;
     assert_eq!(item["output"]["text"], "after-8\n");
-    assert_eq!(events_of(&s.cp, "terminal.opened").len(), 1);
+    assert_eq!(s.cp.events_of("terminal.opened").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_bash_tool_takes_a_timeout_as_pi_does_and_says_what_its_shell_keeps() {
-    let (pi, env) = pi_or_skip!("the_bash_tool_takes_a_timeout_as_pi_does_and_says_what_its_shell_keeps");
+    let Some((pi, env)) =
+        pi_and_user("the_bash_tool_takes_a_timeout_as_pi_does_and_says_what_its_shell_keeps")
+    else {
+        return;
+    };
     let s = Setup::start(pi, false, &env).await;
     // A timeout Pi refuses is refused, and the command does not run.
     for (seq, timeout, refusal) in [
@@ -768,17 +688,11 @@ async fn the_bash_tool_takes_a_timeout_as_pi_does_and_says_what_its_shell_keeps(
             "Invalid timeout: maximum is 2147483.647 seconds",
         ),
     ] {
-        s.cp.push_replies([Reply::Tool {
-            name: "bash".into(),
-            input: json!({"command": "echo ran-4170091", "timeout": timeout}),
-        }]);
-        s.cp.input(seq, MessageMode::Queue, "a command with a bad timeout");
-        let started =
-            s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
-                .await;
-        s.cp.wait_event("turn.completed", |e| e.turn_id == started.turn_id)
-            .await;
-        let item = bash_items(&s.cp).pop().expect("the item");
+        s.cp.push_replies([tool(
+            "bash",
+            json!({"command": "echo ran-4170091", "timeout": timeout}),
+        )]);
+        let item = agent_runs(&s.cp, seq, "a command with a bad timeout").await;
         assert_eq!(item["status"], "error", "{timeout}: {item}");
         let text = item["output"]["text"].as_str().expect("text");
         assert!(text.contains(refusal), "{timeout}: {text}");
@@ -801,7 +715,10 @@ async fn the_bash_tool_takes_a_timeout_as_pi_does_and_says_what_its_shell_keeps(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced() {
-    let (pi, mut env) = pi_or_skip!("a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced");
+    let Some((pi, mut env)) = pi_and_user("a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced")
+    else {
+        return;
+    };
     env.push(("NANODE_TEST_TERM_BUSY_MS", "1500"));
     let s = Setup::start(pi, false, &env).await;
     let attach = s.cp.term_open(Some("agent"), 80, 24).await.expect("agent");
@@ -840,54 +757,16 @@ async fn a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced() {
     let text = item["output"]["text"].as_str().expect("text");
     assert!(text.starts_with("alive-5\n"), "{text}");
     assert!(text.contains("shell was started again"), "{text}");
-    assert_eq!(events_of(&s.cp, "terminal.opened").len(), 2);
+    assert_eq!(s.cp.events_of("terminal.opened").len(), 2);
 }
 
 // ---- The local provider -----------------------------------------------------
-
-/// Kills, when dropped, every process that names `root` in its environment
-/// and the machines' groups and sessions, so a failing test leaves nothing
-/// running.
-struct KillMachines(PathBuf);
-
-impl Drop for KillMachines {
-    fn drop(&mut self) {
-        let needle = self.0.to_string_lossy().into_owned();
-        for (pid, ..) in common::processes() {
-            let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-            if String::from_utf8_lossy(&environ).contains(&needle) {
-                let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
-            }
-        }
-        for entry in std::fs::read_dir(&self.0).into_iter().flatten().flatten() {
-            let Ok(bytes) = std::fs::read(entry.path().join("meta.json")) else {
-                continue;
-            };
-            let Ok(meta) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
-            if let Some(pgid) = meta["pgid"].as_i64().and_then(|p| i32::try_from(p).ok()) {
-                let _ = nix::sys::signal::killpg(Pid::from_raw(pgid), Signal::SIGKILL);
-            }
-            let sids: Vec<i32> = meta["sessions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s["sid"].as_i64().and_then(|p| i32::try_from(p).ok()))
-                .collect();
-            common::kill_sessions(&sids);
-        }
-    }
-}
 
 /// The state letters of the processes whose command line holds `needle`.
 fn states(needle: &str) -> Vec<char> {
     running(needle)
         .into_iter()
-        .filter_map(|pid| {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            stat[stat.rfind(')')? + 2..].chars().next()
-        })
+        .filter_map(|pid| Some(common::process(pid)?.state))
         .collect()
 }
 
@@ -910,7 +789,7 @@ async fn the_local_provider_freezes_resumes_and_ends_a_terminals_child() {
     let tmp = tempfile::tempdir().expect("temporary directory");
     std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).expect("mode");
     let root = tmp.path().join("machines");
-    let _guard = KillMachines(root.clone());
+    let _guard = common::KillMachines(root.clone());
     let shared = tmp.path().join("shared");
     std::fs::create_dir(&shared).expect("shared");
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).expect("mode");

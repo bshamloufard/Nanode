@@ -9,40 +9,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{Cp, NextWelcome, ROOT_AGENT, Sandbox, Setup, local_call};
+use common::{Cp, NextWelcome, ROOT_AGENT, Sandbox, Setup, git, local_call, pi_or_skip};
 use nanode_proto::MessageMode;
 use nanode_proto::capsule::OmittedReason;
 use nanode_proto::daemon::{
     CapsuleWriteReason, CapsuleWriteResult, ControlCall, HarnessStatus, Shutdown, StartKind,
 };
 use serde_json::{Value, json};
-
-macro_rules! pi_or_skip {
-    ($name:expr) => {
-        match common::pi($name) {
-            Some(pi) => pi,
-            None => return,
-        }
-    };
-}
-
-/// `git <args>` in `dir`, as the test process, ignoring its own config.
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .args(["-c", "safe.directory=*"])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .expect("git");
-    assert!(
-        out.status.success(),
-        "git {args:?} in {}: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 
 /// What a repository looks like from outside: head, branch, index, the
 /// working tree's changes, and the untracked files.
@@ -61,14 +34,6 @@ async fn written(cp: &Cp, id: u64) -> CapsuleWriteResult {
     let res = cp.wait_response(id).await;
     assert!(res.ok, "capsule.write failed: {:?}", res.error);
     res.result_as().expect("a capsule.write result")
-}
-
-async fn completed_turn(cp: &Cp, seq: i64) {
-    let started = cp
-        .wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
-        .await;
-    let turn = started.turn_id.expect("turn id");
-    cp.wait_event("turn.completed", |e| e.turn_id == Some(turn)).await;
 }
 
 /// A second sandbox at another path whose daemon is welcomed with a
@@ -132,7 +97,7 @@ async fn a_capsule_restores_at_another_path_and_pi_resumes_the_conversation() {
             notes.display()
         ),
     );
-    completed_turn(&s.cp, 1).await;
+    s.cp.completed(s.cp.turn_of(1).await).await;
     // The end of the turn writes a capsule.
     s.cp.wait("a capsule after the turn", |cp| cp.manifests().first().cloned())
         .await;
@@ -264,14 +229,8 @@ async fn a_capsule_restores_at_another_path_and_pi_resumes_the_conversation() {
 
     // Pi resumes the conversation: the next model call carries the first.
     let conn = s.cp.connections();
-    s.cp.wait("the harness running", |cp| {
-        cp.statuses_on(conn)
-            .into_iter()
-            .find(|st| st.harness == HarnessStatus::Running)
-    })
-    .await;
-    s.cp.input(2, MessageMode::Queue, "What is the word?");
-    completed_turn(&s.cp, 2).await;
+    s.cp.wait_running_on(conn).await;
+    s.cp.run_input(2, "What is the word?").await;
     let calls = s.cp.model_requests();
     let resumed = calls.get(model_calls).expect("a model call after the restore");
     let messages = resumed.body["messages"].as_array().expect("messages");
@@ -300,7 +259,7 @@ async fn a_restore_offered_again_runs_once_and_its_result_is_sent_again() {
     let (sb2, _daemon2) = restored_sandbox(&s.cp, pi, n, &[ROOT_AGENT]);
     s.cp.wait("the first download", |cp| (cp.gets_asked() > 0).then_some(()))
         .await;
-    let conn = s.cp.connections();
+    let next = s.cp.connections() + 1;
     // The control plane offers the restore on every welcome until it is
     // acknowledged: the daemon, still restoring, ignores this one.
     s.cp.set_next_welcome(NextWelcome {
@@ -308,8 +267,7 @@ async fn a_restore_offered_again_runs_once_and_its_result_is_sent_again() {
         ..NextWelcome::default()
     });
     s.cp.close(1011);
-    s.cp.wait("a reconnect", |cp| (cp.connections() > conn).then_some(()))
-        .await;
+    s.cp.wait_connection(next).await;
     // Away while the restore ends: its result cannot be sent.
     s.cp.set_refuse(true);
     s.cp.close(1011);
@@ -404,13 +362,13 @@ async fn a_write_in_progress_survives_a_new_turn() {
     let pi = pi_or_skip!("a_write_in_progress_survives_a_new_turn");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     std::fs::write(s.sb.workspace.join("a.txt"), "one\n").expect("write");
-    s.cp.set_put_delay(Duration::from_millis(1500));
+    s.cp.hold_puts(true);
     let id = s.cp.capsule_write();
     s.cp.wait_request("capsule.begin", 0).await;
 
     // A turn starts and ends while the write is uploading.
-    s.cp.input(1, MessageMode::Queue, "say hello");
-    completed_turn(&s.cp, 1).await;
+    s.cp.run_input(1, "say hello").await;
+    s.cp.hold_puts(false);
     let first = written(&s.cp, id).await;
     assert_eq!(first.capsule_n, 1);
     // The turn's own write follows, and has the turn.
@@ -428,12 +386,14 @@ async fn asks_during_a_write_become_one_more_write() {
     let pi = pi_or_skip!("asks_during_a_write_become_one_more_write");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     std::fs::write(s.sb.workspace.join("a.txt"), "one\n").expect("write");
-    s.cp.set_put_delay(Duration::from_millis(1500));
+    s.cp.hold_puts(true);
     let a = s.cp.capsule_write();
     s.cp.wait_request("capsule.begin", 0).await;
     std::fs::write(s.sb.workspace.join("b.txt"), "two\n").expect("write");
     let b = s.cp.capsule_write();
     let c = s.cp.capsule_write();
+    s.sb.wait_log("capsule.write", 3).await;
+    s.cp.hold_puts(false);
 
     assert_eq!(written(&s.cp, a).await.capsule_n, 1);
     let rb = written(&s.cp, b).await;
@@ -501,12 +461,14 @@ async fn shutdown_waits_for_the_write_in_progress() {
     let pi = pi_or_skip!("shutdown_waits_for_the_write_in_progress");
     let mut s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     std::fs::write(s.sb.workspace.join("a.txt"), "one\n").expect("write");
-    s.cp.set_put_delay(Duration::from_millis(1500));
+    s.cp.hold_puts(true);
     let id = s.cp.capsule_write();
     s.cp.wait_request("capsule.begin", 0).await;
     s.cp.request(ControlCall::Shutdown(Shutdown {
         reason: "pause".into(),
     }));
+    s.sb.wait_log("shutdown requested by the control plane", 1).await;
+    s.cp.hold_puts(false);
     let exit = tokio::time::timeout(common::DEADLINE, s.daemon.child.wait())
         .await
         .expect("the daemon exits")
@@ -557,15 +519,10 @@ async fn a_corrupt_blob_fails_the_restore_and_holds_the_harness() {
 async fn as_root_the_capsule_is_written_and_restored_as_the_agent_user() {
     let name = "as_root_the_capsule_is_written_and_restored_as_the_agent_user";
     let pi = pi_or_skip!(name);
-    if !nix::unistd::Uid::effective().is_root() {
-        eprintln!("SKIPPED {name}: the test process is not root");
-        return;
-    }
-    let Ok(Some(nobody)) = nix::unistd::User::from_name("nobody") else {
-        eprintln!("SKIPPED {name}: there is no user nobody");
+    let Some(nobody) = common::nobody(name) else {
         return;
     };
-    let agent = [("NANODE_AGENT_USER", "nobody")];
+    let agent = [common::AS_NOBODY];
     let s = Setup::start(pi.clone(), true, &agent).await;
     let repo = s.sb.workspace.join("r");
     s.cp.input(
@@ -577,7 +534,7 @@ async fn as_root_the_capsule_is_written_and_restored_as_the_agent_user() {
             repo.display()
         ),
     );
-    completed_turn(&s.cp, 1).await;
+    s.cp.completed(s.cp.turn_of(1).await).await;
     let n = written(&s.cp, s.cp.capsule_write()).await.capsule_n;
     let uid = nobody.uid.as_raw();
     // Git ran as the agent: everything it wrote (objects, refs, the
@@ -604,12 +561,7 @@ async fn as_root_the_capsule_is_written_and_restored_as_the_agent_user() {
         uid
     );
     let conn = s.cp.connections();
-    s.cp.wait("the harness running", |cp| {
-        cp.statuses_on(conn)
-            .into_iter()
-            .find(|st| st.harness == HarnessStatus::Running)
-    })
-    .await;
+    s.cp.wait_running_on(conn).await;
 }
 
 /// The paths of these files are over 20 MiB together: more than one line of
@@ -619,16 +571,10 @@ async fn a_repository_with_very_many_untracked_files_is_captured() {
     const FILES: usize = 6_000;
     let name = "a_repository_with_very_many_untracked_files_is_captured";
     let pi = pi_or_skip!(name);
-    if !nix::unistd::Uid::effective().is_root() {
-        eprintln!("SKIPPED {name}: the test process is not root");
+    if common::nobody(name).is_none() {
         return;
     }
-    if !matches!(nix::unistd::User::from_name("nobody"), Ok(Some(_))) {
-        eprintln!("SKIPPED {name}: there is no user nobody");
-        return;
-    }
-    let s = Setup::start(pi, true, &[("NANODE_AGENT_USER", "nobody")]).await;
-    s.cp.wait_status(|s| s.harness == HarnessStatus::Running).await;
+    let s = Setup::start(pi, true, &[common::AS_NOBODY]).await;
     // Fourteen directories of 250 characters: a path of about 3,500.
     let deep = (0..14).fold(s.sb.workspace.join("r/many"), |dir, _| dir.join("d".repeat(250)));
     std::fs::create_dir_all(&deep).expect("directories");

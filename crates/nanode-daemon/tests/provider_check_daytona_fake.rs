@@ -5,33 +5,18 @@
 //! a machine its own kernel; the check reports those points as not checked
 //! (`simulated`).
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::python_desktop;
 use nanode_fakes::daytona::{FakeDaytona, FakeDaytonaConfig};
-use nanode_provider_check::{CheckConfig, CheckReport, CheckTarget, Desktop, Outcome, run_check};
+use nanode_provider_check::{CheckConfig, CheckReport, CheckTarget, Outcome, run_check};
 use nanode_sandbox::daytona::{DaytonaConfig, DaytonaProvider, SandboxClass};
 use tokio::net::TcpListener;
 use url::Url;
-
-fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
-        .unwrap_or(false)
-}
-
-/// Below the kernel's ephemeral range, so a port-0 bind elsewhere cannot
-/// take it before the desktop command binds it.
-fn free_port() -> u16 {
-    for _ in 0..1000 {
-        let port = rand::random_range(20_000..32_000);
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("no free port between 20000 and 32000");
-}
 
 /// Runs the whole check through an adapter that `configure` adjusts, and
 /// says whether step 10 had a desktop to serve.
@@ -66,14 +51,8 @@ async fn check(configure: impl FnOnce(&mut DaytonaConfig)) -> (CheckReport, bool
     config.settle = Duration::from_secs(2);
     config.agent_user = Some("agent".to_owned());
     config.simulated = true;
-    let has_python = on_path("python3");
-    if has_python {
-        let port = free_port();
-        config.desktop = Some(Desktop {
-            command: format!("exec python3 -m http.server {port} --bind 127.0.0.1"),
-            port,
-        });
-    }
+    config.desktop = python_desktop();
+    let has_python = config.desktop.is_some();
 
     let report = run_check(target, config, listener, |step| eprintln!("{step}")).await;
     eprintln!("{report}");

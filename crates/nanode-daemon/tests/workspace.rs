@@ -9,24 +9,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use common::Setup;
+use common::{AS_NOBODY, Setup, git, git_output};
 use nanode_proto::Empty;
 use nanode_proto::daemon::{ControlCall, FsRead};
 use serde_json::{Value, json};
 
-const AGENT: (&str, &str) = ("NANODE_AGENT_USER", "nobody");
-
 /// The Pi binary, when the test can run as root with `nobody`.
-fn ready(name: &str) -> Option<std::path::PathBuf> {
-    let pi = common::pi(name)?;
-    if !nix::unistd::Uid::effective().is_root() {
-        eprintln!("SKIPPED {name}: the test process is not root");
-        return None;
-    }
-    if !matches!(nix::unistd::User::from_name("nobody"), Ok(Some(_))) {
-        eprintln!("SKIPPED {name}: there is no user nobody");
-        return None;
-    }
+fn ready(test: &str) -> Option<std::path::PathBuf> {
+    let pi = common::pi(test)?;
+    common::nobody(test)?;
     Some(pi)
 }
 
@@ -61,40 +52,11 @@ fn give_to_agent(path: &Path) {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// `git <args>` in `dir` as the test process, ignoring every configuration
-/// but the repository's own.
-fn git(dir: &Path, args: &[&str]) -> std::process::Output {
-    std::process::Command::new("git")
-        .args([
-            "-c",
-            "safe.directory=*",
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@nanode.test",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
-        .expect("git")
-}
-
-fn git_ok(dir: &Path, args: &[&str]) {
-    let out = git(dir, args);
-    assert!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn files_are_read_as_the_agent_inside_the_workspace_only() {
     let name = "files_are_read_as_the_agent_inside_the_workspace_only";
     let Some(pi) = ready(name) else { return };
-    let s = Setup::start(pi, true, &[AGENT]).await;
+    let s = Setup::start(pi, true, &[AS_NOBODY]).await;
     let ws = &s.sb.workspace;
     let outside = s.sb.tmp.path().join("outside");
     std::fs::create_dir_all(&outside).expect("dir");
@@ -229,12 +191,10 @@ async fn files_are_read_as_the_agent_inside_the_workspace_only() {
 async fn the_diff_holds_edits_and_new_files_of_each_repository_and_runs_no_program() {
     let name = "the_diff_holds_edits_and_new_files_of_each_repository_and_runs_no_program";
     let Some(pi) = ready(name) else { return };
-    let s = Setup::start(pi, true, &[AGENT]).await;
+    let s = Setup::start(pi, true, &[AS_NOBODY]).await;
     let ws = &s.sb.workspace;
     let repo = ws.join("r");
-    let base = String::from_utf8_lossy(&git(&repo, &["rev-parse", "HEAD"]).stdout)
-        .trim()
-        .to_owned();
+    let base = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
 
     // The thread's repository: an edit and a new file.
     std::fs::write(
@@ -246,17 +206,15 @@ async fn the_diff_holds_edits_and_new_files_of_each_repository_and_runs_no_progr
     // A second repository with a commit, and a third with none.
     let other = ws.join("tools/other");
     std::fs::create_dir_all(&other).expect("dir");
-    git_ok(&other, &["init", "--quiet", "--initial-branch=main"]);
+    git(&other, &["init", "--quiet", "--initial-branch=main"]);
     std::fs::write(other.join("lib.rs"), "fn a() {}\n").expect("write");
-    git_ok(&other, &["add", "lib.rs"]);
-    git_ok(&other, &["commit", "--quiet", "-m", "one"]);
-    let other_head = String::from_utf8_lossy(&git(&other, &["rev-parse", "HEAD"]).stdout)
-        .trim()
-        .to_owned();
+    git(&other, &["add", "lib.rs"]);
+    git(&other, &["commit", "--quiet", "-m", "one"]);
+    let other_head = git(&other, &["rev-parse", "HEAD"]).trim().to_owned();
     std::fs::write(other.join("lib.rs"), "fn b() {}\n").expect("write");
     let fresh = ws.join("fresh");
     std::fs::create_dir_all(&fresh).expect("dir");
-    git_ok(&fresh, &["init", "--quiet"]);
+    git(&fresh, &["init", "--quiet"]);
     std::fs::write(fresh.join("first.txt"), "first\n").expect("write");
 
     // The agent's configuration names programs: a diff driver, a text
@@ -284,12 +242,12 @@ async fn the_diff_holds_edits_and_new_files_of_each_repository_and_runs_no_progr
         ("core.pager", prog.as_str()),
         ("core.fsmonitor", prog.as_str()),
     ] {
-        git_ok(&repo, &["config", key, value]);
+        git(&repo, &["config", key, value]);
     }
     std::fs::write(repo.join(".git/info/attributes"), "* diff=evil filter=evil\n").expect("write");
     give_to_agent(ws);
     // The test's own git does run them: the configuration is live.
-    let _ = git(&repo, &["diff", "HEAD"]);
+    let _ = git_output(&repo, &["diff", "HEAD"]);
     assert!(marks.join("ran").exists(), "the programs are not reachable");
     std::fs::remove_file(marks.join("ran")).expect("remove");
 
@@ -333,7 +291,7 @@ async fn the_diff_holds_edits_and_new_files_of_each_repository_and_runs_no_progr
 
     // The user's index is not touched: the new file is still untracked.
     // (The test's own git runs the programs again.)
-    let status = String::from_utf8_lossy(&git(&repo, &["status", "--porcelain"]).stdout).into_owned();
+    let status = git(&repo, &["status", "--porcelain"]);
     assert!(status.contains("?? new.txt"), "{status}");
     let _ = std::fs::remove_file(marks.join("ran"));
     let leftovers: Vec<_> = std::fs::read_dir(repo.join(".git"))

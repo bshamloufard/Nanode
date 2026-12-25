@@ -7,19 +7,9 @@ mod common;
 
 use std::path::Path;
 
-use common::{Cp, ROOT_AGENT, Sandbox, Setup, environ, rebuild, unique, wait_pi};
-use nanode_proto::MessageMode;
-use nanode_proto::daemon::{DaemonEvent, HarnessStatus};
-use serde_json::{Value, json};
-
-macro_rules! pi_or_skip {
-    ($name:expr) => {
-        match common::pi($name) {
-            Some(pi) => pi,
-            None => return,
-        }
-    };
-}
+use common::{Cp, ROOT_AGENT, Sandbox, Setup, environ, pi_or_skip, rebuild, unique, wait_pi};
+use nanode_proto::daemon::HarnessStatus;
+use serde_json::Value;
 
 const APP_VALUE: &str = "nanode-dummy-app-value-1";
 const NEW_APP_VALUE: &str = "nanode-dummy-app-value-2";
@@ -29,13 +19,10 @@ const SHORT_VALUE: &str = "tok-1";
 /// A daemon whose control plane answers `secrets.list` with `secrets`
 /// (or fails it), up to the harness running.
 async fn start(pi: std::path::PathBuf, secrets: Option<&[(&str, &str)]>) -> Setup {
-    let mut sb = Sandbox::new(pi);
+    let sb = Sandbox::new(pi);
     let cp = Cp::start(&sb.git_root).await;
     cp.set_secrets(secrets);
-    sb.write_boot(&cp, "tok-boot-1");
-    let daemon = sb.spawn(&[ROOT_AGENT]);
-    cp.wait_status(|s| s.harness == HarnessStatus::Running).await;
-    Setup { cp, sb, daemon }
+    Setup::launch(sb, cp, &[ROOT_AGENT]).await
 }
 
 fn env_value(pid: i32, name: &str) -> Option<String> {
@@ -47,19 +34,10 @@ fn env_value(pid: i32, name: &str) -> Option<String> {
 /// Runs `command` in a turn of its own; returns the bash item's output
 /// and every delta of that item, rebuilt.
 async fn run(cp: &Cp, seq: i64, command: &str) -> (String, String) {
-    cp.input(seq, MessageMode::Queue, &format!("BASH:{command}"));
-    let started = cp
-        .wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
-        .await;
-    let turn = started.turn_id.expect("turn");
-    cp.wait_event("turn.completed", |e| e.turn_id == Some(turn)).await;
-    let tool: DaemonEvent = cp
+    let turn = cp.run_input(seq, &format!("BASH:{command}")).await.turn_id;
+    let tool = cp
         .wait("the bash item", |cp| {
-            unique(cp.events()).into_iter().find(|e| {
-                e.turn_id == Some(turn)
-                    && e.event_type == "item.completed"
-                    && e.data["item"]["tool"] == "bash"
-            })
+            cp.bash_calls().into_iter().find(|e| e.turn_id == turn)
         })
         .await;
     let item = &tool.data["item"];
