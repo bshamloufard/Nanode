@@ -1,4 +1,4 @@
-//! `record_screen` (`docs/specs/p5-tools.md`): records the display to H.264
+//! `record_screen`: records the display to H.264
 //! in MP4 (`yuv420p`, `+faststart`) with `ffmpeg`, as the agent user, and
 //! publishes it as a video artifact ([`crate::publish`]) within
 //! [`PUBLISH_WAIT`]; a commit that gets no answer by then is reported as one
@@ -39,9 +39,9 @@ use self::job::{Ending, Job, Outcome, describe, keep_errors, read_progress};
 use crate::desktop::Screen;
 use crate::process::Running;
 use crate::publish::{ControlFn, RunFn};
-use crate::screen::{AGENT_PATH, fit};
+use crate::screen::fit;
 use crate::sync::lock;
-use crate::users::Runner;
+use crate::users::{AGENT_PATH, Runner};
 
 /// How long a publish (`artifact.begin`, the upload, `artifact.commit`) may
 /// take in all, across reconnects; under the upload URL's 15 minutes.
@@ -98,14 +98,14 @@ struct Active {
     /// Taken by the first `stop` or discard.
     ending: Option<oneshot::Sender<Ending>>,
     done: oneshot::Receiver<Outcome>,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pid: Option<u32>,
 }
 
 /// Whether a recording can be made on this machine: `ffmpeg` is installed
 /// (`hello` lists `record` when this and the desktop are).
 pub fn can_record() -> bool {
-    crate::desktop::find_program("ffmpeg").is_some()
+    crate::users::find_program("ffmpeg").is_some()
 }
 
 /// The recorder: at most one recording at a time.
@@ -386,6 +386,7 @@ impl Recorder {
         Ok(Active {
             ending: Some(ending_tx),
             done: done_rx,
+            #[cfg(test)]
             pid,
         })
     }

@@ -1,4 +1,4 @@
-//! The pixel tools (`docs/specs/p5-tools.md`): a screenshot of the whole
+//! The pixel tools: a screenshot of the whole
 //! display, fitted within [`MAX_SHOT`] and returned with its scale, and
 //! mouse and keyboard input in that screenshot's coordinates, sent through
 //! the desktop's input function.
@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::desktop::Screen;
 use crate::process::{self, Capture, Failure};
-use crate::users::Runner;
+use crate::users::{AGENT_PATH, Runner};
 
 /// The largest screenshot returned to the model, in pixels.
 pub const MAX_SHOT: (u32, u32) = (1280, 800);
@@ -21,9 +21,6 @@ const MAX_PNG: usize = 32 * 1024 * 1024;
 
 /// How long a screenshot may take.
 const SHOT_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// `PATH` for the agent-user programs the tools run.
-pub const AGENT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// A screenshot of the display.
 #[derive(Debug)]

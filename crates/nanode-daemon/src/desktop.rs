@@ -1,6 +1,6 @@
 //! The desktop: a virtual display, a window manager and a VNC server with a
-//! web port, started on demand as the agent user
-//! (`docs/specs/p5-desktop.md`, daemon-protocol.md `desktop.*`).
+//! web port, started on demand as the agent user (daemon-protocol.md
+//! `desktop.*`).
 //!
 //! # The seam
 //!
@@ -60,15 +60,16 @@ use std::time::{Duration, Instant};
 
 use nanode_proto::events::DesktopState;
 use nanode_proto::{ControlHolder, DesktopInfo, Secret};
+use tokio::process::Command;
 use tokio::sync::watch;
 
 pub use bridge::command as bridge_command;
 pub use input::{Button, Input};
-pub use setup::{Setup, find_program};
+pub use setup::Setup;
 
 use crate::process::{self, Capture, SMALL_OUTPUT, Stdout};
 use crate::sync::lock;
-use crate::users::Runner;
+use crate::users::{AGENT_PATH, Runner};
 use input::xdotool_args;
 use session::Session;
 
@@ -434,14 +435,8 @@ impl Desktop {
         let Some(screen) = screen else {
             return Err(DesktopError::Unavailable("the desktop is not running".to_owned()));
         };
-        let program = match &self.inner.setup {
-            Ok(setup) => setup.xdotool.clone(),
-            Err(_) => PathBuf::from("xdotool"),
-        };
-        let mut cmd = self.inner.runner.command(&program, &self.inner.cwd);
-        cmd.env("DISPLAY", &screen.display)
-            .env("PATH", setup::CHILD_PATH)
-            .args(xdotool_args(&input));
+        let mut cmd = self.client(&screen, "xdotool", |setup| &setup.xdotool, &self.inner.cwd);
+        cmd.args(xdotool_args(&input));
         let how = Capture {
             limit: INPUT_TIMEOUT,
             input: None,
@@ -465,19 +460,24 @@ impl Desktop {
         let Some(screen) = self.screen() else {
             return false;
         };
-        let program = match &self.inner.setup {
-            Ok(setup) => setup.xprop.clone(),
-            Err(_) => PathBuf::from("xprop"),
-        };
         // From `/`, as the desktop's own parts run: the workspace may be
         // gone, and a check that cannot start says nothing.
-        let mut cmd = self.inner.runner.command(&program, Path::new("/"));
-        cmd.env("DISPLAY", &screen.display)
-            .env("PATH", setup::CHILD_PATH)
-            .args(["-root", "_NET_CLIENT_LIST"]);
+        let mut cmd = self.client(&screen, "xprop", |setup| &setup.xprop, Path::new("/"));
+        cmd.args(["-root", "_NET_CLIENT_LIST"]);
         let how = Capture::reading(SMALL_OUTPUT, Duration::from_secs(5));
         let out = process::capture(&mut cmd, how).await;
         out.is_ok_and(|out| out.ok() && lists_no_window(&out.text()))
+    }
+
+    /// A program that talks to the running display, as the agent user: the
+    /// one `found`, or `name` when nothing was looked for
+    /// ([`Desktop::attached`]).
+    fn client(&self, screen: &Screen, name: &str, found: impl Fn(&Setup) -> &PathBuf, cwd: &Path) -> Command {
+        let setup = self.inner.setup.as_ref().ok();
+        let program = setup.map_or(Path::new(name), |setup| found(setup));
+        let mut cmd = self.inner.runner.command(program, cwd);
+        cmd.env("DISPLAY", &screen.display).env("PATH", AGENT_PATH);
+        cmd
     }
 
     /// The running desktop's screen, if any.

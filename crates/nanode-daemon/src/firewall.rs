@@ -36,13 +36,12 @@
 
 mod rules;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use crate::process::{self, Capture, Failure, Stdout};
-use crate::users::Resolution;
+use crate::users::{Resolution, SYSTEM_PATH, find_program};
 
 pub use rules::{ClosedPorts, Plan, ruleset, verify};
 use rules::{TABLE, join_ports};
@@ -82,17 +81,6 @@ pub const METADATA_V6: [&str; 4] = [
     "fd00:ec2::23",
     "fd20:ce::254",
     "fd00:c1::a9fe:a9fe",
-];
-
-/// Where `nft` is looked for: root-owned system directories only, as for
-/// the desktop's programs.
-const SYSTEM_PATH: [&str; 6] = [
-    "/usr/local/sbin",
-    "/usr/local/bin",
-    "/usr/sbin",
-    "/usr/bin",
-    "/sbin",
-    "/bin",
 ];
 
 /// How long one run of `nft` may take.
@@ -218,14 +206,6 @@ async fn run(nft: &Path, args: &[&str], input: Option<&str>) -> Result<String, S
     Ok(output.text())
 }
 
-/// The first executable `nft` in [`SYSTEM_PATH`].
-pub fn find_nft() -> Option<PathBuf> {
-    SYSTEM_PATH
-        .iter()
-        .map(|dir| Path::new(dir).join("nft"))
-        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-}
-
 /// How often the rules are read again while the daemon runs.
 pub const RECHECK_EVERY: Duration = Duration::from_secs(30);
 
@@ -298,7 +278,7 @@ pub async fn watch(watch: Watch, lost: impl FnOnce(String)) {
 /// What the daemon does at start with the two settings' values, for an
 /// agent that runs as `agent`.
 pub async fn at_start(setting: Option<&str>, closed_ports: Option<&str>, agent: Agent) -> Report {
-    at_start_with(setting, closed_ports, agent, find_nft()).await
+    at_start_with(setting, closed_ports, agent, find_program("nft")).await
 }
 
 /// [`at_start`] with `nft` given (tests give a stand-in).
@@ -433,7 +413,7 @@ pub fn command() -> ExitCode {
         }
     };
     let result = runtime.block_on(async {
-        match find_nft() {
+        match find_program("nft") {
             Some(nft) => apply(&nft, &plan).await,
             None => Err(format!("there is no nft in {}", SYSTEM_PATH.join(", "))),
         }

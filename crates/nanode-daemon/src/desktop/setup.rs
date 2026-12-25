@@ -4,25 +4,12 @@
 //! That includes `ffmpeg`: the desktop's screenshots and recordings need
 //! it.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// Where programs are looked for. Only root-owned system directories: a
-/// root daemon must not pick up a program the agent wrote.
-const SYSTEM_PATH: [&str; 6] = [
-    "/usr/local/sbin",
-    "/usr/local/bin",
-    "/usr/sbin",
-    "/usr/bin",
-    "/sbin",
-    "/bin",
-];
+use crate::users::{find_program, is_executable};
 
 /// Where noVNC's pages may be, by distribution.
 const NOVNC_DIRS: [&str; 3] = ["/usr/share/novnc", "/usr/share/webapps/novnc", "/opt/novnc"];
-
-/// `PATH` for the desktop's processes.
-pub const CHILD_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// The programs and places the desktop uses.
 #[derive(Clone, Debug)]
@@ -118,18 +105,6 @@ impl Setup {
     }
 }
 
-/// The first executable `name` in [`SYSTEM_PATH`].
-pub fn find_program(name: &str) -> Option<PathBuf> {
-    SYSTEM_PATH
-        .iter()
-        .map(|dir| Path::new(dir).join(name))
-        .find(|path| is_executable(path))
-}
-
-fn is_executable(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,11 +132,5 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("ffmpeg"), "{err}");
-    }
-
-    #[test]
-    fn programs_are_found_only_in_system_directories() {
-        assert!(find_program("no-such-program-for-nanode").is_none());
-        assert!(find_program("sh").is_some_and(|p| SYSTEM_PATH.iter().any(|d| p.starts_with(d))));
     }
 }

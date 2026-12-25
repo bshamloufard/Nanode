@@ -1,4 +1,4 @@
-//! Who the agent's processes run as (`docs/specs/p1-daemon.md`, Users).
+//! Who the agent's processes run as.
 //!
 //! When the daemon is root, the agent user is `NANODE_AGENT_USER`, else the
 //! single name in the root-owned file [`AGENT_USER_FILE`]. With neither, a
@@ -16,7 +16,7 @@
 //! user, so root never follows a path the agent can change.
 
 use std::ffi::{OsStr, OsString};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use nix::unistd::{Uid, User};
@@ -27,6 +27,20 @@ pub const AGENT_USER_FILE: &str = "/etc/nanode/agent-user";
 /// The program that starts a child as the agent user. A fixed path: a
 /// `PATH` lookup by the root daemon could find a program the agent wrote.
 pub const SETPRIV: &str = "/usr/bin/setpriv";
+
+/// Where the daemon looks for the programs it starts itself. Only root-owned system directories: a
+/// root daemon must not pick up a program the agent wrote.
+pub const SYSTEM_PATH: [&str; 6] = [
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+];
+
+/// `PATH` for the programs the daemon itself runs as the agent user.
+pub const AGENT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// Changes into the child's working directory after the switch.
 const ENV: &str = "/usr/bin/env";
@@ -129,6 +143,18 @@ fn read_user_file(path: &Path) -> Result<Option<String>, String> {
     Ok(Some(name.to_owned()))
 }
 
+/// The first executable `name` in [`SYSTEM_PATH`].
+pub fn find_program(name: &str) -> Option<PathBuf> {
+    SYSTEM_PATH
+        .iter()
+        .map(|dir| Path::new(dir).join(name))
+        .find(|path| is_executable(path))
+}
+
+pub fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 /// Whether this process runs as root.
 pub fn is_root() -> bool {
     Uid::effective().is_root()
@@ -220,7 +246,12 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn programs_are_found_only_in_system_directories() {
+        assert!(find_program("no-such-program-for-nanode").is_none());
+        assert!(find_program("sh").is_some_and(|p| SYSTEM_PATH.iter().any(|d| p.starts_with(d))));
+    }
 
     #[test]
     fn a_daemon_that_is_not_root_ignores_the_settings() {

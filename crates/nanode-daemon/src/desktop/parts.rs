@@ -14,9 +14,9 @@ use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
 use super::bridge::{PASSWORD_VAR, READY_LINE, WEB_PATH_VAR};
-use super::setup::{CHILD_PATH, Setup};
+use super::setup::Setup;
 use crate::process::{self, Capture, Failure, SMALL_OUTPUT};
-use crate::users::Runner;
+use crate::users::{AGENT_PATH, Runner};
 
 /// How long a part may take to say it is ready.
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -74,7 +74,7 @@ pub(super) fn pid_of(child: &Child) -> i32 {
 /// new group led by this part).
 fn command(ctx: &Ctx, program: &Path, display: Option<u32>, pgid: i32) -> Command {
     let mut cmd = ctx.runner.command(program, Path::new("/"));
-    cmd.env("PATH", CHILD_PATH)
+    cmd.env("PATH", AGENT_PATH)
         .env("HOME", &ctx.setup.home)
         .env("LANG", "C.UTF-8");
     if let Some(display) = display {
@@ -125,17 +125,22 @@ async fn ready(child: &mut Child, part: Part, prefix: &'static str) -> Result<St
             tracing::debug!(target: "desktop", part = part.name(), "{line}");
         }
     });
+    let line = until_ready(child, part, rx).await?;
+    line.map_err(|_| format!("{} closed its output before it was ready", part.name()))
+}
+
+/// Waits for what tells that a part is ready. Fails if the child exits
+/// first or takes too long.
+async fn until_ready<T>(child: &mut Child, part: Part, ready: impl Future<Output = T>) -> Result<T, String> {
+    let name = part.name();
     tokio::select! {
-        line = tokio::time::timeout(READY_TIMEOUT, rx) => match line {
-            Ok(Ok(line)) => Ok(line),
-            Ok(Err(_)) => Err(format!("{} closed its output before it was ready", part.name())),
-            Err(_) => Err(format!("{} was not ready within {} seconds", part.name(), READY_TIMEOUT.as_secs())),
-        },
-        status = child.wait() => Err(format!(
-            "{} exited while starting ({})",
-            part.name(),
-            status.map_or_else(|e| e.to_string(), |s| s.to_string())
-        )),
+        ready = tokio::time::timeout(READY_TIMEOUT, ready) => {
+            ready.map_err(|_| format!("{name} was not ready within {} seconds", READY_TIMEOUT.as_secs()))
+        }
+        status = child.wait() => {
+            let how = status.map_or_else(|e| e.to_string(), |s| s.to_string());
+            Err(format!("{name} exited while starting ({how})"))
+        }
     }
 }
 
@@ -185,21 +190,8 @@ pub(super) async fn start_window_manager(ctx: &Ctx, display: u32, pgid: i32) -> 
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    tokio::select! {
-        r = tokio::time::timeout(READY_TIMEOUT, up) => match r {
-            Ok(()) => Ok(child),
-            Err(_) => Err(format!(
-                "{} was not ready within {} seconds",
-                Part::WindowManager.name(),
-                READY_TIMEOUT.as_secs()
-            )),
-        },
-        status = child.wait() => Err(format!(
-            "{} exited while starting ({})",
-            Part::WindowManager.name(),
-            status.map_or_else(|e| e.to_string(), |s| s.to_string())
-        )),
-    }
+    until_ready(&mut child, Part::WindowManager, up).await?;
+    Ok(child)
 }
 
 /// x11vnc on loopback, on `port` when it is free, else on a free one from
@@ -315,7 +307,7 @@ pub(super) async fn start_bridge(ctx: &Ctx, pgid: i32, vnc_port: u16) -> Result<
 pub(super) async fn set_view_only(ctx: &Ctx, display: &str, view_only: bool) -> Result<(), String> {
     let command_name = if view_only { "viewonly" } else { "noviewonly" };
     let mut cmd = ctx.runner.command(&ctx.setup.x11vnc, Path::new("/"));
-    cmd.env("PATH", CHILD_PATH)
+    cmd.env("PATH", AGENT_PATH)
         .env("HOME", &ctx.setup.home)
         .env("DISPLAY", display)
         .args([
