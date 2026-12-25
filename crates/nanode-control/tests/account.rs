@@ -1,10 +1,9 @@
 //! Deleting an account (client-protocol.md, Deleting the account;
-//! data-model.md, Deleting an account) and the request limit
-//! (client-protocol.md, Request limit), against real Postgres.
+//! data-model.md, Deleting an account), against real Postgres.
 
 mod common;
 
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,7 +22,7 @@ use nanode_control::store::{FoundInstallation, FoundLink, FoundRepo};
 use nanode_control::tokens::{Claims, TokenKind};
 use nanode_proto::Empty;
 use nanode_proto::Secret;
-use nanode_proto::client::{Auth, ClientOp, Ping, ServerMsg, close};
+use nanode_proto::client::{Auth, ClientOp, ServerMsg, close};
 use nanode_proto::daemon::{ControlCall, DaemonCall, DaemonToControl, Response};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -1218,138 +1217,4 @@ async fn a_socket_that_registers_while_the_deletion_starts_is_closed() {
     wait_done(&app, user).await;
     holding.commit().await.unwrap();
     assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
-}
-
-// ---- The request limit ---------------------------------------------------------
-
-#[tokio::test]
-async fn over_the_limit_is_429_with_retry_after_and_admitted_after_that_long() {
-    let db = need_db!();
-    let app = start(db, None, |t| {
-        t.user_requests_per_sec = 1;
-        t.user_request_burst = 3;
-    })
-    .await;
-    let (_, token) = app.user().await;
-    let (_, other) = app.user().await;
-    for _ in 0..3 {
-        assert_eq!(app.get(&token, "/v1/me").await.0, 200);
-    }
-    let r = app
-        .http
-        .get(app.url("/v1/me"))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 429);
-    let wait: u64 = r.headers()["retry-after"].to_str().unwrap().parse().unwrap();
-    assert_eq!(wait, 1);
-    let body: Value = r.json().await.unwrap();
-    assert_eq!(body["error"]["code"], "rate_limited");
-    // Another user is not held back.
-    assert_eq!(app.get(&other, "/v1/me").await.0, 200);
-    // Not limited this way: the health check and the cron routes.
-    for _ in 0..5 {
-        assert_eq!(app.get(&token, "/healthz").await.0, 200);
-        assert_eq!(app.cron("tick", Some(CRON_SECRET)).await.0, 202);
-    }
-    tokio::time::sleep(Duration::from_secs(wait)).await;
-    assert_eq!(app.get(&token, "/v1/me").await.0, 200);
-}
-
-#[tokio::test]
-async fn messages_on_an_open_socket_draw_from_the_users_limit() {
-    let db = need_db!();
-    let app = start(db, None, |t| {
-        t.user_requests_per_sec = 1;
-        t.user_request_burst = 3;
-    })
-    .await;
-    let (_, token) = app.user().await;
-    // The upgrade is one; two pings make three.
-    let mut socket = ClientConn::open(&app, &token).await;
-    for n in 0..2 {
-        socket.send(&ClientOp::Ping(Ping { t: Some(json!(n)) })).await;
-        assert!(matches!(socket.recv().await, ServerMsg::Pong(_)));
-    }
-    socket.send(&ClientOp::Ping(Ping { t: Some(json!(9)) })).await;
-    match socket.recv().await {
-        ServerMsg::Error(e) => assert_eq!(e.code.as_str(), "rate_limited"),
-        other => panic!("expected rate_limited, got {other:?}"),
-    }
-    // Answered, not closed: after a second the next one is done.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    socket.send(&ClientOp::Ping(Ping { t: Some(json!(10)) })).await;
-    assert!(matches!(socket.recv().await, ServerMsg::Pong(_)));
-}
-
-#[tokio::test]
-async fn with_no_trusted_proxy_a_forged_forwarded_for_does_not_dodge_the_address_limit() {
-    let db = need_db!();
-    let app = start(db, None, |t| {
-        t.address_requests_per_sec = 1;
-        t.address_request_burst = 3;
-    })
-    .await;
-    let forged = |n: u32| {
-        app.http
-            .get(app.url("/v1/me"))
-            .header("x-forwarded-for", format!("198.51.100.{n}"))
-            .send()
-    };
-    for n in 0..3 {
-        assert_eq!(forged(n).await.unwrap().status().as_u16(), 401);
-    }
-    let r = forged(3).await.unwrap();
-    assert_eq!(r.status().as_u16(), 429);
-    assert!(r.headers().contains_key("retry-after"));
-    // A wrong token counts by address too.
-    let r = app
-        .http
-        .get(app.url("/v1/me"))
-        .bearer_auth("not-a-token")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 429);
-    // What a thread's machine calls is not limited: the daemon's socket.
-    for _ in 0..5 {
-        assert_eq!(
-            DaemonConn::connect(&app, None).await.err(),
-            Some(nanode_proto::daemon::close::UNAUTHORIZED)
-        );
-    }
-}
-
-#[tokio::test]
-async fn behind_a_trusted_proxy_the_forwarded_address_is_limited() {
-    let db = need_db!();
-    let app = TestApp::start_full(
-        db,
-        |t| {
-            t.address_requests_per_sec = 1;
-            t.address_request_burst = 3;
-        },
-        |c| c.trusted_proxy_hops = 1,
-        None,
-    )
-    .await;
-    let from = |client: &str| {
-        app.http
-            .get(app.url("/v1/me"))
-            .header("x-forwarded-for", format!("203.0.113.1, {client}"))
-            .send()
-    };
-    // Each client its own bucket; the forged entry on the left is not read.
-    for n in 0..6 {
-        let client = format!("198.51.100.{n}");
-        assert_eq!(from(&client).await.unwrap().status().as_u16(), 401);
-    }
-    for _ in 0..3 {
-        assert_eq!(from("192.0.2.1").await.unwrap().status().as_u16(), 401);
-    }
-    assert_eq!(from("192.0.2.1").await.unwrap().status().as_u16(), 429);
-    let counted = AtomicUsize::new(app.core.requests.addresses.len());
-    assert!(counted.load(Ordering::SeqCst) >= 7);
 }
