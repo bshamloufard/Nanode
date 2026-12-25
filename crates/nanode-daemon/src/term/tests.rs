@@ -146,7 +146,7 @@ fn test_user(test: &str) -> Result<Option<crate::users::AgentUser>, String> {
 }
 
 /// Terminals in a directory of their own, for the agent's commands.
-fn agent_terminals(test: &str) -> Option<(tempfile::TempDir, Terminals)> {
+pub fn agent_terminals(test: &str) -> Option<(tempfile::TempDir, Terminals)> {
     use std::os::unix::fs::PermissionsExt;
     let user = match test_user(test) {
         Ok(user) => user,
@@ -181,7 +181,7 @@ fn agent_terminals(test: &str) -> Option<(tempfile::TempDir, Terminals)> {
 
 /// Runs `command` as `bash.run` would; fails the test when it takes more
 /// than a minute.
-async fn run(terms: &Terminals, command: &str, timeout_secs: Option<f64>) -> agent::RunResult {
+pub async fn run(terms: &Terminals, command: &str, timeout_secs: Option<f64>) -> agent::RunResult {
     // Nobody reads the deltas, so nobody holds the command up.
     let (deltas, _) = agent::output::deltas();
     let (_cancel, cancel) = tokio::sync::watch::channel(false);

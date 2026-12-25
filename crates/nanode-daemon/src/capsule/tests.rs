@@ -162,10 +162,10 @@ impl Cloud {
 
 /// A workspace, a daemon home and an agent git environment, all under one
 /// temporary directory.
-pub(super) struct World {
+pub struct World {
     _tmp: tempfile::TempDir,
     pub(super) root: PathBuf,
-    pub(super) ctx: Ctx,
+    pub ctx: Ctx,
 }
 
 const THREAD: &str = "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01";

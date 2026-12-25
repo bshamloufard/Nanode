@@ -358,13 +358,16 @@ fn content_type(path: &Path) -> &'static str {
 }
 
 #[cfg(test)]
+mod timing;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// A plainly fake segment of the right shape.
-    const SEGMENT: &str = "fake-path-segment-0000000000000001";
+    pub const SEGMENT: &str = "fake-path-segment-0000000000000001";
 
-    fn bridge(web: PathBuf) -> Arc<Bridge> {
+    pub fn bridge(web: PathBuf) -> Arc<Bridge> {
         Arc::new(Bridge {
             vnc: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
             web,

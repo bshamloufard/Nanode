@@ -315,7 +315,10 @@ async fn local_state(git: &Git, dir: &Path, c: &mut Captured) -> Result<(), Stri
         }
     }
     if let Ok(list) = git
-        .text(dir, &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/"])
+        .text(
+            dir,
+            &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/"],
+        )
         .await
     {
         for branch in list.lines().filter(|b| !b.is_empty()) {

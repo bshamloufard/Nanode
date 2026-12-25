@@ -20,7 +20,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod timing;
+pub mod timing;
 pub mod transfer;
 
 use std::path::{Path, PathBuf};

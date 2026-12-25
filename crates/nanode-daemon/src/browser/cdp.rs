@@ -242,6 +242,36 @@ mod tests {
         assert_eq!(event.session.as_deref(), Some("s1"));
     }
 
+    /// How long an answer of 8 MB (a page's accessibility tree) takes from
+    /// the pipe to the caller. Prints its number:
+    /// `cargo test --release -p nanode-daemon cdp -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "prints timings; run it by name, in release"]
+    async fn timing_a_large_answer() {
+        let (cdp, mut reads, mut writes) = pair();
+        let node = "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"link\"},\"childIds\":[\"2\"]}";
+        let nodes = vec![node; 8_000_000 / node.len()].join(",");
+        tokio::spawn(async move {
+            loop {
+                let id = read_message(&mut reads).await["id"].clone();
+                let answer = format!("{{\"id\":{id},\"result\":{{\"nodes\":[{nodes}]}}}}\0");
+                writes.write_all(answer.as_bytes()).await.expect("write");
+            }
+        });
+        let mut took = Vec::new();
+        for _ in 0..15 {
+            let started = std::time::Instant::now();
+            let tree = cdp.call(None, "Accessibility.getFullAXTree", json!({})).await;
+            took.push(started.elapsed());
+            assert!(tree.expect("a tree")["nodes"].is_array());
+        }
+        took.sort_unstable();
+        println!(
+            "browser: an answer of 8 MB takes {:.0} ms",
+            took[7].as_secs_f64() * 1e3
+        );
+    }
+
     #[tokio::test]
     async fn an_error_answer_and_a_closed_browser_fail_the_call() {
         let (cdp, mut reads, mut writes) = pair();
