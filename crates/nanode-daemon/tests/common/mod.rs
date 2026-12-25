@@ -314,8 +314,8 @@ struct Store {
     put_delay: Duration,
     /// GETs served.
     gets: usize,
-    /// Each GET is answered this late.
-    get_delay: Duration,
+    /// GETs that have arrived, answered or not.
+    gets_asked: usize,
 }
 
 struct Inner {
@@ -329,6 +329,8 @@ struct Inner {
     auto_ack: bool,
     /// Daemon connections are refused with 503 (the control plane is away).
     refuse: bool,
+    /// Daemon connections refused that way.
+    refused: usize,
     next_welcome: NextWelcome,
     token_n: u32,
     proxy_token: String,
@@ -382,6 +384,8 @@ pub struct Cp {
     /// While false, the control plane reads nothing from the daemon (a
     /// slow reader).
     reading: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Whether blob downloads are answered.
+    answering_gets: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 fn lock(m: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
@@ -406,6 +410,7 @@ impl Cp {
                 acked: 0,
                 auto_ack: true,
                 refuse: false,
+                refused: 0,
                 next_welcome: NextWelcome::default(),
                 token_n: 0,
                 proxy_token: String::new(),
@@ -444,6 +449,7 @@ impl Cp {
                 },
             })),
             reading: Arc::new(tokio::sync::watch::channel(true).0),
+            answering_gets: Arc::new(tokio::sync::watch::channel(true).0),
         };
         let app = Router::new()
             .route("/v1/daemon/ws", get(upgrade))
@@ -521,6 +527,11 @@ impl Cp {
         lock(&self.inner).refuse = on;
     }
 
+    /// Daemon connections refused so far.
+    pub fn refused(&self) -> usize {
+        lock(&self.inner).refused
+    }
+
     pub fn set_next_welcome(&self, next: NextWelcome) {
         lock(&self.inner).next_welcome = next;
     }
@@ -540,9 +551,14 @@ impl Cp {
         lock(&self.inner).store.put_delay = delay;
     }
 
-    /// Each blob download is answered this late.
-    pub fn set_get_delay(&self, delay: Duration) {
-        lock(&self.inner).store.get_delay = delay;
+    /// While on, blob downloads arrive but are not answered.
+    pub fn hold_gets(&self, on: bool) {
+        self.answering_gets.send_replace(!on);
+    }
+
+    /// Blob downloads that have arrived, answered or not.
+    pub fn gets_asked(&self) -> usize {
+        lock(&self.inner).store.gets_asked
     }
 
     /// Blob downloads served.
@@ -973,8 +989,12 @@ pub fn unique(events: Vec<DaemonEvent>) -> Vec<DaemonEvent> {
 }
 
 async fn upgrade(State(cp): State<Cp>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
-    if lock(&cp.inner).refuse {
-        return (StatusCode::SERVICE_UNAVAILABLE, "away").into_response();
+    {
+        let mut inner = lock(&cp.inner);
+        if inner.refuse {
+            inner.refused += 1;
+            return (StatusCode::SERVICE_UNAVAILABLE, "away").into_response();
+        }
     }
     let bearer = headers
         .get("authorization")
@@ -1304,8 +1324,9 @@ async fn blob_put(State(cp): State<Cp>, UrlPath(key): UrlPath<String>, body: Byt
 
 /// A signed GET URL.
 async fn blob_get(State(cp): State<Cp>, UrlPath(key): UrlPath<String>) -> Response {
-    let delay = lock(&cp.inner).store.get_delay;
-    tokio::time::sleep(delay).await;
+    lock(&cp.inner).store.gets_asked += 1;
+    // The sender lives as long as `cp`, so this waits for the answer only.
+    let _ = cp.answering_gets.subscribe().wait_for(|on| *on).await;
     let mut inner = lock(&cp.inner);
     inner.store.gets += 1;
     match inner.store.blobs.get(&key) {
