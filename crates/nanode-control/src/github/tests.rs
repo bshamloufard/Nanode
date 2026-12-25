@@ -23,8 +23,8 @@ use nanode_proto::Secret;
 
 const API_VERSION: &str = "2026-03-10";
 
-struct Keys {
-    pkcs8: String,
+pub(super) struct Keys {
+    pub(super) pkcs8: String,
     pkcs1: String,
     public: String,
 }
@@ -42,7 +42,7 @@ fn openssl(dir: &Path, args: &[&str]) {
     );
 }
 
-fn keys() -> Keys {
+pub(super) fn keys() -> Keys {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     openssl(
@@ -297,25 +297,28 @@ async fn setup(pkcs1: bool, client_id: Option<&str>) -> Setup {
         .with_state(Arc::clone(&fake));
     // Under a path prefix, as GitHub Enterprise Server serves its API.
     let addr = serve(Router::new().nest("/api/v3", routes)).await;
-    let mut config = Config::for_tests();
-    config.github_api_url = format!("http://{addr}/api/v3").parse().unwrap();
-    config.github_api_version = API_VERSION.to_owned();
-    config.github_app = Some(GitHubAppConfig {
-        app_id: "12345".to_owned(),
-        client_id: client_id.map(str::to_owned),
-        slug: None,
-        private_key: Secret::new(if pkcs1 {
-            keys.pkcs1.clone()
-        } else {
-            keys.pkcs8.clone()
-        }),
-        webhook_secret: None,
-    });
+    let key = if pkcs1 { &keys.pkcs1 } else { &keys.pkcs8 };
+    let config = app_config(&format!("http://{addr}/api/v3"), client_id, key);
     Setup {
         client: GitHubClient::new(&config, client()).unwrap(),
         fake,
         keys,
     }
+}
+
+/// The settings of an App whose GitHub is at `api`.
+fn app_config(api: &str, client_id: Option<&str>, private_key: &str) -> Config {
+    let mut config = Config::for_tests();
+    config.github_api_url = api.parse().unwrap();
+    config.github_api_version = API_VERSION.to_owned();
+    config.github_app = Some(GitHubAppConfig {
+        app_id: "12345".to_owned(),
+        client_id: client_id.map(str::to_owned),
+        slug: None,
+        private_key: Secret::new(private_key.to_owned()),
+        webhook_secret: None,
+    });
+    config
 }
 
 fn repo(owner: &str, name: &str) -> RepoName {
@@ -336,14 +339,7 @@ async fn not_configured_answers_not_configured() {
 
 #[tokio::test]
 async fn a_bad_key_is_refused() {
-    let mut config = Config::for_tests();
-    config.github_app = Some(GitHubAppConfig {
-        app_id: "1".to_owned(),
-        client_id: None,
-        slug: None,
-        private_key: Secret::new("not a key".to_owned()),
-        webhook_secret: None,
-    });
+    let config = app_config("http://unused.test", None, "not a key");
     assert_eq!(
         GitHubClient::new(&config, client()).unwrap_err(),
         GitHubError::NotConfigured
@@ -572,17 +568,8 @@ async fn a_failed_log_download_is_logged_without_its_address() {
 #[tokio::test(start_paused = true)]
 async fn a_github_that_never_answers_does_not_hold_a_repository_for_good() {
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut config = Config::for_tests();
-    config.github_api_url = format!("http://{}", silent.local_addr().unwrap())
-        .parse()
-        .unwrap();
-    config.github_app = Some(GitHubAppConfig {
-        app_id: "12345".to_owned(),
-        client_id: None,
-        slug: None,
-        private_key: Secret::new(keys().pkcs8),
-        webhook_secret: None,
-    });
+    let api = format!("http://{}", silent.local_addr().unwrap());
+    let config = app_config(&api, None, &keys().pkcs8);
     let github = GitHubClient::new(&config, client()).unwrap();
     let web = repo("acme", "web");
     let both = async { tokio::join!(github.git_token(&web), github.git_token(&web)) };
@@ -609,15 +596,7 @@ async fn an_answer_without_an_end_is_not_read_to_it() {
     };
     let router = Router::new().route("/repos/{owner}/{repo}/installation", get(endless));
     let addr = serve(router).await;
-    let mut config = Config::for_tests();
-    config.github_api_url = format!("http://{addr}").parse().unwrap();
-    config.github_app = Some(GitHubAppConfig {
-        app_id: "12345".to_owned(),
-        client_id: None,
-        slug: None,
-        private_key: Secret::new(keys().pkcs8),
-        webhook_secret: None,
-    });
+    let config = app_config(&format!("http://{addr}"), None, &keys().pkcs8);
     let github = GitHubClient::new(&config, client()).unwrap();
     let answer = github.installation(&repo("acme", "web")).await;
     assert_eq!(answer, Err(GitHubError::Upstream { status: Some(200) }));
@@ -670,14 +649,14 @@ fn response(chunks: Vec<&'static [u8]>) -> reqwest::Response {
 #[tokio::test]
 async fn the_tail_of_a_log_is_kept() {
     let log = response(vec![b"aaaa", b"bbbb", b"cc", b"dddddd"]);
-    assert_eq!(read_tail(log, 100, 5).await.unwrap(), b"ddddd");
+    assert_eq!(read_tail(log.bytes_stream(), 100, 5).await.unwrap(), b"ddddd");
     let log = response(vec![b"aaaa", b"bbbb", b"cc", b"dddddd"]);
-    assert_eq!(read_tail(log, 100, 7).await.unwrap(), b"cdddddd");
+    assert_eq!(read_tail(log.bytes_stream(), 100, 7).await.unwrap(), b"cdddddd");
     // Past the cap, the end of what was read.
     let log = response(vec![b"aaaa", b"bbbb", b"cc", b"dddddd"]);
-    assert_eq!(read_tail(log, 9, 5).await.unwrap(), b"bbbbc");
+    assert_eq!(read_tail(log.bytes_stream(), 9, 5).await.unwrap(), b"bbbbc");
     let log = response(vec![b"ab"]);
-    assert_eq!(read_tail(log, 100, 5).await.unwrap(), b"ab");
+    assert_eq!(read_tail(log.bytes_stream(), 100, 5).await.unwrap(), b"ab");
 }
 
 /// Review finding S11: GitHub's answers while linking are read up to

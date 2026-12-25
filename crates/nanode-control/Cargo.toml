@@ -18,6 +18,10 @@ path = "src/main.rs"
 name = "hot_path"
 harness = false
 
+[[bench]]
+name = "model_proxy"
+harness = false
+
 [dependencies]
 nanode-proto = { path = "../nanode-proto" }
 nanode-sandbox = { path = "../nanode-sandbox" }

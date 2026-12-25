@@ -1,0 +1,242 @@
+//! One model call, from the request to the answer: what is checked and in
+//! which order, and the user's key taking over from a plan that cannot go
+//! on.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::extract::Request;
+use axum::response::Response;
+use bytes::Bytes;
+use chrono::Utc;
+use http::StatusCode;
+use nanode_proto::codes;
+use nanode_proto::daemon::TURN_HEADER;
+use uuid::Uuid;
+
+use super::forward::{Call, Forwarded, OffPlan, OffPlanWhy, Outgoing, forward};
+use super::gate::{self, call_credential, declared_length, read_body};
+use super::meter::{CallInfo, CallMeter};
+use super::refusals::{
+    NoKey, account_missing, body_too_large, gate_refusal, plan_used_up, refuse, too_many_calls,
+};
+use super::request::{self, Outbound};
+use super::wire::{Wire, anthropic_request};
+use super::{ModelProxyState, Shared};
+use crate::seams::{PaidBy, ThreadGrant, UserCredential};
+
+pub(super) async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<Response, Response> {
+    let s = &shared.state;
+    let started_at = Utc::now();
+    let (parts, body) = req.into_parts();
+    let claims = gate::claims(s, &parts.headers)?;
+    // The cap on calls in flight comes before any database work, so calls
+    // past it cost nothing but this answer (data-model.md, Usage).
+    let guard = s
+        .in_flight
+        .try_start(claims.thread_id, s.calls_per_thread)
+        .ok_or_else(too_many_calls)?;
+    let grant = s.backend.authorize(&claims).await.map_err(|e| gate_refusal(&e))?;
+    s.backend
+        .check_budget(&grant)
+        .await
+        .map_err(|e| gate_refusal(&e))?;
+
+    if declared_length(&parts.headers).is_some_and(|n| n > shared.limits.max_body as u64) {
+        return Err(body_too_large(shared.limits.max_body));
+    }
+    let provider = wire.provider();
+    // The body arrives while the credential is read. A call without a
+    // credential is refused without waiting for its body.
+    let (credential, raw) = tokio::try_join!(call_credential(s, &grant, &provider), async {
+        Ok(read_body(body, shared.limits.max_body).await)
+    })?;
+    let raw = raw?;
+    let (outbound, on_key) = bodies(raw, s, &grant, wire, credential.paid_by)?;
+    if !s.prices.knows(&grant.model) {
+        // Without a price the call could not be metered or held to a budget.
+        tracing::error!(model = %grant.model, "model proxy: model has no price; add it to PRICING_TABLE_PATH");
+        return Err(refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            codes::INTERNAL,
+            "The thread's model has no price in the price table.",
+        ));
+    }
+
+    let turn_id = parts
+        .headers
+        .get(TURN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| Uuid::parse_str(v.trim()).ok());
+
+    let meter = CallMeter::new(CallInfo {
+        backend: Arc::clone(&s.backend),
+        prices: Arc::clone(&s.prices),
+        guard,
+        thread_id: grant.thread_id,
+        user_id: grant.user_id,
+        turn_id,
+        model: grant.model.clone(),
+        started_at,
+        request_bytes: outbound.body.len(),
+        max_tokens: outbound.max_tokens,
+        wire,
+        paid_by: credential.paid_by,
+        plan_stored: (credential.paid_by == PaidBy::Plan)
+            .then(|| credential.stored.clone())
+            .flatten(),
+    });
+
+    // The call runs in its own task, so a client that goes away before the
+    // provider answers does not cancel it half sent: the answer is then
+    // dropped as it arrives (a stream stops; a JSON answer is read for its
+    // usage), and metered either way. It is not made again, on the user's
+    // key or otherwise, once the client has gone.
+    let client = Client::default();
+    let _waiting = client.waiting();
+    let outgoing = match wire {
+        Wire::Anthropic => Outgoing::Built(anthropic_request(
+            s,
+            "/v1/messages",
+            &parts.headers,
+            &credential,
+            outbound.body,
+        )),
+        Wire::OpenAi => Outgoing::Responses(outbound.body),
+    };
+    let call = Call {
+        idle: shared.limits.idle,
+        thread_id: grant.thread_id,
+        user_id: grant.user_id,
+        rewritten: outbound.rewritten,
+        wire,
+        state: s.clone(),
+        credential,
+        client,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let answer = match forward(outgoing, meter, call).await {
+            Forwarded::Answer(answer) => answer,
+            Forwarded::OffPlan(off) => on_the_key(*off, on_key).await,
+        };
+        // A client gone drops the answer here.
+        let _ = tx.send(answer);
+    });
+    match rx.await {
+        Ok(answer) => answer,
+        Err(_) => Err(refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            codes::INTERNAL,
+            "The model call failed inside the proxy.",
+        )),
+    }
+}
+
+/// The body to send on what pays for the call, and for a plan's call the
+/// body as a key call sends it: the call may have to be made again on the
+/// user's key, so both are made while the request is at hand.
+fn bodies(
+    raw: Bytes,
+    s: &ModelProxyState,
+    grant: &ThreadGrant,
+    wire: Wire,
+    paid_by: PaidBy,
+) -> Result<(Outbound, Option<Outbound>), Response> {
+    let checked = request::check(
+        &raw,
+        &request::Rules {
+            thread_model: &grant.model,
+            allowed_models: wire.allowed_models(&s.config),
+            rewrite_thinking: s.prices.rejects_disabled_thinking(&grant.model),
+            effort: grant.effort.as_deref(),
+            effort_key: wire.effort_key(),
+            responses: wire == Wire::OpenAi,
+        },
+    )
+    .map_err(|r| refuse(StatusCode::BAD_REQUEST, r.code, r.message))?;
+    Ok(match paid_by {
+        PaidBy::Plan => (checked.on_plan(), Some(checked.on_key())),
+        PaidBy::UserKey => (checked.on_key(), None),
+    })
+}
+
+/// Whether the client still waits for a call's answer.
+#[derive(Clone, Default)]
+pub(super) struct Client(Arc<AtomicBool>);
+
+impl Client {
+    pub(super) fn gone(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Held by the request's own future, which is dropped when the client
+    /// goes away; dropped, it marks the client gone.
+    pub(super) fn waiting(&self) -> Waiting {
+        Waiting(Arc::clone(&self.0))
+    }
+}
+
+/// See [`Client::waiting`].
+pub(super) struct Waiting(Arc<AtomicBool>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A plan's call that cannot go on on the plan, found before anything of
+/// the answer went to the sandbox: make the same call again on the user's
+/// own key, metered `user_key` (decision 0033). The plan is marked
+/// `limited` when it is used up; a plan OpenAI refused is already marked.
+/// With no key, or once the client has gone, the call ends with the plan's
+/// own answer: [`plan_used_up`], or 403 `model_account_missing`.
+pub(super) async fn on_the_key(off: OffPlan, on_key: Option<Outbound>) -> Result<Response, Response> {
+    let OffPlan { mut meter, call, why } = off;
+    let provider = call.wire.provider();
+    let thread_id = call.thread_id;
+    let backend = Arc::clone(&call.state.backend);
+    meter.forget_plan();
+    if let (OffPlanWhy::UsedUp(resets_at), Some(stored)) = (why, &call.credential.stored) {
+        backend
+            .plan_used_up(call.user_id, &provider, stored, resets_at)
+            .await;
+    }
+    let ended = |key: NoKey| match why {
+        OffPlanWhy::UsedUp(resets_at) => plan_used_up(resets_at, key),
+        OffPlanWhy::Refused => account_missing(&provider),
+    };
+    let key = match backend.key_credential(call.user_id, &provider).await {
+        Ok(UserCredential::Usable(key)) if key.paid_by == PaidBy::UserKey => key,
+        Ok(UserCredential::Refused) => {
+            tracing::info!(%thread_id, "model proxy: the plan cannot go on and the user's key is refused");
+            return Err(ended(NoKey::Refused));
+        }
+        Ok(_) => {
+            tracing::info!(%thread_id, "model proxy: the plan cannot go on and there is no key to go on with");
+            return Err(ended(NoKey::None));
+        }
+        Err(e) => return Err(gate_refusal(&e)),
+    };
+    let Some(on_key) = on_key else {
+        return Err(ended(NoKey::None));
+    };
+    if call.client.gone() {
+        // Nobody would read the answer, and the key's calls cost the user.
+        tracing::info!(%thread_id, "model proxy: the client has gone; the call is not made on the user's key");
+        return Err(ended(NoKey::None));
+    }
+    tracing::info!(%thread_id, "model proxy: the call goes on on the user's key");
+    meter.retry(PaidBy::UserKey, on_key.body.len(), on_key.max_tokens);
+    let call = Call {
+        rewritten: on_key.rewritten,
+        credential: key,
+        ..call
+    };
+    match forward(Outgoing::Responses(on_key.body), meter, call).await {
+        Forwarded::Answer(answer) => answer,
+        // A key's call is never a plan's: not reached.
+        Forwarded::OffPlan(_) => Err(ended(NoKey::None)),
+    }
+}

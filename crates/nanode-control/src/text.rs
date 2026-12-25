@@ -6,7 +6,7 @@
 /// Whether `c` is a Unicode format character (general category Cf, as of
 /// Unicode 16.0): the soft hyphen, zero-width spaces and joiners, direction
 /// marks and overrides, the byte order mark, tag characters and the like.
-pub fn is_format(c: char) -> bool {
+fn is_format(c: char) -> bool {
     matches!(
         u32::from(c),
         0x00AD

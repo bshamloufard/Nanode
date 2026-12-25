@@ -19,6 +19,7 @@ use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::objects::ObjectError;
 use crate::store::StoreResult;
+use crate::sync::lock;
 
 /// How long a call to Supabase Auth's admin API may take.
 const ADMIN_CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -151,7 +152,7 @@ struct PassState {
 
 impl Passes {
     fn state(&self) -> std::sync::MutexGuard<'_, PassState> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.0)
     }
 
     /// Whether to start a pass for `user` now: never beside a running one
@@ -344,10 +345,7 @@ async fn delete_sign_in(core: &Core, user: Uuid) -> StoreResult<bool> {
     let Some(admin) = &core.config.sign_in_admin else {
         return Ok(true);
     };
-    let url = format!(
-        "{}/admin/users/{user}",
-        admin.auth_url.as_str().trim_end_matches('/')
-    );
+    let url = format!("{}/admin/users/{user}", crate::config::trimmed(&admin.auth_url));
     let key = admin.secret_key.expose();
     // The same client as GitHub linking's: no redirects, a non-browser
     // `User-Agent` (Supabase refuses a secret key from a browser).

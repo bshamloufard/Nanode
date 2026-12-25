@@ -249,7 +249,7 @@ impl System {
         // The local provider has one size class; the default names another.
         config.sandbox_size = nanode_sandbox::local::SIZE.to_owned();
         // Every vendor is on loopback: no proxy, whatever the environment says.
-        let http = nanode_control::model_proxy::upstream_http_client_builder()
+        let http = nanode_control::http::upstream_client_builder()
             .no_proxy()
             .build()
             .context("building the HTTP client")?;

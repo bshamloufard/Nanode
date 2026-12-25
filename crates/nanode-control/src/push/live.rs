@@ -19,10 +19,11 @@
 //!
 //! The news is sealed with a key that only the phone and this service hold.
 
+mod inbox;
 mod news;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -34,19 +35,22 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::future::join_all;
 use nanode_proto::Secret;
-use nanode_proto::client::{LivePhase, LiveThread, Notify, RegisterLiveActivity};
-use nanode_proto::events::Event;
+use nanode_proto::client::{LivePhase, LiveThread, RegisterLiveActivity};
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::apns::{Inner, Outcome, Push};
 use super::queue::Job;
-use super::{MAX_DEVICES, PushKind, check_app, device_id, kind_of, token_in_hex};
+use super::{MAX_DEVICES, PushKind, check_app, device_id, token_in_hex};
 use crate::api::{Body, User};
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::secrets::KEY_BYTES;
-use crate::store::{LiveActivity, StoreResult};
+use crate::store::{LastLook, LiveActivity, StoreResult};
+use crate::sync::lock;
+
+pub(super) use inbox::Followers;
+use inbox::{Alert, Inbox};
 
 /// When activities are told.
 #[derive(Debug, Clone)]
@@ -191,125 +195,7 @@ fn key_aad(user_id: Uuid, device_id: Uuid) -> Vec<u8> {
     crate::secrets::aad_for(KEY_AAD, user_id, device_id.as_bytes())
 }
 
-// MARK: What there is to tell
-
-/// What the user is alerted to, once.
-#[derive(Debug, Clone)]
-struct Alert {
-    thread_id: Uuid,
-    seq: i64,
-    kind: PushKind,
-    /// Devices that had the thread on screen when it happened.
-    on_screen: Vec<Uuid>,
-}
-
-/// What has happened since a user's activities were last told.
-#[derive(Debug, Default)]
-struct Pending {
-    /// When the first of it did; `None` when nothing has.
-    since: Option<Instant>,
-    /// Some of it is waited for.
-    urgent: bool,
-    alerts: Vec<Alert>,
-}
-
-/// Where a user's events are left for their [`Follower`].
-#[derive(Debug, Default)]
-struct Inbox {
-    pending: Mutex<Pending>,
-    wake: tokio::sync::Notify,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-impl Inbox {
-    fn leave(&self, urgent: bool, alerts: Vec<Alert>) {
-        let mut pending = lock(&self.pending);
-        pending.since.get_or_insert_with(Instant::now);
-        pending.urgent |= urgent;
-        pending.alerts.extend(alerts);
-        drop(pending);
-        self.wake.notify_one();
-    }
-
-    /// Wait until something is due: what was left here, no sooner after
-    /// `told_at` than the timings allow, or `look_at`. `None` on shutdown.
-    async fn due(
-        &self,
-        core: &Core,
-        timings: &LiveTimings,
-        told_at: Option<Instant>,
-        look_at: Option<Instant>,
-    ) -> Option<Pending> {
-        loop {
-            let at = {
-                let mut pending = lock(&self.pending);
-                let news_at = pending.since.map(|since| {
-                    let gap = if pending.urgent {
-                        timings.urgent_gap
-                    } else {
-                        timings.gap
-                    };
-                    let settled = since + timings.settle;
-                    told_at.map_or(settled, |told| settled.max(told + gap))
-                });
-                let at = [news_at, look_at].into_iter().flatten().min();
-                if at.is_some_and(|at| at <= Instant::now()) {
-                    return Some(std::mem::take(&mut *pending));
-                }
-                at
-            };
-            tokio::select! {
-                biased;
-                () = core.shutdown.cancelled() => return None,
-                () = self.wake.notified() => {}
-                () = tokio::time::sleep_until(at.unwrap_or_else(Instant::now)), if at.is_some() => {}
-            }
-        }
-    }
-}
-
-/// The users with an activity, each with their [`Follower`]'s inbox.
-#[derive(Debug, Default)]
-pub(super) struct Followers(Mutex<HashMap<Uuid, Arc<Inbox>>>);
-
-impl Followers {
-    /// Called on the commit path: leaves word and returns.
-    pub(super) fn committed(&self, core: &Core, user_id: Uuid, events: &[Event]) {
-        let Some(inbox) = lock(&self.0).get(&user_id).cloned() else {
-            return;
-        };
-        let urgent = events.iter().any(|e| {
-            matches!(
-                e.event_type.as_str(),
-                "turn.started" | "turn.completed" | "approval.requested" | "approval.resolved"
-            )
-        });
-        let alerts = events
-            .iter()
-            .filter_map(|e| Some((e, kind_of(e).filter(|k| k.is_on_activity())?)))
-            .map(|(e, kind)| Alert {
-                thread_id: e.thread_id,
-                seq: e.seq,
-                kind,
-                on_screen: core.hub.devices_on_screen(user_id, e.thread_id),
-            })
-            .collect();
-        inbox.leave(urgent, alerts);
-    }
-
-    /// Take `user_id` off, unless something was left for them meanwhile.
-    fn leave_off(&self, user_id: Uuid, inbox: &Inbox) -> bool {
-        let mut users = lock(&self.0);
-        if lock(&inbox.pending).since.is_some() {
-            return false;
-        }
-        users.remove(&user_id);
-        true
-    }
-}
+// MARK: Who is told
 
 /// Follow `user_id`, whose activity is new or has a new token, and tell it
 /// where things are.
@@ -323,6 +209,7 @@ pub(super) fn follow(inner: &Arc<Inner>, core: &Core, user_id: Uuid) {
             inbox: Arc::default(),
             told: HashMap::new(),
             untold: HashMap::new(),
+            looked: LastLook::default(),
         };
         let inbox = follower.inbox.clone();
         tokio::spawn(follower.run());
@@ -364,6 +251,8 @@ struct Follower {
     told: HashMap<Uuid, Told>,
     /// The devices whose last news did not arrive.
     untold: HashMap<Uuid, Untold>,
+    /// Where the threads were at the last look.
+    looked: LastLook,
 }
 
 /// What came of looking whether an activity has news to hear.
@@ -404,12 +293,12 @@ impl Follower {
         loop {
             let told = self.told.values().map(|t| t.at);
             let told_at = told.chain(self.untold.values().map(|u| u.at)).max();
-            let Some(pending) = self.inbox.due(&self.core, &timings, told_at, look_at).await else {
+            let Some(mut pending) = self.inbox.due(&self.core, &timings, told_at, look_at).await else {
                 return;
             };
             // Read before the wait for the next: what comes meanwhile is
             // left in the inbox.
-            look_at = match self.tell_all(&pending.alerts, &timings).await {
+            look_at = match self.tell_all(&mut pending.alerts, &timings).await {
                 Ok(Some(at)) => Some(at),
                 Ok(None) if self.inner.live.leave_off(self.user_id, &self.inbox) => return,
                 Ok(None) => None,
@@ -425,8 +314,12 @@ impl Follower {
 
     /// Tell every activity of the user what has changed for it. Returns
     /// when to look again though nothing happens; `None` when no activity
-    /// is left.
-    async fn tell_all(&mut self, alerts: &[Alert], timings: &LiveTimings) -> StoreResult<Option<Instant>> {
+    /// is left. What is alerted to with this news is added to `alerts`.
+    async fn tell_all(
+        &mut self,
+        alerts: &mut Vec<Alert>,
+        timings: &LiveTimings,
+    ) -> StoreResult<Option<Instant>> {
         let now = Utc::now();
         let mut activities = self.core.store.live_activities(self.user_id).await?;
         for old in activities.extract_if(.., |a| now - a.started_at >= MAX_AGE) {
@@ -442,13 +335,18 @@ impl Follower {
         let threads = self
             .core
             .store
-            .live_threads(self.user_id, now - keep_ended)
+            .live_threads(self.user_id, now - keep_ended, &mut self.looked)
             .await?;
-        let notify = match self.core.store.settings(self.user_id).await? {
-            Some(s) => serde_json::from_value::<Notify>(s.notify).unwrap_or_default(),
-            None => return Ok(None),
+        self.catch_up(&threads, alerts).await;
+        let wanted: Vec<&Alert> = if alerts.is_empty() {
+            Vec::new()
+        } else {
+            let Some(settings) = self.core.store.settings(self.user_id).await? else {
+                return Ok(None);
+            };
+            let notify = settings.notify();
+            alerts.iter().filter(|a| a.kind.wanted(&notify)).collect()
         };
-        let wanted: Vec<&Alert> = alerts.iter().filter(|a| a.kind.wanted(&notify)).collect();
 
         let this = &*self;
         let tellings = join_all(activities.iter().map(|activity| async {
@@ -496,6 +394,18 @@ impl Follower {
         // look a moment too soon, again and again.
         let wait = waits.into_iter().min().unwrap_or(timings.heartbeat) + Duration::from_millis(50);
         Ok(Some(Instant::now() + wait))
+    }
+
+    /// Add to `alerts` what happened while `threads` were read and shows in
+    /// them. Its alert goes with the first news of it: without this the
+    /// activity would say it silently, and once more to alert.
+    async fn catch_up(&self, threads: &[LiveThread], alerts: &mut Vec<Alert>) {
+        for thread in threads.iter().filter(|t| t.until.is_some()) {
+            // An event can be read a moment before the word of it is left in
+            // the inbox. Both happen under the thread's lock.
+            drop(self.core.thread_lock(thread.thread_id).lock_owned().await);
+        }
+        alerts.extend(self.inbox.take_shown(threads));
     }
 
     /// Tell one activity where the threads are, if that is news to it.

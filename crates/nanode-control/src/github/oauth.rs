@@ -22,10 +22,13 @@
 
 use std::time::Duration;
 
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use url::Url;
 
+use super::rest::{self, PER_PAGE};
+use crate::http::body::read_whole;
 use crate::store::{FoundInstallation, FoundLink, FoundRepo};
 
 /// Most installations read.
@@ -37,7 +40,6 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest answer read from GitHub; a longer one fails the reading. A
 /// page of 100 repositories with their permissions is far smaller.
 pub const MAX_ANSWER: usize = 1024 * 1024;
-const PER_PAGE: usize = 100;
 
 /// Why nothing was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,17 +83,8 @@ pub async fn read_link(app: &OAuthApp<'_>, code: &str) -> Result<FoundLink, Read
     .unwrap_or(Err(ReadError::Failed))
 }
 
-fn join(base: &Url, path: &[&str]) -> Result<Url, ReadError> {
-    let mut url = base.clone();
-    url.path_segments_mut()
-        .map_err(|()| ReadError::Failed)?
-        .pop_if_empty()
-        .extend(path);
-    Ok(url)
-}
-
 async fn exchange(app: &OAuthApp<'_>, code: &str) -> Result<UserToken, ReadError> {
-    let url = join(app.web, &["login", "oauth", "access_token"])?;
+    let url = rest::join(app.web, &["login", "oauth", "access_token"]).ok_or(ReadError::Failed)?;
     let form = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("client_id", app.client_id)
         .append_pair("client_secret", app.client_secret)
@@ -139,24 +132,17 @@ async fn exchange(app: &OAuthApp<'_>, code: &str) -> Result<UserToken, ReadError
     }
 }
 
-async fn get<T: for<'de> Deserialize<'de>>(
+async fn get<T: DeserializeOwned>(
     app: &OAuthApp<'_>,
     token: &UserToken,
     path: &[&str],
     page: Option<usize>,
 ) -> Result<T, ReadError> {
-    let mut url = join(app.api, path)?;
+    let mut url = rest::join(app.api, path).ok_or(ReadError::Failed)?;
     if let Some(page) = page {
-        url.query_pairs_mut()
-            .append_pair("per_page", &PER_PAGE.to_string())
-            .append_pair("page", &page.to_string());
+        url.query_pairs_mut().extend_pairs(rest::page_query(page));
     }
-    let resp = app
-        .http
-        .get(url)
-        .bearer_auth(&token.0)
-        .header("accept", "application/vnd.github+json")
-        .header("x-github-api-version", app.api_version)
+    let resp = rest::request(app.http, Method::GET, url, app.api_version, &token.0)
         .send()
         .await
         .map_err(|_| {
@@ -177,10 +163,10 @@ async fn get<T: for<'de> Deserialize<'de>>(
 
 /// An answer's body as JSON, read up to [`MAX_ANSWER`] bytes: a longer
 /// body, or one that is not `T`, fails.
-async fn read_json<T: for<'de> Deserialize<'de>>(resp: reqwest::Response) -> Result<T, ReadError> {
-    let body = super::read_up_to(resp, MAX_ANSWER)
+async fn read_json<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, ReadError> {
+    let body = read_whole(resp.bytes_stream(), MAX_ANSWER)
         .await
-        .ok_or(ReadError::Failed)?;
+        .map_err(|_| ReadError::Failed)?;
     serde_json::from_slice(&body).map_err(|_| ReadError::Failed)
 }
 

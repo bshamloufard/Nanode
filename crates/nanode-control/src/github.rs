@@ -1,7 +1,8 @@
 //! The GitHub App client (`docs/research/platform.md`, GitHub App).
 //!
 //! - App JWT: RS256, `iat` a minute in the past, `exp` nine minutes ahead,
-//!   `iss` the client id when configured, else the App id. Made per call.
+//!   `iss` the client id when configured, else the App id. Used for five
+//!   minutes.
 //! - Installation tokens: one per repository, scoped to that repository with
 //!   `contents: write` and `pull_requests: write`, cached until five minutes
 //!   before they expire, dropped and fetched again on a 401.
@@ -27,7 +28,8 @@
 //! GitHub's status, never a token or a response body.
 //!
 //! Linking a user's account (`link`, `oauth`, `pages`) and the check at use
-//! (`access`) are submodules.
+//! (`access`) are submodules, as are the calls' common parts (`rest`) and
+//! the tokens (`tokens`).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -35,28 +37,33 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use nanode_proto::text::cut_to_bytes;
 use reqwest::{Method, StatusCode};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::config::Config;
+use crate::http::body::{read_tail, read_whole};
 use crate::seams::{
     Collaborator, GitHubApi, GitHubError, InstallationToken, Job, NewPullRequest, PullRequest, RepoMeta,
     RepoName,
 };
+use crate::sync::lock;
+
+use self::rest::PER_PAGE;
+use self::tokens::{AppKey, Tokens};
 
 pub mod access;
 pub mod link;
 pub(crate) mod oauth;
 mod pages;
+mod rest;
 #[cfg(test)]
 mod tests;
+mod tokens;
 
-/// How long before expiry a cached installation token is replaced.
-const TOKEN_MARGIN: chrono::Duration = chrono::Duration::minutes(5);
 /// How long a default branch is cached.
 const BRANCH_TTL: Duration = Duration::from_secs(300);
 /// Longest GitHub message passed on in [`GitHubError::Rejected`].
@@ -117,38 +124,9 @@ struct Inner {
     http: reqwest::Client,
     api: Url,
     api_version: String,
-    issuer: String,
-    key: EncodingKey,
-    tokens: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<CachedToken>>>>>,
+    app: AppKey,
+    tokens: Tokens,
     branches: Mutex<HashMap<String, (String, Instant)>>,
-}
-
-struct CachedToken {
-    token: String,
-    installation_id: u64,
-    expires_at: DateTime<Utc>,
-}
-
-/// Whether a repository's slot is still of use: a call holds it, or its
-/// token can be used again.
-fn is_kept(slot: &Arc<tokio::sync::Mutex<Option<CachedToken>>>) -> bool {
-    Arc::strong_count(slot) > 1
-        || slot
-            .try_lock()
-            .is_ok_and(|cached| cached.as_ref().is_some_and(CachedToken::is_usable))
-}
-
-impl CachedToken {
-    fn is_usable(&self) -> bool {
-        Utc::now() + TOKEN_MARGIN < self.expires_at
-    }
-
-    fn installation_token(&self) -> InstallationToken {
-        InstallationToken {
-            token: self.token.clone(),
-            installation_id: self.installation_id,
-        }
-    }
 }
 
 impl GitHubClient {
@@ -159,17 +137,13 @@ impl GitHubClient {
         let Some(app) = &config.github_app else {
             return Ok(Self { inner: None });
         };
-        let key = EncodingKey::from_rsa_pem(app.private_key.expose().as_bytes()).map_err(|e| {
-            tracing::error!(error = %e, "GITHUB_APP_PRIVATE_KEY is not an RSA private key in PEM");
-            GitHubError::NotConfigured
-        })?;
+        let app = AppKey::new(app)?;
         Ok(Self {
             inner: Some(Arc::new(Inner {
                 http,
                 api: config.github_api_url.clone(),
                 api_version: config.github_api_version.clone(),
-                issuer: app.client_id.clone().unwrap_or_else(|| app.app_id.clone()),
-                key,
+                app,
                 tokens: Mutex::new(HashMap::new()),
                 branches: Mutex::new(HashMap::new()),
             })),
@@ -181,23 +155,10 @@ impl GitHubClient {
     }
 }
 
-/// How a request authenticates.
-enum Auth<'a> {
-    App,
-    Installation(&'a str),
-}
-
 /// A GitHub answer: status and parsed JSON (`Null` when not JSON).
 struct Answer {
     status: StatusCode,
     json: Value,
-}
-
-#[derive(Serialize)]
-struct AppClaims<'a> {
-    iat: i64,
-    exp: i64,
-    iss: &'a str,
 }
 
 fn cache_key(repo: &RepoName) -> String {
@@ -218,7 +179,7 @@ fn upstream(status: StatusCode) -> GitHubError {
     }
 }
 
-fn parse<T: for<'de> Deserialize<'de>>(answer: &Answer) -> Result<T, GitHubError> {
+fn parse<T: DeserializeOwned>(answer: &Answer) -> Result<T, GitHubError> {
     T::deserialize(&answer.json).map_err(|_| {
         tracing::warn!(status = answer.status.as_u16(), "github: unexpected answer shape");
         upstream(answer.status)
@@ -240,54 +201,25 @@ fn rejection_message(json: &Value) -> String {
     } else {
         detail.join("; ")
     };
-    let mut end = text.len().min(MAX_MESSAGE);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
+    cut_to_bytes(&text, MAX_MESSAGE).to_owned()
 }
 
 impl Inner {
-    fn app_jwt(&self) -> Result<String, GitHubError> {
-        let now = Utc::now().timestamp();
-        let claims = AppClaims {
-            iat: now - 60,
-            exp: now + 540,
-            iss: &self.issuer,
-        };
-        jsonwebtoken::encode(&Header::new(Algorithm::RS256), &claims, &self.key).map_err(|e| {
-            tracing::error!(error = %e, "github: cannot sign the App JWT");
-            GitHubError::NotConfigured
-        })
-    }
-
+    /// A call made with `token`: an installation's, or the App's JWT.
     async fn send(
         &self,
         method: Method,
         path: &[&str],
         query: &[(&str, &str)],
-        auth: Auth<'_>,
+        token: &str,
         body: Option<&Value>,
     ) -> Result<Answer, GitHubError> {
-        let mut url = self.api.clone();
-        url.path_segments_mut()
-            .map_err(|()| GitHubError::Upstream { status: None })?
-            .pop_if_empty()
-            .extend(path);
+        let mut url = rest::join(&self.api, path).ok_or(GitHubError::Upstream { status: None })?;
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
-        let bearer = match auth {
-            Auth::App => self.app_jwt()?,
-            Auth::Installation(token) => token.to_owned(),
-        };
-        let mut req = self
-            .http
-            .request(method.clone(), url)
-            .timeout(CALL_TIMEOUT)
-            .bearer_auth(bearer)
-            .header("accept", "application/vnd.github+json")
-            .header("x-github-api-version", &self.api_version);
+        let mut req =
+            rest::request(&self.http, method.clone(), url, &self.api_version, token).timeout(CALL_TIMEOUT);
         if let Some(b) = body {
             req = req.json(b);
         }
@@ -297,9 +229,11 @@ impl Inner {
             GitHubError::Upstream { status: None }
         })?;
         let status = resp.status();
-        let body = read_up_to(resp, MAX_ANSWER).await.ok_or(GitHubError::Upstream {
-            status: Some(status.as_u16()),
-        })?;
+        let body = read_whole(resp.bytes_stream(), MAX_ANSWER)
+            .await
+            .map_err(|_| GitHubError::Upstream {
+                status: Some(status.as_u16()),
+            })?;
         let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if !status.is_success() {
             tracing::info!(status = status.as_u16(), %method, path = %path.join("/"), "github: not successful");
@@ -307,133 +241,20 @@ impl Inner {
         Ok(Answer { status, json })
     }
 
-    async fn installation_id(&self, repo: &RepoName) -> Result<Option<u64>, GitHubError> {
-        let a = self
-            .send(
-                Method::GET,
-                &["repos", &repo.owner, &repo.name, "installation"],
-                &[],
-                Auth::App,
-                None,
-            )
-            .await?;
-        match a.status {
-            StatusCode::OK => {
-                #[derive(Deserialize)]
-                struct Installation {
-                    id: u64,
-                }
-                Ok(Some(parse::<Installation>(&a)?.id))
-            }
-            StatusCode::NOT_FOUND => Ok(None),
-            s => Err(upstream(s)),
+    /// A page of a list, read with an installation's token.
+    async fn page<T: DeserializeOwned>(
+        &self,
+        path: &[&str],
+        page: usize,
+        token: &str,
+    ) -> Result<T, GitHubError> {
+        let query = rest::page_query(page);
+        let query = query.each_ref().map(|(name, value)| (*name, value.as_str()));
+        let a = self.send(Method::GET, path, &query, token, None).await?;
+        if a.status != StatusCode::OK {
+            return Err(upstream(a.status));
         }
-    }
-
-    async fn mint_token(&self, repo: &RepoName) -> Result<CachedToken, GitHubError> {
-        let installation_id = self
-            .installation_id(repo)
-            .await?
-            .ok_or(GitHubError::NotAccessible)?;
-        // Exactly these two; never `workflows` (module docs).
-        let body = json!({
-            "repositories": [repo.name],
-            "permissions": { "contents": "write", "pull_requests": "write" },
-        });
-        let id = installation_id.to_string();
-        let a = self
-            .send(
-                Method::POST,
-                &["app", "installations", &id, "access_tokens"],
-                &[],
-                Auth::App,
-                Some(&body),
-            )
-            .await?;
-        match a.status {
-            StatusCode::CREATED | StatusCode::OK => {
-                #[derive(Deserialize)]
-                struct Minted {
-                    token: String,
-                    expires_at: DateTime<Utc>,
-                }
-                let m: Minted = parse(&a)?;
-                Ok(CachedToken {
-                    token: m.token,
-                    installation_id,
-                    expires_at: m.expires_at,
-                })
-            }
-            StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => Err(GitHubError::NotAccessible),
-            s => Err(upstream(s)),
-        }
-    }
-
-    /// A token for this one call: for the repository alone with
-    /// `permissions`, through the installation GitHub reports for it.
-    async fn one_off_token(&self, repo: &RepoName, permissions: Value) -> Result<String, GitHubError> {
-        check_name(repo)?;
-        let installation_id = self
-            .installation_id(repo)
-            .await?
-            .ok_or(GitHubError::NotAccessible)?;
-        let body = json!({ "repositories": [repo.name], "permissions": permissions });
-        self.mint(installation_id, &body)
-            .await?
-            .ok_or(GitHubError::NotAccessible)
-    }
-
-    /// `POST /app/installations/{id}/access_tokens`; `None` when GitHub
-    /// says the installation or a repository is not there.
-    async fn mint(&self, installation_id: u64, body: &Value) -> Result<Option<String>, GitHubError> {
-        let id = installation_id.to_string();
-        let a = self
-            .send(
-                Method::POST,
-                &["app", "installations", &id, "access_tokens"],
-                &[],
-                Auth::App,
-                Some(body),
-            )
-            .await?;
-        match a.status {
-            StatusCode::CREATED | StatusCode::OK => {
-                #[derive(Deserialize)]
-                struct Minted {
-                    token: String,
-                }
-                Ok(Some(parse::<Minted>(&a)?.token))
-            }
-            StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => Ok(None),
-            s => Err(upstream(s)),
-        }
-    }
-
-    /// The repository's installation token, from the cache unless it is
-    /// within five minutes of expiry or `fresh` is asked for.
-    async fn token(&self, repo: &RepoName, fresh: bool) -> Result<InstallationToken, GitHubError> {
-        check_name(repo)?;
-        let slot = {
-            let mut map = self
-                .tokens
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let key = cache_key(repo);
-            if !map.contains_key(&key) {
-                map.retain(|_, slot| is_kept(slot));
-            }
-            Arc::clone(map.entry(key).or_default())
-        };
-        // One fetch per repository at a time; others wait for its result.
-        let mut cached = slot.lock().await;
-        if !fresh && let Some(c) = cached.as_ref().filter(|c| c.is_usable()) {
-            return Ok(c.installation_token());
-        }
-        *cached = None;
-        let minted = self.mint_token(repo).await?;
-        let token = minted.installation_token();
-        *cached = Some(minted);
-        Ok(token)
+        parse(&a)
     }
 
     /// A call with the repository's installation token, retried once with a
@@ -447,15 +268,12 @@ impl Inner {
         body: Option<&Value>,
     ) -> Result<Answer, GitHubError> {
         let token = self.token(repo, false).await?.token;
-        let a = self
-            .send(method.clone(), path, query, Auth::Installation(&token), body)
-            .await?;
+        let a = self.send(method.clone(), path, query, &token, body).await?;
         if a.status != StatusCode::UNAUTHORIZED {
             return Ok(a);
         }
         let token = self.token(repo, true).await?.token;
-        self.send(method, path, query, Auth::Installation(&token), body)
-            .await
+        self.send(method, path, query, &token, body).await
     }
 
     async fn find_open_pull_request(
@@ -494,42 +312,6 @@ struct JobJson {
     id: u64,
     name: String,
     conclusion: Option<String>,
-}
-
-/// An answer's body; `None` when it is longer than `limit` bytes or broke off.
-async fn read_up_to(resp: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
-    use futures_util::StreamExt as _;
-    let mut body = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.ok()?;
-        if body.len() + chunk.len() > limit {
-            return None;
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Some(body)
-}
-
-/// Read `resp`'s body to its end, or to `max_read` bytes, keeping only its
-/// last `keep` bytes: the memory held is about `keep` and one chunk.
-async fn read_tail(resp: reqwest::Response, max_read: usize, keep: usize) -> Result<Vec<u8>, reqwest::Error> {
-    use futures_util::StreamExt as _;
-    let mut out = Vec::new();
-    let mut read = 0;
-    let mut stream = resp.bytes_stream();
-    while read < max_read
-        && let Some(chunk) = stream.next().await
-    {
-        let chunk = chunk?;
-        let chunk = &chunk[..chunk.len().min(max_read - read)];
-        read += chunk.len();
-        out.extend_from_slice(chunk);
-        if out.len() > keep {
-            out.drain(..out.len() - keep);
-        }
-    }
-    Ok(out)
 }
 
 /// Whether the address GitHub redirects a log download to may be
@@ -573,10 +355,7 @@ impl GitHubApi for GitHubClient {
         check_name(repo)?;
         let key = cache_key(repo);
         {
-            let map = inner
-                .branches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let map = lock(&inner.branches);
             if let Some((branch, at)) = map.get(&key)
                 && at.elapsed() < BRANCH_TTL
             {
@@ -593,10 +372,7 @@ impl GitHubApi for GitHubClient {
                     default_branch: String,
                 }
                 let branch = parse::<Repo>(&a)?.default_branch;
-                let mut map = inner
-                    .branches
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut map = lock(&inner.branches);
                 map.retain(|_, (_, at)| at.elapsed() < BRANCH_TTL);
                 map.insert(key, (branch.clone(), Instant::now()));
                 Ok(branch)
@@ -652,6 +428,7 @@ impl GitHubApi for GitHubClient {
     async fn collaborator_permission(
         &self,
         repo: &RepoName,
+        installation_id: u64,
         login: &str,
     ) -> Result<Option<Collaborator>, GitHubError> {
         let inner = self.inner()?;
@@ -659,7 +436,9 @@ impl GitHubApi for GitHubClient {
             return Ok(None);
         }
         // "Get repository permissions for a user": Metadata read is enough.
-        let token = inner.one_off_token(repo, json!({ "metadata": "read" })).await?;
+        let token = inner
+            .one_off_token(installation_id, repo, json!({ "metadata": "read" }))
+            .await?;
         let a = inner
             .send(
                 Method::GET,
@@ -672,7 +451,7 @@ impl GitHubApi for GitHubClient {
                     "permission",
                 ],
                 &[],
-                Auth::Installation(&token),
+                &token,
                 None,
             )
             .await?;
@@ -703,40 +482,26 @@ impl GitHubApi for GitHubClient {
         installation_id: u64,
     ) -> Result<Option<Vec<RepoMeta>>, GitHubError> {
         let inner = self.inner()?;
-        let Some(token) = inner
-            .mint(installation_id, &json!({ "permissions": { "metadata": "read" } }))
-            .await?
-        else {
+        let Some(token) = inner.listing_token(installation_id).await? else {
             return Ok(None);
         };
         let mut out = Vec::new();
         for page in 1.. {
-            let page = page.to_string();
-            // "List repositories accessible to the app installation".
-            let a = inner
-                .send(
-                    Method::GET,
-                    &["installation", "repositories"],
-                    &[("per_page", "100"), ("page", &page)],
-                    Auth::Installation(&token),
-                    None,
-                )
-                .await?;
-            if a.status != StatusCode::OK {
-                return Err(upstream(a.status));
-            }
             #[derive(Deserialize)]
             struct List {
                 repositories: Vec<RepoJson>,
             }
-            let list: List = parse(&a)?;
+            // "List repositories accessible to the app installation".
+            let list: List = inner
+                .page(&["installation", "repositories"], page, &token)
+                .await?;
             let n = list.repositories.len();
             out.extend(list.repositories.into_iter().map(|r| RepoMeta {
                 id: r.id,
                 full_name: r.full_name,
                 default_branch: r.default_branch,
             }));
-            if n < 100 || out.len() >= MAX_INSTALLATION_REPOS {
+            if n < PER_PAGE || out.len() >= MAX_INSTALLATION_REPOS {
                 break;
             }
         }
@@ -746,40 +511,28 @@ impl GitHubApi for GitHubClient {
 
     async fn failed_jobs(&self, repo: &RepoName, run_id: u64, attempt: u64) -> Result<Vec<Job>, GitHubError> {
         let inner = self.inner()?;
-        let token = inner.one_off_token(repo, json!({ "actions": "read" })).await?;
+        let token = inner.actions_token(repo).await?;
         let (run, attempt) = (run_id.to_string(), attempt.to_string());
+        let path = [
+            "repos",
+            &repo.owner,
+            &repo.name,
+            "actions",
+            "runs",
+            &run,
+            "attempts",
+            &attempt,
+            "jobs",
+        ];
         let mut out = Vec::new();
         let mut seen = 0;
         for page in 1.. {
-            let page = page.to_string();
-            // "List jobs for a workflow run attempt".
-            let a = inner
-                .send(
-                    Method::GET,
-                    &[
-                        "repos",
-                        &repo.owner,
-                        &repo.name,
-                        "actions",
-                        "runs",
-                        &run,
-                        "attempts",
-                        &attempt,
-                        "jobs",
-                    ],
-                    &[("per_page", "100"), ("page", &page)],
-                    Auth::Installation(&token),
-                    None,
-                )
-                .await?;
-            if a.status != StatusCode::OK {
-                return Err(upstream(a.status));
-            }
             #[derive(Deserialize)]
             struct List {
                 jobs: Vec<JobJson>,
             }
-            let list: List = parse(&a)?;
+            // "List jobs for a workflow run attempt".
+            let list: List = inner.page(&path, page, &token).await?;
             let n = list.jobs.len();
             seen += n;
             out.extend(
@@ -791,7 +544,7 @@ impl GitHubApi for GitHubClient {
                         name: j.name,
                     }),
             );
-            if n < 100 || seen >= MAX_JOBS {
+            if n < PER_PAGE || seen >= MAX_JOBS {
                 break;
             }
         }
@@ -801,21 +554,13 @@ impl GitHubApi for GitHubClient {
     async fn job_log(&self, repo: &RepoName, job_id: u64, max_bytes: usize) -> Result<Vec<u8>, GitHubError> {
         let inner = self.inner()?;
         let fetch = async {
-            let token = inner.one_off_token(repo, json!({ "actions": "read" })).await?;
+            let token = inner.actions_token(repo).await?;
             let job = job_id.to_string();
-            let mut url = inner.api.clone();
-            url.path_segments_mut()
-                .map_err(|()| GitHubError::Upstream { status: None })?
-                .pop_if_empty()
-                .extend(["repos", &repo.owner, &repo.name, "actions", "jobs", &job, "logs"]);
+            let path = ["repos", &repo.owner, &repo.name, "actions", "jobs", &job, "logs"];
+            let url = rest::join(&inner.api, &path).ok_or(GitHubError::Upstream { status: None })?;
             // The client follows no redirect, so the token never reaches the
             // URL GitHub sends us to.
-            let resp = inner
-                .http
-                .get(url)
-                .bearer_auth(&token)
-                .header("accept", "application/vnd.github+json")
-                .header("x-github-api-version", &inner.api_version)
+            let resp = rest::request(&inner.http, Method::GET, url, &inner.api_version, &token)
                 .send()
                 .await
                 .map_err(|_| GitHubError::Upstream { status: None })?;
@@ -842,10 +587,12 @@ impl GitHubApi for GitHubClient {
                 );
                 return Err(upstream(log.status()));
             }
-            read_tail(log, MAX_LOG_READ, max_bytes).await.map_err(|e| {
-                tracing::info!(error = %e.without_url(), "github: the job log's download failed");
-                GitHubError::Upstream { status: None }
-            })
+            read_tail(log.bytes_stream(), MAX_LOG_READ, max_bytes)
+                .await
+                .map_err(|e| {
+                    tracing::info!(error = %e.without_url(), "github: the job log's download failed");
+                    GitHubError::Upstream { status: None }
+                })
         };
         tokio::time::timeout(LOG_TIMEOUT, fetch)
             .await

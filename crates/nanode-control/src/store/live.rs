@@ -1,6 +1,8 @@
 //! `live_activities`, and what one shows: where each of a user's threads
 //! is, read from the log (client-protocol.md, Live Activities).
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use nanode_proto::client::{LivePhase, LiveThread};
 use nanode_proto::common::{ThreadState, TurnStatus};
@@ -27,6 +29,35 @@ pub struct LiveActivity {
     pub bundle_id: String,
     /// When the device put it up.
     pub started_at: DateTime<Utc>,
+}
+
+/// What the last look at a user's threads found ([`Store::live_threads`]).
+#[derive(Debug, Default)]
+pub struct LastLook(HashMap<Uuid, (Mark, Option<LiveThread>)>);
+
+/// Of a thread's row, all that decides what a Live Activity shows of it:
+/// the rest is read from its log, which only grows, and grows `last_seq`.
+#[derive(Debug, PartialEq, Eq)]
+struct Mark {
+    last_seq: i64,
+    last_read_seq: i64,
+    last_input_seq: i64,
+    open_turn_id: Option<Uuid>,
+    state: String,
+    title: String,
+}
+
+impl Mark {
+    fn of(row: &ThreadRow) -> Self {
+        Self {
+            last_seq: row.last_seq,
+            last_read_seq: row.last_read_seq,
+            last_input_seq: row.last_input_seq,
+            open_turn_id: row.open_turn_id,
+            state: row.state.clone(),
+            title: row.title.clone(),
+        }
+    }
 }
 
 /// The most threads read for one user's activity.
@@ -171,11 +202,13 @@ impl Store {
     }
 
     /// The user's threads that are at something, and those that ended after
-    /// `ended_after` and were not read since. Whole texts; in no order.
+    /// `ended_after` and were not read since. Whole texts; in no order. The
+    /// log is read only of threads that have moved since `last`.
     pub async fn live_threads(
         &self,
         user_id: Uuid,
         ended_after: DateTime<Utc>,
+        last: &mut LastLook,
     ) -> StoreResult<Vec<LiveThread>> {
         let sql = format!(
             "SELECT {THREAD_COLS} FROM threads
@@ -190,15 +223,19 @@ impl Store {
             .bind(MAX_THREADS)
             .fetch_all(&self.pool)
             .await?;
-        let mut threads = Vec::new();
+        let mut look = HashMap::new();
         for row in &rows {
-            let thread = match row.open_turn_id {
-                Some(turn) => self.live_turn(row, turn).await?,
-                None => self.live_between_turns(row, ended_after).await?,
+            let mark = Mark::of(row);
+            let known = last.0.remove(&row.id).filter(|(then, _)| *then == mark);
+            let thread = match (known, row.open_turn_id) {
+                (Some((_, thread)), _) => thread.filter(|t| is_shown(t, ended_after)),
+                (None, Some(turn)) => self.live_turn(row, turn).await?,
+                (None, None) => self.live_between_turns(row, ended_after).await?,
             };
-            threads.extend(thread);
+            look.insert(row.id, (mark, thread));
         }
-        Ok(threads)
+        *last = LastLook(look);
+        Ok(last.0.values().filter_map(|(_, thread)| thread.clone()).collect())
     }
 
     /// The newest event that `rule` picks from the thread's, `$2` and `$3`
@@ -415,6 +452,12 @@ impl Store {
         thread.end = Some(end);
         Ok(Some(thread))
     }
+}
+
+/// Whether a thread still belongs on an activity that keeps those that
+/// ended after `ended_after`.
+fn is_shown(thread: &LiveThread, ended_after: DateTime<Utc>) -> bool {
+    thread.phase != LivePhase::Ended || thread.until.is_some_and(|until| until > ended_after)
 }
 
 fn live_thread(row: &ThreadRow, phase: LivePhase, since: DateTime<Utc>) -> LiveThread {

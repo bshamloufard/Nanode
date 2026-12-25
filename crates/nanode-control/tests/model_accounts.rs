@@ -216,7 +216,7 @@ impl World {
             .0;
         self.app
             .http
-            .post(self.app.url(nanode_control::model_proxy::OPENAI_PATH))
+            .post(self.app.url(nanode_proto::daemon::OPENAI_RESPONSES_PATH))
             .bearer_auth(proxy_token)
             .json(&json!({
                 "model": row.model,

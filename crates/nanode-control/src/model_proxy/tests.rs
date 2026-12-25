@@ -13,17 +13,16 @@ use bytes::Bytes;
 use chrono::Utc;
 use futures_util::StreamExt as _;
 use http::{HeaderMap, StatusCode};
+use nanode_proto::daemon::{ANTHROPIC_COUNT_TOKENS_PATH, ANTHROPIC_MESSAGES_PATH, OPENAI_RESPONSES_PATH};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::test_support::{MemBackend, client, serve};
-use super::{
-    COUNT_TOKENS_PATH, COUNT_TOKENS_PER_MINUTE, Limits, ModelProxyState, OPENAI_PATH, PATH, router_with,
-};
+use super::{COUNT_TOKENS_PER_MINUTE, InFlight, Limits, ModelProxyState, router_with};
 use crate::config::Config;
 use crate::pricing::PriceTable;
-use crate::seams::{InFlight, ModelCall, ModelCredential, PaidBy, UserCredential};
+use crate::seams::{ModelCall, ModelCredential, PaidBy, UserCredential};
 use crate::tokens::{TokenKind, TokenSigner};
 
 const MODEL: &str = "claude-opus-5-5";
@@ -112,7 +111,7 @@ impl Harness {
     }
 
     fn url(&self) -> String {
-        format!("http://{}{PATH}", self.proxy)
+        format!("http://{}{ANTHROPIC_MESSAGES_PATH}", self.proxy)
     }
 
     async fn post(&self, body: &str) -> reqwest::Response {
@@ -451,7 +450,7 @@ async fn a_model_without_a_price_is_refused() {
         )
         .0;
     let resp = client()
-        .post(format!("http://{proxy}{PATH}"))
+        .post(format!("http://{proxy}{ANTHROPIC_MESSAGES_PATH}"))
         .bearer_auth(token)
         .body(r#"{"model":"claude-new-1"}"#)
         .send()
@@ -951,7 +950,7 @@ async fn a_json_answer_whose_client_left_before_it_came_is_charged_in_full() {
     let proxy = serve(router_with(state, Limits::default())).await;
     // The client gives up before the provider has answered.
     let sent = client()
-        .post(format!("http://{proxy}{PATH}"))
+        .post(format!("http://{proxy}{ANTHROPIC_MESSAGES_PATH}"))
         .bearer_auth(h.token())
         .header("content-type", "application/json")
         .timeout(Duration::from_millis(200))
@@ -1043,7 +1042,7 @@ async fn an_unreachable_provider_is_502_and_recorded() {
     };
     let proxy = serve(router_with(state, Limits::default())).await;
     let resp = client()
-        .post(format!("http://{proxy}{PATH}"))
+        .post(format!("http://{proxy}{ANTHROPIC_MESSAGES_PATH}"))
         .bearer_auth(h.token())
         .body(body(true))
         .send()
@@ -1218,7 +1217,7 @@ async fn openai_harness(
 impl Harness {
     async fn post_openai(&self, body: &str) -> reqwest::Response {
         client()
-            .post(format!("http://{}{OPENAI_PATH}", self.proxy))
+            .post(format!("http://{}{OPENAI_RESPONSES_PATH}", self.proxy))
             .bearer_auth(self.token())
             .header("content-type", "application/json")
             .header("openai-organization", "org-of-the-sandbox")
@@ -1396,7 +1395,10 @@ fn counted(_: &Seen) -> Response {
 impl Harness {
     async fn count(&self, body: &str, betas: Option<&str>) -> reqwest::Response {
         let mut req = client()
-            .post(format!("http://{}{COUNT_TOKENS_PATH}?beta=true", self.proxy))
+            .post(format!(
+                "http://{}{ANTHROPIC_COUNT_TOKENS_PATH}?beta=true",
+                self.proxy
+            ))
             .bearer_auth(self.token())
             .header("content-type", "application/json");
         if let Some(b) = betas {
@@ -1902,7 +1904,7 @@ async fn a_stream_cut_while_held_reaches_the_client_cut() {
     };
     // Cut before the answer's head went out or after: never a whole body.
     let sent = client()
-        .post(format!("http://{}{OPENAI_PATH}", h.proxy))
+        .post(format!("http://{}{OPENAI_RESPONSES_PATH}", h.proxy))
         .bearer_auth(h.token())
         .header("content-type", "application/json")
         .body(openai_body())
@@ -1933,32 +1935,32 @@ async fn a_used_up_plan_is_not_made_again_on_the_key_once_the_client_has_gone() 
         http: client(),
         calls_per_thread: 4,
     };
-    let client = super::Client::default();
+    let client = super::call::Client::default();
     drop(client.waiting());
     let UserCredential::Usable(credential) = user_key(PLAN_TOKEN, PaidBy::Plan) else {
         unreachable!()
     };
     let resets_at = Utc::now() + chrono::Duration::hours(1);
-    let off = super::OffPlan {
-        meter: super::Meter::done(),
-        call: super::Call {
+    let off = super::forward::OffPlan {
+        meter: super::meter::CallMeter::done(),
+        call: super::forward::Call {
             idle: Duration::from_secs(10),
             thread_id: backend.grant.thread_id,
             user_id: backend.grant.user_id,
             rewritten: false,
-            wire: super::Wire::OpenAi,
+            wire: super::wire::Wire::OpenAi,
             state,
             credential,
             client,
         },
-        why: super::OffPlanWhy::UsedUp(resets_at),
+        why: super::forward::OffPlanWhy::UsedUp(resets_at),
     };
-    let on_key = super::OnKey {
+    let on_key = super::request::Outbound {
         body: Bytes::from(openai_body()),
         rewritten: false,
         max_tokens: None,
     };
-    let answer = super::on_the_key(off, Some(on_key)).await;
+    let answer = super::call::on_the_key(off, Some(on_key)).await;
     assert_eq!(answer.unwrap_err().status(), 429);
     assert!(seen.lock().unwrap().is_empty(), "the key's call was not made");
     assert_eq!(

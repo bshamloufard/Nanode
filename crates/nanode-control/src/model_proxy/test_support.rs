@@ -275,5 +275,5 @@ pub(crate) async fn serve(router: Router) -> SocketAddr {
 /// A client for talking to test servers: the upstream settings, without
 /// the system proxy.
 pub(crate) fn client() -> reqwest::Client {
-    super::upstream_http_client_builder().no_proxy().build().unwrap()
+    crate::http::upstream_client_builder().no_proxy().build().unwrap()
 }

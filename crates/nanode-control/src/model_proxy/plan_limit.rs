@@ -23,13 +23,18 @@
 //! call can be made again on the user's key. An `error` event is read as
 //! an error answer is: one that names the plan's end is its end.
 
+use std::borrow::Cow;
+
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::StreamExt as _;
 use http::HeaderMap;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::Value;
 
-use super::stream::IdleTimeout;
+use super::sse::{self, Line, Lines};
+use crate::http::idle::IdleTimeout;
 use crate::model_accounts::MAX_RESET;
 
 /// The codes and types that say the plan is used up.
@@ -125,14 +130,14 @@ pub(super) struct Peeked {
 /// tools, so they do not count against [`MAX_PEEK`]. Events not named
 /// `response.*` (none carries output) are read past too, and do count.
 /// All held bytes count against [`MAX_HELD`]. Past either, at the stream's
-/// end, at a read error, or at a line that is not JSON, the hold ends with
+/// end, at a read error, or at data that is not JSON, the hold ends with
 /// nothing found: a plan's end found later is still caught by the meter,
 /// for the next call.
 pub(super) async fn peek(stream: &mut IdleTimeout) -> Peeked {
     let mut held: Vec<Bytes> = Vec::new();
     let mut total = 0usize;
     let mut counted = 0usize;
-    let mut line: Vec<u8> = Vec::new();
+    let mut lines = Lines::up_to(MAX_HELD);
     let done = |held, failed, cut| Peeked { held, failed, cut };
     loop {
         let chunk = match stream.next().await {
@@ -142,45 +147,63 @@ pub(super) async fn peek(stream: &mut IdleTimeout) -> Peeked {
         };
         total += chunk.len();
         held.push(chunk.clone());
-        for &b in chunk.iter() {
-            if b != b'\n' {
-                line.push(b);
-                continue;
-            }
-            let text = std::mem::take(&mut line);
-            let text = text.strip_suffix(b"\r").unwrap_or(&text);
-            let Some(data) = text.strip_prefix(b"data:") else {
-                counted += text.len() + 1;
+        let mut rest = &chunk[..];
+        while let Some(Line::Whole(line)) = lines.next(&mut rest) {
+            let Some(data) = sse::data(line) else {
+                counted += line.len() + 1;
                 continue;
             };
-            let Ok(event) = serde_json::from_slice::<Value>(data.trim_ascii_start()) else {
+            let Some(kind) = kind_of(data) else {
                 return done(held, None, None);
             };
-            let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
-            if PREAMBLE.contains(&kind) {
+            if PREAMBLE.contains(&&*kind) {
                 continue;
             }
-            counted += text.len() + 1;
-            let failed = match kind {
-                // The Responses stream's `error` event carries its code and
-                // message itself; some servers nest them under `error`.
-                "error" => Some(
-                    event
-                        .get("error")
-                        .filter(|e| e.is_object())
-                        .unwrap_or(&event)
-                        .clone(),
-                ),
-                "response.failed" => Some(event.pointer("/response/error").cloned().unwrap_or(Value::Null)),
-                kind if !kind.starts_with("response.") => continue,
-                _ => None,
-            };
-            return done(held, failed, None);
+            counted += line.len() + 1;
+            if kind == "error" || kind == "response.failed" {
+                return done(held, failure(&kind, data), None);
+            }
+            if kind.starts_with("response.") {
+                return done(held, None, None);
+            }
         }
         if counted > MAX_PEEK || total > MAX_HELD {
             return done(held, None, None);
         }
     }
+}
+
+/// An event's `type`, empty when it names none; `None` when `data` is not
+/// JSON. The rest is not kept: the preamble's events echo the whole request.
+fn kind_of(data: &[u8]) -> Option<Cow<'_, str>> {
+    #[derive(Deserialize)]
+    struct Head<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: Cow<'a, str>,
+    }
+    match serde_json::from_slice(data) {
+        Ok(Head { kind }) => Some(kind),
+        Err(_) => serde_json::from_slice::<IgnoredAny>(data)
+            .is_ok()
+            .then(Cow::default),
+    }
+}
+
+/// The error object of an `error` or a `response.failed` event; `None` when
+/// the event is not JSON.
+fn failure(kind: &str, event: &[u8]) -> Option<Value> {
+    let event: Value = serde_json::from_slice(event).ok()?;
+    Some(if kind == "error" {
+        // The Responses stream's `error` event carries its code and message
+        // itself; some servers nest them under `error`.
+        event
+            .get("error")
+            .filter(|e| e.is_object())
+            .unwrap_or(&event)
+            .clone()
+    } else {
+        event.pointer("/response/error").cloned().unwrap_or(Value::Null)
+    })
 }
 
 #[cfg(test)]
@@ -247,5 +270,24 @@ mod tests {
             from_answer(&h, bare.as_bytes(), now),
             Some(now + Duration::hours(3))
         );
+    }
+    #[tokio::test]
+    async fn an_event_without_a_type_is_read_past_and_text_that_is_not_json_ends_the_hold() {
+        let failed = "data: {\"type\":\"error\",\"code\":\"usage_limit_reached\"}\n";
+        for (first, is_found) in [
+            ("data: {}\n", true),
+            ("data: {\"type\":7}\n", true),
+            ("data: 7\n", true),
+            ("data: [DONE]\n", false),
+        ] {
+            let chunks =
+                [first, failed].map(|text| Ok::<_, std::io::Error>(Bytes::from_static(text.as_bytes())));
+            let mut stream = IdleTimeout::new(
+                futures_util::stream::iter(chunks),
+                std::time::Duration::from_secs(5),
+            );
+            let peeked = peek(&mut stream).await;
+            assert_eq!(peeked.failed.as_ref().is_some_and(used_up), is_found, "{first}");
+        }
     }
 }

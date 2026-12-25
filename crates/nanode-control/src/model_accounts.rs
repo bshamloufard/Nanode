@@ -40,6 +40,7 @@ use nanode_proto::{ErrorCode, ModelProvider, Secret};
 use uuid::Uuid;
 
 use crate::api::{Body, P, User};
+use crate::config::trimmed;
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::seams::{ModelCredential, PaidBy, UserCredential};
@@ -356,14 +357,14 @@ async fn check_key(core: &Core, provider: &ModelProvider, key: &str) -> ApiResul
     let http = &core.model_accounts.http;
     let request = match provider {
         ModelProvider::Anthropic => {
-            let base = core.config.anthropic.base_url.as_str().trim_end_matches('/');
+            let base = trimmed(&core.config.anthropic.base_url);
             http.get(format!("{base}/v1/models"))
                 .query(&[("limit", "1")])
                 .header("x-api-key", key)
                 .header("anthropic-version", &core.config.anthropic.version_default)
         }
         ModelProvider::Openai => {
-            let base = core.config.openai.base_url.as_str().trim_end_matches('/');
+            let base = trimmed(&core.config.openai.base_url);
             http.get(format!("{base}/models")).bearer_auth(key)
         }
         ModelProvider::Unknown(_) => return Err(ApiError::route_not_found()),
@@ -444,7 +445,7 @@ pub async fn credential(
         match plan.standing(Utc::now()) {
             (PlanStatus::Limited, at) => limited = at,
             (PlanStatus::NeedsSignIn, _) => refused = true,
-            _ => match plan_credential(core, user_id, plan.clone()).await {
+            _ => match plan_credential(core, user_id, plan).await {
                 Ok(UserCredential::Usable(c)) => return Ok(UserCredential::Usable(c)),
                 Ok(UserCredential::Limited { resets_at }) => limited = Some(resets_at),
                 Ok(UserCredential::Refused) => refused = true,
@@ -538,18 +539,19 @@ fn opened(
 async fn plan_credential(
     core: &Core,
     user_id: Uuid,
-    row: ModelAccountRow,
+    row: &ModelAccountRow,
 ) -> Result<UserCredential, CredentialError> {
-    let secret = opened(&core.config.secrets_keys, user_id, &ModelProvider::Openai, &row)?;
+    let secret = opened(&core.config.secrets_keys, user_id, &ModelProvider::Openai, row)?;
+    if let Some(credential) = chatgpt::stored_token(row, &secret) {
+        return Ok(credential);
+    }
     // Detached: a refresh rotates the refresh token, so once it starts it
     // must reach its commit even if the call that asked for it goes away;
     // dropped halfway, the new token would be lost and the old one spent.
     let core = core.clone();
-    tokio::spawn(async move {
-        chatgpt::usable_token(&core, &core.config.secrets_keys, user_id, row, secret).await
-    })
-    .await
-    .unwrap_or(Err(CredentialError::Refresh))
+    tokio::spawn(async move { chatgpt::refreshed_token(&core, &core.config.secrets_keys, user_id).await })
+        .await
+        .unwrap_or(Err(CredentialError::Refresh))
 }
 
 /// Why [`credential`] has no answer.

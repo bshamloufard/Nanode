@@ -15,6 +15,7 @@ mod artifacts;
 mod capsules;
 mod devices;
 mod events;
+mod gate;
 pub(crate) mod installations;
 mod lifecycle;
 mod live;
@@ -45,6 +46,7 @@ pub use artifacts::{ArtifactRow, NewStoredArtifact};
 pub use capsules::{CapsuleRecord, CapsuleRecorded, CapsuleThreadRow, CapsuleTx};
 pub use devices::PushDevice;
 pub use events::{DaemonAppend, NewEvent, Origin};
+pub use gate::{Budgets, ThreadGate};
 pub use installations::{
     FoundInstallation, FoundLink, FoundRepo, GitHubLink, LinkedInstallation, LinkedRepo,
 };
@@ -52,7 +54,7 @@ pub use lifecycle::{
     ANY_STATE, CapacityTimes, CapacityWait, DeletedThread, DueThreads, Move, PauseAsk, PauseRule,
     RestoreFailed, ResumeRetry, WaitWhy, Waiter, WakeBegin, WakeStep, WakeWay,
 };
-pub use live::LiveActivity;
+pub use live::{LastLook, LiveActivity};
 pub use model_accounts::{AccountUpdate, ChatgptSignInRow, ModelAccountRow, NewModelAccount};
 pub use requests::{LinkedArtifact, StoredResponse, not_running};
 pub use sandboxes::{SandboxRow, SessionCheck};
@@ -60,7 +62,7 @@ pub use secrets::{PutSecretOutcome, SealedSecret, SecretRow};
 pub use settings::SettingsRow;
 pub(crate) use threads::may_start_thread;
 pub use threads::{CreateOutcome, MessageOutcome, NewThread, SpawnOutcome, SpawnedThread};
-pub use usage::{BudgetState, LedgerTotals};
+pub use usage::LedgerTotals;
 pub use watches::{CiStep, MAX_WATCHES, WatchKey};
 pub use webhooks::{CiRun, CiWork, DeliveryAction, Recorded};
 

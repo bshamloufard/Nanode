@@ -172,7 +172,8 @@ impl CommandReader {
     }
 }
 
-fn pkt_len(prefix: &[u8]) -> Result<usize, PktError> {
+/// The length a pkt-line begins with: four hex digits and nothing else.
+pub(super) fn pkt_len(prefix: &[u8]) -> Result<usize, PktError> {
     let mut n = 0usize;
     for &b in prefix {
         let digit = match b {

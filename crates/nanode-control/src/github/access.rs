@@ -27,6 +27,7 @@ use uuid::Uuid;
 use crate::core::Core;
 use crate::seams::{GitHubError, RepoAccess, RepoName};
 use crate::store::StoreResult;
+use crate::sync::lock;
 
 /// The linking flow's HTTP client and the caches of GitHub's answers.
 pub struct GitHubState {
@@ -53,10 +54,6 @@ struct Verdict {
     installation_id: i64,
     allowed: bool,
     at: Instant,
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl GitHubState {
@@ -104,9 +101,6 @@ pub async fn repo_access(core: &Core, user_id: Uuid, repo: &RepoName) -> StoreRe
     if !super::valid_owner(&repo.owner) || !super::valid_repo_name(&repo.name) {
         return Ok(RepoAccess::Refused);
     }
-    let Some(link) = core.store.github_link(user_id).await? else {
-        return Ok(RepoAccess::Refused);
-    };
     let Some(row) = core.store.linked_repo(user_id, &repo.full_name()).await? else {
         return Ok(RepoAccess::Refused);
     };
@@ -122,21 +116,13 @@ pub async fn repo_access(core: &Core, user_id: Uuid, repo: &RepoName) -> StoreRe
         }
     };
     if let Some(v) = lock(&core.github_state.access).get(&key).copied()
-        && v.github_user_id == link.github_user_id
+        && v.github_user_id == row.github_user_id
         && v.installation_id == row.installation_id
         && v.at.elapsed() < ttl(v.allowed)
     {
         return Ok(verdict(v.allowed, installation_id));
     }
-    let allowed = match ask_github(
-        core,
-        repo,
-        installation_id,
-        &link.github_login,
-        link.github_user_id,
-    )
-    .await
-    {
+    let allowed = match ask_github(core, repo, installation_id, &row.github_login, row.github_user_id).await {
         Ok(allowed) => allowed,
         Err(()) => return Ok(RepoAccess::GitHubFailed),
     };
@@ -147,7 +133,7 @@ pub async fn repo_access(core: &Core, user_id: Uuid, repo: &RepoName) -> StoreRe
     map.insert(
         key,
         Verdict {
-            github_user_id: link.github_user_id,
+            github_user_id: row.github_user_id,
             installation_id: row.installation_id,
             allowed,
             at: Instant::now(),
@@ -185,7 +171,11 @@ async fn ask_github(
         Ok(_) => return Ok(false),
         Err(e) => return failed(e),
     }
-    match core.github.collaborator_permission(repo, login).await {
+    match core
+        .github
+        .collaborator_permission(repo, installation_id, login)
+        .await
+    {
         Ok(Some(c)) => Ok(c.can_push() && c.user_id == github_user_id),
         Ok(None) => Ok(false),
         Err(e) => failed(e),

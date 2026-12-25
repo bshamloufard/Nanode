@@ -18,8 +18,9 @@ use bytes::Bytes;
 use futures_util::StreamExt as _;
 use uuid::Uuid;
 
-use super::pktline::{Command, SideBand};
+use super::pktline::{Command, SideBand, pkt_len};
 use crate::seams::{ProxyBackend, PushedBranch, RepoName};
+use crate::sync::lock;
 
 /// The most bytes of report kept.
 const MAX_REPORT: usize = 1 << 20;
@@ -33,11 +34,6 @@ pub(super) struct ReportReader {
     /// The report's own pkt-lines.
     inner: Vec<u8>,
     failed: bool,
-}
-
-fn pkt_len(prefix: &[u8]) -> Option<usize> {
-    let s = std::str::from_utf8(prefix).ok()?;
-    usize::from_str_radix(s, 16).ok()
 }
 
 impl ReportReader {
@@ -71,7 +67,7 @@ impl ReportReader {
     fn unwrap_bands(&mut self) {
         let mut at = 0;
         while self.outer.len() >= at + 4 {
-            let Some(len) = pkt_len(&self.outer[at..at + 4]) else {
+            let Ok(len) = pkt_len(&self.outer[at..at + 4]) else {
                 self.failed = true;
                 return;
             };
@@ -109,7 +105,7 @@ impl ReportReader {
         let mut at = 0;
         let mut lines = Vec::new();
         loop {
-            let len = pkt_len(self.inner.get(at..at + 4)?)?;
+            let len = pkt_len(self.inner.get(at..at + 4)?).ok()?;
             if len == 0 {
                 break;
             }
@@ -175,11 +171,7 @@ struct OnEnd {
 
 impl Drop for OnEnd {
     fn drop(&mut self) {
-        let accepted = self
-            .reader
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .accepted();
+        let accepted = lock(&self.reader).accepted();
         let Some(accepted) = accepted else { return };
         // Taken here, in the order the answers ended, not when the spawned
         // task gets to run: two quick pushes' tasks may run either way.
@@ -227,10 +219,7 @@ pub(super) fn watch_answer(
         let _ = &on_end;
         if let Ok(bytes) = chunk {
             let b: &Bytes = bytes;
-            reader
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .feed(b);
+            lock(&reader).feed(b);
         }
     });
     axum::response::Response::from_parts(parts, axum::body::Body::from_stream(stream))

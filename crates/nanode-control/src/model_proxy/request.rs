@@ -9,10 +9,12 @@
 //! take and sets `store: false` and `stream: true`, which the plan requires
 //! (decision 0031).
 //!
-//! The top level is read as a list of keys with their raw JSON values, so
-//! nothing below it is parsed or copied, and a key that appears twice is
-//! refused (the provider might read the other copy than the proxy checked).
+//! The top level is read once, as a list of keys with their raw JSON
+//! values, borrowed from the body: nothing below it is parsed or copied.
+//! A key that appears twice is refused (the provider might read the other
+//! copy than the proxy checked).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -40,9 +42,9 @@ impl Refused {
     }
 }
 
-/// A body that passed the checks.
+/// A body to send.
 #[derive(Debug)]
-pub(super) struct Checked {
+pub(super) struct Outbound {
     /// The bytes to forward: the caller's, or the rewritten ones.
     pub body: Bytes,
     /// Whether the thinking step or the thread's effort changed the body.
@@ -67,8 +69,6 @@ pub(super) struct Rules<'a> {
     /// The object the effort goes in: `output_config` (Anthropic) or
     /// `reasoning` (OpenAI).
     pub effort_key: &'static str,
-    /// The call runs on a ChatGPT plan: apply its rules ([`PLAN_DROPPED`]).
-    pub plan: bool,
     /// OpenAI's Responses: refuse what OpenAI bills outside the call's
     /// token usage, which the meter could not see or hold to a budget
     /// (built-in tools, background runs, stored prompts).
@@ -104,9 +104,23 @@ pub(super) const PLAN_DROPPED: &[&str] = &[
     "user",
 ];
 
-/// Check the body and apply the thinking step.
-pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> {
-    let top: TopLevel = serde_json::from_slice(&body)
+/// A request body that passed the checks.
+pub(super) struct Checked<'a> {
+    body: &'a Bytes,
+    top: TopLevel<'a>,
+    /// What decision 0010's thinking step and the thread's effort change: a
+    /// member with its new value, or without one when it is dropped.
+    changes: Vec<Change>,
+    max_tokens: Option<i64>,
+}
+
+/// A member of the body and its new value; `None` drops it.
+type Change = (&'static str, Option<String>);
+
+/// Check the body and work out what the thinking step and the thread's
+/// effort change in it.
+pub(super) fn check<'a>(body: &'a Bytes, rules: &Rules<'_>) -> Result<Checked<'a>, Refused> {
+    let top: TopLevel<'a> = serde_json::from_slice(body)
         .map_err(|e| Refused::invalid(format!("the body is not a JSON object: {e}")))?;
 
     let model_raw = top
@@ -167,7 +181,7 @@ pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> 
         .get("max_tokens")
         .or_else(|| top.get("max_output_tokens"))
         .and_then(|v| serde_json::from_str::<i64>(v.get()).ok());
-    let mut changes: Vec<(&'static str, Option<String>)> = Vec::new();
+    let mut changes = Vec::new();
 
     if rules.rewrite_thinking
         && let Some(thinking) = top.get("thinking")
@@ -199,31 +213,48 @@ pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> 
         }
     }
 
-    if rules.plan {
+    Ok(Checked {
+        body,
+        top,
+        changes,
+        max_tokens,
+    })
+}
+
+impl Checked<'_> {
+    /// The body as it is sent on an API key.
+    pub(super) fn on_key(&self) -> Outbound {
+        self.with(&self.changes)
+    }
+
+    /// The body as it is sent on a ChatGPT plan, whose rules
+    /// ([`PLAN_DROPPED`]) change it further.
+    pub(super) fn on_plan(&self) -> Outbound {
+        let mut changes = self.changes.clone();
         for key in PLAN_DROPPED {
-            if top.get(key).is_some() {
+            if self.top.get(key).is_some() {
                 changes.push((key, None));
             }
         }
         for (key, value) in [("store", "false"), ("stream", "true")] {
-            if top.get(key).map(|v| v.get().trim()) != Some(value) {
+            if self.top.get(key).map(|v| v.get().trim()) != Some(value) {
                 changes.push((key, Some(value.to_owned())));
             }
         }
+        self.with(&changes)
     }
 
-    if changes.is_empty() {
-        return Ok(Checked {
-            body,
-            rewritten: false,
-            max_tokens,
-        });
+    fn with(&self, changes: &[Change]) -> Outbound {
+        Outbound {
+            body: if changes.is_empty() {
+                self.body.clone()
+            } else {
+                self.top.write_with(changes)
+            },
+            rewritten: !changes.is_empty(),
+            max_tokens: self.max_tokens,
+        }
     }
-    Ok(Checked {
-        body: top.write_with(&changes),
-        rewritten: true,
-        max_tokens,
-    })
 }
 
 #[derive(Deserialize)]
@@ -241,17 +272,21 @@ struct ThinkingHead {
 }
 
 /// The top-level object: keys in order with their raw values.
-struct TopLevel(Vec<(String, Box<RawValue>)>);
+struct TopLevel<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
 
-impl TopLevel {
+/// A key, borrowed unless it holds an escape.
+#[derive(Deserialize)]
+struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
+
+impl TopLevel<'_> {
     fn get(&self, key: &str) -> Option<&RawValue> {
-        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| &**v)
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
     }
 
     /// The object again, every member as it was except the changed ones: a
     /// change with a value replaces the member in place (or is added at the
     /// end), one without drops it.
-    fn write_with(&self, changes: &[(&str, Option<String>)]) -> Bytes {
+    fn write_with(&self, changes: &[Change]) -> Bytes {
         let mut out = Vec::with_capacity(
             self.0
                 .iter()
@@ -293,25 +328,24 @@ impl TopLevel {
     }
 }
 
-impl<'de> Deserialize<'de> for TopLevel {
+impl<'de: 'a, 'a> Deserialize<'de> for TopLevel<'a> {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = TopLevel;
+            type Value = TopLevel<'de>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a JSON object")
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<TopLevel, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<TopLevel<'de>, A::Error> {
                 let mut seen = HashSet::new();
                 let mut entries = Vec::new();
-                while let Some(key) = map.next_key::<String>()? {
+                while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
                     if !seen.insert(key.clone()) {
                         return Err(de::Error::custom(format_args!("duplicate key {key:?}")));
                     }
-                    let value: Box<RawValue> = map.next_value()?;
-                    entries.push((key, value));
+                    entries.push((key, map.next_value()?));
                 }
                 Ok(TopLevel(entries))
             }
@@ -330,31 +364,31 @@ mod tests {
         (vec![MODEL.to_owned(), "claude-sonnet-5-5".to_owned()], rewrite)
     }
 
-    fn run(body: &str, rewrite: bool) -> Result<Checked, Refused> {
+    fn run(body: &str, rewrite: bool) -> Result<Outbound, Refused> {
         run_at(body, rewrite, None)
     }
 
-    fn run_at(body: &str, rewrite: bool, effort: Option<&str>) -> Result<Checked, Refused> {
+    fn run_at(body: &str, rewrite: bool, effort: Option<&str>) -> Result<Outbound, Refused> {
         let (allowed, rewrite) = rules(rewrite);
         check(
-            Bytes::from(body.to_owned()),
+            &Bytes::from(body.to_owned()),
             &Rules {
                 thread_model: MODEL,
                 allowed_models: &allowed,
                 rewrite_thinking: rewrite,
                 effort,
                 effort_key: "output_config",
-                plan: false,
                 responses: false,
             },
         )
+        .map(|checked| checked.on_key())
     }
 
     #[test]
     fn a_plan_call_drops_what_the_plan_refuses() {
         let allowed = vec!["gpt-6.2-sol".to_owned()];
         let out = check(
-            Bytes::from_static(
+            &Bytes::from_static(
                 br#"{"model":"gpt-6.2-sol","input":[],"temperature":0.2,"max_output_tokens":9,"store":true,"previous_response_id":"r","reasoning":{"effort":"low","summary":"auto"},"service_tier":"priority"}"#,
             ),
             &Rules {
@@ -363,11 +397,11 @@ mod tests {
                 rewrite_thinking: false,
                 effort: Some("high"),
                 effort_key: "reasoning",
-                plan: true,
                 responses: true,
             },
         )
-        .unwrap();
+        .unwrap()
+        .on_plan();
         assert!(out.rewritten);
         assert_eq!(out.max_tokens, Some(9));
         let v: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
@@ -379,18 +413,18 @@ mod tests {
         // Already plan-shaped: the same bytes.
         let body = r#"{"model":"gpt-6.2-sol","store":false,"stream":true}"#;
         let out = check(
-            Bytes::from(body),
+            &Bytes::from(body),
             &Rules {
                 thread_model: "gpt-6.2-sol",
                 allowed_models: &allowed,
                 rewrite_thinking: false,
                 effort: None,
                 effort_key: "reasoning",
-                plan: true,
                 responses: true,
             },
         )
-        .unwrap();
+        .unwrap()
+        .on_plan();
         assert_eq!(out.body, body.as_bytes());
     }
 
@@ -399,17 +433,17 @@ mod tests {
         let allowed = vec!["gpt-6.2-sol".to_owned()];
         let run = |body: &'static str| {
             check(
-                Bytes::from_static(body.as_bytes()),
+                &Bytes::from_static(body.as_bytes()),
                 &Rules {
                     thread_model: "gpt-6.2-sol",
                     allowed_models: &allowed,
                     rewrite_thinking: false,
                     effort: None,
                     effort_key: "reasoning",
-                    plan: false,
                     responses: true,
                 },
             )
+            .map(|checked| checked.on_key())
         };
         assert!(run(r#"{"model":"gpt-6.2-sol","tools":[{"type":"function","name":"bash"},{"type":"custom","name":"x"}]}"#).is_ok());
         assert!(run(r#"{"model":"gpt-6.2-sol","background":false}"#).is_ok());

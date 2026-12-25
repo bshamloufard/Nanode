@@ -376,7 +376,7 @@ pub fn daytona_config(
 }
 
 /// A URL as text without its trailing slash.
-fn trimmed(url: &Url) -> &str {
+pub(crate) fn trimmed(url: &Url) -> &str {
     url.as_str().trim_end_matches('/')
 }
 

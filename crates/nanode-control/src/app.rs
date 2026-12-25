@@ -23,7 +23,6 @@ use axum::extract::State;
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
 use axum::serve::ListenerExt as _;
-use nanode_sandbox::SandboxProvider;
 use sqlx::PgPool;
 
 use crate::auth::Verifier;
@@ -33,9 +32,9 @@ use crate::core::{Core, CoreParts, ProviderHandle};
 use crate::error::ApiError;
 use crate::git_proxy::GitProxyState;
 use crate::github::GitHubClient;
-use crate::model_proxy::ModelProxyState;
+use crate::model_proxy::{InFlight, ModelProxyState};
 use crate::pricing::PriceTable;
-use crate::seams::{GitHubApi, InFlight, ProxyBackend};
+use crate::seams::{GitHubApi, ProxyBackend};
 use crate::store::Store;
 use crate::tunables::Tunables;
 
@@ -127,7 +126,7 @@ impl std::fmt::Debug for Service {
 /// An HTTP client that never follows redirects and names itself in
 /// `User-Agent` (GitHub refuses REST calls without one, with 403).
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
-    crate::model_proxy::upstream_http_client().context("building the HTTP client")
+    crate::http::upstream_client().context("building the HTTP client")
 }
 
 /// The local provider's settings. The local provider runs daemons as the
@@ -172,26 +171,11 @@ pub fn configured_provider_name(config: &Config) -> &'static str {
     }
 }
 
-/// The provider `Config::sandbox` names, unchecked: [`build`] makes the
-/// Daytona one with [`verified_daytona`] instead.
-pub fn configured_provider(config: &Config) -> anyhow::Result<ProviderHandle> {
-    match &config.sandbox {
-        SandboxProviderConfig::Local(local) => {
-            let cfg = local_config(local);
-            let provider: Arc<dyn SandboxProvider> = Arc::new(nanode_sandbox::local::LocalProvider::new(cfg));
-            Ok(ProviderHandle {
-                name: "local".to_owned(),
-                provider,
-            })
-        }
-        SandboxProviderConfig::Daytona => {
-            let provider =
-                nanode_sandbox::daytona::from_env().map_err(|e| anyhow::anyhow!("daytona provider: {e}"))?;
-            Ok(ProviderHandle {
-                name: "daytona".to_owned(),
-                provider: Arc::new(provider),
-            })
-        }
+/// The local provider, on `local`'s settings.
+pub fn local_provider(local: &crate::config::LocalSandboxConfig) -> ProviderHandle {
+    ProviderHandle {
+        name: "local".to_owned(),
+        provider: Arc::new(nanode_sandbox::local::LocalProvider::new(local_config(local))),
     }
 }
 
@@ -246,7 +230,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
                 )
                 .await?
             }
-            (SandboxProviderConfig::Local(_), _) => configured_provider(&config)?,
+            (SandboxProviderConfig::Local(local), _) => local_provider(local),
         },
     };
     let pool = match deps.pool {
@@ -299,7 +283,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
     };
     let push = match deps.push {
         Some(p) => p,
-        None => crate::push::from_config(&config, &http).map_err(|e| anyhow::anyhow!("push: {e}"))?,
+        None => crate::push::from_config(&config).map_err(|e| anyhow::anyhow!("push: {e}"))?,
     };
     let core = Core::new(CoreParts {
         config: config.clone(),

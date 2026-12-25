@@ -12,12 +12,12 @@ use nanode_proto::ModelProvider;
 use nanode_proto::client::ModelInfo;
 
 /// The efforts of the current Claude models, least first.
-pub const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// The efforts of the current OpenAI models, least first: Pi's levels, which
 /// it sends as `reasoning.effort` unchanged (`thinkingLevelMap` in Pi's
 /// model data).
-pub const OPENAI_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const OPENAI_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// One model the catalog knows.
 struct Entry {
