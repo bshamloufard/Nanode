@@ -24,7 +24,7 @@ use nanode_control::tokens::{Claims, TokenKind};
 use nanode_proto::Empty;
 use nanode_proto::Secret;
 use nanode_proto::client::{Auth, ClientOp, Ping, ServerMsg, close};
-use nanode_proto::daemon::DaemonCall;
+use nanode_proto::daemon::{ControlCall, DaemonCall, DaemonToControl, Response};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -387,7 +387,10 @@ async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_re
         }
     }
     assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
-    // The machine's daemon is told to go.
+    // The machine's daemon is told to go, and does.
+    let (id, call) = daemon.next_call().await;
+    assert!(matches!(call, ControlCall::Shutdown(_)), "{call:?}");
+    daemon.send(&DaemonToControl::Res(Response::done(id))).await;
     let _ = daemon.closed().await;
 
     // Every other request is 409, sockets are refused with 4403, no thread

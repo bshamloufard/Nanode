@@ -439,27 +439,23 @@ async fn secrets_changed_reaches_the_users_daemons_only() {
             .count()
     };
     let quiet = Duration::from_millis(300);
-    a1.drain(quiet).await;
-    a2.drain(quiet).await;
-    bd.drain(quiet).await;
+    tokio::join!(a1.drain(quiet), a2.drain(quiet), bd.drain(quiet));
 
     assert_eq!(put(&app, &alice_token, "X", "v").await.0, 204);
-    assert_eq!(changed(&a1.drain(quiet).await), 1);
-    assert_eq!(changed(&a2.drain(quiet).await), 1);
-    assert_eq!(changed(&bd.drain(quiet).await), 0);
+    let (m1, m2, mb) = tokio::join!(a1.drain(quiet), a2.drain(quiet), bd.drain(quiet));
+    assert_eq!((changed(&m1), changed(&m2), changed(&mb)), (1, 1, 0));
 
     // The same value again changes nothing and sends nothing.
     assert_eq!(put(&app, &alice_token, "X", "v").await.0, 204);
-    assert_eq!(changed(&a1.drain(quiet).await), 0);
-    assert_eq!(changed(&a2.drain(quiet).await), 0);
+    let (m1, m2) = tokio::join!(a1.drain(quiet), a2.drain(quiet));
+    assert_eq!((changed(&m1), changed(&m2)), (0, 0));
     assert_eq!(put(&app, &alice_token, "X", "w").await.0, 204);
-    assert_eq!(changed(&a1.drain(quiet).await), 1);
-    assert_eq!(changed(&a2.drain(quiet).await), 1);
+    let (m1, m2) = tokio::join!(a1.drain(quiet), a2.drain(quiet));
+    assert_eq!((changed(&m1), changed(&m2)), (1, 1));
 
     assert_eq!(app.delete(&alice_token, "/v1/secrets/X").await.0, 204);
-    assert_eq!(changed(&a1.drain(quiet).await), 1);
-    assert_eq!(changed(&a2.drain(quiet).await), 1);
-    assert_eq!(changed(&bd.drain(quiet).await), 0);
+    let (m1, m2, mb) = tokio::join!(a1.drain(quiet), a2.drain(quiet), bd.drain(quiet));
+    assert_eq!((changed(&m1), changed(&m2), changed(&mb)), (1, 1, 0));
 
     // Nothing changed, nothing sent; a refused write sends nothing either.
     assert_eq!(app.delete(&alice_token, "/v1/secrets/X").await.0, 204);

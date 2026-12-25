@@ -644,9 +644,7 @@ async fn claude_plan_changed_reaches_the_users_claude_code_daemons_only() {
     let bob_at =
         nanode_proto::time::parse_ts(w.anthropic(&bob).await["plan"]["connected_at"].as_str().unwrap())
             .unwrap();
-    for d in [&mut ad, &mut pd, &mut bd] {
-        d.drain(quiet).await;
-    }
+    tokio::join!(ad.drain(quiet), pd.drain(quiet), bd.drain(quiet));
 
     // A new plan, removing it, a new key, removing the key: each tells
     // Alice's Claude Code daemon, and no other.
@@ -678,9 +676,8 @@ async fn claude_plan_changed_reaches_the_users_claude_code_daemons_only() {
             .0,
         204
     );
-    assert_eq!(changes(&ad.drain(quiet).await), 0);
-    assert_eq!(changes(&pd.drain(quiet).await), 0);
-    assert_eq!(changes(&bd.drain(quiet).await), 0);
+    let (alices, pis, bobs) = tokio::join!(ad.drain(quiet), pd.drain(quiet), bd.drain(quiet));
+    assert_eq!((changes(&alices), changes(&pis), changes(&bobs)), (0, 0, 0));
 
     // A report that moves Bob's plan tells his Claude Code daemons; one
     // that changes nothing does not. (The notice may come before the
