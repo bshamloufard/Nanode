@@ -851,7 +851,7 @@ where
 /// one per blob, and what is wrong with it is still the first thing in the
 /// manifest's order.
 #[tokio::test]
-async fn storage_is_asked_about_eight_blobs_at_a_time() {
+async fn storage_is_asked_about_several_blobs_at_a_time() {
     let db = need_db!();
     let fx = Fx::new(db, CapsuleLimits::default()).await;
     let blobs: Vec<Blob> = (0..20).map(|i| blob(&format!("blob {i}"))).collect();
@@ -862,7 +862,7 @@ async fn storage_is_asked_about_eight_blobs_at_a_time() {
     let asked_for: Vec<&str> = begun.missing.iter().map(|m| m.sha256.as_str()).collect();
     let expected: Vec<&str> = blobs.iter().map(|b| b.sha.as_str()).collect();
     assert_eq!(asked_for, expected);
-    assert_eq!(fx.mem.most_heads_at_once(), 8);
+    assert_eq!(fx.mem.most_at_once(), 8);
 
     fx.upload(&all);
     fx.mem.remove(&fx.key(&blobs[12]));
@@ -873,6 +873,17 @@ async fn storage_is_asked_about_eight_blobs_at_a_time() {
     }
     fx.upload(&[&blobs[3], &blobs[12]]);
     assert_eq!(fx.commit(&all).await.unwrap(), 1);
+
+    // Reading them back, and deleting them, takes several at a time too.
+    fx.mem.most_at_once();
+    let started = std::time::Instant::now();
+    fx.caps.verify_latest(fx.thread).await.unwrap();
+    println!("20 blobs read back in {:?}", started.elapsed());
+    assert_eq!(fx.mem.most_at_once(), 4);
+    let started = std::time::Instant::now();
+    fx.caps.delete_all(fx.thread).await.unwrap();
+    println!("21 objects deleted in {:?}", started.elapsed());
+    assert_eq!(fx.mem.most_at_once(), 8);
 }
 
 #[tokio::test]

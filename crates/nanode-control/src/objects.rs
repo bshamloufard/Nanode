@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt as _};
 
 /// Why a storage call failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -151,6 +151,40 @@ pub fn from_config(
         None => Ok(unconfigured()),
         Some(s3) => Ok(Arc::new(s3::S3Store::new(s3, http.clone())?)),
     }
+}
+
+/// How many requests about small things (is it there, delete it) one caller
+/// has on the way at a time. Each answer is a round trip, and a thread may
+/// have many objects; the bound keeps one caller from taking every connection
+/// to the bucket.
+pub(crate) const REQUESTS_AT_ONCE: usize = 8;
+
+/// Delete `keys`, a few at a time: what came of each, in their order.
+pub(crate) async fn delete_each(objects: &dyn ObjectStore, keys: &[String]) -> Vec<Result<(), ObjectError>> {
+    let deletes: Vec<_> = keys.iter().map(|key| objects.delete(key)).collect();
+    futures_util::stream::iter(deletes)
+        .buffered(REQUESTS_AT_ONCE)
+        .collect()
+        .await
+}
+
+/// Delete every object under `prefix`, then list it again: how many are
+/// there still, written since or never gone.
+pub(crate) async fn delete_prefix(objects: &dyn ObjectStore, prefix: &str) -> Result<usize, ObjectError> {
+    let mut next = None;
+    loop {
+        let page = objects.list(prefix, next).await?;
+        let keys: Vec<String> = page.objects.into_iter().map(|object| object.key).collect();
+        delete_each(objects, &keys)
+            .await
+            .into_iter()
+            .collect::<Result<(), _>>()?;
+        next = page.next;
+        if next.is_none() {
+            break;
+        }
+    }
+    Ok(objects.list(prefix, None).await?.objects.len())
 }
 
 struct Unconfigured;

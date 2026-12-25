@@ -22,7 +22,11 @@ use sha2::{Digest as _, Sha256};
 use super::{
     CapsuleError, CapsuleLimits, CapsuleThread, Capsules, CommitOutcome, RestorePlan, VerifyOutcome,
 };
-use crate::objects::{ObjectError, ObjectInfo, ObjectStore, blob_key, manifest_key, thread_prefix};
+use crate::objects::sigv4::EMPTY_SHA256;
+use crate::objects::{
+    ObjectError, ObjectInfo, ObjectStore, REQUESTS_AT_ONCE, blob_key, delete_each, delete_prefix,
+    manifest_key, thread_prefix,
+};
 use crate::store::{CapsuleRecord, Store, StoreError};
 
 /// The real [`Capsules`].
@@ -63,17 +67,13 @@ fn digests(manifest: &Manifest) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// The SHA-256 of no bytes: the one blob that may be 0 bytes long.
-const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-
 /// How many times a commit reads storage again because a sweep step ran
 /// while it read.
 const COMMIT_ROUNDS: u32 = 3;
 
-/// How many blobs of one capsule storage is asked about at a time. Each
-/// answer is a round trip, and a capsule may have many blobs; the bound keeps
-/// one capsule from taking every connection to the bucket.
-const HEADS_AT_ONCE: usize = 8;
+/// How many blobs a verify reads back at a time. Fewer than
+/// [`REQUESTS_AT_ONCE`]: each may be hundreds of megabytes.
+const READS_AT_ONCE: usize = 4;
 
 fn missing_thread() -> CapsuleError {
     CapsuleError::ManifestInvalid("not this thread".into())
@@ -102,7 +102,7 @@ impl CapsuleService {
         Box::pin(
             futures_util::stream::iter(digests)
                 .map(look_up)
-                .buffered(HEADS_AT_ONCE),
+                .buffered(REQUESTS_AT_ONCE),
         )
     }
 
@@ -210,6 +210,7 @@ impl Capsules for CapsuleService {
             if blob.bytes > self.limits.blob_max_bytes {
                 return Err(CapsuleError::BlobTooLarge(digest));
             }
+            // One blob may be 0 bytes long: that of no bytes.
             if blob.bytes == 0 && digest != EMPTY_SHA256 {
                 return Err(CapsuleError::ManifestInvalid(format!(
                     "blob {digest} is named with 0 bytes"
@@ -427,9 +428,17 @@ impl Capsules for CapsuleService {
         })?;
         let digests = digests(&manifest);
         let unverified = self.store.unverified_blobs(thread.thread_id, &digests).await?;
-        for sha256 in digests.into_iter().filter(|d| unverified.contains(d)) {
-            let key = blob_key(thread.user_id, thread.thread_id, &sha256);
-            let why = match self.read_back(&key).await? {
+        let reads: Vec<_> = digests
+            .into_iter()
+            .filter(|digest| unverified.contains(digest))
+            .map(|sha256| async move {
+                let key = blob_key(thread.user_id, thread.thread_id, &sha256);
+                (self.read_back(&key).await, key, sha256)
+            })
+            .collect();
+        let mut reads = futures_util::stream::iter(reads).buffered(READS_AT_ONCE);
+        while let Some((found, key, sha256)) = reads.next().await {
+            let why = match found? {
                 None => "missing",
                 Some(actual) if actual != sha256 => "mismatch",
                 Some(_) => {
@@ -513,9 +522,11 @@ impl Capsules for CapsuleService {
                 let mut tx = self.store.capsule_tx(thread_id).await?;
                 let old = tx.mark_old_blobs(ttl).await?;
                 tx.commit().await?;
+                let keys: Vec<String> = old.iter().map(|d| blob_key(user_id, thread_id, d)).collect();
+                let deleted = delete_each(self.objects.as_ref(), &keys).await;
                 let mut gone = Vec::new();
-                for sha256 in old {
-                    match self.objects.delete(&blob_key(user_id, thread_id, &sha256)).await {
+                for (sha256, deleted) in old.into_iter().zip(deleted) {
+                    match deleted {
                         Ok(()) => gone.push(sha256),
                         Err(e) => {
                             tracing::warn!(%thread_id, %sha256, error = %e, "could not delete an unreferenced blob");
@@ -538,24 +549,11 @@ impl Capsules for CapsuleService {
 
     async fn delete_all(&self, thread: CapsuleThread) -> Result<(), CapsuleError> {
         let prefix = thread_prefix(thread.user_id, thread.thread_id);
-        let mut next = None;
-        loop {
-            let page = self.objects.list(&prefix, next).await?;
-            for object in &page.objects {
-                self.objects.delete(&object.key).await?;
-            }
-            next = page.next;
-            if next.is_none() {
-                break;
-            }
-        }
-        let left = self.objects.list(&prefix, None).await?;
-        if !left.objects.is_empty() {
-            return Err(ObjectError::Other(format!(
-                "{} objects remain under the thread's prefix",
-                left.objects.len()
-            ))
-            .into());
+        let left = delete_prefix(self.objects.as_ref(), &prefix).await?;
+        if left > 0 {
+            return Err(
+                ObjectError::Other(format!("{left} objects remain under the thread's prefix")).into(),
+            );
         }
         // The storage meter's last row for the thread. A failure loses only
         // the span since its previous row, so it does not hold up the
@@ -583,9 +581,10 @@ impl CapsuleService {
 
     /// Delete noted orphans; forget those that are gone.
     async fn delete_noted(&self, keys: Vec<String>) -> Result<(), CapsuleError> {
+        let deleted = delete_each(self.objects.as_ref(), &keys).await;
         let mut gone = Vec::new();
-        for key in keys {
-            match self.objects.delete(&key).await {
+        for (key, deleted) in keys.into_iter().zip(deleted) {
+            match deleted {
                 Ok(()) => gone.push(key),
                 Err(e) => {
                     tracing::warn!(%key, error = %e, "could not delete an object no row names; the sweep tries again")
