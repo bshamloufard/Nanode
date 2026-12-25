@@ -324,7 +324,8 @@ public final class APIClient: Sendable {
     /// `POST /v1/model-accounts/openai/chatgpt`: where the user signs in to
     /// ChatGPT (a credential for ten minutes; never stored).
     public func startChatGPTSignIn(redirectURI: String) async throws -> ChatGPTSignInStart {
-        try await typed("POST", "/v1/model-accounts/openai/chatgpt", body: ChatGPTSignInRequest(redirectURI: redirectURI))
+        try await typed(
+            "POST", "/v1/model-accounts/openai/chatgpt", body: ChatGPTSignInRequest(redirectURI: redirectURI))
     }
 
     /// `POST /v1/model-accounts/openai/chatgpt/finish` with what OpenAI sent back.
@@ -446,8 +447,8 @@ public final class APIClient: Sendable {
         do {
             try fm.moveItem(at: temporary, to: staged)
             #if os(iOS)
-                try fm.setAttributes(
-                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: staged.path)
+            try fm.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: staged.path)
             #endif
             if fm.fileExists(atPath: destination.path) {
                 _ = try fm.replaceItemAt(destination, withItemAt: staged)

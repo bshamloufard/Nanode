@@ -39,8 +39,9 @@ nonisolated struct ServerAddresses: Sendable, Hashable {
 
     private static func isWebURL(_ string: String) -> Bool {
         guard let url = URL(string: string.trimmingCharacters(in: .whitespaces)),
-              let scheme = url.scheme, scheme == "http" || scheme == "https",
-              let host = url.host, !host.isEmpty else { return false }
+            let scheme = url.scheme, scheme == "http" || scheme == "https",
+            let host = url.host, !host.isEmpty
+        else { return false }
         // The local stack's preset leaves the port for the user to fill in.
         return !string.hasSuffix(":")
     }

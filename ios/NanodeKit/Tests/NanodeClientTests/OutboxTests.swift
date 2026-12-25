@@ -9,11 +9,13 @@ import Testing
     private let b = UUIDString.random()
 
     private func message(_ id: String, in thread: UUIDString) -> OutboxRow {
-        OutboxRow(clientMsgID: id, threadID: thread, kind: .message(NewMessage(clientMsgID: id, text: id)), createdAt: t0)
+        OutboxRow(
+            clientMsgID: id, threadID: thread, kind: .message(NewMessage(clientMsgID: id, text: id)), createdAt: t0)
     }
 
     private func creation(_ id: String, of thread: UUIDString) -> OutboxRow {
-        OutboxRow(clientMsgID: id, threadID: thread, kind: .createThread(CreateThreadRequest(id: thread)), createdAt: t0)
+        OutboxRow(
+            clientMsgID: id, threadID: thread, kind: .createThread(CreateThreadRequest(id: thread)), createdAt: t0)
     }
 
     private func outbox(_ rows: OutboxRow...) -> Outbox {

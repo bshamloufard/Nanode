@@ -47,8 +47,10 @@ struct MachineFoot: View {
         if asking {
             pill("Not now", action: dismiss)
         } else if isDriving {
-            round(keyboardUp ? "keyboard.chevron.compact.down" : "keyboard",
-                  label: keyboardUp ? "Hide the keyboard" : "Type into the machine") { keyboardUp.toggle() }
+            round(
+                keyboardUp ? "keyboard.chevron.compact.down" : "keyboard",
+                label: keyboardUp ? "Hide the keyboard" : "Type into the machine"
+            ) { keyboardUp.toggle() }
         } else if !isTurned {
             round("moon", label: "Let the machine rest", action: rest)
         }
@@ -56,8 +58,10 @@ struct MachineFoot: View {
 
     @ViewBuilder private var middle: some View {
         if asking {
-            Button(action: confirm) { label("Take control").foregroundStyle(Palette.onPrimary).background(Palette.text, in: .capsule) }
-                .buttonStyle(.press())
+            Button(action: confirm) {
+                label("Take control").foregroundStyle(Palette.onPrimary).background(Palette.text, in: .capsule)
+            }
+            .buttonStyle(.press())
         } else if isTurned {
             Spacer()
         } else {
@@ -69,17 +73,26 @@ struct MachineFoot: View {
         if !asking, !isDriving, motion.open != .screen || isLit {
             let isLarge = isTurned || motion.isWhole
             Button(action: enlarge) {
-                Glyph(isLarge ? "arrow.up.right.and.arrow.down.left" : "arrow.down.left.and.arrow.up.right", color: Palette.onPrimary)
-                    .frame(width: Layout.barButton, height: Layout.barButton)
-                    .background(Palette.text, in: .circle)
+                Glyph(
+                    isLarge ? "arrow.up.right.and.arrow.down.left" : "arrow.down.left.and.arrow.up.right",
+                    color: Palette.onPrimary
+                )
+                .frame(width: Layout.barButton, height: Layout.barButton)
+                .background(Palette.text, in: .circle)
             }
             .buttonStyle(.press(.icon))
-            .accessibilityLabel(isLarge ? "Back to all of the machine" : motion.open == .screen ? "Fill the phone, sideways" : "Make it larger")
+            .accessibilityLabel(
+                isLarge
+                    ? "Back to all of the machine"
+                    : motion.open == .screen ? "Fill the phone, sideways" : "Make it larger"
+            )
             .transition(.swap)
         }
     }
 
-    private func pill(_ title: String, busy: Bool = false, enabled: Bool = true, action: @escaping () -> Void) -> some View {
+    private func pill(_ title: String, busy: Bool = false, enabled: Bool = true, action: @escaping () -> Void)
+        -> some View
+    {
         Button(action: action) {
             label(title, busy: busy)
                 .foregroundStyle(enabled ? Palette.text : Palette.textFaint)

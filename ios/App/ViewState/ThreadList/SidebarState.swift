@@ -85,7 +85,7 @@ nonisolated struct SidebarState: Sendable, Equatable {
         return [
             Section(kind: .pinned, rows: pinnedIDs.compactMap { pinned[$0] }),
             Section(kind: .needsYou, rows: needsYou),
-            Section(kind: .chats, rows: chats)
+            Section(kind: .chats, rows: chats),
         ].filter { !$0.rows.isEmpty }
     }
 }

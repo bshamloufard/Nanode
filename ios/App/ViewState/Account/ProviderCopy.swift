@@ -74,7 +74,11 @@ nonisolated enum ProviderCopy {
             if key.needsSignIn {
                 return ("Not running", "\(company(provider.id)) stopped accepting your key.", .user)
             }
-            return ("Running on your API key", hasPlanSlot ? "Connect your \(plan) to use it first." : "Billed to your \(company(provider.id)) account.", nil)
+            return (
+                "Running on your API key",
+                hasPlanSlot
+                    ? "Connect your \(plan) to use it first." : "Billed to your \(company(provider.id)) account.", nil
+            )
         }
         let ways = hasPlanSlot ? "Connect your \(plan), an API key, or both." : "Add an API key to run its models."
         return ("Not connected", ways, nil)
@@ -103,21 +107,24 @@ nonisolated enum ProviderCopy {
 
     /// The page's last line: where the plan and the key are kept.
     static func storage(_ provider: ProviderState) -> String {
-        let plan = provider.planKind == .claudePlan
+        let plan =
+            provider.planKind == .claudePlan
             ? "The plan's token goes only to Claude Code in your own machines."
             : "Neither enters a machine: the server adds them to each model call."
         return "Nanode has no model keys of its own. Your plan and key are stored encrypted on your server. " + plan
     }
 
     static func removeKeyMessage(_ provider: ProviderState) -> String {
-        let after = provider.plan != nil
+        let after =
+            provider.plan != nil
             ? "While your plan is used up, threads on \(name(provider.id))'s models wait."
             : "Threads on \(name(provider.id))'s models stop at their next step until you connect again."
         return "Nanode forgets your key. " + after
     }
 
     static func removePlanMessage(_ provider: ProviderState) -> String {
-        let after = provider.hasKey
+        let after =
+            provider.hasKey
             ? "Your API key runs threads instead."
             : "Threads on \(name(provider.id))'s models stop at their next step until you connect again."
         if provider.planKind == .chatgpt {

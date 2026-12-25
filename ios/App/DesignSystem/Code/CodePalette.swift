@@ -39,9 +39,10 @@ extension CodePalette {
 
     private static let kinds = Dictionary(uniqueKeysWithValues: SyntaxKind.allCases.map { ($0, UIColor(color($0))) })
     private static let tones = Dictionary(uniqueKeysWithValues: CodeTone.allCases.map { ($0, UIColor($0.foreground)) })
-    private static let signs = Dictionary(uniqueKeysWithValues: CodeTone.allCases.compactMap { tone in
-        tone.sign.map { (tone, UIColor($0)) }
-    })
+    private static let signs = Dictionary(
+        uniqueKeysWithValues: CodeTone.allCases.compactMap { tone in
+            tone.sign.map { (tone, UIColor($0)) }
+        })
 }
 
 extension CodeTone {

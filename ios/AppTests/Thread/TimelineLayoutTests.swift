@@ -14,8 +14,10 @@ private func said(_ id: String) -> ThreadEntry {
 }
 
 private func work(_ id: String, isLive: Bool = false) -> ThreadEntry {
-    .work(WorkState(
-        id: id, parts: [.step(StepState(id: id, action: .shell(command: "ls", note: nil), status: .ok))], isLive: isLive))
+    .work(
+        WorkState(
+            id: id, parts: [.step(StepState(id: id, action: .shell(command: "ls", note: nil), status: .ok))],
+            isLive: isLive))
 }
 
 private func ended(_ id: String) -> ThreadEntry {
@@ -51,17 +53,20 @@ struct NowRowLayoutTests {
     }
 
     @Test func whatTheAgentHasNotHeardStandsBelowIt() {
-        #expect(ids([message("a"), work("w", isLive: true), message("b", .waiting)])
-            == ["user:a", "work:w", "now:user:a", "user:b"])
+        #expect(
+            ids([message("a"), work("w", isLive: true), message("b", .waiting)])
+                == ["user:a", "work:w", "now:user:a", "user:b"])
         // Nothing else is going on: it is about this message.
         #expect(ids([message("a", .waiting)]) == ["user:a", "now:user:a"])
-        #expect(ids([message("a"), ended("1"), message("b", .sent)])
-            == ["user:a", "now:user:a", "user:b", "now:user:b"])
+        #expect(
+            ids([message("a"), ended("1"), message("b", .sent)])
+                == ["user:a", "now:user:a", "user:b", "now:user:b"])
     }
 
     @Test func aMessageTakenInIsAnsweredByANewRowUnderIt() {
-        #expect(ids([message("a"), work("w"), message("b"), work("v", isLive: true)])
-            == ["user:a", "work:w", "user:b", "work:v", "now:user:b"])
+        #expect(
+            ids([message("a"), work("w"), message("b"), work("v", isLive: true)])
+                == ["user:a", "work:w", "user:b", "work:v", "now:user:b"])
     }
 
     @Test func itGoesOnFromTheWorkAboveIt() {
@@ -95,8 +100,10 @@ struct TimelineGapTests {
         // What has only a name is a list on one card, until something else
         // comes between.
         let rows = TimelineLayout.rows(
-            [made("1", .video), made("2", .file), made("3", .pullRequest), made("4", .video, expired: true),
-             said("t"), made("5", .file)], status: nil)
+            [
+                made("1", .video), made("2", .file), made("3", .pullRequest), made("4", .video, expired: true),
+                said("t"), made("5", .file),
+            ], status: nil)
         #expect(rows.map(\.gap) == [16, 8, 0, 0, 16, 16])
         #expect(rows.map(\.joinsAbove) == [false, false, true, true, false, false])
         #expect(rows.map(\.joinsBelow) == [false, true, true, false, false, false])
@@ -151,8 +158,9 @@ struct ChangesPlaceTests {
         func cards(_ second: [RepoDiffState]) -> [String] {
             changes(["9": diff(in: "a.ts"), "12": second], in: more).filter { $0.hasPrefix("changes") }
         }
-        #expect(changes(["9": diff(in: "a.ts")], in: more)
-            == ["user:a", "text:t", "changes:9", "turnEnd:9", "user:b", "unreadChanges:12", "turnEnd:12"])
+        #expect(
+            changes(["9": diff(in: "a.ts")], in: more)
+                == ["user:a", "text:t", "changes:9", "turnEnd:9", "user:b", "unreadChanges:12", "turnEnd:12"])
         #expect(cards(diff(in: "a.ts", "b.ts")) == ["changes:9", "changes:12"])
         // The second turn changed nothing more.
         #expect(cards(diff(in: "a.ts")) == ["changes:9"])
@@ -171,7 +179,9 @@ struct RunFoldTests {
     }
 
     private func settled(_ id: String, _ resolution: ApprovalAnswer) -> ThreadEntry {
-        .approval(ApprovalState(id: id, kind: .deploy, summary: "Deploy", details: [], resolution: resolution, enforced: false))
+        .approval(
+            ApprovalState(
+                id: id, kind: .deploy, summary: "Deploy", details: [], resolution: resolution, enforced: false))
     }
 
     @Test func itsFirstSentenceItsLastWordsAndItsEndStay() {
@@ -197,7 +207,8 @@ struct RunFoldTests {
 
     @Test func whatTheUserSaidMeanwhileStaysWhereItWasSaid() {
         let run = [
-            message("a"), work("w"), said("t"), work("v"), message("b"), work("x"), said("u"), work("y"), said("z"), ended("1"),
+            message("a"), work("w"), said("t"), work("v"), message("b"), work("x"), said("u"), work("y"), said("z"),
+            ended("1"),
         ]
         #expect(folded(run) == ["user:a", "sum:w", "user:b", "sum:x", "text:z", "now:user:b"])
         #expect(Set(TimelineLayout.rows(run, status: nil).compactMap(\.run)).count == 1)
@@ -206,7 +217,10 @@ struct RunFoldTests {
     @Test func aQuestionThatWaitsStaysAndASettledOneFolds() {
         let run = [message("a"), work("w"), said("t"), work("v")]
         #expect(folded(run + [settled("q", .pending)]) == ["user:a", "sum:w", "approval:q"])
-        #expect(folded(run + [settled("q", .approved), said("u"), ended("1")]) == ["user:a", "sum:w", "text:u", "now:user:a"])
+        #expect(
+            folded(run + [settled("q", .approved), said("u"), ended("1")]) == [
+                "user:a", "sum:w", "text:u", "now:user:a",
+            ])
     }
 
     @Test func workThatGoesOnKeepsTheRowThatSaysSo() {

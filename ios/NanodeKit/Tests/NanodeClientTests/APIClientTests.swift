@@ -13,7 +13,8 @@ import Testing
 
     init() async throws {
         server = FakeServer(clock: clock)
-        auth = AuthSession(config: server.config, keychain: InMemoryKeychain(), http: server.httpTransport, clock: clock)
+        auth = AuthSession(
+            config: server.config, keychain: InMemoryKeychain(), http: server.httpTransport, clock: clock)
         api = APIClient(config: server.config, auth: auth, http: server.httpTransport, clock: clock)
         try await auth.signIn(email: "dev@example.test", password: "pw-dev")
     }
@@ -145,7 +146,8 @@ import Testing
             startedAt: Timestamp(millisecondsSince1970: 1_000), endedAt: Timestamp(millisecondsSince1970: 4_200),
             outputBytes: 18_283)
         let output = TaskOutput(
-            taskID: task.taskID, text: "ready\n", offset: 18_277, nextOffset: 18_283, totalBytes: 18_283, state: .running)
+            taskID: task.taskID, text: "ready\n", offset: 18_277, nextOffset: 18_283, totalBytes: 18_283,
+            state: .running)
         let (api, stub) = scripted([
             (200, [:], encoded(TaskList(tasks: [task]))), (200, [:], encoded(output)), (200, [:], encoded(output)),
             (200, [:], encoded(TaskStopped(task: task))),

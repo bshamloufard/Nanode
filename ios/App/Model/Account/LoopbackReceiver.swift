@@ -136,8 +136,9 @@ final class LoopbackReceiver: ReceivesSignIn {
     /// The request target of a complete request head: `GET <target> HTTP/1.1`.
     private static func head(of buffer: Data) -> String? {
         guard let end = buffer.range(of: Data("\r\n\r\n".utf8)),
-              let text = String(data: buffer[..<end.lowerBound], encoding: .utf8),
-              let line = text.split(separator: "\r\n", maxSplits: 1).first else { return nil }
+            let text = String(data: buffer[..<end.lowerBound], encoding: .utf8),
+            let line = text.split(separator: "\r\n", maxSplits: 1).first
+        else { return nil }
         let parts = line.split(separator: " ")
         guard parts.count == 3, parts[0] == "GET" else { return "" }
         return String(parts[1])
@@ -164,7 +165,8 @@ final class LoopbackReceiver: ReceivesSignIn {
             display:flex;align-items:center;justify-content:center;height:90vh;margin:0">\
             <p>Signed in. Go back to Nanode.</p></body></html>
             """
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
             + "Cache-Control: no-store\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n"
         return Data((head + body).utf8)
     }()

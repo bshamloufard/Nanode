@@ -50,7 +50,9 @@ enum SampleArtifacts {
     // MARK: Recordings: what each is of, half a second a page
 
     private static var lockout: [SamplePage] { (0...9).map { .login(tries: min($0, 6)) } }
-    private static var checkout: [SamplePage] { ["$84.00", "…", "…", "$75.60", "$75.60", "$75.60"].map { .cart(total: $0) } }
+    private static var checkout: [SamplePage] {
+        ["$84.00", "…", "…", "$75.60", "$75.60", "$75.60"].map { .cart(total: $0) }
+    }
 
     // MARK: A PDF
 
@@ -65,12 +67,15 @@ enum SampleArtifacts {
             ("1,000 requests from 50 addresses. 5 per minute per address accepted; the rest answered 429 with Retry-After."
                 as NSString).draw(in: CGRect(x: 56, y: 110, width: 500, height: 80), withAttributes: body)
             // A link, to show that it is not opened without asking.
-            let link: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 13), .foregroundColor: UIColor.systemBlue,
-                                                       .underlineStyle: NSUnderlineStyle.single.rawValue]
+            let link: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 13), .foregroundColor: UIColor.systemBlue,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+            ]
             let linkRect = CGRect(x: 56, y: 190, width: 400, height: 20)
             ("Rate limiting guide (example.com)" as NSString).draw(in: linkRect, withAttributes: link)
             // The link's rectangle is in PDF space (origin at the bottom).
-            let pdfRect = CGRect(x: linkRect.minX, y: page.height - linkRect.maxY, width: linkRect.width, height: linkRect.height)
+            let pdfRect = CGRect(
+                x: linkRect.minX, y: page.height - linkRect.maxY, width: linkRect.width, height: linkRect.height)
             if let url = URL(string: "https://example.com/rate-limits") { ctx.setURL(url, for: pdfRect) }
         }
         try? data.write(to: file)
@@ -86,14 +91,19 @@ enum SampleArtifacts {
         return await Task.detached { () -> URL? in
             let size = CGSize(width: 640, height: 400), framesAPage = 15
             guard let writer = try? AVAssetWriter(outputURL: file, fileType: .mp4) else { return nil }
-            let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-                AVVideoCodecKey: AVVideoCodecType.h264,
-                AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height),
-            ])
-            let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB,
-                kCVPixelBufferWidthKey as String: Int(size.width), kCVPixelBufferHeightKey as String: Int(size.height),
-            ])
+            let input = AVAssetWriterInput(
+                mediaType: .video,
+                outputSettings: [
+                    AVVideoCodecKey: AVVideoCodecType.h264,
+                    AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height),
+                ])
+            let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+                assetWriterInput: input,
+                sourcePixelBufferAttributes: [
+                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB,
+                    kCVPixelBufferWidthKey as String: Int(size.width),
+                    kCVPixelBufferHeightKey as String: Int(size.height),
+                ])
             writer.add(input)
             writer.startWriting()
             writer.startSession(atSourceTime: .zero)

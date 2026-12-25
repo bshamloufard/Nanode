@@ -47,7 +47,8 @@ struct GitHubPage: View {
         }
         .asks(
             "Unlink GitHub?", isPresented: $confirmUnlink, "Unlink",
-            message: "Nanode forgets your GitHub account and its repositories. Threads keep their history, but their next git or GitHub step is refused until you link again. Nanode's app stays installed on GitHub until you remove it there.",
+            message:
+                "Nanode forgets your GitHub account and its repositories. Threads keep their history, but their next git or GitHub step is refused until you link again. Nanode's app stays installed on GitHub until you remove it there.",
             act: actions.unlink)
     }
 
@@ -55,7 +56,8 @@ struct GitHubPage: View {
 
     private var status: some View {
         let count = "\(state.repoCount) \(state.repoCount == 1 ? "repository" : "repositories") the agent can push to"
-        let unlinked = linking.unavailable
+        let unlinked =
+            linking.unavailable
             ? "GitHub linking is not available on this server."
             : "Link GitHub to let the agent work on your repositories."
         return SettingsHeading(
@@ -100,11 +102,13 @@ struct GitHubPage: View {
                 }
             }
             if linking.phase == .idle {
-                Text(state.login == nil
-                     ? "GitHub asks which repositories Nanode may use. Then a Nanode page shows a link code, which comes back to this app. Never give a link code to anyone."
-                     : "Add repositories installs Nanode's app on more of them. Refresh access reads again which repositories you can push to.")
-                    .smallPrint()
-                    .padding(.top, Spacing.xxs)
+                Text(
+                    state.login == nil
+                        ? "GitHub asks which repositories Nanode may use. Then a Nanode page shows a link code, which comes back to this app. Never give a link code to anyone."
+                        : "Add repositories installs Nanode's app on more of them. Refresh access reads again which repositories you can push to."
+                )
+                .smallPrint()
+                .padding(.top, Spacing.xxs)
             }
         }
     }

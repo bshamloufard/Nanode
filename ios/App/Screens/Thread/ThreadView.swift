@@ -104,7 +104,8 @@ struct ThreadView: View {
         case .agent(let id):
             if let agent = state.agent(id) {
                 WithLiveWords { words in
-                    AgentSheet(agent: agent.with(words), openTerminal: openTerminal, openTask: { self.sheet = .task($0) })
+                    AgentSheet(
+                        agent: agent.with(words), openTerminal: openTerminal, openTask: { self.sheet = .task($0) })
                 }
             }
         case .step(let part):

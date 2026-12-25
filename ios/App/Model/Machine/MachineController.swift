@@ -78,9 +78,10 @@ final class MachineController {
 
     /// The open thread changed, or something about it did. A different
     /// thread first leaves the old one.
-    func update(threadID: UUIDString?, thread: NanodeThread?, desktop: DesktopInfo?,
-                connection: ConnectionStatus)
-    {
+    func update(
+        threadID: UUIDString?, thread: NanodeThread?, desktop: DesktopInfo?,
+        connection: ConnectionStatus
+    ) {
         if threadID != self.threadID {
             _ = leave()
             self.threadID = threadID
@@ -101,8 +102,10 @@ final class MachineController {
         next.takenHere = askedForUser
         // The backend says the agent has it (or the desktop stopped): no
         // hand-back is owed for this thread any more.
-        if next.control != .user, !askedForUser, let threadID, defaults.string(forKey: Self.takenKey) == threadID.rawValue,
-           desktop != nil {
+        if next.control != .user, !askedForUser, let threadID,
+            defaults.string(forKey: Self.takenKey) == threadID.rawValue,
+            desktop != nil
+        {
             defaults.removeObject(forKey: Self.takenKey)
             next.handBackPending = false
         }
@@ -149,7 +152,7 @@ final class MachineController {
         state.controlPending = state.control != .user
         defaults.set(threadID.rawValue, forKey: Self.takenKey)
         let generation = self.generation
-        enqueueControl { 
+        enqueueControl {
             do {
                 try await api.desktopControl(threadID, holder: .user)
                 self.expirePending(generation)
@@ -243,7 +246,8 @@ final class MachineController {
                     self.handBackConfirmed(threadID)
                     return
                 } catch let error as APIError
-                    where [.threadNotActive, .desktopUnavailable, .threadNotFound, .clientSignedOut].contains(error.code)
+                    where [.threadNotActive, .desktopUnavailable, .threadNotFound, .clientSignedOut].contains(
+                        error.code)
                 {
                     // Asleep, no desktop, gone or signed out: nothing holds control.
                     if error.code != .clientSignedOut { self.handBackConfirmed(threadID) }
@@ -275,7 +279,8 @@ final class MachineController {
     /// A hand-back owed from an earlier run or a lost request.
     private func resumeHandBack() {
         guard api != nil, let raw = defaults.string(forKey: Self.takenKey), let id = UUIDString(raw),
-              handingBack != id, !(askedForUser && threadID == id && visible) else { return }
+            handingBack != id, !(askedForUser && threadID == id && visible)
+        else { return }
         handBackUntilConfirmed(id)
     }
 
@@ -360,7 +365,8 @@ final class MachineController {
             let view = try await api.liveView(threadID)
             guard generation == self.generation, wanted else { return nil }
             guard view.kind == .novncPage, let url = URL(string: view.url.value),
-                  let page = LiveViewPage(url: url) else {
+                let page = LiveViewPage(url: url)
+            else {
                 parked = true
                 state.phase = .error("This machine's screen can't be shown in this version of Nanode.")
                 return nil

@@ -206,7 +206,7 @@ nonisolated struct TaskLog: Sendable, Equatable {
         var finished: [LineDraft] = []
         parser.feed(text, line: &current, finished: &finished)
         if var raw = firstRaw, raw.utf8.last != 0x0A {
-            firstRaw = nil // `raw` is the only reference: appended in place
+            firstRaw = nil  // `raw` is the only reference: appended in place
             if let newline = text.utf8.firstIndex(of: 0x0A) {
                 raw.append(contentsOf: text[...newline])
             } else {
@@ -284,8 +284,10 @@ nonisolated struct TaskLog: Sendable, Equatable {
             // The words of `DisplayText.line`'s marker: the text past the
             // limit is not kept, only its length (the tests hold the two
             // equal).
-            runs.append(LogRun(text: "  … [\(Formats.bytes(Int64(draft.overflowBytes))) more on this line]",
-                               color: nil, bold: false, dim: false))
+            runs.append(
+                LogRun(
+                    text: "  … [\(Formats.bytes(Int64(draft.overflowBytes))) more on this line]",
+                    color: nil, bold: false, dim: false))
         }
         return LogLine(id: draft.id ?? 0, runs: runs, byteCount: draft.bytes)
     }

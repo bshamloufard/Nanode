@@ -32,7 +32,8 @@ extension LiveAppModel {
 
         case .threadOpened(let snapshot):
             guard take(update) else { return }
-            terminals.update(threadID: snapshot.threadID, terminals: snapshot.terminals, thread: listed(snapshot.threadID))
+            terminals.update(
+                threadID: snapshot.threadID, terminals: snapshot.terminals, thread: listed(snapshot.threadID))
             noteDecisions()
             redrawThread()
             markRead()
@@ -224,7 +225,8 @@ extension LiveAppModel {
 
     var budgetFraction: Double? {
         guard let budget = account.me?.settings.monthlyBudgetUSDMicros, budget > 0,
-              let spent = account.monthSpendMicros else {
+            let spent = account.monthSpendMicros
+        else {
             return nil
         }
         return min(1, Double(spent) / Double(budget))

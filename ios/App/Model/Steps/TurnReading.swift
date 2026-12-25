@@ -32,11 +32,12 @@ nonisolated extension StepKind {
 nonisolated extension StepStatus {
     /// How a call that is over went, by what the machine said of it.
     init(ended tool: ToolStatus?) {
-        self = switch tool {
-        case .some(.error): .error
-        case .some(.running): .interrupted
-        default: .ok
-        }
+        self =
+            switch tool {
+            case .some(.error): .error
+            case .some(.running): .interrupted
+            default: .ok
+            }
     }
 }
 

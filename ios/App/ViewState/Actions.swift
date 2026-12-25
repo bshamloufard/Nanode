@@ -44,7 +44,9 @@ struct AppActions {
     var selectThread: @MainActor (_ id: String) -> Void
     /// Show the new-thread screen.
     var newThread: @MainActor () -> Void
-    var createThread: @MainActor (_ repo: RepoChoice?, _ branch: String?, _ modelID: String?, _ effort: String?, _ text: String) -> Void
+    var createThread:
+        @MainActor (_ repo: RepoChoice?, _ branch: String?, _ modelID: String?, _ effort: String?, _ text: String) ->
+            Void
     var setPinned: @MainActor (_ id: String, _ pinned: Bool) -> Void
     var archive: @MainActor (_ id: String) -> Void
     var delete: @MainActor (_ id: String) -> Void

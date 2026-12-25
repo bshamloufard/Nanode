@@ -5,8 +5,9 @@ import Testing
 /// the new-thread page and a thread's composer.
 @Suite("A model and its effort")
 struct ModelChoiceTests {
-    let opus = ModelChoice(id: "claude-opus-5-5", name: "Opus 5.5", efforts: ["low", "medium", "high", "xhigh"],
-                           defaultEffort: "medium")
+    let opus = ModelChoice(
+        id: "claude-opus-5-5", name: "Opus 5.5", efforts: ["low", "medium", "high", "xhigh"],
+        defaultEffort: "medium")
     let plain = ModelChoice(id: "other", name: "Other")
 
     @Test func theSummaryNamesTheEffortItRunsAt() {
@@ -57,6 +58,8 @@ struct ModelChoiceTests {
         // A thread from before harnesses runs Pi.
         #expect(offered(nil) == ["gpt-6"])
         // The new-thread page has no thread yet: every model.
-        #expect(ThreadMapper.model(thread: nil, models: [opus, gpt], change: ModelChange(model: "gpt-6"))?.models.count == 2)
+        #expect(
+            ThreadMapper.model(thread: nil, models: [opus, gpt], change: ModelChange(model: "gpt-6"))?.models.count == 2
+        )
     }
 }

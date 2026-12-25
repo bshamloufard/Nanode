@@ -39,7 +39,9 @@ struct CodeBehind: View {
     static let textX = CodeMetrics.codeX
 
     var body: some View {
-        CodeScroll(document: document, wraps: wraps, path: nil, look: .behind, room: hidden, startsAtEnd: startsAtEnd, isLive: isLive, grew: grew)
+        CodeScroll(
+            document: document, wraps: wraps, path: nil, look: .behind, room: hidden, startsAtEnd: startsAtEnd,
+            isLive: isLive, grew: grew)
     }
 }
 

@@ -3,7 +3,8 @@ import UIKit
 /// The UIKit side SwiftUI does not cover: the device token.
 final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(
-        _ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         PushCoordinator.shared.configure()
         // Before iOS runs a Live Activity's button, which may be what launched us.

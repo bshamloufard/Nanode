@@ -59,12 +59,14 @@ nonisolated struct ThreadOnScreen {
             if case .failed(let code, let message) = row.state { failure = code.words(message) }
             switch row.kind {
             case .message(let message):
-                return PendingSend(clientMsgID: message.clientMsgID, text: text, isSteer: message.mode == .steer, failure: failure)
+                return PendingSend(
+                    clientMsgID: message.clientMsgID, text: text, isSteer: message.mode == .steer, failure: failure)
             // A thread's creation carries its first message's id inside:
             // the one the server echoes in `message.user`.
             case .createThread(let create):
                 return PendingSend(
-                    clientMsgID: create.message?.clientMsgID ?? row.clientMsgID, text: text, isSteer: false, failure: failure)
+                    clientMsgID: create.message?.clientMsgID ?? row.clientMsgID, text: text, isSteer: false,
+                    failure: failure)
             }
         }
     }

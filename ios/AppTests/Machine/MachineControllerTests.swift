@@ -111,17 +111,20 @@ private final class LiveViewServer: HTTPTransport {
             }
             if goesOn { one.resume() }
         }
-        return answer(200, #"{"url":"https://view.test/nanode-dummy-view","kind":"novnc_page","expires_at":"2099-01-01T00:00:00Z"}"#)
+        return answer(
+            200,
+            #"{"url":"https://view.test/nanode-dummy-view","kind":"novnc_page","expires_at":"2099-01-01T00:00:00Z"}"#)
     }
 }
 
 /// A session that is there already.
 private struct SignedIn: KeychainStore {
     func read(_ account: String) -> Data? {
-        Data(#"""
-        {"access_token":"nanode-dummy-access","refresh_token":"nanode-dummy-refresh","expires_at":4070908800,
-         "user_id":"0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f02","email":"someone@nanode.test"}
-        """#.utf8)
+        Data(
+            #"""
+            {"access_token":"nanode-dummy-access","refresh_token":"nanode-dummy-refresh","expires_at":4070908800,
+             "user_id":"0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f02","email":"someone@nanode.test"}
+            """#.utf8)
     }
     func write(_ account: String, _ data: Data) {}
     func delete(_ account: String) {}

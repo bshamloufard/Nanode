@@ -8,7 +8,8 @@ nonisolated extension ThreadMapper {
     /// agent started marked with that thread's title while it is listed.
     static func rows(_ threads: [NanodeThread], needsDecision: Set<String>, now: Date = Date()) -> [ThreadRowState] {
         let listed = threadsByID(threads)
-        return threads
+        return
+            threads
             .sorted { $0.lastActivityAt.millisecondsSince1970 > $1.lastActivityAt.millisecondsSince1970 }
             .compactMap { listedRow($0, listed: listed, needsDecision: needsDecision, now: now) }
     }

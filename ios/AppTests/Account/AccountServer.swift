@@ -16,8 +16,9 @@ final class AccountServer: HTTPTransport {
 
         static func ok(_ body: String = "{}") -> Answer { Answer(body: body) }
         static func refusal(_ status: Int, _ code: String, _ message: String = "", retryAfter: Int? = nil) -> Answer {
-            Answer(status: status, body: #"{"error":{"code":"\#(code)","message":"\#(message)"}}"#,
-                   headers: retryAfter.map { ["Retry-After": "\($0)"] } ?? [:])
+            Answer(
+                status: status, body: #"{"error":{"code":"\#(code)","message":"\#(message)"}}"#,
+                headers: retryAfter.map { ["Retry-After": "\($0)"] } ?? [:])
         }
         static let lost = Answer(isLost: true)
     }
@@ -46,8 +47,9 @@ final class AccountServer: HTTPTransport {
         }
         while state.withLock({ $0.held.contains(route) }) { try await Task.sleep(for: .milliseconds(2)) }
         if answer.isLost { throw URLError(.cannotConnectToHost) }
-        let response = try #require(HTTPURLResponse(
-            url: url, statusCode: answer.status, httpVersion: nil, headerFields: answer.headers))
+        let response = try #require(
+            HTTPURLResponse(
+                url: url, statusCode: answer.status, httpVersion: nil, headerFields: answer.headers))
         return (Data(answer.body.utf8), response)
     }
 

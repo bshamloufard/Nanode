@@ -54,7 +54,8 @@ nonisolated enum ThreadMapper {
     /// end, and a turn that left the files as that card has them adds none.
     static func withChanges(_ entries: [ThreadEntry], read: [String: [RepoDiffState]], mayAsk: Bool) -> [ThreadEntry] {
         guard mayAsk || !read.isEmpty,
-              let last = entries.lastIndex(where: { if case .turnEnd = $0 { true } else { false } }) else { return entries }
+            let last = entries.lastIndex(where: { if case .turnEnd = $0 { true } else { false } })
+        else { return entries }
         var result: [ThreadEntry] = []
         result.reserveCapacity(entries.count + 1)
         var shown: [RepoDiffState] = []
@@ -80,7 +81,8 @@ nonisolated enum ThreadMapper {
     /// Code runs Anthropic's, Pi the rest (decision 0032).
     static func model(thread: NanodeThread?, models: [ModelChoice], change: ModelChange?) -> ThreadModelState? {
         var change = change
-        let models = thread.map { t in models.filter { ($0.provider == .anthropic) == (t.runsOn == .claudeCode) } } ?? models
+        let models =
+            thread.map { t in models.filter { ($0.provider == .anthropic) == (t.runsOn == .claudeCode) } } ?? models
         if let answered = change?.answeredRev, let thread, thread.rev >= answered { change = nil }
         guard !models.isEmpty, let id = change?.model ?? thread?.model else { return nil }
         let current = models.first { $0.id == id } ?? ModelChoice(id: id, name: id)

@@ -1,7 +1,6 @@
 import Foundation
 import NanodeProto
 
-
 /// What ``SyncEngine/verify(_:)`` found: the stored events compared with
 /// every page of `GET …/events`.
 public struct VerifyReport: Sendable, Hashable, CustomStringConvertible {

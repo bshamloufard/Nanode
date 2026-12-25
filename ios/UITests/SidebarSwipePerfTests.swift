@@ -38,11 +38,13 @@ final class SidebarSwipePerfTests: XCTestCase {
             window.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y))
         }
         // About 900 pt/s: a brisk but ordinary swipe, released mid-flight.
-        point(0.2, 0.55).press(forDuration: 0.05, thenDragTo: point(0.75, 0.55),
-                               withVelocity: XCUIGestureVelocity(900), thenHoldForDuration: 0)
+        point(0.2, 0.55).press(
+            forDuration: 0.05, thenDragTo: point(0.75, 0.55),
+            withVelocity: XCUIGestureVelocity(900), thenHoldForDuration: 0)
         usleep(700_000)
-        point(0.92, 0.55).press(forDuration: 0.05, thenDragTo: point(0.35, 0.55),
-                                withVelocity: XCUIGestureVelocity(900), thenHoldForDuration: 0)
+        point(0.92, 0.55).press(
+            forDuration: 0.05, thenDragTo: point(0.35, 0.55),
+            withVelocity: XCUIGestureVelocity(900), thenHoldForDuration: 0)
         usleep(700_000)
     }
 }

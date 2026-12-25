@@ -119,7 +119,8 @@ final class StatusMarkView: UIView {
         guard let state else { return nil }
         let n = (now - start) * LineFilm.rate
         if n < 0, let last { return last.home(to: state.act.drawing(0), after: n + LineFilm.home * LineFilm.rate) }
-        return state.isStill ? state.act.drawing(state.act.still) : state.act.drawing(n.rounded(.down), helpers: helpers)
+        return state.isStill
+            ? state.act.drawing(state.act.still) : state.act.drawing(n.rounded(.down), helpers: helpers)
     }
 
     /// Puts up the still drawing, and over it what is left of the film.
@@ -135,7 +136,9 @@ final class StatusMarkView: UIView {
         if canMove {
             let isOver = state.isStill || (act.isEnd && now > start + act.length / LineFilm.rate)
             if !isOver { add(.act(state, helpers: helpers, size: size), as: "act", at: start, forever: !act.isEnd) }
-            if now < start, let last { add(LineFilm(from: last, to: act.drawing(0), size: size), as: "home", at: start - LineFilm.home) }
+            if now < start, let last {
+                add(LineFilm(from: last, to: act.drawing(0), size: size), as: "home", at: start - LineFilm.home)
+            }
         }
         CATransaction.commit()
     }
@@ -186,7 +189,9 @@ nonisolated struct LineFilm: @unchecked Sendable {
 
     private init(_ showing: Showing) {
         let act = showing.state.act
-        let moments = (0..<Int(act.length)).flatMap { act.isBending(Double($0)) ? [Double($0), Double($0) + 0.5] : [Double($0)] }
+        let moments = (0..<Int(act.length)).flatMap {
+            act.isBending(Double($0)) ? [Double($0), Double($0) + 0.5] : [Double($0)]
+        }
         self.init(length: act.length, size: showing.size, at: moments) { act.drawing($0, helpers: showing.helpers) }
     }
 
@@ -216,7 +221,8 @@ nonisolated struct LineFilm: @unchecked Sendable {
 
     /// What stands there while nothing plays: the drawing an act stands
     /// still on, or ends with.
-    @MainActor static func still(_ state: StatusMarkState, helpers: Int, size: LineSize) -> (line: CGPath, dots: CGPath) {
+    @MainActor static func still(_ state: StatusMarkState, helpers: Int, size: LineSize) -> (line: CGPath, dots: CGPath)
+    {
         let showing = Showing(state, helpers: helpers, size: size)
         if let still = stills[showing] { return still }
         let act = state.act, drawing = act.drawing(act.isEnd ? act.length : act.still, helpers: showing.helpers)
@@ -239,5 +245,7 @@ nonisolated struct LineFilm: @unchecked Sendable {
     }
 
     @MainActor private(set) static var preparing: Task<Void, Never>?
-    private static let common = [StatusMarkState.think, .read, .write, .work, .test, .done].map { Showing($0, size: .panel) }
+    private static let common = [StatusMarkState.think, .read, .write, .work, .test, .done].map {
+        Showing($0, size: .panel)
+    }
 }

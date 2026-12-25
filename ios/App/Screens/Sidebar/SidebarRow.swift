@@ -48,12 +48,13 @@ final class SidebarRow: UIButton {
         // "More" keeps its place and look, but has nothing to open yet.
         isEnabled = style != .more
         isUserInteractionEnabled = onTap != nil
-        accessibilityTraits = switch style {
-        case .heading: .header
-        case .message: .staticText
-        case .more: [.button, .notEnabled]
-        default: .button
-        }
+        accessibilityTraits =
+            switch style {
+            case .heading: .header
+            case .message: .staticText
+            case .more: [.button, .notEnabled]
+            default: .button
+            }
     }
 
     /// A thread. Its mark moves only while the list is `live`.
@@ -117,8 +118,10 @@ final class SidebarRow: UIButton {
     private static func icon(_ style: Style) -> UIImage? {
         switch style {
         case .home: house
-        case .more: UIImage(systemName: "circle.grid.2x2",
-                            withConfiguration: UIImage.SymbolConfiguration(pointSize: 23, weight: .semibold))
+        case .more:
+            UIImage(
+                systemName: "circle.grid.2x2",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 23, weight: .semibold))
         case .pinned: bubble
         default: nil
         }
@@ -150,9 +153,11 @@ final class SidebarRow: UIButton {
                 shadow.shadowBlurRadius = 3.7
                 shadow.shadowColor = label.textColor
                 let y = (label.bounds.height - label.font.lineHeight) / 2 - 48
-                ((label.text ?? "") as NSString).draw(at: CGPoint(x: 0, y: y), withAttributes: [
-                    .font: label.font as Any, .foregroundColor: label.textColor as Any, .shadow: shadow
-                ])
+                ((label.text ?? "") as NSString).draw(
+                    at: CGPoint(x: 0, y: y),
+                    withAttributes: [
+                        .font: label.font as Any, .foregroundColor: label.textColor as Any, .shadow: shadow,
+                    ])
             }
             let blurred = UIImageView(image: image)
             blurred.frame = label.frame

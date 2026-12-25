@@ -91,8 +91,11 @@ struct DecodeTests {
         #expect(c.truncated)
 
         // files_result_is_told_apart_by_entries (http.rs)
-        #expect(try NanodeJSON.decode(FilesResponse.self, from: Data(#"{"entries": []}"#.utf8)) == .directory(.init(entries: [])))
-        let file = try NanodeJSON.decode(FilesResponse.self, from: Data(#"{"path": "a", "bytes": 1, "truncated": false}"#.utf8))
+        #expect(
+            try NanodeJSON.decode(FilesResponse.self, from: Data(#"{"entries": []}"#.utf8))
+                == .directory(.init(entries: [])))
+        let file = try NanodeJSON.decode(
+            FilesResponse.self, from: Data(#"{"path": "a", "bytes": 1, "truncated": false}"#.utf8))
         #expect(file == .file(FileContents(path: "a", bytes: 1)))
     }
 
@@ -104,7 +107,9 @@ struct DecodeTests {
         let live = try Fixtures.decode(LiveView.self, "client/http/desktop.live_view.response.json")
         #expect(live.kind == .novncPage && live.url.value.hasPrefix("https://"))
         #expect("\(live.url)" == "[redacted]")
-        #expect(try Fixtures.decode(LiveView.self, "client/http/desktop.live_view.response__vnc_websocket.json").kind == .vncWebsocket)
+        #expect(
+            try Fixtures.decode(LiveView.self, "client/http/desktop.live_view.response__vnc_websocket.json").kind
+                == .vncWebsocket)
 
         let repos = try Fixtures.decode(GitHubRepos.self, "client/http/github.repos.response.json")
         #expect(repos.githubLogin == "octo-sam" && repos.installations[0].installationID == 58_102_233)
@@ -114,7 +119,8 @@ struct DecodeTests {
 
         let push = try Fixtures.decode(PushPayload.self, "client/http/push.payload__artifact.json")
         #expect(push == PushPayload(threadID: threadID, seq: 36, kind: .artifact))
-        #expect(PushPayload(userInfo: ["thread_id": threadID.rawValue, "seq": 36, "kind": "artifact", "aps": [:]]) == push)
+        #expect(
+            PushPayload(userInfo: ["thread_id": threadID.rawValue, "seq": 36, "kind": "artifact", "aps": [:]]) == push)
 
         let health = try Fixtures.decode(Health.self, "client/http/healthz.response.json")
         #expect(health.ok)
@@ -153,7 +159,10 @@ struct DecodeTests {
             return
         }
         #expect(c.seq == 118 && c.openItems.count == 3)
-        #expect(c.openItems[2] == OpenItem(itemID: "toolu_01ZzQ1", kind: .toolOutput, text: "…\n✓ 812 tests passed\n", textOffset: 40211))
+        #expect(
+            c.openItems[2]
+                == OpenItem(
+                    itemID: "toolu_01ZzQ1", kind: .toolOutput, text: "…\n✓ 812 tests passed\n", textOffset: 40211))
         #expect(c.terminals[0].terminalID == agentTerminalID && c.terminals[1].owner == .user)
         #expect(c.desktop == DesktopInfo(running: true, control: .user))
 
@@ -176,23 +185,34 @@ struct DecodeTests {
         let deleted = try Fixtures.decode(ServerMessage.self, "client/ws/server/thread.patch__deleted.json")
         #expect(deleted == .threadPatch(.deleted(threadID: "0193a1f0-55aa-7c3a-9f00-0000000000b2", rev: 19)))
 
-        #expect(try Fixtures.decode(ServerMessage.self, "client/ws/server/resync.json") == .resync(Resync(threadID: threadID, lastSeq: 4118)))
+        #expect(
+            try Fixtures.decode(ServerMessage.self, "client/ws/server/resync.json")
+                == .resync(Resync(threadID: threadID, lastSeq: 4118)))
         #expect(
             try Fixtures.decode(ServerMessage.self, "client/ws/server/ack.json")
                 == .ack(Ack(clientMsgID: "ios-6f1c2a91", threadID: threadID, seq: 20)))
         #expect(
             try Fixtures.decode(ServerMessage.self, "client/ws/server/error__terminal_limit.json")
-                == .error(ServerError(code: .terminalLimit, message: "This socket already holds 8 terminals.", ref: "r4")))
+                == .error(
+                    ServerError(code: .terminalLimit, message: "This socket already holds 8 terminals.", ref: "r4")))
         #expect(
             try Fixtures.decode(ServerMessage.self, "client/ws/server/error__no_ref.json")
                 == .error(ServerError(code: .rateLimited, message: "Too many ops. Slow down.")))
-        #expect(try Fixtures.decode(ServerMessage.self, "client/ws/server/pong.json") == .pong(Ping(t: .int(1_764_723_723_123))))
+        #expect(
+            try Fixtures.decode(ServerMessage.self, "client/ws/server/pong.json")
+                == .pong(Ping(t: .int(1_764_723_723_123))))
         #expect(try Fixtures.decode(ServerMessage.self, "client/ws/server/pong__no_t.json") == .pong(Ping()))
-        #expect(try Fixtures.decode(ServerMessage.self, "client/ws/server/term.closed.json") == .termClosed(TermClosed(channel: 2, exitCode: 130)))
-        #expect(try Fixtures.decode(ServerMessage.self, "client/ws/server/term.closed__no_exit.json") == .termClosed(TermClosed(channel: 1)))
+        #expect(
+            try Fixtures.decode(ServerMessage.self, "client/ws/server/term.closed.json")
+                == .termClosed(TermClosed(channel: 2, exitCode: 130)))
+        #expect(
+            try Fixtures.decode(ServerMessage.self, "client/ws/server/term.closed__no_exit.json")
+                == .termClosed(TermClosed(channel: 1)))
         #expect(
             try Fixtures.decode(ServerMessage.self, "client/ws/server/term.attached.json")
-                == .termAttached(TermAttached(reqID: "r1", threadID: threadID, terminalID: "agent", channel: 1, cols: 120, rows: 32)))
+                == .termAttached(
+                    TermAttached(reqID: "r1", threadID: threadID, terminalID: "agent", channel: 1, cols: 120, rows: 32))
+        )
         guard case .authOK(let ok) = try Fixtures.decode(ServerMessage.self, "client/ws/server/auth.ok.json") else {
             Issue.record("not auth.ok")
             return
@@ -261,49 +281,85 @@ struct DecodeTests {
         }
         #expect(push.kind == .pushDefaultBranch && push.itemID == "toolu_01Rw9g2" && push.expiresAt != nil)
         #expect(push.pushDetails?.ref == "refs/heads/main" && push.pushDetails?.oldSHA.count == 40)
-        guard case .approvalRequested(let spend) = try body("approval.requested__spend") else { Issue.record("wrong body"); return }
+        guard case .approvalRequested(let spend) = try body("approval.requested__spend") else {
+            Issue.record("wrong body"); return
+        }
         #expect(spend.details["amount_usd_micros"] == .int(12_000_000) && spend.pushDetails == nil)
 
-        guard case .approvalResolved(let resolved) = try body("approval.resolved__cancelled_turn_closed") else { Issue.record("wrong body"); return }
+        guard case .approvalResolved(let resolved) = try body("approval.resolved__cancelled_turn_closed") else {
+            Issue.record("wrong body"); return
+        }
         #expect(resolved.decision == .cancelled && resolved.by == .turnClosed)
-        guard case .approvalResolved(let byUser) = try body("approval.resolved__denied_user") else { Issue.record("wrong body"); return }
+        guard case .approvalResolved(let byUser) = try body("approval.resolved__denied_user") else {
+            Issue.record("wrong body"); return
+        }
         #expect(byUser.decision == .denied && byUser.by == .user)
 
-        guard case .artifactCreated(let video) = try body("artifact.created__video") else { Issue.record("wrong body"); return }
+        guard case .artifactCreated(let video) = try body("artifact.created__video") else {
+            Issue.record("wrong body"); return
+        }
         #expect(video.kind == .video && video.stored && video.durationMs == 18400 && video.mime == "video/mp4")
         #expect(video.expiresAt?.rfc3339 == "2027-01-02T22:11:58.000Z")
-        guard case .artifactCreated(let pr) = try body("artifact.created__pull_request") else { Issue.record("wrong body"); return }
+        guard case .artifactCreated(let pr) = try body("artifact.created__pull_request") else {
+            Issue.record("wrong body"); return
+        }
         #expect(pr.kind == .pullRequest && !pr.stored && pr.url == "https://github.com/acme/web/pull/42")
 
-        guard case .turnCompleted(let done) = try body("turn.completed__completed") else { Issue.record("wrong body"); return }
-        #expect(done.status == .completed && done.usage?.modelCostUSDMicros == 412_350 && done.harnessUsage?.modelCalls == 7)
-        guard case .turnCompleted(let aborted) = try body("turn.completed__aborted_user") else { Issue.record("wrong body"); return }
+        guard case .turnCompleted(let done) = try body("turn.completed__completed") else {
+            Issue.record("wrong body"); return
+        }
+        #expect(
+            done.status == .completed && done.usage?.modelCostUSDMicros == 412_350 && done.harnessUsage?.modelCalls == 7
+        )
+        guard case .turnCompleted(let aborted) = try body("turn.completed__aborted_user") else {
+            Issue.record("wrong body"); return
+        }
         #expect(aborted.status == .aborted && aborted.abortedBy == .user && aborted.error == nil)
-        guard case .turnCompleted(let lost) = try body("turn.completed__failed_daemon_lost") else { Issue.record("wrong body"); return }
+        guard case .turnCompleted(let lost) = try body("turn.completed__failed_daemon_lost") else {
+            Issue.record("wrong body"); return
+        }
         #expect(lost.error?.code == .daemonLost && lost.harnessUsage == nil)
 
-        guard case .inputCancelled(let cancelled) = try body("input.cancelled__refused") else { Issue.record("wrong body"); return }
+        guard case .inputCancelled(let cancelled) = try body("input.cancelled__refused") else {
+            Issue.record("wrong body"); return
+        }
         #expect(cancelled.reason == .refused)
-        guard case .inputConsumed(let consumed) = try body("input.consumed__no_turn") else { Issue.record("wrong body"); return }
+        guard case .inputConsumed(let consumed) = try body("input.consumed__no_turn") else {
+            Issue.record("wrong body"); return
+        }
         #expect(consumed.inputSeq == 51)
         guard case .notice(let notice) = try body("notice__model_retry") else { Issue.record("wrong body"); return }
         #expect(notice.level == .warning && notice.code == .modelRetry)
-        guard case .triggerReceived(let ci) = try body("trigger.received__github_ci") else { Issue.record("wrong body"); return }
+        guard case .triggerReceived(let ci) = try body("trigger.received__github_ci") else {
+            Issue.record("wrong body"); return
+        }
         #expect(ci.source == .githubCI && !ci.ref.isEmpty)
         #expect(try Fixtures.decode(Event.self, "events/trigger.received__github_ci.json").isInput)
         guard case .gitPushed(let pushed) = try body("git.pushed__approved") else { Issue.record("wrong body"); return }
         #expect(pushed.approvalID == "0193a6c5-0f00-7a1b-9c2d-4e5f6a7b8c01")
-        guard case .desktopState(let desktop) = try body("desktop.state__user_control") else { Issue.record("wrong body"); return }
+        guard case .desktopState(let desktop) = try body("desktop.state__user_control") else {
+            Issue.record("wrong body"); return
+        }
         #expect(desktop.control == .user)
-        guard case .terminalOpened(let term) = try body("terminal.opened__user") else { Issue.record("wrong body"); return }
+        guard case .terminalOpened(let term) = try body("terminal.opened__user") else {
+            Issue.record("wrong body"); return
+        }
         #expect(term == TerminalInfo(terminalID: "t_2", title: "bash", owner: .user, cols: 80, rows: 24))
-        guard case .terminalClosed(let closed) = try body("terminal.closed__no_exit") else { Issue.record("wrong body"); return }
+        guard case .terminalClosed(let closed) = try body("terminal.closed__no_exit") else {
+            Issue.record("wrong body"); return
+        }
         #expect(closed.exitCode == nil)
-        guard case .threadState(let waking) = try body("thread.state__waking_capacity") else { Issue.record("wrong body"); return }
+        guard case .threadState(let waking) = try body("thread.state__waking_capacity") else {
+            Issue.record("wrong body"); return
+        }
         #expect(waking.state == .waking && waking.reason == .capacity)
-        guard case .capsuleWritten(let capsule) = try body("capsule.written") else { Issue.record("wrong body"); return }
+        guard case .capsuleWritten(let capsule) = try body("capsule.written") else {
+            Issue.record("wrong body"); return
+        }
         #expect(capsule.atSeq > 0)
-        guard case .contextCompacted(let compacted) = try body("context.compacted") else { Issue.record("wrong body"); return }
+        guard case .contextCompacted(let compacted) = try body("context.compacted") else {
+            Issue.record("wrong body"); return
+        }
         #expect(compacted.tokensAfter < compacted.tokensBefore)
         guard case .messageUser(let steer) = try body("message.user__steer") else { Issue.record("wrong body"); return }
         #expect(steer.mode == .steer)
@@ -327,16 +383,21 @@ struct DecodeTests {
         guard case .taskEnded(let exited) = try body("task.ended__exited") else { Issue.record("wrong body"); return }
         #expect(exited == TaskEnded(taskID: "task_1", status: .exited, exitCode: 1, durationMs: 223_706))
         #expect(exited.status.taskState == .exited)
-        guard case .taskEnded(let byAgent) = try body("task.ended__stopped_agent") else { Issue.record("wrong body"); return }
+        guard case .taskEnded(let byAgent) = try body("task.ended__stopped_agent") else {
+            Issue.record("wrong body"); return
+        }
         #expect(byAgent.status == .stopped && byAgent.stoppedBy == .agent && byAgent.exitCode == nil)
-        guard case .taskEnded(let byUser) = try body("task.ended__stopped_user") else { Issue.record("wrong body"); return }
+        guard case .taskEnded(let byUser) = try body("task.ended__stopped_user") else {
+            Issue.record("wrong body"); return
+        }
         #expect(byUser.stoppedBy == .user && byUser.durationMs == 60_000)
         guard case .taskEnded(let late) = try body("task.ended__timed_out") else { Issue.record("wrong body"); return }
         #expect(late.status == .timedOut && late.status.taskState == .timedOut)
         guard case .taskEnded(let lost) = try body("task.ended__lost") else { Issue.record("wrong body"); return }
         #expect(lost.status == .lost && lost.durationMs == 0 && lost.stoppedBy == nil)
 
-        guard case .caughtUp(let c) = try Fixtures.decode(ServerMessage.self, "client/ws/server/caught_up__tasks.json") else {
+        guard case .caughtUp(let c) = try Fixtures.decode(ServerMessage.self, "client/ws/server/caught_up__tasks.json")
+        else {
             Issue.record("not caught_up")
             return
         }
@@ -345,7 +406,8 @@ struct DecodeTests {
         #expect(c.tasks[0].endedAt?.rfc3339 == "2026-12-09T10:03:44.910Z")
         #expect(c.tasks[1].state == .running && c.tasks[1].endedAt == nil && c.tasks[1].exitCode == nil)
         // Absent reads as empty, and an empty list is not written.
-        guard case .caughtUp(let plain) = try Fixtures.decode(ServerMessage.self, "client/ws/server/caught_up.json") else {
+        guard case .caughtUp(let plain) = try Fixtures.decode(ServerMessage.self, "client/ws/server/caught_up.json")
+        else {
             Issue.record("not caught_up")
             return
         }
@@ -379,7 +441,8 @@ struct DecodeTests {
         let child = try item("item.completed__tool_call_subagent_child")
         #expect(child.agentID == "toolu_01Subagent" && child.channel == .shell && child.terminalID == nil)
 
-        guard case .threadSpawned(let spawned) = try Fixtures.decode(Event.self, "events/thread.spawned.json").body else {
+        guard case .threadSpawned(let spawned) = try Fixtures.decode(Event.self, "events/thread.spawned.json").body
+        else {
             Issue.record("not thread.spawned")
             return
         }
@@ -388,13 +451,17 @@ struct DecodeTests {
                 == ThreadSpawned(
                     threadID: "0193b7d1-2c40-7a1e-9b22-6d7e8f9a0b12", title: "Upgrade the date library",
                     itemID: "toolu_01StartThread"))
-        guard case .threadSpawned(let bare) = try Fixtures.decode(Event.self, "events/thread.spawned__no_item.json").body else {
+        guard
+            case .threadSpawned(let bare) = try Fixtures.decode(Event.self, "events/thread.spawned__no_item.json").body
+        else {
             Issue.record("not thread.spawned")
             return
         }
         #expect(bare.itemID == nil)
 
-        guard case .triggerReceived(let trigger) = try Fixtures.decode(Event.self, "events/trigger.received__thread.json").body
+        guard
+            case .triggerReceived(let trigger) = try Fixtures.decode(Event.self, "events/trigger.received__thread.json")
+                .body
         else {
             Issue.record("not trigger.received")
             return
@@ -403,13 +470,18 @@ struct DecodeTests {
         #expect(trigger.ref["parent_thread_id"]?.stringValue == threadID.rawValue)
         #expect(trigger.summary == "Started by \"Fix flaky login test\"")
 
-        guard case .threadCreated(let created) = try Fixtures.decode(Event.self, "events/thread.created__with_parent.json").body
+        guard
+            case .threadCreated(let created) = try Fixtures.decode(
+                Event.self, "events/thread.created__with_parent.json"
+            ).body
         else {
             Issue.record("not thread.created")
             return
         }
         #expect(created.parentThreadID == threadID)
-        guard case .threadCreated(let plain) = try Fixtures.decode(Event.self, "events/thread.created__with_repo.json").body
+        guard
+            case .threadCreated(let plain) = try Fixtures.decode(Event.self, "events/thread.created__with_repo.json")
+                .body
         else {
             Issue.record("not thread.created")
             return
@@ -420,7 +492,9 @@ struct DecodeTests {
         #expect(child2.parentThreadID == threadID)
         #expect(try Fixtures.decode(NanodeThread.self, "client/http/thread.json").parentThreadID == nil)
         // Not written when absent.
-        #expect(try JSONValue(encoding: Fixtures.decode(NanodeThread.self, "client/http/thread.json"))["parent_thread_id"] == nil)
+        #expect(
+            try JSONValue(encoding: Fixtures.decode(NanodeThread.self, "client/http/thread.json"))["parent_thread_id"]
+                == nil)
     }
 
     @Test func unknownEventKeepsItsDataVerbatim() throws {

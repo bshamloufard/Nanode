@@ -12,8 +12,10 @@ struct TaskSheet: View {
 
     var body: some View {
         NavigationStack {
-            TaskOutputView(threadID: threadID, taskID: taskID, task: tasks.task(taskID), reach: tasks.reach, actions: actions)
-                .leaves()
+            TaskOutputView(
+                threadID: threadID, taskID: taskID, task: tasks.task(taskID), reach: tasks.reach, actions: actions
+            )
+            .leaves()
         }
     }
 }

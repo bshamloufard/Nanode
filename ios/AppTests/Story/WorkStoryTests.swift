@@ -6,8 +6,9 @@ import Testing
 private func call(
     _ id: String, _ command: String, _ status: StepStatus = .ok, output: String = "", exit: Int? = nil
 ) -> WorkPart {
-    .step(StepState(
-        id: id, action: .shell(command: command, note: nil), status: status, output: output, exitCode: exit))
+    .step(
+        StepState(
+            id: id, action: .shell(command: command, note: nil), status: status, output: output, exitCode: exit))
 }
 
 private func edit(_ id: String, _ path: String, adds: Int = 1, removes: Int = 0) -> WorkPart {
@@ -39,7 +40,9 @@ struct RunStoryTests {
         let run = told(
             read("1", "src/limiter.ts"), failed("2"), edit("3", "src/limiter.ts", adds: 3, removes: 2), failed("4"),
             edit("5", "src/routes.ts"), passed("6"), call("7", "git commit -m 'Make the limiter atomic'"))
-        #expect(run.sentence == "Edited limiter.ts and routes.ts, ran the tests (241 passed), committed “Make the limiter atomic”")
+        #expect(
+            run.sentence
+                == "Edited limiter.ts and routes.ts, ran the tests (241 passed), committed “Make the limiter atomic”")
         #expect((run.added, run.removed) == (4, 2))
         #expect(!run.isTrouble)
     }
@@ -60,7 +63,8 @@ struct WorkStoryTests {
     @Test func whatWasReadChangedAndWhatCameOfIt() {
         let told = story(
             thought("t"), read("1", "src/limiter.ts"), read("2", "src/routes.ts"),
-            edit("3", "src/limiter.ts", adds: 3, removes: 2), failed("4"), edit("5", "src/limiter.ts", adds: 2, removes: 1),
+            edit("3", "src/limiter.ts", adds: 3, removes: 2), failed("4"),
+            edit("5", "src/limiter.ts", adds: 2, removes: 1),
             passed("6"))
         #expect(told.sentence == "Read limiter.ts and routes.ts, edited limiter.ts, ran the tests twice")
         #expect(told.outcome == "241 passed")
@@ -80,7 +84,8 @@ struct WorkStoryTests {
     }
 
     @Test func workThatWasShippedSaysSo() {
-        let told = story(passed("1"), call("2", "git commit -m 'Make the limiter atomic'"), call("3", "git push origin main"))
+        let told = story(
+            passed("1"), call("2", "git commit -m 'Make the limiter atomic'"), call("3", "git push origin main"))
         #expect(told.sentence == "Ran the tests (241 passed), committed “Make the limiter atomic” and pushed main")
         let refused = story(call("1", "git commit -m 'x'"), call("2", "git push origin main", .error, exit: 128))
         #expect(refused.sentence == "Committed “x” but couldn't push main")
@@ -98,7 +103,9 @@ struct WorkStoryTests {
 
     @Test func oneFileReadAndEditedIsSaidOnce() {
         #expect(story(read("1", "a.ts"), edit("2", "a.ts")).sentence == "Read and edited a.ts")
-        #expect(story(read("1", "a.ts"), read("2", "b.ts"), edit("3", "a.ts")).sentence == "Read a.ts and b.ts, edited a.ts")
+        #expect(
+            story(read("1", "a.ts"), read("2", "b.ts"), edit("3", "a.ts")).sentence == "Read a.ts and b.ts, edited a.ts"
+        )
         #expect(story(read("1", "b.ts"), edit("2", "a.ts")).sentence == "Read b.ts, edited a.ts")
     }
 
@@ -113,14 +120,20 @@ struct WorkStoryTests {
     }
 
     @Test func aWhileInTheBrowserSaysWhere() {
-        func on(_ id: String, _ action: StepAction) -> WorkPart { .step(StepState(id: id, action: action, status: .ok)) }
+        func on(_ id: String, _ action: StepAction) -> WorkPart {
+            .step(StepState(id: id, action: action, status: .ok))
+        }
         let open = on("1", .openPage(url: "http://localhost:3000/login"))
         let clicks = (2...5).map { on("\($0)", .page(.click("Sign in"))) }
-        #expect(WorkStory(WorkState(id: "w", parts: [open] + clicks)).sentence == "Used localhost:3000/login in the browser")
+        #expect(
+            WorkStory(WorkState(id: "w", parts: [open] + clicks)).sentence == "Used localhost:3000/login in the browser"
+        )
         #expect(WorkStory(WorkState(id: "w", parts: clicks)).sentence == "Used the browser")
         let other = on("6", .openPage(url: "https://example.com/"))
-        #expect(WorkStory(WorkState(id: "w", parts: [open] + clicks + [other])).sentence == "Used 2 pages in the browser")
-        #expect(story(open, on("7", .page(.screenshot))).sentence == "Opened localhost:3000/login and took a screenshot")
+        #expect(
+            WorkStory(WorkState(id: "w", parts: [open] + clicks + [other])).sentence == "Used 2 pages in the browser")
+        #expect(
+            story(open, on("7", .page(.screenshot))).sentence == "Opened localhost:3000/login and took a screenshot")
         let looks = (1...3).map { on("\($0)", .screen(.look)) }
         #expect(WorkStory(WorkState(id: "w", parts: looks)).sentence == "Used the screen")
     }
@@ -129,8 +142,9 @@ struct WorkStoryTests {
         func start(_ id: String, _ title: String) -> WorkPart {
             .step(StepState(id: id, action: .startTask(title: title, command: "x"), status: .ok))
         }
-        #expect(story(start("1", "Dev server"), start("2", "End-to-end tests")).sentence
-            == "Started Dev server and End-to-end tests")
+        #expect(
+            story(start("1", "Dev server"), start("2", "End-to-end tests")).sentence
+                == "Started Dev server and End-to-end tests")
         #expect(story(start("1", "A"), start("2", "B"), start("3", "C")).sentence == "Started 3 tasks")
     }
 
@@ -176,7 +190,8 @@ struct WorkBeatTests {
 
     @Test func whatEndedBadlyStandsAlone() {
         let told = story(
-            read("1", "a.ts"), .step(StepState(id: "2", action: .read(path: "gone.ts"), status: .error)), read("3", "b.ts"))
+            read("1", "a.ts"), .step(StepState(id: "2", action: .read(path: "gone.ts"), status: .error)),
+            read("3", "b.ts"))
         #expect(told.beats.map(\.text) == ["Read a.ts", "Couldn't read gone.ts", "Read b.ts"])
         #expect(told.beats.map(\.isTrouble) == [false, true, false])
     }
@@ -202,13 +217,15 @@ struct WorkBeatTests {
 @Suite("A thought in a line")
 struct ThoughtWordsTests {
     @Test func theHeadingOfThePartBeingWritten() {
-        #expect(ThoughtWords.now("**Looking at the limiter**\n\nIt reads, then writes.\n\n**Planning the fix**\n\nOne")
-            == "Planning the fix")
+        #expect(
+            ThoughtWords.now("**Looking at the limiter**\n\nIt reads, then writes.\n\n**Planning the fix**\n\nOne")
+                == "Planning the fix")
     }
 
     @Test func elseTheSentenceBeingWritten() {
-        #expect(ThoughtWords.now("The limiter reads first. Then it writes in a second trip")
-            == "Then it writes in a second trip")
+        #expect(
+            ThoughtWords.now("The limiter reads first. Then it writes in a second trip")
+                == "Then it writes in a second trip")
         // A word or two into the next one, it stays on the last.
         #expect(ThoughtWords.now("The limiter reads first. Then")?.hasPrefix("The limiter reads first.") == true)
         #expect(ThoughtWords.now("  \n") == nil)

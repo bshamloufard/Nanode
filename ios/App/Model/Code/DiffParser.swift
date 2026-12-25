@@ -85,7 +85,8 @@ nonisolated enum DiffParser {
         init?(_ line: Substring) {
             let parts = line.split(separator: " ", maxSplits: 4)
             guard parts.count >= 4, parts[0] == "@@", parts[3] == "@@",
-                  let old = Self.lines(parts[1]), let new = Self.lines(parts[2]) else { return nil }
+                let old = Self.lines(parts[1]), let new = Self.lines(parts[2])
+            else { return nil }
             before = old.count
             after = new.count
             let place = parts.count > 4 ? " · \(parts[4])" : ""

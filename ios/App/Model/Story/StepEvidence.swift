@@ -35,7 +35,8 @@ nonisolated enum StepEvidence: Sendable, Equatable {
         var changes: [TextChange] = []
         for part in parts {
             guard parts.count > 1, case .step(let step) = part, step.status != .error,
-                  case .edit(let file, let these) = step.action, path == nil || path == file else {
+                case .edit(let file, let these) = step.action, path == nil || path == file
+            else {
                 return parts.map(StepEvidence.init)
             }
             path = file
@@ -79,7 +80,8 @@ nonisolated enum StepEvidence: Sendable, Equatable {
         case .saveSetup(let command): return fact("Command", command)
         case .other(_, let input): return fact("Asked", input)
         case .record(_, let title), .readTask(let title), .stopTask(let title), .pullRequest(let title),
-             .startThread(let title), .ask(let title): return fact("About", title, mono: false)
+            .startThread(let title), .ask(let title):
+            return fact("About", title, mono: false)
         default: return []
         }
     }
@@ -100,7 +102,8 @@ nonisolated enum StepEvidence: Sendable, Equatable {
     private static func numbered(_ line: Substring) -> (number: Int, text: Substring)? {
         let digits = line.drop { $0 == " " }
         guard let end = digits.firstIndex(where: { !$0.isASCII || !$0.isNumber }), end > digits.startIndex,
-              digits[end] == "→" || digits[end] == "\t", let number = Int(digits[..<end]) else { return nil }
+            digits[end] == "→" || digits[end] == "\t", let number = Int(digits[..<end])
+        else { return nil }
         return (number, digits[digits.index(after: end)...])
     }
 }

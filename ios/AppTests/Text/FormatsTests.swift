@@ -14,14 +14,14 @@ nonisolated struct FormatsTests {
     static let cases: [Case] = [
         // en_US: point decimal, comma grouping.
         Case(locale: "en_US", text: "12.50", micros: 12_500_000),
-        Case(locale: "en_US", text: "12,50", micros: nil), // a comma that cannot be grouping
+        Case(locale: "en_US", text: "12,50", micros: nil),  // a comma that cannot be grouping
         Case(locale: "en_US", text: "1,250", micros: 1_250_000_000),
         Case(locale: "en_US", text: "1.250,00", micros: nil),
         Case(locale: "en_US", text: "1 250,50", micros: nil),
         Case(locale: "en_US", text: "1,234.56", micros: 1_234_560_000),
-        Case(locale: "en_US", text: "12.345", micros: 12_345_000), // three decimals: kept exactly
+        Case(locale: "en_US", text: "12.345", micros: 12_345_000),  // three decimals: kept exactly
         Case(locale: "en_US", text: "0.000001", micros: 1),
-        Case(locale: "en_US", text: "1.2345678", micros: nil), // more than six decimals
+        Case(locale: "en_US", text: "1.2345678", micros: nil),  // more than six decimals
         Case(locale: "en_US", text: "$25", micros: 25_000_000),
         Case(locale: "en_US", text: " 25 ", micros: 25_000_000),
         Case(locale: "en_US", text: "0", micros: 0),
@@ -33,15 +33,15 @@ nonisolated struct FormatsTests {
         Case(locale: "en_US", text: "abc", micros: nil),
         Case(locale: "en_US", text: "1e3", micros: nil),
         Case(locale: "en_US", text: "1.2.3", micros: nil),
-        Case(locale: "en_US", text: "1,23,456", micros: nil), // Indian grouping is not en_US's
+        Case(locale: "en_US", text: "1,23,456", micros: nil),  // Indian grouping is not en_US's
         Case(locale: "en_US", text: ",250", micros: nil),
         Case(locale: "en_US", text: "1,,250", micros: nil),
-        Case(locale: "en_US", text: "0,125", micros: nil), // a first group of 0 is not grouping
+        Case(locale: "en_US", text: "0,125", micros: nil),  // a first group of 0 is not grouping
         Case(locale: "en_US", text: "00,125", micros: nil),
         Case(locale: "en_US", text: "0.125", micros: 125_000),
         Case(locale: "en_US", text: "999999999.999999", micros: 999_999_999_999_999),
-        Case(locale: "en_US", text: "1000000000", micros: nil), // more than a billion
-        Case(locale: "en_US", text: "١٢", micros: nil), // non-ASCII digits
+        Case(locale: "en_US", text: "1000000000", micros: nil),  // more than a billion
+        Case(locale: "en_US", text: "١٢", micros: nil),  // non-ASCII digits
         // de_DE: comma decimal, point grouping.
         Case(locale: "de_DE", text: "12,50", micros: 12_500_000),
         Case(locale: "de_DE", text: "12.50", micros: nil),
@@ -84,14 +84,17 @@ nonisolated struct FormatsTests {
         #expect(Formats.micros(fromDollars: c.text, locale: Locale(identifier: c.locale)) == c.micros)
     }
 
-    static func spaces(_ s: String) -> String { s.replacingOccurrences(of: "\u{00A0}", with: " ").replacingOccurrences(of: "\u{202F}", with: " ") }
+    static func spaces(_ s: String) -> String {
+        s.replacingOccurrences(of: "\u{00A0}", with: " ").replacingOccurrences(of: "\u{202F}", with: " ")
+    }
 
     /// The editor shows what Save keeps, in the user's locale and without
     /// grouping, so the typed separators are never echoed back.
     @Test func preview() {
         #expect(Formats.dollarsPreview(1_250_000_000, locale: Locale(identifier: "en_US")) == "$1250.00")
         #expect(Self.spaces(Formats.dollarsPreview(1_250_000_000, locale: Locale(identifier: "de_DE"))) == "1250,00 $")
-        #expect(Self.spaces(Formats.dollarsPreview(1_250_500_000, locale: Locale(identifier: "fr_FR"))) == "1250,50 $US")
+        #expect(
+            Self.spaces(Formats.dollarsPreview(1_250_500_000, locale: Locale(identifier: "fr_FR"))) == "1250,50 $US")
         #expect(Formats.dollarsPreview(123_456_780_000, locale: Locale(identifier: "en_IN")) == "$123456.78")
         #expect(Formats.dollarsPreview(12_345_000, locale: Locale(identifier: "en_US")) == "$12.345")
         #expect(Formats.dollarsPreview(1, locale: Locale(identifier: "en_US")) == "$0.000001")
@@ -99,8 +102,10 @@ nonisolated struct FormatsTests {
     }
 
     /// Typed with grouping, previewed without: a user who meant a decimal sees the difference.
-    @Test(arguments: [("en_US", "1,250", "$1250.00"), ("de_DE", "1.250", "1250,00 $"),
-                      ("en_IN", "1,23,456", "$123456.00"), ("fr_FR", "1 250", "1250,00 $US")])
+    @Test(arguments: [
+        ("en_US", "1,250", "$1250.00"), ("de_DE", "1.250", "1250,00 $"),
+        ("en_IN", "1,23,456", "$123456.00"), ("fr_FR", "1 250", "1250,00 $US"),
+    ])
     func previewOfTyped(_ id: String, _ typed: String, _ shown: String) throws {
         let locale = Locale(identifier: id)
         let micros = try #require(Formats.micros(fromDollars: typed, locale: locale))

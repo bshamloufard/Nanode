@@ -103,7 +103,8 @@ final class CodeReaderView: UIView, UITextViewDelegate {
         page.contentSize = size
         let start = bounds.width > 0 ? opensAt.flatMap { document?.lineStarts[$0] } : nil
         if let start {
-            room = max(0, bounds.height - safeAreaInsets.top - safeAreaInsets.bottom - text.height(fromCharacter: start))
+            room = max(
+                0, bounds.height - safeAreaInsets.top - safeAreaInsets.bottom - text.height(fromCharacter: start))
         }
         placeText()
         page.horizontalScrollIndicatorInsets = UIEdgeInsets(top: 0, left: 0, bottom: safeAreaInsets.bottom, right: 0)
@@ -125,7 +126,8 @@ final class CodeReaderView: UIView, UITextViewDelegate {
 
     /// Room for the bars, and for what cannot be seen of it.
     private func placeText() {
-        let inset = UIEdgeInsets(top: safeAreaInsets.top, left: 0, bottom: safeAreaInsets.bottom + room + outOfSight, right: 0)
+        let inset = UIEdgeInsets(
+            top: safeAreaInsets.top, left: 0, bottom: safeAreaInsets.bottom + room + outOfSight, right: 0)
         if text.contentInset != inset { text.contentInset = inset }
         if isAtEnd { text.scrollToEnd() }
     }
@@ -159,9 +161,13 @@ final class CodeReaderView: UIView, UITextViewDelegate {
         guard files.count > 1, let document else { return }
         let insets = text.contentInset, height = bounds.height - insets.top - safeAreaInsets.bottom
         let most = text.contentSize.height + insets.top + insets.bottom - bounds.height
-        guard let reading = FileFocus.reading(at: text.contentOffset.y + insets.top, of: most, height: height) else { return }
+        guard let reading = FileFocus.reading(at: text.contentOffset.y + insets.top, of: most, height: height) else {
+            return
+        }
         glass.isHidden = false
-        glass.turn(to: insets.top + (opensAt == nil ? reading : text.textContainerInset.top), of: text.tops(ofLines: files, in: document))
+        glass.turn(
+            to: insets.top + (opensAt == nil ? reading : text.textContainerInset.top),
+            of: text.tops(ofLines: files, in: document))
     }
 
     /// The text view's scroll bar, at the right edge of what is on screen
@@ -174,7 +180,8 @@ final class CodeReaderView: UIView, UITextViewDelegate {
 
     private func placeGutter() {
         guard let document, document.numbered else { return }
-        gutter.frame = CGRect(x: 0, y: 0, width: metrics.gutterWidth(lastLine: document.lastLine), height: bounds.height)
+        gutter.frame = CGRect(
+            x: 0, y: 0, width: metrics.gutterWidth(lastLine: document.lastLine), height: bounds.height)
         gutter.lines = text.visibleLineNumbers(document)
     }
 }

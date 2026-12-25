@@ -94,7 +94,9 @@ nonisolated enum TimelineLayout {
             }
             let gap = gap(above, kind)
             var row = TimelineRowState(id: entry.id, content: .entry(entry), gap: gap, foldedGap: gap)
-            if entry.isListed, let last = rows.indices.last, case .entry(let previous) = rows[last].content, previous.isListed {
+            if entry.isListed, let last = rows.indices.last, case .entry(let previous) = rows[last].content,
+                previous.isListed
+            {
                 rows[last].joinsBelow = true
                 row.joinsAbove = true
                 row.gap = 0
@@ -155,7 +157,8 @@ nonisolated enum TimelineLayout {
 
     /// A part of a run that folds; nil when there is nothing to gain. One
     /// stretch of work is its own summary.
-    private static func told(_ rows: ArraySlice<TimelineRowState>, of run: String, isOver: Bool) -> [TimelineRowState]? {
+    private static func told(_ rows: ArraySlice<TimelineRowState>, of run: String, isOver: Bool) -> [TimelineRowState]?
+    {
         let works = rows.compactMap(\.work)
         guard works.count > 1, let lastWork = rows.lastIndex(where: { $0.work != nil }) else { return nil }
         let lastWords = rows.lastIndex(where: \.isWords)
@@ -225,16 +228,17 @@ nonisolated enum TimelineLayout {
     /// The distance from one thing to the next, seen between their words.
     private static func gap(_ above: Kind?, _ below: Kind) -> CGFloat {
         guard let above else { return top - below.hold }
-        let wanted: CGFloat = switch (above, below) {
-        // Made together, seen together.
-        case (.thing, .thing): 8
-        // The hour belongs to what follows it.
-        case (.landmark, .input): 16
-        // A new exchange.
-        case (_, .input): 32
-        case (.input, _), (.landmark, _), (_, .landmark): 24
-        default: 16
-        }
+        let wanted: CGFloat =
+            switch (above, below) {
+            // Made together, seen together.
+            case (.thing, .thing): 8
+            // The hour belongs to what follows it.
+            case (.landmark, .input): 16
+            // A new exchange.
+            case (_, .input): 32
+            case (.input, _), (.landmark, _), (_, .landmark): 24
+            default: 16
+            }
         return max(0, wanted - above.hold - below.hold)
     }
 }

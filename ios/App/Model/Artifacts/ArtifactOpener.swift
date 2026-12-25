@@ -76,8 +76,9 @@ final class ArtifactOpener {
         let signed = try await api.artifactURL(threadID, artifactID: artifact.artifactID)
         // Streamed to the cache file (never whole in memory), at most
         // 256 MiB; it replaces the destination only once whole.
-        let destination = try cacheFile(id: id, thread: threadID, expires: artifact.expiresAt?.date,
-                                        mime: artifact.mime)
+        let destination = try cacheFile(
+            id: id, thread: threadID, expires: artifact.expiresAt?.date,
+            mime: artifact.mime)
         let (_, served) = try await api.download(signed.url, to: destination, maxBytes: maxBytes)
         let mime = artifact.mime ?? served.map { $0.split(separator: ";")[0].trimmingCharacters(in: .whitespaces) }
         let file = try named(destination, id: id, thread: threadID, expires: artifact.expiresAt?.date, mime: mime)
@@ -87,7 +88,8 @@ final class ArtifactOpener {
     /// How the bytes are shown: by media type first, then by kind.
     private static func content(of artifact: ArtifactCreated, file: URL, mime: String?) -> ArtifactContent? {
         let type = (mime ?? "").lowercased()
-        let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value
+        let size =
+            (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value
             ?? artifact.bytes ?? 0
         switch type {
         case "video/mp4": return .video(file: file)
@@ -151,7 +153,8 @@ final class ArtifactOpener {
             let dir = cacheDirectory.appendingPathComponent(thread, isDirectory: true)
             for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
                 let parts = name.split(separator: ".")
-                if parts.count == 3, let expiry = TimeInterval(parts[1]), expiry > 0, expiry < now.timeIntervalSince1970 {
+                if parts.count == 3, let expiry = TimeInterval(parts[1]), expiry > 0, expiry < now.timeIntervalSince1970
+                {
                     try? fm.removeItem(at: dir.appendingPathComponent(name))
                 }
             }
@@ -162,7 +165,8 @@ final class ArtifactOpener {
         guard isSafeID(id), isSafeID(thread.rawValue) else { return nil }
         let dir = cacheDirectory.appendingPathComponent(thread.rawValue, isDirectory: true)
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path),
-              let name = names.first(where: { $0.hasPrefix(id + ".") }) else { return nil }
+            let name = names.first(where: { $0.hasPrefix(id + ".") })
+        else { return nil }
         let parts = name.split(separator: ".")
         if parts.count == 3, let expiry = TimeInterval(parts[1]), expiry > 0, expiry < Date().timeIntervalSince1970 {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
@@ -207,7 +211,8 @@ final class ArtifactOpener {
 
     /// The downloaded file under the name its served type gives it (when
     /// the artifact named no type, the extension comes from the answer).
-    private static func named(_ file: URL, id: String, thread: UUIDString, expires: Date?, mime: String?) throws -> URL {
+    private static func named(_ file: URL, id: String, thread: UUIDString, expires: Date?, mime: String?) throws -> URL
+    {
         let target = try cacheFile(id: id, thread: thread, expires: expires, mime: mime)
         guard target != file else { return file }
         try? FileManager.default.removeItem(at: target)
@@ -238,9 +243,15 @@ final class ArtifactOpener {
     static func fileName(_ artifact: ArtifactCreated, mime: String) -> String {
         let banned = CharacterSet(charactersIn: "/\\:?%*|\"<>")
             .union(.controlCharacters)
-            .union(CharacterSet(charactersIn: "\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{061C}"))
-        let cleaned = String(String.UnicodeScalarView(artifact.title.unicodeScalars.map { banned.contains($0) ? "-" : $0 }))
-            .trimmingCharacters(in: .whitespaces)
+            .union(
+                CharacterSet(
+                    charactersIn:
+                        "\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{061C}"
+                ))
+        let cleaned = String(
+            String.UnicodeScalarView(artifact.title.unicodeScalars.map { banned.contains($0) ? "-" : $0 })
+        )
+        .trimmingCharacters(in: .whitespaces)
         let base = String((cleaned.isEmpty ? "artifact" : cleaned).prefix(80))
         return base + "." + fileExtension(mime)
     }

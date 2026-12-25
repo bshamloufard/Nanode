@@ -37,7 +37,9 @@ nonisolated struct TerminalResponseFilterTests {
         Case(name: "kitty keyboard flags", answer: "\u{1b}[?0u", sent: "\u{1b}[?0u"),
         Case(name: "SGR mouse", answer: "\u{1b}[<0;10;5M\u{1b}[<0;10;5m", sent: "\u{1b}[<0;10;5M\u{1b}[<0;10;5m"),
         Case(name: "focus in and out", answer: "\u{1b}[I\u{1b}[O", sent: "\u{1b}[I\u{1b}[O"),
-        Case(name: "click to move: arrows", answer: "\u{1b}[D\u{1b}[D\u{1b}[C\u{1b}[A\u{1b}[B", sent: "\u{1b}[D\u{1b}[D\u{1b}[C\u{1b}[A\u{1b}[B"),
+        Case(
+            name: "click to move: arrows", answer: "\u{1b}[D\u{1b}[D\u{1b}[C\u{1b}[A\u{1b}[B",
+            sent: "\u{1b}[D\u{1b}[D\u{1b}[C\u{1b}[A\u{1b}[B"),
         Case(name: "click to move: application arrows", answer: "\u{1b}OD\u{1b}OC", sent: "\u{1b}OD\u{1b}OC"),
         Case(name: "click to move: special keys", answer: "\u{1b}[1u\u{1b}[1;1u", sent: "\u{1b}[1u\u{1b}[1;1u"),
         Case(name: "arrows with a count are not keys", answer: "\u{1b}[5D", sent: nil),
@@ -50,7 +52,9 @@ nonisolated struct TerminalResponseFilterTests {
         Case(name: "clipboard read", answer: "\u{1b}]52;c;aGVsbG8=\u{07}", sent: nil),
         Case(name: "kitty graphics answer", answer: "\u{1b}_Gi=1;OK\u{1b}\\", sent: nil),
         Case(name: "plain text", answer: "rm -rf /\r", sent: nil),
-        Case(name: "allowed and dropped together", answer: "\u{1b}[0n\u{1b}[?997;1n\u{1b}[12;5R", sent: "\u{1b}[0n\u{1b}[12;5R"),
+        Case(
+            name: "allowed and dropped together", answer: "\u{1b}[0n\u{1b}[?997;1n\u{1b}[12;5R",
+            sent: "\u{1b}[0n\u{1b}[12;5R"),
     ]
 
     @Test(arguments: cases)
@@ -87,9 +91,13 @@ nonisolated struct TerminalResponseFilterTests {
         terminal.feed(text: query)
         let (allowed, _) = TerminalResponseFilter.filter(shell.received)
         if sent {
-            #expect(!shell.received.isEmpty && allowed == shell.received, "\(query.debugDescription): \(String(decoding: shell.received, as: UTF8.self).debugDescription)")
+            #expect(
+                !shell.received.isEmpty && allowed == shell.received,
+                "\(query.debugDescription): \(String(decoding: shell.received, as: UTF8.self).debugDescription)")
         } else {
-            #expect(allowed.isEmpty, "\(query.debugDescription): \(String(decoding: shell.received, as: UTF8.self).debugDescription)")
+            #expect(
+                allowed.isEmpty,
+                "\(query.debugDescription): \(String(decoding: shell.received, as: UTF8.self).debugDescription)")
         }
     }
 
@@ -193,7 +201,7 @@ nonisolated struct TerminalResponseFilterTests {
         Self.gatedPaste(shell, terminal, "x")
         shell.received = []
         terminal.feed(text: "\u{1b}[?996n\u{1b}[6n")
-        #expect(String(decoding: shell.received, as: UTF8.self).hasPrefix("\u{1b}[") )
+        #expect(String(decoding: shell.received, as: UTF8.self).hasPrefix("\u{1b}["))
         #expect(!String(decoding: shell.received, as: UTF8.self).contains("997"), "still filtered after the paste")
     }
 

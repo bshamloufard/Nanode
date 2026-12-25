@@ -12,7 +12,8 @@ import Testing
 
 extension Harness {
     func requests(_ suffix: String, method: String = "GET") -> Int {
-        server.httpTransport.requests.filter { $0.httpMethod == method && ($0.url?.path.hasSuffix(suffix) ?? false) }.count
+        server.httpTransport.requests.filter { $0.httpMethod == method && ($0.url?.path.hasSuffix(suffix) ?? false) }
+            .count
     }
 
     /// Move the clock `steps` times by `step`, letting the engine run between.

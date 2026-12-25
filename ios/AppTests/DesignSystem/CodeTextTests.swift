@@ -7,7 +7,9 @@ import UIKit
 @MainActor
 @Suite struct CodeTextTests {
     @Test func everyColourIsWhatItsKindSays() {
-        for kind in SyntaxKind.allCases { #expect(CodePalette.ink(kind) == UIColor(CodePalette.color(kind)), "\(kind)") }
+        for kind in SyntaxKind.allCases {
+            #expect(CodePalette.ink(kind) == UIColor(CodePalette.color(kind)), "\(kind)")
+        }
         for tone in CodeTone.allCases {
             #expect(CodePalette.ink(tone) == UIColor(tone.foreground), "\(tone)")
             #expect(CodePalette.sign(tone) == tone.sign.map { UIColor($0) }, "\(tone)")
@@ -70,7 +72,9 @@ import UIKit
                 last = document
                 for view in [grown, whole] {
                     view.textContainerInset = metrics.inset(document)
-                    if view === grown { view.show(document, metrics: metrics) } else {
+                    if view === grown {
+                        view.show(document, metrics: metrics)
+                    } else {
                         // As it was: all of it, each time.
                         (view.layoutManager as? CodeLayoutManager)?.document = document
                         view.attributedText = metrics.attributed(document)
@@ -79,13 +83,18 @@ import UIKit
                     view.layoutManager.ensureLayout(for: view.textContainer)
                 }
                 #expect(grown.textStorage.isEqual(to: whole.textStorage), "\(step)")
-                let used = (grown.layoutManager.usedRect(for: grown.textContainer), whole.layoutManager.usedRect(for: whole.textContainer))
+                let used = (
+                    grown.layoutManager.usedRect(for: grown.textContainer),
+                    whole.layoutManager.usedRect(for: whole.textContainer)
+                )
                 // With no text at all, which no page shows, nothing is drawn
                 // and only the indent of what might be typed can differ.
                 #expect(document.text.isEmpty ? used.0.size == used.1.size : used.0 == used.1, "\(step)")
                 // The empty line at the end, where there is one.
                 if document.text.hasSuffix("\n") {
-                    #expect(grown.layoutManager.extraLineFragmentUsedRect == whole.layoutManager.extraLineFragmentUsedRect, "\(step)")
+                    #expect(
+                        grown.layoutManager.extraLineFragmentUsedRect == whole.layoutManager.extraLineFragmentUsedRect,
+                        "\(step)")
                 }
                 grown.scrollToEnd()
                 whole.scrollToEnd()
@@ -99,7 +108,9 @@ import UIKit
     private func picture(_ view: UIView) -> Data? {
         let format = UIGraphicsImageRendererFormat()
         (format.scale, format.preferredRange) = (2, .standard)
-        return UIGraphicsImageRenderer(bounds: view.bounds, format: format).image { view.layer.render(in: $0.cgContext) }.pngData()
+        return UIGraphicsImageRenderer(bounds: view.bounds, format: format).image {
+            view.layer.render(in: $0.cgContext)
+        }.pngData()
     }
 
     /// Who reads further up stays there, and so does what they selected.

@@ -38,7 +38,9 @@ struct StatusMarkGallery: View {
 
     private var turns: some View {
         TimelineView(.periodic(from: .now, by: 3)) { context in
-            let run: [StatusMarkState] = [.sleep, .boot, .think, .read, .write, .test, .ask, .ship, .done, .rest, .work, .fail]
+            let run: [StatusMarkState] = [
+                .sleep, .boot, .think, .read, .write, .test, .ask, .ship, .done, .rest, .work, .fail,
+            ]
             let state = run[Int(context.date.timeIntervalSinceReferenceDate / 3) % run.count]
             VStack(spacing: Spacing.xl) {
                 StatusMark(state: state, size: .header)

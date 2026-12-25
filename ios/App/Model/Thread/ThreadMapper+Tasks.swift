@@ -38,7 +38,8 @@ nonisolated extension ThreadMapper {
             switch entry.kind {
             case .item(let item):
                 guard case .agentMessage = item.item.detail, item.state == .completed,
-                      let completed = item.completedAt else { return nil }
+                    let completed = item.completedAt
+                else { return nil }
                 return TurnWait(tasks: awaited, from: completed.date.addingTimeInterval(settleTime))
             case .userMessage(_, let fate), .trigger(_, let fate):
                 // Waiting for the agent, or dropped: the model has not run on it.
@@ -95,7 +96,8 @@ nonisolated extension ThreadMapper {
         if now < wait.from { return wait.from }
         let first = wait.tasks[0]
         guard let sample = input.taskSamples[first.id], sample.lastLine == nil, first.info.outputBytes > 0,
-              let quiet = sample.quietSince else { return nil }
+            let quiet = sample.quietSince
+        else { return nil }
         let elapsed = now.timeIntervalSince(quiet)
         let step: TimeInterval = elapsed < 3600 ? 60 : 3600
         return quiet.addingTimeInterval(max(quietAfter, ((elapsed / step).rounded(.down) + 1) * step))
@@ -105,7 +107,8 @@ nonisolated extension ThreadMapper {
     static func tasks(_ input: ThreadInputs) -> TasksState {
         // The routes answer only an active thread and never wake one: the
         // tasks of a thread that is not active are frozen with its machine.
-        let reach: TaskReach = input.thread?.state != .active
+        let reach: TaskReach =
+            input.thread?.state != .active
             ? .asleep : (input.connection == .offline ? .offline : .live)
         // A paused machine keeps its tasks frozen. One that was shut down
         // took them with it: they are reported lost when the thread next

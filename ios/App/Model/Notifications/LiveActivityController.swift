@@ -59,9 +59,13 @@ final class LiveActivityController {
         // One that is over may still be on the Lock Screen.
         for activity in Shown.activities { end(activity) }
         let now = Timestamp.now()
-        let news = LiveNews(n: 0, at: now, threads: [
-            LiveThread(id: thread, title: String(title.split(whereSeparator: \.isNewline).first ?? ""), phase: .starting, since: now),
-        ])
+        let news = LiveNews(
+            n: 0, at: now,
+            threads: [
+                LiveThread(
+                    id: thread, title: String(title.split(whereSeparator: \.isNewline).first ?? ""), phase: .starting,
+                    since: now)
+            ])
         // Without one the app works as before: the activity is a convenience.
         guard let activity = try? show(news) else { return }
         watch(activity)
@@ -88,7 +92,9 @@ final class LiveActivityController {
     private func watch(_ activity: Shown) {
         guard watching[activity.id] == nil else { return }
         watching[activity.id] = Task { [weak self] in
-            let tokens = Task { for await token in activity.pushTokenUpdates { await self?.register(token, for: activity) } }
+            let tokens = Task {
+                for await token in activity.pushTokenUpdates { await self?.register(token, for: activity) }
+            }
             let news = Task { for await _ in activity.contentUpdates { self?.takeDownIfSeen() } }
             for await state in activity.activityStateUpdates where state == .dismissed || state == .ended { break }
             tokens.cancel()
@@ -127,7 +133,8 @@ final class LiveActivityController {
         guard UIApplication.shared.applicationState == .active else { return }
         for activity in running {
             guard let news = LiveSeal.open(activity.content.state.sealed, with: activity.attributes.key),
-                  news.threads.allSatisfy({ $0.phase == .ended }) else { continue }
+                news.threads.allSatisfy({ $0.phase == .ended })
+            else { continue }
             end(activity)
         }
     }
@@ -135,7 +142,9 @@ final class LiveActivityController {
     private func end(_ activity: Shown) {
         let id = activity.id
         Task { @concurrent in
-            for activity in Shown.activities where activity.id == id { await activity.end(nil, dismissalPolicy: .immediate) }
+            for activity in Shown.activities where activity.id == id {
+                await activity.end(nil, dismissalPolicy: .immediate)
+            }
         }
     }
 

@@ -48,8 +48,9 @@ struct ThreadWordsTests {
             #expect(shown == anew, comment, sourceLocation: location)
             // The rows are laid out from what was drawn, and grow in place.
             let rows = TimelineLayout.rows(drawn.entries, status: drawn.status)
-            #expect(rows.map { $0.with(words) } == TimelineLayout.rows(anew.entries, status: anew.status),
-                    comment, sourceLocation: location)
+            #expect(
+                rows.map { $0.with(words) } == TimelineLayout.rows(anew.entries, status: anew.status),
+                comment, sourceLocation: location)
         }
     }
 
@@ -90,7 +91,8 @@ struct ThreadWordsTests {
         var shown = Shown()
         shown.take(.eventsAppended(threadID: Log.threadID, events: log.events))
         for (id, kind, text) in [
-            ("c1", DeltaKind.toolOutput, "1 passed"), ("t1", .reasoning, "Hm"), ("c2", .toolOutput, "a\nb"), ("c1", .toolOutput, ""),
+            ("c1", DeltaKind.toolOutput, "1 passed"), ("t1", .reasoning, "Hm"), ("c2", .toolOutput, "a\nb"),
+            ("c1", .toolOutput, ""),
             // Not a kind of text that a call has, and so never shown.
             ("c1", .reasoning, "Hm"),
         ] {
@@ -103,8 +105,10 @@ struct ThreadWordsTests {
     /// A push can be told before the call that made it is over, and then a
     /// run's sentence holds a call that still prints.
     @Test func aFoldedRunSaysNothingOfWhatIsBeingPrinted() {
-        for action: StepAction in [.shell(command: "git push", note: nil), .shell(command: "npm test", note: nil),
-                                   .search(pattern: "a", path: nil)] {
+        for action: StepAction in [
+            .shell(command: "git push", note: nil), .shell(command: "npm test", note: nil),
+            .search(pattern: "a", path: nil),
+        ] {
             let step = StepState(id: "c1", action: action, status: .running)
             let printing = step.with(["c1": "Tests  2 failed (2)"])
             #expect(printing.output != nil)
@@ -133,7 +137,8 @@ struct ThreadWordsTests {
             func begin(_ call: Log.Call) throws {
                 try log.begin(call)
                 let (now, ok) = (log, dice.chance(4, of: 5))
-                going.append((id, .toolOutput, "", { now.item(call, status: ok ? .ok : .error, output: $0, durationMs: 200) }))
+                going.append(
+                    (id, .toolOutput, "", { now.item(call, status: ok ? .ok : .error, output: $0, durationMs: 200) }))
                 if call.channel == .agent { helpers.append(id) }
             }
             if !inTurn {
@@ -147,20 +152,28 @@ struct ThreadWordsTests {
             case 2:
                 try log.add(.itemStarted(Item(id: id, title: "Thinking", detail: .reasoning(text: ""))))
                 going.append((id, .reasoning, "", { Item(id: id, title: "Thinking", detail: .reasoning(text: $0)) }))
-            case 3: try begin(.shell(id, "npm test", agent: dice.chance(1, of: 2) ? helpers.randomElement(using: &dice) : nil))
+            case 3:
+                try begin(
+                    .shell(id, "npm test", agent: dice.chance(1, of: 2) ? helpers.randomElement(using: &dice) : nil))
             case 4: try begin(.edit(id, "a.ts", from: "a", to: "b"))
             case 5: try begin(.shell(id, "git push"))
             case 6: try begin(.subagent(id, title: "Helper", prompt: "p"))
             case 7:
-                try log.add(.gitPushed(GitPushed(
-                    repo: "acme/web", ref: "refs/heads/fix", oldSHA: String(repeating: "a", count: 40),
-                    newSHA: String(repeating: "b", count: 40))))
+                try log.add(
+                    .gitPushed(
+                        GitPushed(
+                            repo: "acme/web", ref: "refs/heads/fix", oldSHA: String(repeating: "a", count: 40),
+                            newSHA: String(repeating: "b", count: 40))))
             case 8:
-                try log.add(.approvalRequested(ApprovalRequested(
-                    approvalID: .random(), kind: .spend, summary: "Spend?", itemID: going.last?.id)))
+                try log.add(
+                    .approvalRequested(
+                        ApprovalRequested(
+                            approvalID: .random(), kind: .spend, summary: "Spend?", itemID: going.last?.id)))
             case 9:
                 // A task known to be a step's once the step is long there.
-                guard let item = going.last(where: { $0.kind == .toolOutput })?.id, !tied.contains(item) else { continue }
+                guard let item = going.last(where: { $0.kind == .toolOutput })?.id, !tied.contains(item) else {
+                    continue
+                }
                 tied.append(item)
                 shown.tasks.append(Log.task("task-\(item)", item: item))
                 shown.draw()
@@ -176,10 +189,14 @@ struct ThreadWordsTests {
                 var texts: [StreamingText] = []
                 for _ in 0...dice.roll(3) where !going.isEmpty {
                     let i = dice.roll(going.count)
-                    going[i].text = dice.chance(1, of: 12) ? "" : going[i].text + ["word ", "**", "line\n"][dice.roll(3)]
+                    going[i].text =
+                        dice.chance(1, of: 12) ? "" : going[i].text + ["word ", "**", "line\n"][dice.roll(3)]
                     texts.append(StreamingText(itemID: going[i].id, kind: going[i].kind, text: going[i].text, base: 0))
                 }
-                if dice.chance(1, of: 10) { texts.append(StreamingText(itemID: "i\(dice.roll(step + 2))", kind: .toolOutput, text: "late", base: 0)) }
+                if dice.chance(1, of: 10) {
+                    texts.append(
+                        StreamingText(itemID: "i\(dice.roll(step + 2))", kind: .toolOutput, text: "late", base: 0))
+                }
                 shown.take(.streamingTexts(threadID: Log.threadID, texts))
                 shown.check("words at step \(step)")
                 continue

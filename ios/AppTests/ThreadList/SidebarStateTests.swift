@@ -11,14 +11,17 @@ struct SidebarStateTests {
 
     private func sidebar() -> SidebarState {
         let now = ThreadLogBuilder.start
-        let rows = ThreadMapper.rows([
-            ThreadLogBuilder.thread(running, title: "Run tests", activeAt: now.addingTimeInterval(-30)),
-            ThreadLogBuilder.thread(failure, title: "Build", state: .failed, activeAt: now.addingTimeInterval(-20)),
-            ThreadLogBuilder.thread(approval, title: "Deploy"),
-            ThreadLogBuilder.thread(paused, title: "Review tests", state: .warm, activeAt: now.addingTimeInterval(-10))
-        ], needsDecision: [approval.rawValue], now: now)
-        return SidebarState(rows: rows, selectedID: nil, accountName: "", spendText: "",
-                            budgetFraction: nil, connection: .live)
+        let rows = ThreadMapper.rows(
+            [
+                ThreadLogBuilder.thread(running, title: "Run tests", activeAt: now.addingTimeInterval(-30)),
+                ThreadLogBuilder.thread(failure, title: "Build", state: .failed, activeAt: now.addingTimeInterval(-20)),
+                ThreadLogBuilder.thread(approval, title: "Deploy"),
+                ThreadLogBuilder.thread(
+                    paused, title: "Review tests", state: .warm, activeAt: now.addingTimeInterval(-10)),
+            ], needsDecision: [approval.rawValue], now: now)
+        return SidebarState(
+            rows: rows, selectedID: nil, accountName: "", spendText: "",
+            budgetFraction: nil, connection: .live)
     }
 
     @Test func approvalsAndFailuresComeBeforeChatsInActivityOrder() {

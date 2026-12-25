@@ -48,7 +48,8 @@ nonisolated struct LinePose: Equatable, Sendable {
         if n <= 0 { return self }
         // The same direction can be reached by turning either way: take the
         // shorter.
-        let turns = (zip(angles, other.angles).reduce(0) { $0 + $1.1 - $1.0 } / Double(Self.joints) / (2 * .pi)).rounded()
+        let turns = (zip(angles, other.angles).reduce(0) { $0 + $1.1 - $1.0 } / Double(Self.joints) / (2 * .pi))
+            .rounded()
         var bent = angles, mean = 0.0
         for i in 0..<Self.joints {
             let k = f(n - move.lag * move.from.wait(Double(i) / Double(Self.joints - 1)))
@@ -193,7 +194,8 @@ nonisolated struct LineDrawing: Equatable, Sendable {
         if dot.isShut {
             let half = width * 0.56
             stroke.move(to: CGPoint(x: at.x - half, y: at.y - width * 0.1))
-            stroke.addQuadCurve(to: CGPoint(x: at.x + half, y: at.y - width * 0.1), control: CGPoint(x: at.x, y: at.y + width * 0.3))
+            stroke.addQuadCurve(
+                to: CGPoint(x: at.x + half, y: at.y - width * 0.1), control: CGPoint(x: at.x, y: at.y + width * 0.3))
             thick = width * 0.5
         } else {
             let dx = dot.x - (last?.x ?? dot.x), dy = dot.y - (last?.y ?? dot.y), way = hypot(dx, dy)
@@ -235,7 +237,8 @@ private nonisolated struct SVGPath {
             case "V": points.append(CGPoint(x: from.x, y: n[0]))
             case "C", "S":
                 let isSmooth = command == "S", k = isSmooth ? 0 : 2
-                let first = isSmooth ? CGPoint(x: 2 * from.x - control.x, y: 2 * from.y - control.y) : CGPoint(x: n[0], y: n[1])
+                let first =
+                    isSmooth ? CGPoint(x: 2 * from.x - control.x, y: 2 * from.y - control.y) : CGPoint(x: n[0], y: n[1])
                 control = CGPoint(x: n[k], y: n[k + 1])
                 curve(from, first, control, CGPoint(x: n[k + 2], y: n[k + 3]))
             default: points.append(CGPoint(x: n[0], y: n[1]))
@@ -247,7 +250,8 @@ private nonisolated struct SVGPath {
         for i in 1...40 {
             let t = Double(i) / 40, u = 1 - t
             let ka = u * u * u, kb = 3 * u * u * t, kc = 3 * u * t * t, kd = t * t * t
-            points.append(CGPoint(x: ka * a.x + kb * b.x + kc * c.x + kd * d.x, y: ka * a.y + kb * b.y + kc * c.y + kd * d.y))
+            points.append(
+                CGPoint(x: ka * a.x + kb * b.x + kc * c.x + kd * d.x, y: ka * a.y + kb * b.y + kc * c.y + kd * d.y))
         }
     }
 
@@ -263,7 +267,9 @@ private nonisolated struct SVGPath {
                 piece += 1
             }
             let t = pieces[piece] > 0 ? min(1, (at - before) / pieces[piece]) : 0
-            even.append(CGPoint(x: mix(points[piece].x, points[piece + 1].x, t), y: mix(points[piece].y, points[piece + 1].y, t)))
+            even.append(
+                CGPoint(
+                    x: mix(points[piece].x, points[piece + 1].x, t), y: mix(points[piece].y, points[piece + 1].y, t)))
         }
         return (even, length)
     }

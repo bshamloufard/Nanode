@@ -15,7 +15,8 @@ private func edit(_ path: String, _ old: String, _ new: String) -> StepAction {
 struct StepEvidenceTests {
     @Test func everyEditOfOneFileIsOneDiff() {
         let all = StepEvidence.all(of: [part(edit("a.ts", "1", "2")), part(edit("a.ts", "3", "4"))])
-        #expect(all == [.diff(path: "a.ts", changes: [TextChange(old: "1", new: "2"), TextChange(old: "3", new: "4")])])
+        #expect(
+            all == [.diff(path: "a.ts", changes: [TextChange(old: "1", new: "2"), TextChange(old: "3", new: "4")])])
         let two = StepEvidence.all(of: [part(edit("a.ts", "1", "2")), part(edit("b.ts", "3", "4"))])
         #expect(two.count == 2)
     }
@@ -33,8 +34,9 @@ struct StepEvidenceTests {
     }
 
     @Test func aCommandIsWhatWasTypedAndWhatItPrinted() {
-        #expect(StepEvidence(part(.shell(command: "ls", note: "List files"), output: "a.ts"))
-            == .run(command: "ls", note: "List files", output: "a.ts"))
+        #expect(
+            StepEvidence(part(.shell(command: "ls", note: "List files"), output: "a.ts"))
+                == .run(command: "ls", note: "List files", output: "a.ts"))
     }
 }
 

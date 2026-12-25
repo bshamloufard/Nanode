@@ -324,9 +324,9 @@ struct CompactTrailing: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             }
-        .type(.callout, weight: .semibold)
-        .foregroundStyle(Palette.text)
-        .dynamicTypeSize(...DynamicTypeSize.large)
+            .type(.callout, weight: .semibold)
+            .foregroundStyle(Palette.text)
+            .dynamicTypeSize(...DynamicTypeSize.large)
     }
 }
 

@@ -35,7 +35,8 @@ struct CodeMetrics {
         advance = ("0" as NSString).size(withAttributes: [.font: font]).width
         baselineLift = ((lineHeight - font.lineHeight) / 2).rounded()
         numberAttributes = [
-            .font: look == .page ? font : font.withSize(font.pointSize - 1), .foregroundColor: UIColor(Palette.textFaint),
+            .font: look == .page ? font : font.withSize(font.pointSize - 1),
+            .foregroundColor: UIColor(Palette.textFaint),
         ]
         digit = ("0" as NSString).size(withAttributes: numberAttributes).width
     }
@@ -80,7 +81,8 @@ struct CodeMetrics {
     func counts(_ heading: CodeHeading) -> NSAttributedString? {
         guard heading.added + heading.removed > 0 else { return nil }
         func count(_ text: String, _ color: Color) -> NSAttributedString {
-            NSAttributedString(string: text, attributes: [.font: plain(13, .regular), .foregroundColor: UIColor(color)])
+            NSAttributedString(
+                string: text, attributes: [.font: plain(13, .regular), .foregroundColor: UIColor(color)])
         }
         let out = NSMutableAttributedString(attributedString: count("+\(heading.added) ", Tone.done.color))
         out.append(count("−\(heading.removed)", Tone.failed.color))
@@ -88,7 +90,8 @@ struct CodeMetrics {
     }
 
     /// The name's line is higher, and clear of the numbers and the signs.
-    private func addHeading(_ heading: CodeHeading, at location: Int, numbered: Bool, to out: NSMutableAttributedString) {
+    private func addHeading(_ heading: CodeHeading, at location: Int, numbered: Bool, to out: NSMutableAttributedString)
+    {
         let line = NSRange(location: location, length: heading.text.utf16.count)
         let style = NSMutableParagraphStyle()
         (style.minimumLineHeight, style.maximumLineHeight) = (nameFont.lineHeight + 14, nameFont.lineHeight + 14)
@@ -97,22 +100,26 @@ struct CodeMetrics {
         // Its end is for the counts.
         style.tailIndent = -84
         style.lineBreakMode = .byTruncatingTail
-        out.addAttributes([
-            .font: plain(12, .regular), .foregroundColor: UIColor(Palette.textTertiary), .paragraphStyle: style,
-            .baselineOffset: Self.headingLift,
-        ], range: line)
-        out.addAttributes([.font: nameFont, .foregroundColor: UIColor(Palette.text)],
-                          range: NSRange(location: location, length: heading.name.utf16.count))
+        out.addAttributes(
+            [
+                .font: plain(12, .regular), .foregroundColor: UIColor(Palette.textTertiary), .paragraphStyle: style,
+                .baselineOffset: Self.headingLift,
+            ], range: line)
+        out.addAttributes(
+            [.font: nameFont, .foregroundColor: UIColor(Palette.text)],
+            range: NSRange(location: location, length: heading.name.utf16.count))
     }
 
     /// A document as it is drawn, from its line `first` on.
     func attributed(_ document: CodeDocument, from first: Int = 0) -> NSAttributedString {
         let start = document.lineStarts[first]
-        let out = NSMutableAttributedString(string: start == 0 ? document.text : (document.text as NSString).substring(from: start), attributes: [
-            .font: font,
-            .foregroundColor: UIColor(CodePalette.plain),
-            .baselineOffset: baselineLift,
-        ])
+        let out = NSMutableAttributedString(
+            string: start == 0 ? document.text : (document.text as NSString).substring(from: start),
+            attributes: [
+                .font: font,
+                .foregroundColor: UIColor(CodePalette.plain),
+                .baselineOffset: baselineLift,
+            ])
         let length = start + out.length
         /// The place in `out` of what is between two places in the document.
         func place(_ from: Int, _ to: Int) -> NSRange { NSRange(location: from - start, length: to - from) }
@@ -141,14 +148,20 @@ struct CodeMetrics {
             let isLast = line == document.lineCount - 1
             let printed = isPrinted && document.tone(ofLine: runStart) == .output
             if !isLast, document.indents[line + 1] == document.indents[runStart],
-               !isPrinted || (document.tone(ofLine: line + 1) == .output) == printed { continue }
+                !isPrinted || (document.tone(ofLine: line + 1) == .output) == printed
+            {
+                continue
+            }
             let from = document.lineStarts[runStart]
             let to = isLast ? length : document.lineStarts[line + 1]
-            out.addAttribute(.paragraphStyle, value: style(document.indents[runStart], printed: printed), range: place(from, to))
+            out.addAttribute(
+                .paragraphStyle, value: style(document.indents[runStart], printed: printed), range: place(from, to))
             runStart = line + 1
         }
         for span in document.spans where span.location >= start && span.location + span.length <= length {
-            out.addAttribute(.foregroundColor, value: CodePalette.ink(span.kind), range: place(span.location, span.location + span.length))
+            out.addAttribute(
+                .foregroundColor, value: CodePalette.ink(span.kind),
+                range: place(span.location, span.location + span.length))
         }
         if !document.tones.isEmpty {
             for line in first..<max(first, document.tones.count) where document.tones[line] != .plain {
@@ -164,8 +177,13 @@ struct CodeMetrics {
                 if let sign = CodePalette.sign(tone) { out.addAttribute(.foregroundColor, value: sign, range: mark) }
             }
         }
-        for ink in document.inks where ink.location >= start && ink.location + ink.length <= length && CodePalette.ansi.indices.contains(ink.color) {
-            out.addAttribute(.foregroundColor, value: CodePalette.ansi[ink.color], range: place(ink.location, ink.location + ink.length))
+        for ink in document.inks
+        where ink.location >= start && ink.location + ink.length <= length
+            && CodePalette.ansi.indices.contains(ink.color)
+        {
+            out.addAttribute(
+                .foregroundColor, value: CodePalette.ansi[ink.color],
+                range: place(ink.location, ink.location + ink.length))
         }
         for (line, heading) in document.headings where line >= first {
             addHeading(heading, at: document.lineStarts[line] - start, numbered: document.numbered, to: out)

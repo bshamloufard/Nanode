@@ -24,10 +24,14 @@ nonisolated enum ThoughtWords {
         var starts = [line.startIndex]
         var previous: Character = " "
         for i in line.indices {
-            if line[i] == " ", previous == "." || previous == "?" || previous == "!" { starts.append(line.index(after: i)) }
+            if line[i] == " ", previous == "." || previous == "?" || previous == "!" {
+                starts.append(line.index(after: i))
+            }
             previous = line[i]
         }
-        guard let start = starts.last(where: { line.distance(from: $0, to: line.endIndex) > 12 }) ?? starts.first else { return line }
+        guard let start = starts.last(where: { line.distance(from: $0, to: line.endIndex) > 12 }) ?? starts.first else {
+            return line
+        }
         return String(line[start...])
     }
 }

@@ -29,9 +29,11 @@ struct Unfold<Content: View>: View {
             // The page is one flat colour, so its edge can be drawn over
             // the words. A mask would have them drawn twice.
             if share > 0, share < 1 {
-                LinearGradient(colors: [Palette.background.opacity(0), Palette.background], startPoint: .top, endPoint: .bottom)
-                    .frame(height: Self.edge * min(1, 4 * (1 - share)))
-                    .allowsHitTesting(false)
+                LinearGradient(
+                    colors: [Palette.background.opacity(0), Palette.background], startPoint: .top, endPoint: .bottom
+                )
+                .frame(height: Self.edge * min(1, 4 * (1 - share)))
+                .allowsHitTesting(false)
             }
         }
         .clipShape(Shown(isWhole: share >= 1))
@@ -43,7 +45,9 @@ struct Unfold<Content: View>: View {
 private nonisolated struct Shown: Shape {
     let isWhole: Bool
 
-    func path(in rect: CGRect) -> Path { Path(isWhole ? rect.insetBy(dx: -100, dy: -100) : rect.insetBy(dx: -100, dy: 0)) }
+    func path(in rect: CGRect) -> Path {
+        Path(isWhole ? rect.insetBy(dx: -100, dy: -100) : rect.insetBy(dx: -100, dy: 0))
+    }
 }
 
 private struct UnfoldLayout: SwiftUI.Layout {

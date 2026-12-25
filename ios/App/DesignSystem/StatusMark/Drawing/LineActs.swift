@@ -123,22 +123,35 @@ nonisolated extension LinePose {
     fileprivate static let taut = LinePose("M-46 15H46")
     fileprivate static let slack = LinePose("M-46 5C-30 21 -12 26 4 25C20 24 34 17 46 4")
     fileprivate static let breath = LinePose("M-46 5C-30 17 -12 21.6 4 20.6C20 19.8 34 14 46 4")
-    fileprivate static let book = LinePose("M0 -2C-9 -8.4 -26 -9 -39 -4.5L-41 22.5C-25 17.5 -9 19 0 26V-2C9 -8.4 26 -9 39 -4.5L41 22.5C25 17.5 9 19 0 26")
-    fileprivate static let slump = LinePose("M-49 21C-41 22.6 -35 24 -28 23.6C-21 23 -20 12 -14 12.6C-8 13.4 -11 25.6 -3 26.4C4 27 5 17 11.6 18C18 19 14 27.4 23 27C32 26.6 40 25.4 48 25.8")
-    fileprivate static let button = LinePose("M0 -25H15C22 -25 25 -22 25 -15V15C25 22 22 25 15 25H-15C-22 25 -25 22 -25 15V-15C-25 -22 -22 -25 -15 -25H0")
-    fileprivate static let screen = LinePose("M-15 35H0V26H-34C-40 26 -42 24 -42 18V-19C-42 -25 -40 -27 -34 -27H34C40 -27 42 -25 42 -19V18C42 24 40 26 34 26H0V35H15")
+    fileprivate static let book = LinePose(
+        "M0 -2C-9 -8.4 -26 -9 -39 -4.5L-41 22.5C-25 17.5 -9 19 0 26V-2C9 -8.4 26 -9 39 -4.5L41 22.5C25 17.5 9 19 0 26")
+    fileprivate static let slump = LinePose(
+        "M-49 21C-41 22.6 -35 24 -28 23.6C-21 23 -20 12 -14 12.6C-8 13.4 -11 25.6 -3 26.4C4 27 5 17 11.6 18C18 19 14 27.4 23 27C32 26.6 40 25.4 48 25.8"
+    )
+    fileprivate static let button = LinePose(
+        "M0 -25H15C22 -25 25 -22 25 -15V15C25 22 22 25 15 25H-15C-22 25 -25 22 -25 15V-15C-25 -22 -22 -25 -15 -25H0")
+    fileprivate static let screen = LinePose(
+        "M-15 35H0V26H-34C-40 26 -42 24 -42 18V-19C-42 -25 -40 -27 -34 -27H34C40 -27 42 -25 42 -19V18C42 24 40 26 34 26H0V35H15"
+    )
     /// Handwriting: a row of i's that is written along.
-    fileprivate static let script = LinePose("M-50 16.5C-43 17 -40 8 -37 -2C-40 8 -40.5 17.6 -34.5 17.6C-26 17.6 -19 8 -16 -2C-19 8 -19.5 17.6 -13.5 17.6C-5 17.6 2 8 5 -2C2 8 1.5 17.6 7.5 17.6C16 17.6 23 8 26 -2C23 8 22.5 17.6 28.5 17.6C38 17.6 46 15 51 10")
-    fileprivate static let tangle = LinePose("M-46 16C-34 16 -18 18 -4 14C12 9 18 -8 6 -14C-8 -20 -24 -6 -18 8C-12 22 16 22 22 6C27 -9 6 -19 -7 -9C-20 1 -12 17 2 17C18 17 30 16 46 16")
+    fileprivate static let script = LinePose(
+        "M-50 16.5C-43 17 -40 8 -37 -2C-40 8 -40.5 17.6 -34.5 17.6C-26 17.6 -19 8 -16 -2C-19 8 -19.5 17.6 -13.5 17.6C-5 17.6 2 8 5 -2C2 8 1.5 17.6 7.5 17.6C16 17.6 23 8 26 -2C23 8 22.5 17.6 28.5 17.6C38 17.6 46 15 51 10"
+    )
+    fileprivate static let tangle = LinePose(
+        "M-46 16C-34 16 -18 18 -4 14C12 9 18 -8 6 -14C-8 -20 -24 -6 -18 8C-12 22 16 22 22 6C27 -9 6 -19 -7 -9C-20 1 -12 17 2 17C18 17 30 16 46 16"
+    )
     fileprivate static let wave = LinePose("M-46 17C-30 12 -14 22 2 16C18 10 32 20 46 15")
-    fileprivate static let cups = LinePose("M-52 -2C-48 18 -26 18 -20 2C-18 -3 -16 -3 -14 2C-9 18 9 18 14 2C16 -3 18 -3 20 2C26 18 48 18 52 -2")
+    fileprivate static let cups = LinePose(
+        "M-52 -2C-48 18 -26 18 -20 2C-18 -3 -16 -3 -14 2C-9 18 9 18 14 2C16 -3 18 -3 20 2C26 18 48 18 52 -2")
     fileprivate static let parted = LinePose("M-44 14C-30 13 -14 17 0 24C14 17 30 13 44 14")
 
     /// The book with a page on its way over.
     fileprivate static func leaf(_ x: Double, _ y: Double) -> LinePose {
-        LinePose("M0 -2C-9 -8.4 -26 -9 -39 -4.5L-41 22.5C-25 17.5 -9 19 0 26V-2"
-            + "C\(x * 0.3) \(-2 + y * 0.55) \(x * 0.72) \(-5 + y * 0.9) \(x) \(-4.5 + y)L\(x * 1.04) \(22 + y)"
-            + "C\(x * 0.7) \(18 + y * 0.8) \(x * 0.3) \(20 + y * 0.4) 0 26V-2C9 -8.4 26 -9 39 -4.5L41 22.5C25 17.5 9 19 0 26")
+        LinePose(
+            "M0 -2C-9 -8.4 -26 -9 -39 -4.5L-41 22.5C-25 17.5 -9 19 0 26V-2"
+                + "C\(x * 0.3) \(-2 + y * 0.55) \(x * 0.72) \(-5 + y * 0.9) \(x) \(-4.5 + y)L\(x * 1.04) \(22 + y)"
+                + "C\(x * 0.7) \(18 + y * 0.8) \(x * 0.3) \(20 + y * 0.4) 0 26V-2C9 -8.4 26 -9 39 -4.5L41 22.5C25 17.5 9 19 0 26"
+        )
     }
 
     /// A magnifying glass.
@@ -147,9 +160,11 @@ nonisolated extension LinePose {
         func q(_ a: Double, _ b: Double) -> String {
             "\(x + k * (a * cos(tilt) - b * sin(tilt))) \(y + k * (a * sin(tilt) + b * cos(tilt)))"
         }
-        return LinePose("M\(q(-3, -23.4))C\(q(11, -24)) \(q(23, -13)) \(q(23.4, 0))C\(q(23.6, 13)) \(q(13, 23)) \(q(0, 23.2))"
-            + "C\(q(-13, 23.4)) \(q(-23.6, 13)) \(q(-23.4, 0))C\(q(-23.2, -13)) \(q(-12, -23.6)) \(q(-1, -23.4))"
-            + "C\(q(12, -23.4)) \(q(23.4, -12)) \(q(23.4, 0))C\(q(23.4, 6.6)) \(q(21, 12)) \(q(17, 16.4))L\(q(17 + 19 / k, 16.4 + 19 / k))")
+        return LinePose(
+            "M\(q(-3, -23.4))C\(q(11, -24)) \(q(23, -13)) \(q(23.4, 0))C\(q(23.6, 13)) \(q(13, 23)) \(q(0, 23.2))"
+                + "C\(q(-13, 23.4)) \(q(-23.6, 13)) \(q(-23.4, 0))C\(q(-23.2, -13)) \(q(-12, -23.6)) \(q(-1, -23.4))"
+                + "C\(q(12, -23.4)) \(q(23.4, -12)) \(q(23.4, 0))C\(q(23.4, 6.6)) \(q(21, 12)) \(q(17, 16.4))L\(q(17 + 19 / k, 16.4 + 19 / k))"
+        )
     }
 
     /// A speech bubble, `up` from its place and pressed to `flat` of its
@@ -157,30 +172,36 @@ nonisolated extension LinePose {
     fileprivate static func bubble(up: Double = 0, flat: Double = 1) -> LinePose {
         func f(_ x: Double, _ y: Double) -> String { "\(x) \(y * flat - up)" }
         func t(_ x: Double, _ y: Double) -> String { "\(x) \(y - up)" }
-        return LinePose("M\(f(0, -31))C\(f(22, -31.6)) \(f(39, -21)) \(f(39, -5))C\(f(39, 11)) \(f(22, 20.5)) \(f(1, 20.4))"
-            + "C\(f(-4, 20.4)) \(f(-9, 20)) \(f(-13.5, 19))C\(t(-18, 26)) \(t(-24, 31)) \(t(-32, 32.6))"
-            + "C\(t(-27, 27)) \(t(-25, 21)) \(f(-25, 14.6))C\(f(-34, 10)) \(f(-39, 3)) \(f(-39, -5))"
-            + "C\(f(-39, -20)) \(f(-22, -30.6)) \(f(2, -31))")
+        return LinePose(
+            "M\(f(0, -31))C\(f(22, -31.6)) \(f(39, -21)) \(f(39, -5))C\(f(39, 11)) \(f(22, 20.5)) \(f(1, 20.4))"
+                + "C\(f(-4, 20.4)) \(f(-9, 20)) \(f(-13.5, 19))C\(t(-18, 26)) \(t(-24, 31)) \(t(-32, 32.6))"
+                + "C\(t(-27, 27)) \(t(-25, 21)) \(f(-25, 14.6))C\(f(-34, 10)) \(f(-39, 3)) \(f(-39, -5))"
+                + "C\(f(-39, -20)) \(f(-22, -30.6)) \(f(2, -31))")
     }
 
     fileprivate static func plane(_ x: Double, _ y: Double) -> LinePose {
         func q(_ a: Double, _ b: Double) -> String { "\(a + x) \(b + y)" }
-        return LinePose("M\(q(-58, 14))C\(q(-50, 25)) \(q(-34, 25)) \(q(-29, 15))C\(q(-25.5, 6)) \(q(-36, 3)) \(q(-37.5, 11))"
-            + "C\(q(-39, 22)) \(q(-18, 23)) \(q(-3, 10))L\(q(46, -27))L\(q(-24, -9))L\(q(-3, 10))L\(q(5, 29))L\(q(46, -27))")
+        return LinePose(
+            "M\(q(-58, 14))C\(q(-50, 25)) \(q(-34, 25)) \(q(-29, 15))C\(q(-25.5, 6)) \(q(-36, 3)) \(q(-37.5, 11))"
+                + "C\(q(-39, 22)) \(q(-18, 23)) \(q(-3, 10))L\(q(46, -27))L\(q(-24, -9))L\(q(-3, 10))L\(q(5, 29))L\(q(46, -27))"
+        )
     }
 
     /// Bent until its two ends meet, at the top.
     fileprivate static func ring(_ w: Double, _ h: Double) -> LinePose {
         let kw = w * 0.5523, kh = h * 0.5523, top = 1.5 - h, low = 1.5 + h
-        return LinePose("M0 \(top)C\(-kw) \(top) \(-w) \(1.5 - kh) \(-w) 1.5C\(-w) \(1.5 + kh) \(-kw) \(low) 0 \(low)"
-            + "C\(kw) \(low) \(w) \(1.5 + kh) \(w) 1.5C\(w) \(1.5 - kh) \(kw) \(top) 0 \(top)")
+        return LinePose(
+            "M0 \(top)C\(-kw) \(top) \(-w) \(1.5 - kh) \(-w) 1.5C\(-w) \(1.5 + kh) \(-kw) \(low) 0 \(low)"
+                + "C\(kw) \(low) \(w) \(1.5 + kh) \(w) 1.5C\(w) \(1.5 - kh) \(kw) \(top) 0 \(top)")
     }
 
     /// A loop that rolls along the line, the way a thought goes through a
     /// head.
     fileprivate static func loop(_ u: Double) -> LinePose {
         let x = mix(-44, 44, u)
-        return LinePose("M-46 16L\(x - 0.01) 16C\(x + 12.1) 16 \(x + 11) -6 \(x) -6C\(x - 11) -6 \(x - 12.1) 16 \(x + 0.01) 16L46 16")
+        return LinePose(
+            "M-46 16L\(x - 0.01) 16C\(x + 12.1) 16 \(x + 11) -6 \(x) -6C\(x - 11) -6 \(x - 12.1) 16 \(x + 0.01) 16L46 16"
+        )
     }
 
     /// A row of loops that grow out of the line, one after another.
@@ -189,7 +210,8 @@ nonisolated extension LinePose {
         for i in 0..<4 {
             let x = -30 + Double(i) * 20, r = 10 * LineMove.Curve.past.progress(n - Double(i) * 6), top = 17 - 2 * r
             guard r > 0.4 else { continue }
-            path += "L\(x) 17C\(x + r) 17 \(x + r * 1.1) \(top) \(x) \(top)C\(x - r * 1.1) \(top) \(x - r) 17 \(x + 0.02) 17"
+            path +=
+                "L\(x) 17C\(x + r) 17 \(x + r * 1.1) \(top) \(x) \(top)C\(x - r * 1.1) \(top) \(x - r) 17 \(x + 0.02) 17"
         }
         return LinePose(path + "L46 17")
     }
@@ -224,7 +246,8 @@ private nonisolated extension LineAct.Step where Value == LinePose {
         Self(at: n, move: move) { _, _ in pose }
     }
 
-    static func at(_ n: Double, _ move: LineMove = LineMove(), _ pose: @escaping @Sendable (Double) -> LinePose) -> Self {
+    static func at(_ n: Double, _ move: LineMove = LineMove(), _ pose: @escaping @Sendable (Double) -> LinePose) -> Self
+    {
         Self(at: n, move: move) { n, _ in pose(n) }
     }
 }
@@ -234,7 +257,9 @@ private nonisolated extension LineAct.Step where Value == [LineDot] {
         Self(at: n, move: move) { _, _ in dots }
     }
 
-    static func at(_ n: Double, _ move: LineMove = LineMove(), _ dots: @escaping @Sendable (Double, LinePose) -> [LineDot]) -> Self {
+    static func at(
+        _ n: Double, _ move: LineMove = LineMove(), _ dots: @escaping @Sendable (Double, LinePose) -> [LineDot]
+    ) -> Self {
         Self(at: n, move: move, to: dots)
     }
 
@@ -276,7 +301,8 @@ nonisolated extension LineAct {
     private static let sleep = LineAct(
         length: 52, still: 0,
         line: [
-            .at(0, .slack), .at(2, .breath, LineMove(curve: .slow, lag: 0)), .at(26, .slack, LineMove(curve: .slow, lag: 0)),
+            .at(0, .slack), .at(2, .breath, LineMove(curve: .slow, lag: 0)),
+            .at(26, .slack, LineMove(curve: .slow, lag: 0)),
         ],
         dots: [
             .at(0, .look(2, 10).shut), .at(2, .look(2, 5.6).shut, LineMove(curve: .slow)),
@@ -287,14 +313,16 @@ nonisolated extension LineAct {
     private static let wake = LineAct(
         length: 70, still: 50,
         line: [
-            .at(0, .slack), .at(16, .breath, past), .at(24, .slack), .at(30, .taut, LineMove(curve: .past, from: .ends)),
+            .at(0, .slack), .at(16, .breath, past), .at(24, .slack),
+            .at(30, .taut, LineMove(curve: .past, from: .ends)),
             .at(40, .screen, past), .at(63, .rest, LineMove(from: .ends)),
         ],
         dots: [
             .at(0, .look(2, 9).shut), .at(16, .look(2, 5).shut, past),
             .at(20, [LineDot(x: -9, y: 5, isShut: true), LineDot(x: 13, y: 4)]),
             .at(24, [LineDot(x: -9, y: 9, isShut: true), LineDot(x: 13, y: 8)]),
-            .at(27, .look(4, 8)), .at(30, .look(4, -14), LineMove(curve: .past, arc: 4)), .at(40, .look(0, -2, 24, slant: 0)),
+            .at(27, .look(4, 8)), .at(30, .look(4, -14), LineMove(curve: .past, arc: 4)),
+            .at(40, .look(0, -2, 24, slant: 0)),
             .at(48, .look(9, -4, 24, slant: 0)), .at(55, .look(-8, -1, 24, slant: 0)), .at(63, .home),
         ],
         blinks: [36, 54])
@@ -303,7 +331,8 @@ nonisolated extension LineAct {
         length: 64, still: 28,
         line: [
             .at(0, .rest), .at(5, LineMove(from: .left)) { .loop(min(1, $0 / 13)) },
-            .at(20, .tangle, LineMove(from: .left, lag: 5)), .at(38, .wave, LineMove(curve: .wind, from: .right, lag: 1)),
+            .at(20, .tangle, LineMove(from: .left, lag: 5)),
+            .at(38, .wave, LineMove(curve: .wind, from: .right, lag: 1)),
             .at(46, .rest),
         ],
         dots: [
@@ -312,7 +341,8 @@ nonisolated extension LineAct {
                 let u = min(1, n / 13)
                 return .look(mix(-40, 42, u), -14 - 4 * sin(.pi * u), 20)
             },
-            .at(20, .look(2, -27, 20)), .at(27, .look(-7, -28, 20)), .at(33, .look(8, -28, 20)), .at(38, .look(4, -13, 24)),
+            .at(20, .look(2, -27, 20)), .at(27, .look(-7, -28, 20)), .at(33, .look(8, -28, 20)),
+            .at(38, .look(4, -13, 24)),
             .at(41, .look(4, -10).wide(1.3)), .at(48, .home),
         ],
         blinks: [19, 32, 56])
@@ -325,10 +355,14 @@ nonisolated extension LineAct {
             .at(43, .book, .cut), .at(57, .rest),
         ],
         dots: [
-            .at(0, .home), .at(3, .look(-20, -19, 17, slant: 0), LineMove(arc: 6)), .at(11, .look(-9, -18.6, 17, slant: 0)),
-            .at(15, .look(4, -18.4, 17, slant: 0)), .at(19, .look(18, -19, 17, slant: 0)), .at(24, .look(-19, -17.4, 17, slant: 0)),
-            .at(28, .look(-4, -17, 17, slant: 0)), .at(32, .look(16, -17.6, 17, slant: 0)), .at(36, .look(20, -22, 17, slant: 0)),
-            .at(39, .look(-12, -25, 17, slant: 0)), .at(42, .look(-20, -19, 17, slant: 0)), .at(48, .look(-3, -18.4, 17, slant: 0)),
+            .at(0, .home), .at(3, .look(-20, -19, 17, slant: 0), LineMove(arc: 6)),
+            .at(11, .look(-9, -18.6, 17, slant: 0)),
+            .at(15, .look(4, -18.4, 17, slant: 0)), .at(19, .look(18, -19, 17, slant: 0)),
+            .at(24, .look(-19, -17.4, 17, slant: 0)),
+            .at(28, .look(-4, -17, 17, slant: 0)), .at(32, .look(16, -17.6, 17, slant: 0)),
+            .at(36, .look(20, -22, 17, slant: 0)),
+            .at(39, .look(-12, -25, 17, slant: 0)), .at(42, .look(-20, -19, 17, slant: 0)),
+            .at(48, .look(-3, -18.4, 17, slant: 0)),
             .at(52, .look(14, -19, 17, slant: 0)), .at(57, .home),
         ],
         blinks: [23, 56])
@@ -336,10 +370,14 @@ nonisolated extension LineAct {
     /// Each dot in turn hops on to the next letter.
     private static let write = LineAct(
         length: 56, still: 30,
-        line: [.at(0, .rest), .at(3, .script, LineMove(from: .left, lag: 4)), .at(47, .rest, LineMove(from: .right, lag: 3))],
+        line: [
+            .at(0, .rest), .at(3, .script, LineMove(from: .left, lag: 4)),
+            .at(47, .rest, LineMove(from: .right, lag: 3)),
+        ],
         dots: [
             .at(0, .home), .at(3, .look(4, -20)), .places(8, [(-37.5, -13), (15, -20)], LineMove(arc: 8)),
-            .places(12, [(-37.5, -13), (-16.5, -13)], LineMove(arc: 9)), .places(18, [(4.5, -13), (-16.5, -13)], LineMove(arc: 15)),
+            .places(12, [(-37.5, -13), (-16.5, -13)], LineMove(arc: 9)),
+            .places(18, [(4.5, -13), (-16.5, -13)], LineMove(arc: 15)),
             .places(24, [(4.5, -13), (25.5, -13)], LineMove(arc: 15)), .at(34, .look(24, -19, 20)), .at(47, .home),
         ],
         blinks: [40])
@@ -355,7 +393,8 @@ nonisolated extension LineAct {
         ],
         dots: [
             .at(0, .home), .at(3, .look(-24, -6, 17, slant: 0)), .at(9, .look(-19, -5, 17, slant: 0)),
-            .at(16, .look(16, -10, 17, slant: 0)), .at(21, .look(21, -9, 17, slant: 0)), .at(28, .look(-3, -4, 17, slant: 0)),
+            .at(16, .look(16, -10, 17, slant: 0)), .at(21, .look(21, -9, 17, slant: 0)),
+            .at(28, .look(-3, -4, 17, slant: 0)),
             .at(36, .look(-3, -2, 20, slant: 0).wide(1.45), past), .at(54, .home),
         ],
         blinks: [15, 33, 46])
@@ -386,8 +425,10 @@ nonisolated extension LineAct {
             .at(34, LinePose("M-50 15L50 15.1"), LineMove(curve: .wind, from: .ends, lag: 0)), .at(42, .rest),
         ],
         dots: [
-            .at(0, .home), .at(3, .look(-30, -15, 18, slant: 0), LineMove(arc: 7)), .at(9, .look(-10, -15, 18, slant: 0), LineMove(arc: 7)),
-            .at(15, .look(10, -15, 18, slant: 0), LineMove(arc: 7)), .at(21, .look(30, -15, 18, slant: 0), LineMove(arc: 7)),
+            .at(0, .home), .at(3, .look(-30, -15, 18, slant: 0), LineMove(arc: 7)),
+            .at(9, .look(-10, -15, 18, slant: 0), LineMove(arc: 7)),
+            .at(15, .look(10, -15, 18, slant: 0), LineMove(arc: 7)),
+            .at(21, .look(30, -15, 18, slant: 0), LineMove(arc: 7)),
             .at(29, .look(0, -16, slant: 0)), .at(37, .look(2, -7, 24, slant: 0).wide(1.25)), .at(42, .home),
         ],
         blinks: [28, 46])
@@ -395,18 +436,23 @@ nonisolated extension LineAct {
     /// Its helpers come to sit beside it.
     private static let help: LineAct = {
         let home = [(-39.0, 0.0), (-28, 0), (28, 0), (39, 0)]
-        func crew(left: Double, right: Double) -> [(Double, Double)] { [(-39, left), (-28, left), (28, right), (39, right)] }
+        func crew(left: Double, right: Double) -> [(Double, Double)] {
+            [(-39, left), (-28, left), (28, right), (39, right)]
+        }
         return LineAct(
             length: 84, still: 40, line: [.at(0, .rest), .at(3, .cups, past), .at(76, .rest)],
             dots: [
                 .at(0, .home), .at(3, .look(0, -1, 13, slant: 0)), .at(12, .look(-2.5, -2, 13, slant: 0)),
-                .at(18, .look(2.5, -2, 13, slant: 0)), .at(26, .look(0, -1, 13, slant: 0)), .at(52, .look(1.5, 0, 13, slant: 0)),
+                .at(18, .look(2.5, -2, 13, slant: 0)), .at(26, .look(0, -1, 13, slant: 0)),
+                .at(52, .look(1.5, 0, 13, slant: 0)),
                 .at(76, .home),
             ],
             blinks: [25, 60],
             helpers: [
-                .places(0, crew(left: -80, right: -80)), .places(9, crew(left: 0, right: -80), past), .places(16, home, past),
-                .places(30, [(-37, 1), (-26, 1), (28, 0), (39, 0)]), .places(42, [(-37, 1), (-26, 1), (26, 1), (37, 1)]),
+                .places(0, crew(left: -80, right: -80)), .places(9, crew(left: 0, right: -80), past),
+                .places(16, home, past),
+                .places(30, [(-37, 1), (-26, 1), (28, 0), (39, 0)]),
+                .places(42, [(-37, 1), (-26, 1), (26, 1), (37, 1)]),
                 .places(58, home), .places(70, crew(left: -90, right: 0)), .places(73, crew(left: -90, right: -90)),
             ])
     }()
@@ -435,14 +481,17 @@ nonisolated extension LineAct {
     private static let ask = LineAct(
         length: 58, still: 26,
         line: [
-            .at(0, .rest), .at(3, .bubble(), LineMove(curve: .past, from: .left)), .at(13, .bubble(up: 6, flat: 0.97), .cut),
-            .at(15, .bubble(flat: 0.95), .cut), .at(17, .bubble(up: 6, flat: 0.97), .cut), .at(19, .bubble(flat: 0.95), .cut),
+            .at(0, .rest), .at(3, .bubble(), LineMove(curve: .past, from: .left)),
+            .at(13, .bubble(up: 6, flat: 0.97), .cut),
+            .at(15, .bubble(flat: 0.95), .cut), .at(17, .bubble(up: 6, flat: 0.97), .cut),
+            .at(19, .bubble(flat: 0.95), .cut),
             .at(21, .bubble(), .cut),
         ],
         dots: [
             .at(0, .home), .at(3, .look(0, -6, 26, slant: 0)), .at(13, .look(0, -12, 26, slant: 0), .cut),
             .at(15, .look(0, -6, 26, slant: 0), .cut), .at(17, .look(0, -12, 26, slant: 0), .cut),
-            .at(19, .look(0, -6, 26, slant: 0), .cut), .at(30, .look(-6, 2, 26, slant: 0)), .at(40, .look(0, -6, 26, slant: 0)),
+            .at(19, .look(0, -6, 26, slant: 0), .cut), .at(30, .look(-6, 2, 26, slant: 0)),
+            .at(40, .look(0, -6, 26, slant: 0)),
         ],
         blinks: [39, 50])
 
@@ -478,7 +527,8 @@ nonisolated extension LineAct {
         ],
         dots: [
             .at(0, .home), .at(2, .look(4, -12, 24, slant: 0).wide(1.3)), .places(9, [(-5, 18), (30, -12)]),
-            .places(11, [(-7, 4), (31, 18.4)], .cut), .places(13, [(-9, 1), (34, 8)], .cut), .places(15, [(-11, 5), (37, 17)], .cut),
+            .places(11, [(-7, 4), (31, 18.4)], .cut), .places(13, [(-9, 1), (34, 8)], .cut),
+            .places(15, [(-11, 5), (37, 17)], .cut),
         ],
         blinks: [30], gap: { $0 < 8 ? 0 : 0.035 })
 
@@ -492,12 +542,15 @@ nonisolated extension LineAct {
         return LineAct(
             length: 64, still: 8,
             line: [
-                .at(0, .rest), .at(3, .taut, LineMove(from: .ends)), .at(14, .parted), .at(35, .taut, LineMove(from: .ends)),
+                .at(0, .rest), .at(3, .taut, LineMove(from: .ends)), .at(14, .parted),
+                .at(35, .taut, LineMove(from: .ends)),
                 .at(46, .parted), .at(58, .rest),
             ],
             dots: [
-                .at(0, .look(0, -6, 44, slant: 0)), .at(3, .look(0, -4, 27, slant: 0)), .at(14, .look(0, 1, 44, slant: 0)),
-                .at(35, .look(0, -4, 27, slant: 0)), .at(46, .look(0, 1, 44, slant: 0)), .at(58, .look(0, -6, 44, slant: 0)),
+                .at(0, .look(0, -6, 44, slant: 0)), .at(3, .look(0, -4, 27, slant: 0)),
+                .at(14, .look(0, 1, 44, slant: 0)),
+                .at(35, .look(0, -4, 27, slant: 0)), .at(46, .look(0, 1, 44, slant: 0)),
+                .at(58, .look(0, -6, 44, slant: 0)),
             ],
             blinks: [24, 52], gap: { gaps[min(14, max(0, Int($0.truncatingRemainder(dividingBy: 32)) - 3))] })
     }()

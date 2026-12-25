@@ -50,11 +50,13 @@ final class DemoAppModel: AppModel {
             publishableKey: "sb_publishable_demo"
         )
         session = .signedIn
-        sidebar = SidebarState(rows: [], selectedID: nil, accountName: SampleData.account,
-                               spendText: "$18.40 this month", budgetFraction: 0.46, connection: .live,
-                               pinnedIDs: ["ratelimit", "review482"])
-        newThread = NewThreadState(repos: SampleData.repos, models: SampleData.models, defaultModelID: "claude-opus-5-5",
-                                   recent: [], connection: .live, githubLinked: true, isLoadingRepos: false)
+        sidebar = SidebarState(
+            rows: [], selectedID: nil, accountName: SampleData.account,
+            spendText: "$18.40 this month", budgetFraction: 0.46, connection: .live,
+            pinnedIDs: ["ratelimit", "review482"])
+        newThread = NewThreadState(
+            repos: SampleData.repos, models: SampleData.models, defaultModelID: "claude-opus-5-5",
+            recent: [], connection: .live, githubLinked: true, isLoadingRepos: false)
         settings = SampleSettings.state(email: SampleData.account, server: SampleData.server, version: Self.version)
 
         for t in SampleData.threads() {
@@ -99,8 +101,10 @@ final class DemoAppModel: AppModel {
             terminal.phase = .asleep
         case let name where name.hasPrefix("artifact-"):
             select("ratelimit")
-            let ids = ["artifact-video": "art-video", "artifact-image": "art-shot", "artifact-text": "art-file",
-                       "artifact-diff": "art-diff", "artifact-pdf": "art-pdf", "artifact-file": "art-zip"]
+            let ids = [
+                "artifact-video": "art-video", "artifact-image": "art-shot", "artifact-text": "art-file",
+                "artifact-diff": "art-diff", "artifact-pdf": "art-pdf", "artifact-file": "art-zip",
+            ]
             if let id = ids[name] { openArtifact(id) }
         default: if threads[scene] != nil { select(scene) }
         }
@@ -251,7 +255,9 @@ final class DemoAppModel: AppModel {
 
     enum DemoError: LocalizedError {
         case badCredentials
-        var errorDescription: String? { "That email and password don't match. (In the demo, any password but “wrong” works.)" }
+        var errorDescription: String? {
+            "That email and password don't match. (In the demo, any password but “wrong” works.)"
+        }
     }
 
     // MARK: The threads
@@ -301,7 +307,9 @@ final class DemoAppModel: AppModel {
     }
 
     private func screen(_ t: DemoThread) -> ThreadScreenState {
-        t.screen(among: threads.values.map(\.listed), needsDecision: needsDecision, shutsDownAfterSecs: settings.values?.warmToColdSecs)
+        t.screen(
+            among: threads.values.map(\.listed), needsDecision: needsDecision,
+            shutsDownAfterSecs: settings.values?.warmToColdSecs)
     }
 
     private var needsDecision: Set<String> {
@@ -349,12 +357,15 @@ final class DemoAppModel: AppModel {
 
     /// A new thread, and the agent at work in it. Told `hurried`, the story
     /// is already at the point that the scene is about.
-    private func startDemo(text: String, repo: RepoChoice?, modelID: String? = nil, effort: String? = nil,
-                           hurried: Bool = false, story: @escaping DemoPlayer.Story = DemoStories.flake) {
+    private func startDemo(
+        text: String, repo: RepoChoice?, modelID: String? = nil, effort: String? = nil,
+        hurried: Bool = false, story: @escaping DemoPlayer.Story = DemoStories.flake
+    ) {
         counter += 1
         let id = "demo-\(counter)"
         var t = DemoThread(
-            id, text.count > 48 ? String(text.prefix(46)) + "…" : text, repo: repo?.fullName, ago: hurried ? 96 : 0, cents: 2)
+            id, text.count > 48 ? String(text.prefix(46)) + "…" : text, repo: repo?.fullName, ago: hurried ? 96 : 0,
+            cents: 2)
         t.model = modelID ?? t.model
         t.effort = effort
         t.message(text)
@@ -395,10 +406,11 @@ final class DemoAppModel: AppModel {
 
     private func decide(_ approvalID: String, approve: Bool) {
         guard let id = thread?.id else { return }
-        let story: DemoPlayer.Story = switch UUIDString.demoName(approvalID) {
-        case "ap-push-main": approve ? DemoStories.flakePushed : DemoStories.flakeKept
-        default: approve ? DemoStories.backfill : DemoStories.noBackfill
-        }
+        let story: DemoPlayer.Story =
+            switch UUIDString.demoName(approvalID) {
+            case "ap-push-main": approve ? DemoStories.flakePushed : DemoStories.flakeKept
+            default: approve ? DemoStories.backfill : DemoStories.noBackfill
+            }
         player(for: id).play(story)
     }
 
@@ -410,7 +422,9 @@ final class DemoAppModel: AppModel {
         var isVideo = false
         for t in threads.values {
             for event in t.events {
-                guard case .artifactCreated(let made) = event.body, made.artifactID == UUIDString(demo: id) else { continue }
+                guard case .artifactCreated(let made) = event.body, made.artifactID == UUIDString(demo: id) else {
+                    continue
+                }
                 title = made.title
                 isVideo = made.kind == .video
             }

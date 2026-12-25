@@ -68,7 +68,7 @@ nonisolated enum TerminalResponseFilter {
             return (1, .drop("plain"))
         }
         switch introducer {
-        case 0x5b: // CSI
+        case 0x5b:  // CSI
             var params: [UInt8] = []
             while i < b.count, b[i] >= 0x20, b[i] <= 0x3f {
                 params.append(b[i])
@@ -80,7 +80,7 @@ nonisolated enum TerminalResponseFilter {
             // X10 mouse: `CSI M` and three raw bytes.
             if final == 0x4d && params.isEmpty { i = min(b.count, i + 3) }
             return (i - start, csi(params: params, final: final))
-        case 0x50: // DCS
+        case 0x50:  // DCS
             let end = stringEnd(b, from: i)
             let body = Array(b[i..<min(end.bodyEnd, b.count)])
             let verdict: Verdict
@@ -94,11 +94,11 @@ nonisolated enum TerminalResponseFilter {
                 verdict = .drop("DCS")
             }
             return (end.next - start, verdict)
-        case 0x5d: // OSC: titles, colours, clipboard, iTerm2, kitty clipboard
+        case 0x5d:  // OSC: titles, colours, clipboard, iTerm2, kitty clipboard
             return (stringEnd(b, from: i).next - start, .drop("OSC"))
-        case 0x5f, 0x5e, 0x58: // APC, PM, SOS
+        case 0x5f, 0x5e, 0x58:  // APC, PM, SOS
             return (stringEnd(b, from: i).next - start, .drop("APC"))
-        case 0x4f: // SS3: the application-mode cursor keys of a tap on a prompt
+        case 0x4f:  // SS3: the application-mode cursor keys of a tap on a prompt
             guard i < b.count else { return (i - start, .drop("SS3 cut")) }
             let key = b[i]
             return (i + 1 - start, (0x41...0x44).contains(key) ? .allow("cursor key") : .drop("SS3"))
@@ -113,13 +113,13 @@ nonisolated enum TerminalResponseFilter {
             .split(separator: ";", omittingEmptySubsequences: false).map { Int($0) ?? -1 }
         let first = numbers.first ?? -1
         switch final {
-        case 0x52: return .allow("CPR") // R
-        case 0x63: return .allow("DA") // c
-        case 0x6e: // n
+        case 0x52: return .allow("CPR")  // R
+        case 0x63: return .allow("DA")  // c
+        case 0x6e:  // n
             // The light or dark preference (?997) and whether the terminal is on screen (?999).
             if text.hasPrefix("?"), (996...999).contains(first) { return .drop("DSR \(first)") }
             return .allow("DSR")
-        case 0x74 where !text.hasPrefix("?"): // t
+        case 0x74 where !text.hasPrefix("?"):  // t
             switch first {
             case 8, 9: return .allow("size in characters")
             case 48 where numbers.count == 5 && numbers.allSatisfy({ $0 >= 0 }):
@@ -127,12 +127,12 @@ nonisolated enum TerminalResponseFilter {
                 return .rewrite("in-band size", Array("\u{1b}[48;\(numbers[1]);\(numbers[2]);0;0t".utf8))
             default: return .drop("window report \(first)")
             }
-        case 0x79 where text.hasSuffix("$"): return .allow("DECRPM") // $y
-        case 0x75 where text.hasPrefix("?"): return .allow("kitty keyboard") // ?u
-        case 0x75 where text == "1" || text == "1;1": return .allow("cursor key") // u: a tap on a prompt
-        case 0x41...0x44 where params.isEmpty: return .allow("cursor key") // A–D: a tap on a prompt
-        case 0x4d, 0x6d: return .allow("mouse") // M (SGR), m
-        case 0x49 where params.isEmpty, 0x4f where params.isEmpty: return .allow("focus") // I, O
+        case 0x79 where text.hasSuffix("$"): return .allow("DECRPM")  // $y
+        case 0x75 where text.hasPrefix("?"): return .allow("kitty keyboard")  // ?u
+        case 0x75 where text == "1" || text == "1;1": return .allow("cursor key")  // u: a tap on a prompt
+        case 0x41...0x44 where params.isEmpty: return .allow("cursor key")  // A–D: a tap on a prompt
+        case 0x4d, 0x6d: return .allow("mouse")  // M (SGR), m
+        case 0x49 where params.isEmpty, 0x4f where params.isEmpty: return .allow("focus")  // I, O
         default: return .drop("CSI \(Character(Unicode.Scalar(final)))")
         }
     }

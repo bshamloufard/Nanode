@@ -33,11 +33,12 @@ final class BackdropView: UIView {
         isHidden = true
         blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(blur)
-        blur.softness = switch look {
-        case .leading: Self.slope
-        case .even: Self.level
-        case .rising: Self.rise
-        }
+        blur.softness =
+            switch look {
+            case .leading: Self.slope
+            case .even: Self.level
+            case .rising: Self.rise
+            }
         if look == .rising { veil.contents = Self.shade }
         if look != .leading {
             dimmer.backgroundColor = UIColor(white: Self.dim, alpha: 1).cgColor

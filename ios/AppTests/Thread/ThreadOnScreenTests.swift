@@ -28,7 +28,9 @@ struct ThreadOnScreenTests {
 
         var tail = ThreadOnScreen(id: Log.threadID)
         #expect(tail.apply(.eventsAppended(threadID: Log.threadID, events: Array(log.events[2...]))) == .screen)
-        #expect(tail.apply(.eventsPrepended(threadID: Log.threadID, events: Array(log.events[..<2]), hasOlder: false)) == .screen)
+        #expect(
+            tail.apply(.eventsPrepended(threadID: Log.threadID, events: Array(log.events[..<2]), hasOlder: false))
+                == .screen)
         #expect(tail.timeline == log.timeline)
     }
 
@@ -50,13 +52,20 @@ struct ThreadOnScreenTests {
         try log.startTurn()
         try log.add(.itemStarted(Item(id: "m1", title: "Message", detail: .agentMessage(text: ""))))
         var open = opened(log)
-        #expect(open.apply(.streaming(threadID: Log.threadID, StreamingText(itemID: "m1", kind: .text, text: "He", base: 0))) == .screen)
+        #expect(
+            open.apply(
+                .streaming(threadID: Log.threadID, StreamingText(itemID: "m1", kind: .text, text: "He", base: 0)))
+                == .screen)
         #expect(open.streaming == ["m1": [.text: "He"]])
-        #expect(open.apply(.streamingTexts(threadID: Log.threadID, [
-            StreamingText(itemID: "m1", kind: .text, text: "Hello", base: 0),
-            // Nothing knows of it yet.
-            StreamingText(itemID: "c1", kind: .toolOutput, text: "1 passed", base: 0),
-        ])) == .screen)
+        #expect(
+            open.apply(
+                .streamingTexts(
+                    threadID: Log.threadID,
+                    [
+                        StreamingText(itemID: "m1", kind: .text, text: "Hello", base: 0),
+                        // Nothing knows of it yet.
+                        StreamingText(itemID: "c1", kind: .toolOutput, text: "1 passed", base: 0),
+                    ])) == .screen)
         #expect(open.streaming == ["m1": [.text: "Hello"], "c1": [.toolOutput: "1 passed"]])
         let held = log.events.count
         try log.add(.itemCompleted(Item(id: "m1", title: "Message", detail: .agentMessage(text: "Hello."))))

@@ -94,7 +94,9 @@ struct Measurements {
             await Self.first(of: opening) { if case .live = $0 { true } else { false } }
             let start = ContinuousClock.now
             for frame in frames { fixture.connection?.pushRaw(frame) }
-            await Self.first(of: streaming) { if case .streaming(_, let held) = $0 { held.text == whole } else { false } }
+            await Self.first(of: streaming) {
+                if case .streaming(_, let held) = $0 { held.text == whole } else { false }
+            }
             let time = ContinuousClock.now - start
             await fixture.engine.stop()
             return time
@@ -142,19 +144,24 @@ struct Measurements {
             } else {
                 let call: [String: JSONValue] = [
                     "kind": "tool_call", "title": "cargo test", "tool": "bash", "channel": "shell",
-                    "input": ["command": .string("cargo test -p nanode-proto case_\(i)"), "timeout": 120, "tty": false],
+                    "input": [
+                        "command": .string("cargo test -p nanode-proto case_\(i)"), "timeout": 120, "tty": false,
+                    ],
                 ]
                 item.merge(call) { $1 }
                 item["status"] = "running"
                 done.merge(call) { $1 }
                 done.merge([
                     "status": "ok", "exit_code": 0, "duration_ms": .int(Int64(i)),
-                    "output": ["text": .string(output), "truncated": false, "total_bytes": .int(Int64(output.utf8.count))],
+                    "output": [
+                        "text": .string(output), "truncated": false, "total_bytes": .int(Int64(output.utf8.count)),
+                    ],
                 ]) { $1 }
             }
             let seq = Int64(2 * i + 1)
             return [
-                Event(threadID: tid, seq: seq, ts: t0, type: "item.started", turnID: turn, data: ["item": .object(item)]),
+                Event(
+                    threadID: tid, seq: seq, ts: t0, type: "item.started", turnID: turn, data: ["item": .object(item)]),
                 Event(
                     threadID: tid, seq: seq + 1, ts: t0, type: "item.completed", turnID: turn,
                     data: ["item": .object(done)]),
@@ -163,7 +170,9 @@ struct Measurements {
     }
 
     static func frames(_ events: [Event]) -> [String] {
-        events.compactMap { try? NanodeJSON.encode(ServerMessage.event($0)) }.map { String(decoding: $0, as: UTF8.self) }
+        events.compactMap { try? NanodeJSON.encode(ServerMessage.event($0)) }.map {
+            String(decoding: $0, as: UTF8.self)
+        }
     }
 
     // MARK: - Measuring
@@ -197,9 +206,9 @@ struct Measurements {
 
     private static func report(_ what: String, _ times: [Duration]) {
         #if DEBUG
-            let build = "debug"
+        let build = "debug"
         #else
-            let build = "release"
+        let build = "release"
         #endif
         let ms = times.map { $0.seconds * 1000 }.sorted()
         let text = [ms[ms.count / 2], ms[0], ms[ms.count - 1]].map { String(format: "%.1f", $0) }
@@ -221,10 +230,12 @@ private struct ScriptedEngine {
         let clock = SystemClock()
         let server = FakeServer(clock: clock)
         let thread = NanodeThread(
-            id: tid, title: "t", model: "m", state: .active, rev: 1, lastSeq: lastSeq, lastReadSeq: 0, lastActivityAt: t0,
+            id: tid, title: "t", model: "m", state: .active, rev: 1, lastSeq: lastSeq, lastReadSeq: 0,
+            lastActivityAt: t0,
             createdAt: t0)
         server.update { $0.threads[tid] = thread }
-        let auth = AuthSession(config: server.config, keychain: InMemoryKeychain(), http: server.httpTransport, clock: clock)
+        let auth = AuthSession(
+            config: server.config, keychain: InMemoryKeychain(), http: server.httpTransport, clock: clock)
         try await auth.signIn(email: "dev@example.test", password: "pw-dev")
         let user = server.userID
         transport = FakeSocketTransport(
@@ -232,7 +243,9 @@ private struct ScriptedEngine {
                 c.push(.ready(Ready(userID: user, deviceID: "00000000-0000-0000-0000-0000000000d1", serverTime: t0)))
             },
             onSend: { c, text in
-                guard case .subscribe? = try? NanodeJSON.decode(ClientMessage.self, from: Data(text.utf8)) else { return }
+                guard case .subscribe? = try? NanodeJSON.decode(ClientMessage.self, from: Data(text.utf8)) else {
+                    return
+                }
                 c.push(.baseline(Baseline(threadID: tid, thread: thread)))
                 for frame in replay { c.pushRaw(frame) }
                 c.push(.caughtUp(CaughtUp(threadID: tid, seq: lastSeq)))

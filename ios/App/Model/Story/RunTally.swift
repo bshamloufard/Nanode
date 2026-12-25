@@ -24,7 +24,9 @@ nonisolated struct ThreadRun: Sendable, Equatable {
 
     init(lastOf entries: [ThreadEntry], hasOlder: Bool) {
         var end = entries.count
-        if let last = entries.lastIndex(where: \.isTurnEnd), !entries[(last + 1)...].contains(where: \.beginsRun) { end = last }
+        if let last = entries.lastIndex(where: \.isTurnEnd), !entries[(last + 1)...].contains(where: \.beginsRun) {
+            end = last
+        }
         let before = entries[..<end].lastIndex(where: \.isTurnEnd)
         self.entries = entries[(before.map { $0 + 1 } ?? 0)...]
         isCut = before == nil && hasOlder
@@ -100,7 +102,9 @@ nonisolated struct RunTally: Sendable, Equatable {
     }
 
     private static func files(_ steps: [StepWords]) -> [String] {
-        steps.filter { $0.ending == .done }.compactMap(\.path).reduce(into: []) { if !$0.contains($1) { $0.append($1) } }
+        steps.filter { $0.ending == .done }.compactMap(\.path).reduce(into: []) {
+            if !$0.contains($1) { $0.append($1) }
+        }
     }
 
     private static func read(_ steps: [StepWords], thought: Int64, most: String) -> Count? {
@@ -114,7 +118,8 @@ nonisolated struct RunTally: Sendable, Equatable {
         let files = files(steps)
         guard let first = files.first else { return steps.last.map { Count(text: $0.clause, isTrouble: $0.isTrouble) } }
         return Count(
-            text: files.count > 1 || !most.isEmpty ? most + Formats.plural(Int64(files.count), "file") : StepWords.name(first),
+            text: files.count > 1 || !most.isEmpty
+                ? most + Formats.plural(Int64(files.count), "file") : StepWords.name(first),
             added: steps.reduce(0) { $0 + $1.added }, removed: steps.reduce(0) { $0 + $1.removed })
     }
 

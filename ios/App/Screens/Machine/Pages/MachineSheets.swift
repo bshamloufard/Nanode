@@ -32,7 +32,8 @@ struct MachineSheets: ViewModifier {
                             },
                             openTask: { self.route = .task($0) })
                     }
-                case .task(let id): TaskSheet(threadID: thread.id, taskID: id, tasks: thread.tasks, actions: actions.tasks)
+                case .task(let id):
+                    TaskSheet(threadID: thread.id, taskID: id, tasks: thread.tasks, actions: actions.tasks)
                 }
             }
     }

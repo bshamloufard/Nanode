@@ -22,8 +22,9 @@ private func work(_ id: String, _ parts: WorkPart...) -> ThreadEntry { .work(Wor
 private func end(_ id: String) -> ThreadEntry { .turnEnd(TurnEndState(id: id, outcome: .completed)) }
 
 private func asked(_ id: String, _ resolution: ApprovalAnswer) -> ThreadEntry {
-    .approval(ApprovalState(
-        id: id, kind: .pushDefaultBranch, summary: "Push", details: [], resolution: resolution, enforced: true))
+    .approval(
+        ApprovalState(
+            id: id, kind: .pushDefaultBranch, summary: "Push", details: [], resolution: resolution, enforced: true))
 }
 
 private let pushed = ThreadEntry.landmark(
@@ -37,7 +38,9 @@ private func tally(_ entries: ThreadEntry..., hasOlder: Bool = false) -> RunTall
 struct RunTallyTests {
     @Test func eachSortOfWorkInAFewWords() {
         let run = tally(
-            work("w", read("1", "a.ts"), read("2", "b.ts"), read("3", "a.ts"), edit("4", "src/a.ts"), test("5", "Tests  3 passed (3)")),
+            work(
+                "w", read("1", "a.ts"), read("2", "b.ts"), read("3", "a.ts"), edit("4", "src/a.ts"),
+                test("5", "Tests  3 passed (3)")),
             asked("q", .approved), pushed)
         #expect(run.counts[.read]?.text == "2 files")
         #expect(run.counts[.changed] == .init(text: "a.ts", added: 2, removed: 1))

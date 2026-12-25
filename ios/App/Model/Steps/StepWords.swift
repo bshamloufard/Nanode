@@ -136,8 +136,10 @@ nonisolated extension StepWords {
         case .saveSetup: self.init(.note, "save", "a setup step")
         case .pullRequest(let title):
             self.init(.ship, "open", title.map { "the pull request " + Self.quoted($0) } ?? "a pull request")
-        case .ask(let summary): self.init(.note, "ask", summary.map { "for approval: \(Self.said($0))" } ?? "for approval")
-        case .startThread(let title): self.init(.task, "start", title.map { "the thread " + Self.quoted($0) } ?? "a thread")
+        case .ask(let summary):
+            self.init(.note, "ask", summary.map { "for approval: \(Self.said($0))" } ?? "for approval")
+        case .startThread(let title):
+            self.init(.task, "start", title.map { "the thread " + Self.quoted($0) } ?? "a thread")
         case .other(let title, _): self.init(.command, "use", Self.tool(title))
         }
         self = besideTheWork ?? self
@@ -200,7 +202,8 @@ nonisolated extension StepWords {
         guard failed else { return }
         // A check or a script ran, and how it exits is its answer. Anything
         // else is something that was not done.
-        let ran = verb.base == "run" || (verb.isTry && step.exitCode != nil)
+        let ran =
+            verb.base == "run" || (verb.isTry && step.exitCode != nil)
             || check == .tests || check == .types || check == .lint
         ending = ran ? .found : .failed
         outcome = step.exitCode.map { "Exit \($0)" } ?? (ran ? "Failed" : nil)
@@ -259,7 +262,9 @@ nonisolated extension StepWords {
     /// An address without what every address has: "localhost:3000/login".
     static func address(_ url: String) -> String {
         var text = Substring(url)
-        for prefix in ["https://", "http://", "www."] where text.hasPrefix(prefix) { text = text.dropFirst(prefix.count) }
+        for prefix in ["https://", "http://", "www."] where text.hasPrefix(prefix) {
+            text = text.dropFirst(prefix.count)
+        }
         if let query = text.firstIndex(where: { $0 == "?" || $0 == "#" }) { text = text[..<query] }
         if text.hasSuffix("/") { text = text.dropLast() }
         return DisplayText.name(String(text).cut(48), limit: 60)

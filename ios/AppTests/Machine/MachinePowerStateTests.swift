@@ -79,6 +79,8 @@ struct MachinePowerStateTests {
             #expect(row?.group == .running)
         }
         #expect(ThreadMapper.phase(of: nil, working: false, needsDecision: false) == .starting)
-        #expect(ThreadMapper.phase(of: ThreadLogBuilder.thread(state: .cold), working: false, needsDecision: false) == .shutDown)
+        #expect(
+            ThreadMapper.phase(of: ThreadLogBuilder.thread(state: .cold), working: false, needsDecision: false)
+                == .shutDown)
     }
 }

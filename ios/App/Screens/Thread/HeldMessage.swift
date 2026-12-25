@@ -74,7 +74,11 @@ struct HeldMessageView: View {
     }
 
     private func close() {
-        withAnimation(GlassMotion.haze) { isUp = false } completion: { gone() }
+        withAnimation(GlassMotion.haze) {
+            isUp = false
+        } completion: {
+            gone()
+        }
     }
 }
 

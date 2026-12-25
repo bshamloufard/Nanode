@@ -11,8 +11,11 @@ struct ThreadsNearbyTests {
     private static let stranger: UUIDString = "0193a6c2-7b1e-7c3a-9f00-0000000000c1"
 
     private static func threads() -> [NanodeThread] {
-        [Log.thread(parent: parent), Log.thread(parent, title: "Parent"), Log.thread(child, title: "Child", parent: Log.threadID),
-         Log.thread(stranger, title: "Another")]
+        [
+            Log.thread(parent: parent), Log.thread(parent, title: "Parent"),
+            Log.thread(child, title: "Child", parent: Log.threadID),
+            Log.thread(stranger, title: "Another"),
+        ]
     }
 
     private static func log() throws -> Log {
@@ -29,7 +32,8 @@ struct ThreadsNearbyTests {
     @Test func thatThereWasAnEventIsNoReason() throws {
         let log = try Self.log()
         var threads = Self.threads()
-        let before = Self.nearby(threads, log), drawn = ThreadMapper.screen(log.inputs(thread: threads[0], threads: threads), now: log.now)
+        let before = Self.nearby(threads, log),
+            drawn = ThreadMapper.screen(log.inputs(thread: threads[0], threads: threads), now: log.now)
         threads[0].lastSeq += 5
         threads[0].lastReadSeq += 5
         threads[0].lastActivityAt = Timestamp(log.now)
@@ -49,7 +53,8 @@ struct ThreadsNearbyTests {
             { $0[0].title = "Renamed" }, { $0[0].state = .warm }, { $0[0].model = "other" }, { $0[0].effort = "high" },
             { $0[0].waitingForSlot = true }, { $0[0].pausesAt = Timestamp(Log.start) }, { $0[0].archived = true },
             { $0[1].title = "Renamed" }, { $0.remove(at: 1) },
-            { $0[2].state = .failed }, { $0[2].lastSeq += 1 }, { $0[2].lastActivityAt = Timestamp(log.now) }, { $0.remove(at: 2) },
+            { $0[2].state = .failed }, { $0[2].lastSeq += 1 }, { $0[2].lastActivityAt = Timestamp(log.now) },
+            { $0.remove(at: 2) },
         ]
         for (i, change) in changes.enumerated() {
             var threads = Self.threads()

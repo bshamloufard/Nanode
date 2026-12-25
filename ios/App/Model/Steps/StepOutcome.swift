@@ -83,7 +83,9 @@ nonisolated enum StepOutcome {
         let failedPackages = lines.filter { $0.hasPrefix("FAIL\t") }.count
         if isPart, broken + failedPackages + packages > 0 { return nil }
         if broken > 0 { return Result(text: "\(broken) failed", bad: true) }
-        if failedPackages > 0 { return Result(text: Formats.plural(Int64(failedPackages), "package") + " failed", bad: true) }
+        if failedPackages > 0 {
+            return Result(text: Formats.plural(Int64(failedPackages), "package") + " failed", bad: true)
+        }
         if packages > 0 { return Result(text: Formats.plural(Int64(packages), "package") + " passed", bad: false) }
 
         // A line that counts the tests themselves, not the files they are
@@ -97,7 +99,8 @@ nonisolated enum StepOutcome {
         for line in lines.reversed() {
             let words = words(line)
             if let total = number(before: ["tests", "test", "examples", "example"], in: words),
-               line.hasPrefix("Executed") || line.contains("example") || line.contains("Test run with") {
+                line.hasPrefix("Executed") || line.contains("example") || line.contains("Test run with")
+            {
                 let bad = number(before: ["failures", "failure", "issues", "issue"], in: words) ?? 0
                 return result(max(0, total - bad), bad)
             }
@@ -151,7 +154,8 @@ nonisolated enum StepOutcome {
                 return Result(text: Formats.plural(Int64(count), "problem"), bad: failed)
             }
             if line.hasPrefix("Found ") || line.contains("could not compile") || line.hasPrefix("error: aborting") {
-                let count = number(before: ["errors", "error", "previous"], in: words)
+                let count =
+                    number(before: ["errors", "error", "previous"], in: words)
                     ?? (words.contains("previous") ? 1 : nil)
                 if let count { return Result(text: Formats.plural(Int64(count), "error"), bad: count > 0 && failed) }
             }

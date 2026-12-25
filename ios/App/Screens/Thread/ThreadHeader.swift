@@ -172,7 +172,8 @@ nonisolated struct HeaderCap: Equatable {
                 if let only {
                     HeaderWords { _ in only.shown }
                 } else {
-                    HeaderWords(text: { cap.words ?? power.headline(now: $0) }, counts: cap.words == nil && power.counts)
+                    HeaderWords(
+                        text: { cap.words ?? power.headline(now: $0) }, counts: cap.words == nil && power.counts)
                 }
             }
             .accessibilityElement(children: .combine)

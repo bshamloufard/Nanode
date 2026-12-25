@@ -98,8 +98,9 @@ final class GitHubLinker {
         case .accountDeleting:
             onRefused(error)
         default:
-            finish(message: error.isNetwork ? "Can't reach the server. Try again." : "Linking did not start. Try again.",
-                   error: true)
+            finish(
+                message: error.isNetwork ? "Can't reach the server. Try again." : "Linking did not start. Try again.",
+                error: true)
         }
     }
 
@@ -138,8 +139,9 @@ final class GitHubLinker {
     /// nothing is sent.
     func incoming(_ url: URL) {
         guard url.scheme?.lowercased() == Self.callbackScheme,
-              url.host?.lowercased() == Self.callbackHost,
-              inProgress, let code = Self.code(in: url) else { return }
+            url.host?.lowercased() == Self.callbackHost,
+            inProgress, let code = Self.code(in: url)
+        else { return }
         send(code)
     }
 

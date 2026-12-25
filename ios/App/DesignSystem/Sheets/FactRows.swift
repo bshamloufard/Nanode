@@ -9,8 +9,10 @@ struct FactRows: View {
     var settled = false
 
     var body: some View {
-        Grid(alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline),
-             horizontalSpacing: Spacing.l, verticalSpacing: Spacing.s) {
+        Grid(
+            alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline),
+            horizontalSpacing: Spacing.l, verticalSpacing: Spacing.s
+        ) {
             ForEach(facts.indices, id: \.self) { i in
                 GridRow {
                     Text(facts[i].label)

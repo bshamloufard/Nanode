@@ -40,15 +40,17 @@ public final class URLSessionHTTPTransport: HTTPTransport {
     private let session: URLSession
 
     public init(configuration: URLSessionConfiguration? = nil) {
-        let config = configuration ?? {
-            let c = URLSessionConfiguration.ephemeral
-            c.httpShouldSetCookies = false
-            c.httpCookieAcceptPolicy = .never
-            c.urlCache = nil
-            c.requestCachePolicy = .reloadIgnoringLocalCacheData
-            c.waitsForConnectivity = false
-            return c
-        }()
+        let config =
+            configuration
+            ?? {
+                let c = URLSessionConfiguration.ephemeral
+                c.httpShouldSetCookies = false
+                c.httpCookieAcceptPolicy = .never
+                c.urlCache = nil
+                c.requestCachePolicy = .reloadIgnoringLocalCacheData
+                c.waitsForConnectivity = false
+                return c
+            }()
         session = URLSession(configuration: config)
     }
 

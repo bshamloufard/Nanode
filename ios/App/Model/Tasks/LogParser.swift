@@ -30,7 +30,8 @@ nonisolated struct LineDraft: Sendable, Equatable {
         }
         scalars += 1
         if let last = runs.indices.last,
-           runs[last].color == style.color, runs[last].bold == style.bold, runs[last].dim == style.dim {
+            runs[last].color == style.color, runs[last].bold == style.bold, runs[last].dim == style.dim
+        {
             runs[last].text.unicodeScalars.append(scalar)
         } else {
             runs.append(LogRun(text: String(Character(scalar)), color: style.color, bold: style.bold, dim: style.dim))
@@ -241,9 +242,9 @@ nonisolated struct LogParser: Sendable, Equatable {
         // A private marker (`ESC [ ? 25 h`, `ESC [ > 4 ; 2 m`): not a style.
         if params.contains(where: { $0 >= 0x3C }) { return }
         switch final {
-        case 0x6D: // m
+        case 0x6D:  // m
             applySGR(parameters())
-        case 0x47: // G: to column n; column 1 is the start of the line
+        case 0x47:  // G: to column n; column 1 is the start of the line
             let column = parameters()[0][0] ?? 1
             if column <= 1 { pendingReturn = true }
         default:

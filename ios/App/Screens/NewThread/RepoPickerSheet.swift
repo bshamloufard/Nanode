@@ -68,7 +68,11 @@ struct RepoPickerSheet: View {
     private func row(_ name: String, id: String?) -> some View {
         ChoiceRow(name: name, value: id, chosen: selectedID, checks: checks) { id in
             isChosen = true
-            withAnimation(ChoiceMotion.check, completionCriteria: .logicallyComplete) { choose(id) } completion: { leave() }
+            withAnimation(ChoiceMotion.check, completionCriteria: .logicallyComplete) {
+                choose(id)
+            } completion: {
+                leave()
+            }
         }
     }
 }

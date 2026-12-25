@@ -223,7 +223,8 @@ private struct ComposerField: UIViewRepresentable {
         func textChanged(_ view: UITextView) {
             placeholder?.isHidden = !view.text.isEmpty
             if let font = view.font {
-                view.isScrollEnabled = contentHeight(of: view, width: view.bounds.width) > ceil(font.lineHeight * ComposerField.lines)
+                view.isScrollEnabled =
+                    contentHeight(of: view, width: view.bounds.width) > ceil(font.lineHeight * ComposerField.lines)
             }
             view.invalidateIntrinsicContentSize()
         }

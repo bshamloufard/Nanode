@@ -87,7 +87,8 @@ nonisolated extension StepAction {
     private static func changes(_ input: JSONValue) -> [TextChange] {
         func change(_ value: JSONValue) -> TextChange? {
             let old = value["oldText"]?.stringValue ?? value["old_string"]?.stringValue
-            let new = value["newText"]?.stringValue ?? value["new_string"]?.stringValue ?? value["new_source"]?.stringValue
+            let new =
+                value["newText"]?.stringValue ?? value["new_string"]?.stringValue ?? value["new_source"]?.stringValue
             if old == nil && new == nil { return nil }
             return TextChange(old: old ?? "", new: new ?? "")
         }

@@ -146,7 +146,9 @@ final class FakeServer: Sendable {
             $0.events[id] = []
         }
         append(id, "thread.created", ["title": .string(title), "model": "m"])
-        for i in 1..<max(1, count) { append(id, "notice", ["level": "info", "code": "extension_notify", "message": .string("n\(i)")]) }
+        for i in 1..<max(1, count) {
+            append(id, "notice", ["level": "info", "code": "extension_notify", "message": .string("n\(i)")])
+        }
         return id
     }
 
@@ -159,7 +161,8 @@ final class FakeServer: Sendable {
     func append(_ tid: UUIDString, _ type: String, _ data: JSONValue, turnID: UUIDString? = nil) -> Event {
         let (event, thread) = state.withLock { s -> (Event, NanodeThread) in
             let seq = Int64((s.events[tid] ?? []).count + 1)
-            let event = Event(threadID: tid, seq: seq, ts: Timestamp(clock.now()), type: type, turnID: turnID, data: data)
+            let event = Event(
+                threadID: tid, seq: seq, ts: Timestamp(clock.now()), type: type, turnID: turnID, data: data)
             s.events[tid, default: []].append(event)
             var t = s.threads[tid]!
             t.rev += 1
@@ -184,11 +187,15 @@ final class FakeServer: Sendable {
 
     func itemStarted(_ tid: UUIDString, _ itemID: String) {
         state.withLock { $0.openItems[tid, default: []].append(OpenItem(itemID: itemID, kind: .text, text: "")) }
-        append(tid, "item.started", ["item": ["id": .string(itemID), "kind": "agent_message", "title": "Message", "text": ""]])
+        append(
+            tid, "item.started",
+            ["item": ["id": .string(itemID), "kind": "agent_message", "title": "Message", "text": ""]])
     }
 
     func itemCompleted(_ tid: UUIDString, _ itemID: String, text: String) {
-        append(tid, "item.completed", ["item": ["id": .string(itemID), "kind": "agent_message", "title": "Message", "text": .string(text)]])
+        append(
+            tid, "item.completed",
+            ["item": ["id": .string(itemID), "kind": "agent_message", "title": "Message", "text": .string(text)]])
     }
 
     /// Stream text into an open item (held for the next `caught_up`).
@@ -255,7 +262,11 @@ final class FakeServer: Sendable {
             c.serverClose(CloseCode.unauthorized)
             return
         }
-        c.push(.ready(Ready(userID: userID, deviceID: "00000000-0000-0000-0000-0000000000d1", serverTime: Timestamp(clock.now()))))
+        c.push(
+            .ready(
+                Ready(
+                    userID: userID, deviceID: "00000000-0000-0000-0000-0000000000d1", serverTime: Timestamp(clock.now())
+                )))
         if let after = state.withLock({ $0.closeAfterReady.isEmpty ? nil : $0.closeAfterReady.removeFirst() }) {
             c.serverClose(after)
         }
@@ -377,7 +388,10 @@ final class FakeServer: Sendable {
         if let seq = state.withLock({ $0.clientMsgIDs[m.clientMsgID] }) { return seq }
         let event = append(
             tid, "message.user",
-            ["client_msg_id": .string(m.clientMsgID), "text": .string(m.text), "mode": .string((m.mode ?? .queue).rawValue)])
+            [
+                "client_msg_id": .string(m.clientMsgID), "text": .string(m.text),
+                "mode": .string((m.mode ?? .queue).rawValue),
+            ])
         state.withLock { $0.clientMsgIDs[m.clientMsgID] = event.seq }
         return event.seq
     }
@@ -387,7 +401,8 @@ final class FakeServer: Sendable {
     // MARK: - Background tasks
 
     /// A task starts: listed, and `task.started` appended.
-    func startTask(_ tid: UUIDString, _ taskID: String, notify: Bool = true, itemID: String? = nil, output: String = "") {
+    func startTask(_ tid: UUIDString, _ taskID: String, notify: Bool = true, itemID: String? = nil, output: String = "")
+    {
         let info = TaskInfo(
             taskID: taskID, title: "Task \(taskID)", command: "run \(taskID)", state: .running, notify: notify,
             startedAt: Timestamp(clock.now()), outputBytes: Int64(output.utf8.count))
@@ -404,7 +419,9 @@ final class FakeServer: Sendable {
     }
 
     /// A task ends: its listing changes, and `task.ended` is appended.
-    func endTask(_ tid: UUIDString, _ taskID: String, _ status: TaskEndStatus, exitCode: Int? = nil, by: TaskStoppedBy? = nil) {
+    func endTask(
+        _ tid: UUIDString, _ taskID: String, _ status: TaskEndStatus, exitCode: Int? = nil, by: TaskStoppedBy? = nil
+    ) {
         let now = Timestamp(clock.now())
         let started = state.withLock { s -> Timestamp? in
             guard let i = s.tasks[tid]?.firstIndex(where: { $0.taskID == taskID }) else { return nil }
@@ -414,13 +431,16 @@ final class FakeServer: Sendable {
             return s.tasks[tid]![i].startedAt
         }
         let ms = started.map { now.millisecondsSince1970 - $0.millisecondsSince1970 } ?? 0
-        var data: [String: JSONValue] = ["task_id": .string(taskID), "status": .string(status.rawValue), "duration_ms": .int(ms)]
+        var data: [String: JSONValue] = [
+            "task_id": .string(taskID), "status": .string(status.rawValue), "duration_ms": .int(ms),
+        ]
         if let exitCode { data["exit_code"] = .int(Int64(exitCode)) }
         if let by { data["stopped_by"] = .string(by.rawValue) }
         append(tid, "task.ended", .object(data))
     }
 
-    private func taskRoute(_ method: String, _ tid: UUIDString?, _ rest: [String], _ query: [String: String]) async throws
+    private func taskRoute(_ method: String, _ tid: UUIDString?, _ rest: [String], _ query: [String: String])
+        async throws
         -> (Int, [String: String], Data)
     {
         guard let tid, let thread = thread(tid) else { return (404, [:], errorBody("thread_not_found")) }
@@ -432,7 +452,9 @@ final class FakeServer: Sendable {
             if state.withLock({ $0.holdTaskLists }) { _ = try await taskListGate.pop() }
             return (200, [:], encoded(TaskList(tasks: tasks)))
         case ("GET", 2) where rest[1] == "output":
-            guard let task = tasks.first(where: { $0.taskID == rest[0] }) else { return (404, [:], errorBody("not_found")) }
+            guard let task = tasks.first(where: { $0.taskID == rest[0] }) else {
+                return (404, [:], errorBody("not_found"))
+            }
             let log = Array(state.withLock { $0.taskOutputs[task.taskID] ?? "" }.utf8)
             let limit = Int(min(Int64(query["limit"] ?? "") ?? taskOutputDefaultBytes, taskOutputMaxBytes))
             let start = query["offset"].flatMap { Int($0) }.map { min($0, log.count) } ?? max(0, log.count - limit)
@@ -441,11 +463,15 @@ final class FakeServer: Sendable {
                 200, [:],
                 encoded(
                     TaskOutput(
-                        taskID: task.taskID, text: String(decoding: log[start..<end], as: UTF8.self), offset: Int64(start),
-                        nextOffset: Int64(end), totalBytes: Int64(log.count), state: task.state, exitCode: task.exitCode))
+                        taskID: task.taskID, text: String(decoding: log[start..<end], as: UTF8.self),
+                        offset: Int64(start),
+                        nextOffset: Int64(end), totalBytes: Int64(log.count), state: task.state, exitCode: task.exitCode
+                    ))
             )
         case ("POST", 2) where rest[1] == "stop":
-            guard let task = tasks.first(where: { $0.taskID == rest[0] }) else { return (404, [:], errorBody("not_found")) }
+            guard let task = tasks.first(where: { $0.taskID == rest[0] }) else {
+                return (404, [:], errorBody("not_found"))
+            }
             if task.state == .running { endTask(tid, task.taskID, .stopped, by: .user) }
             let now = state.withLock { $0.tasks[tid]!.first { $0.taskID == task.taskID }! }
             return (200, [:], encoded(TaskStopped(task: now)))
@@ -482,7 +508,8 @@ final class FakeServer: Sendable {
     func http(_ request: URLRequest) async throws -> (Int, [String: String], Data) {
         let url = request.url!
         let parts = URLComponents(url: url, resolvingAgainstBaseURL: false)!
-        let query = Dictionary((parts.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { a, _ in a })
+        let query = Dictionary(
+            (parts.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { a, _ in a })
         let method = request.httpMethod ?? "GET"
         let path = parts.path
         let body = request.httpBody.flatMap { try? JSONValue(data: $0) } ?? .null
@@ -526,7 +553,9 @@ final class FakeServer: Sendable {
         guard valid, !forced, !always401 else { return (401, [:], errorBody("unauthorized")) }
 
         let segments = path.split(separator: "/").map(String.init)
-        let route = method + " " + segments.enumerated().map { i, s in i == 2 && UUIDString(s) != nil ? "{id}" : s }.joined(separator: "/")
+        let route =
+            method + " "
+            + segments.enumerated().map { i, s in i == 2 && UUIDString(s) != nil ? "{id}" : s }.joined(separator: "/")
         let pathID = segments.count > 2 ? UUIDString(segments[2]) : nil
         switch route {
         case "GET v1/threads":

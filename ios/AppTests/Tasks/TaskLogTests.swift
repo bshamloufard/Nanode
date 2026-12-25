@@ -12,8 +12,10 @@ struct TaskLogTests {
     /// Reads `chunks` as the page does: the first is the tail read from
     /// `start`, each next one follows it. Offsets are UTF-8 lengths, as the
     /// server counts them.
-    static func follow(_ chunks: [String], from start: Int64 = 0,
-                       limit: Int = TaskLog.defaultLimitBytes) -> TaskLog {
+    static func follow(
+        _ chunks: [String], from start: Int64 = 0,
+        limit: Int = TaskLog.defaultLimitBytes
+    ) -> TaskLog {
         var log = TaskLog(limitBytes: limit)
         var offset = start
         for (i, chunk) in chunks.enumerated() {
@@ -116,14 +118,15 @@ struct TaskLogTests {
         let e = Self.esc
         let log = Self.read("\(e)[31mred\(e)[0m plain \(e)[1;92mbold\(e)[22m \(e)[2mdim\(e)[m end")
         #expect(log.lines.count == 1)
-        #expect(log.lines[0].runs == [
-            LogRun(text: "red", color: 1, bold: false, dim: false),
-            LogRun(text: " plain ", color: nil, bold: false, dim: false),
-            LogRun(text: "bold", color: 10, bold: true, dim: false),
-            LogRun(text: " ", color: 10, bold: false, dim: false),
-            LogRun(text: "dim", color: 10, bold: false, dim: true),
-            LogRun(text: " end", color: nil, bold: false, dim: false),
-        ])
+        #expect(
+            log.lines[0].runs == [
+                LogRun(text: "red", color: 1, bold: false, dim: false),
+                LogRun(text: " plain ", color: nil, bold: false, dim: false),
+                LogRun(text: "bold", color: 10, bold: true, dim: false),
+                LogRun(text: " ", color: 10, bold: false, dim: false),
+                LogRun(text: "dim", color: 10, bold: false, dim: true),
+                LogRun(text: " end", color: nil, bold: false, dim: false),
+            ])
     }
 
     /// A style is the terminal's, not the line's: it carries over a
@@ -133,10 +136,11 @@ struct TaskLogTests {
         let e = Self.esc
         let log = Self.follow(["\(e)[34mblue\nstill", " blue\(e)[", "1mbold\nnext"])
         #expect(Self.texts(log) == ["blue", "still bluebold", "next"])
-        #expect(log.lines[1].runs == [
-            LogRun(text: "still blue", color: 4, bold: false, dim: false),
-            LogRun(text: "bold", color: 4, bold: true, dim: false),
-        ])
+        #expect(
+            log.lines[1].runs == [
+                LogRun(text: "still blue", color: 4, bold: false, dim: false),
+                LogRun(text: "bold", color: 4, bold: true, dim: false),
+            ])
         #expect(log.lines[2].runs == [LogRun(text: "next", color: 4, bold: true, dim: false)])
     }
 
@@ -294,10 +298,11 @@ struct TaskLogTests {
         #expect(Self.texts(log) == [""])
         log.prepend(text: "x\(e)[3", offset: 0, nextOffset: Int64(joint))
         #expect(log.lines.count == 1)
-        #expect(log.lines[0].runs == [
-            LogRun(text: "x", color: nil, bold: false, dim: false),
-            LogRun(text: "red", color: 1, bold: false, dim: false),
-        ])
+        #expect(
+            log.lines[0].runs == [
+                LogRun(text: "x", color: nil, bold: false, dim: false),
+                LogRun(text: "red", color: 1, bold: false, dim: false),
+            ])
         Self.expectBalanced(log)
     }
 
@@ -432,13 +437,16 @@ struct TaskLogTests {
         func byteOffset(_ scalar: Int) -> Int64 {
             Int64(String(String.UnicodeScalarView(scalars[..<scalar])).utf8.count)
         }
-        let cuts = Set((0..<Int.random(in: 1...12, using: &generator)).map { _ in
-            Int.random(in: 1..<scalars.count, using: &generator)
-        }).sorted()
+        let cuts = Set(
+            (0..<Int.random(in: 1...12, using: &generator)).map { _ in
+                Int.random(in: 1..<scalars.count, using: &generator)
+            }
+        ).sorted()
         let parts = Self.pieces(Self.corpus, at: cuts)
         var log = TaskLog()
-        log.reset(text: parts[parts.count - 1], offset: byteOffset(cuts[cuts.count - 1]),
-                  nextOffset: Int64(Self.corpus.utf8.count))
+        log.reset(
+            text: parts[parts.count - 1], offset: byteOffset(cuts[cuts.count - 1]),
+            nextOffset: Int64(Self.corpus.utf8.count))
         Self.expectBalanced(log)
         for i in stride(from: cuts.count - 1, through: 0, by: -1) {
             let start = i == 0 ? 0 : byteOffset(cuts[i - 1])

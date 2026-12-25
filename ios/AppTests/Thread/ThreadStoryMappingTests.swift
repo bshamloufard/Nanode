@@ -6,7 +6,9 @@ import Testing
 // How a thread's log becomes the page: runs of work, what is being done
 // now, and the points in between. Each from a log of real events.
 
-private func screen(_ log: Log, after seconds: TimeInterval = 0, streaming: [String: [DeltaKind: String]] = [:]) -> ThreadScreenState {
+private func screen(_ log: Log, after seconds: TimeInterval = 0, streaming: [String: [DeltaKind: String]] = [:])
+    -> ThreadScreenState
+{
     ThreadMapper.screen(log.inputs(streaming: streaming), now: log.now.addingTimeInterval(seconds))
 }
 
@@ -95,8 +97,11 @@ struct WorkRunTests {
         var log = Log()
         try log.startTurn()
         try log.run(.shell("c1", "ls"))
-        try log.add(.approvalRequested(ApprovalRequested(
-            approvalID: "0193a6c9-0000-7000-8000-000000000001", kind: .deploy, summary: "Deploy?", details: [:])))
+        try log.add(
+            .approvalRequested(
+                ApprovalRequested(
+                    approvalID: "0193a6c9-0000-7000-8000-000000000001", kind: .deploy, summary: "Deploy?", details: [:])
+            ))
         let now = screen(log)
         #expect(now.status?.doing == nil)
         #expect(now.works.map(\.isLive) == [false])
@@ -188,9 +193,10 @@ struct ToldOnceTests {
     }
 
     private func pushed(_ branch: String = "main") -> EventBody {
-        .gitPushed(GitPushed(
-            repo: "northwind/api", ref: "refs/heads/\(branch)", oldSHA: String(repeating: "a", count: 40),
-            newSHA: String(repeating: "b", count: 40)))
+        .gitPushed(
+            GitPushed(
+                repo: "northwind/api", ref: "refs/heads/\(branch)", oldSHA: String(repeating: "a", count: 40),
+                newSHA: String(repeating: "b", count: 40)))
     }
 
     private func made(_ kind: NanodeProto.ArtifactKind) -> EventBody {
@@ -209,8 +215,10 @@ struct ToldOnceTests {
         try log.startTurn()
         let asking = nanode("c1", "request_approval", ["summary": "Deploy?"])
         try log.begin(asking)
-        try log.add(.approvalRequested(ApprovalRequested(
-            approvalID: Self.approval, kind: .deploy, summary: "Deploy?", itemID: "c1")))
+        try log.add(
+            .approvalRequested(
+                ApprovalRequested(
+                    approvalID: Self.approval, kind: .deploy, summary: "Deploy?", itemID: "c1")))
         #expect(screen(log).kinds == ["user", "approval"])
         try log.add(.approvalResolved(ApprovalResolved(approvalID: Self.approval, decision: .approved, by: .user)))
         // Decided, and the call not answered yet: nothing is being asked.
@@ -320,7 +328,8 @@ struct LandmarkTests {
         var log = Log()
         try log.startTurn()
         try log.run(.shell("c1", "ls"))
-        try log.add(.contextCompacted(ContextCompacted(tokensBefore: 171_200, tokensAfter: 18_400, summaryChars: 5_200)))
+        try log.add(
+            .contextCompacted(ContextCompacted(tokensBefore: 171_200, tokensAfter: 18_400, summaryChars: 5_200)))
         try log.run(.shell("c2", "pwd"))
         let now = screen(log)
         #expect(now.kinds == ["user", "work", "landmark", "work"])

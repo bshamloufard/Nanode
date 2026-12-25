@@ -19,7 +19,8 @@ struct SettingsSheet: View {
     @Environment(\.scenePhase) private var scenePhase
 
     /// `startPage` is the page to open on (a model the user cannot run yet).
-    init(state: SettingsState, actions: SettingsActions, signOut: @escaping () -> Void, startPage: SettingsPage? = nil) {
+    init(state: SettingsState, actions: SettingsActions, signOut: @escaping () -> Void, startPage: SettingsPage? = nil)
+    {
         self.state = state
         self.actions = actions
         self.signOut = signOut
@@ -51,8 +52,9 @@ struct SettingsSheet: View {
             // Back from the system's settings: the permission may have changed.
             if phase == .active { actions.refreshNotifications() }
         }
-        .asks("Sign out of Nanode?", isPresented: $confirmSignOut, "Sign out",
-              message: "Threads keep running on the server.", act: signOut)
+        .asks(
+            "Sign out of Nanode?", isPresented: $confirmSignOut, "Sign out",
+            message: "Threads keep running on the server.", act: signOut)
     }
 
     private func goBack() { path.removeLast() }
@@ -71,11 +73,14 @@ struct SettingsSheet: View {
             SettingsHeading(title: state.email, detail: host)
                 .accessibilityLabel("Signed in as \(state.email), on \(host)")
             Group {
-                SettingsSection(title: "Models", footer: "Your plan runs first. Your API key takes over while the plan is used up.") {
+                SettingsSection(
+                    title: "Models", footer: "Your plan runs first. Your API key takes over while the plan is used up."
+                ) {
                     ForEach(providers, id: \.self) { id in
                         let provider = state.modelAccounts.providers.first { $0.id == id }
-                        SettingsLinkRow(label: ProviderCopy.name(id), detail: provider.map(ProviderCopy.summary),
-                                        flag: provider.flatMap(ProviderCopy.attention), provider: id, page: .provider(id))
+                        SettingsLinkRow(
+                            label: ProviderCopy.name(id), detail: provider.map(ProviderCopy.summary),
+                            flag: provider.flatMap(ProviderCopy.attention), provider: id, page: .provider(id))
                     }
                 }
                 SettingsSection(title: "Agent") {
@@ -110,8 +115,9 @@ struct SettingsSheet: View {
         case .notifications: NotificationsPage(state: state, actions: actions)
         case .security: SecurityPage(email: state.email, server: state.server, actions: actions)
         case .deleteAccount:
-            DeleteAccountPage(email: state.email, deletesSignIn: state.values?.deletesSignIn,
-                              delete: actions.deleteAccount)
+            DeleteAccountPage(
+                email: state.email, deletesSignIn: state.values?.deletesSignIn,
+                delete: actions.deleteAccount)
         }
     }
 

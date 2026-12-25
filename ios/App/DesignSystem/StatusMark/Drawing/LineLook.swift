@@ -36,7 +36,8 @@ nonisolated enum LineSize: Hashable, Sendable {
     }
 
     func dots(_ drawing: LineDrawing, after last: LineDrawing? = nil) -> CGPath {
-        drawing.dots(scale, around: CGPoint(x: box.width / 2, y: box.height / 2), width: Self.dot * stroke / scale, after: last)
+        drawing.dots(
+            scale, around: CGPoint(x: box.width / 2, y: box.height / 2), width: Self.dot * stroke / scale, after: last)
     }
 }
 

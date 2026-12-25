@@ -51,7 +51,8 @@ final class ArtifactThumbnails {
             let id = artifact.artifactID.rawValue
             seen.insert(id)
             if let file = ArtifactOpener.thumbnailFile(id: id, thread: threadID, expires: artifact.expiresAt?.date),
-               FileManager.default.fileExists(atPath: file.path) {
+                FileManager.default.fileExists(atPath: file.path)
+            {
                 made[id] = file
             } else {
                 queue.append(artifact)
@@ -101,7 +102,7 @@ final class ArtifactThumbnails {
     private static func make(api: APIClient, threadID: UUIDString, artifact: ArtifactCreated) async -> URL? {
         let id = artifact.artifactID.rawValue
         guard let target = ArtifactOpener.thumbnailFile(id: id, thread: threadID, expires: artifact.expiresAt?.date),
-              let (file, mime) = try? await ArtifactOpener.file(api: api, threadID: threadID, artifact: artifact)
+            let (file, mime) = try? await ArtifactOpener.file(api: api, threadID: threadID, artifact: artifact)
         else { return nil }
         let isVideo = mime?.lowercased() == "video/mp4" || (mime == nil && artifact.kind == .video)
         return await Task.detached(priority: .utility) {
@@ -114,13 +115,15 @@ final class ArtifactThumbnails {
     /// A screenshot, shrunk; only a PNG or a JPEG is decoded (``ImageCheck``).
     nonisolated private static func picture(_ file: URL) -> CGImage? {
         guard ImageCheck.shownType(of: file) != nil,
-              let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+            let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
         else { return nil }
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixels,
-        ] as CFDictionary)
+        return CGImageSourceCreateThumbnailAtIndex(
+            source, 0,
+            [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+            ] as CFDictionary)
     }
 
     /// A frame a second in (or halfway through a shorter recording), so the
@@ -136,7 +139,8 @@ final class ArtifactThumbnails {
     }
 
     nonisolated private static func write(_ image: CGImage, to file: URL) -> Bool {
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         let part = file.appendingPathExtension("part")
         guard let out = CGImageDestinationCreateWithURL(part as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
         else { return false }

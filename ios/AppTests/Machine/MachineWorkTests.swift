@@ -40,7 +40,8 @@ struct MachineWorkTests {
         var log = try edited()
         try log.endTurn()
         let screen = ThreadMapper.screen(log.inputs(), now: log.now)
-        guard case .turnEnd(let end)? = screen.entries.last(where: { if case .turnEnd = $0 { true } else { false } }) else {
+        guard case .turnEnd(let end)? = screen.entries.last(where: { if case .turnEnd = $0 { true } else { false } })
+        else {
             Issue.record("The run has no end")
             return
         }
@@ -49,7 +50,8 @@ struct MachineWorkTests {
         file.add("b", .added)
         file.add("c", .added)
         let diff = [RepoDiffState(path: "api", base: "4e1c9a2", files: [file], text: "", truncated: false)]
-        let work = MachineWork(ThreadMapper.withChanges(screen.entries, read: [end.id: diff], mayAsk: false), status: nil)
+        let work = MachineWork(
+            ThreadMapper.withChanges(screen.entries, read: [end.id: diff], mayAsk: false), status: nil)
         #expect(work.changes != nil)
         #expect((work.added, work.removed) == (2, 1))
     }

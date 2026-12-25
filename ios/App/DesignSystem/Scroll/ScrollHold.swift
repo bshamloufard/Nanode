@@ -17,7 +17,8 @@ final class ScrollHold {
     private var walk: Frames?
 
     func attach(
-        _ page: ScrollPage, begin: @escaping () -> Void, scroll: @escaping (_ top: CGFloat) -> Void, end: @escaping () -> Void
+        _ page: ScrollPage, begin: @escaping () -> Void, scroll: @escaping (_ top: CGFloat) -> Void,
+        end: @escaping () -> Void
     ) {
         self.page = page
         self.begin = begin
@@ -77,7 +78,8 @@ final class ScrollHold {
     /// The row that is lowest on the page, or its end.
     var last: AnyHashable? {
         page?.look()
-        return page?.place.rows.filter { $0.value.minY < page?.place.floor ?? 0 }.max { $0.value.maxY < $1.value.maxY }?.key
+        return page?.place.rows.filter { $0.value.minY < page?.place.floor ?? 0 }.max { $0.value.maxY < $1.value.maxY }?
+            .key
     }
 
     func keep(_ row: some Hashable) {

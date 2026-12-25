@@ -40,8 +40,8 @@ public func newLowercasedUUID() -> String {
 /// }
 /// ```
 public protocol OpenEnum: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible,
-    ExpressibleByStringLiteral where RawValue == String, StringLiteralType == String
-{
+    ExpressibleByStringLiteral
+where RawValue == String, StringLiteralType == String {
     init(rawValue: String)
     /// Every value this build knows, in the order the contract lists them.
     static var known: [Self] { get }

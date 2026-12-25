@@ -29,9 +29,10 @@ extension DemoAppModel {
                 let total = data.count
                 let start = min(total, Int(offset ?? Int64(max(0, total - limit))))
                 let end = min(total, start + limit)
-                return .success(TaskOutputPage(
-                    text: String(decoding: data[start..<end], as: UTF8.self), offset: Int64(start),
-                    nextOffset: Int64(end), totalBytes: Int64(total), status: task.status))
+                return .success(
+                    TaskOutputPage(
+                        text: String(decoding: data[start..<end], as: UTF8.self), offset: Int64(start),
+                        nextOffset: Int64(end), totalBytes: Int64(total), status: task.status))
             },
             stop: { [weak self] threadID, taskID in
                 try? await Task.sleep(for: .milliseconds(500))
@@ -45,14 +46,16 @@ extension DemoAppModel {
     /// A task's log: the end-to-end run's own, or a few lines made for the rest.
     private func demoLog(_ task: TaskRowState) -> Data {
         if let log = background.logs[task.id] { return log }
-        let text = switch task.id {
-        case SampleBackground.devTaskID:
-            "▲ Next.js 15.1.2\n- Local: http://localhost:3000\n\n✓ Ready in 1.4s\n" + (0..<40).map { "GET /checkout 200 in \(30 + $0 % 17)ms\n" }.joined()
-        case SampleBackground.buildTaskID:
-            "$ ANALYZE=1 pnpm build --filter=web\n\n▲ Next.js 15.1.2\n  Creating an optimized production build ...\n"
-        default:
-            "$ \(task.command)\n\nDone.\n"
-        }
+        let text =
+            switch task.id {
+            case SampleBackground.devTaskID:
+                "▲ Next.js 15.1.2\n- Local: http://localhost:3000\n\n✓ Ready in 1.4s\n"
+                    + (0..<40).map { "GET /checkout 200 in \(30 + $0 % 17)ms\n" }.joined()
+            case SampleBackground.buildTaskID:
+                "$ ANALYZE=1 pnpm build --filter=web\n\n▲ Next.js 15.1.2\n  Creating an optimized production build ...\n"
+            default:
+                "$ \(task.command)\n\nDone.\n"
+            }
         return Data(text.utf8)
     }
 
@@ -87,7 +90,9 @@ extension DemoAppModel {
         // The end-to-end run prints a test or two, then ends with one failed.
         if tasks(of: "waiting")?.running.contains(where: { $0.id == SampleBackground.e2eTaskID }) == true {
             if background.nextTest > 64 {
-                endTask(SampleBackground.e2eTaskID, in: "waiting") { $0.endTask(SampleBackground.e2eTaskID, .exited, exit: 1) }
+                endTask(SampleBackground.e2eTaskID, in: "waiting") {
+                    $0.endTask(SampleBackground.e2eTaskID, .exited, exit: 1)
+                }
             } else {
                 let count = 1 + tick % 2
                 var wrote = "", last = ""
@@ -99,7 +104,9 @@ extension DemoAppModel {
                 background.logs[SampleBackground.e2eTaskID, default: Data()].append(Data(wrote.utf8))
                 let bytes = Int64(background.logs[SampleBackground.e2eTaskID]?.count ?? 0)
                 change("waiting") {
-                    $0.prints(SampleBackground.e2eTaskID, 0.35 * Double(count) + Double(tick % 3) * 0.1, line: last, bytes: bytes)
+                    $0.prints(
+                        SampleBackground.e2eTaskID, 0.35 * Double(count) + Double(tick % 3) * 0.1, line: last,
+                        bytes: bytes)
                 }
             }
         }
@@ -107,10 +114,13 @@ extension DemoAppModel {
             change(id) { thread in
                 // A server is mostly quiet; a build is busy.
                 thread.prints(SampleBackground.devTaskID, tick % 5 == 0 ? 0.3 : 0)
-                thread.prints(SampleBackground.buildTaskID, [0.6, 0.9, 0.3, 0.8, 0.5][tick % 5], line: [
-                    "○ Compiling /product/[slug] ...", "✓ Compiled /product/[slug] in 4.1s", "○ Collecting page data ...",
-                    "○ Generating static pages (18/64)", "○ Generating static pages (41/64)",
-                ][tick % 5])
+                thread.prints(
+                    SampleBackground.buildTaskID, [0.6, 0.9, 0.3, 0.8, 0.5][tick % 5],
+                    line: [
+                        "○ Compiling /product/[slug] ...", "✓ Compiled /product/[slug] in 4.1s",
+                        "○ Collecting page data ...",
+                        "○ Generating static pages (18/64)", "○ Generating static pages (41/64)",
+                    ][tick % 5])
             }
         }
     }

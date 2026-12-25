@@ -142,9 +142,10 @@ public struct Ready: Codable, Hashable, Sendable {
     public var deviceID: UUIDString
     public var serverTime: Timestamp
 
-    public init(protocolVersion: Int = NanodeProto.protocolVersion, userID: UUIDString, deviceID: UUIDString,
-        serverTime: Timestamp)
-    {
+    public init(
+        protocolVersion: Int = NanodeProto.protocolVersion, userID: UUIDString, deviceID: UUIDString,
+        serverTime: Timestamp
+    ) {
         self.protocolVersion = protocolVersion
         self.userID = userID
         self.deviceID = deviceID

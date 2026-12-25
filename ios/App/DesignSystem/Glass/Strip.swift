@@ -38,7 +38,9 @@ nonisolated enum Strip {
         return (image(blur, isUpright: true), image(veil, isUpright: true))
     }
 
-    private static func write(_ level: (grey: CGFloat, alpha: CGFloat), at i: Int, in bytes: UnsafeMutableRawBufferPointer) {
+    private static func write(
+        _ level: (grey: CGFloat, alpha: CGFloat), at i: Int, in bytes: UnsafeMutableRawBufferPointer
+    ) {
         let grey = UInt8((level.grey * 255).rounded())
         (bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2]) = (grey, grey, grey)
         bytes[i * 4 + 3] = UInt8((level.alpha * 255).rounded())

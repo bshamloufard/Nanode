@@ -105,7 +105,7 @@ nonisolated struct TerminalOutputFilter: Sendable {
             holdDCS(b, into: &out)
         case .dropping(let dcs, let afterEscape):
             if afterEscape {
-                if b == 0x5C { // ESC \ : the sequence's end
+                if b == 0x5C {  // ESC \ : the sequence's end
                     mode = .pass
                     state = .ground
                     return
@@ -305,7 +305,7 @@ nonisolated struct TerminalOutputFilter: Sendable {
                 startDrop(dcs: true, into: &out)
             }
         case .dcsPassthrough where action == .dcsHook:
-            if !dcsCollected && b == 0x71 { // q: the sixel decoder
+            if !dcsCollected && b == 0x71 {  // q: the sixel decoder
                 held = []
                 startDrop(dcs: true, into: &out)
             } else {
@@ -376,8 +376,8 @@ nonisolated extension TerminalOutputFilter {
     /// SwiftTerm's `ParserState`.
     enum ParserState: Int, Sendable {
         case ground, escape, escapeIntermediate, csiEntry, csiParam, csiIntermediate, csiIgnore,
-             sosPmApc, oscString, apcString, dcsEntry, dcsParam, dcsIgnore, dcsIntermediate,
-             dcsPassthrough
+            sosPmApc, oscString, apcString, dcsEntry, dcsParam, dcsIgnore, dcsIntermediate,
+            dcsPassthrough
     }
 
     /// The table's actions this mirror needs to tell apart.
@@ -412,9 +412,11 @@ nonisolated extension TerminalOutputFilter {
         }
         func add(_ code: Int, _ s: ParserState, _ a: Action, _ n: ParserState) { add([code], s, a, n) }
         func r(_ low: Int, _ high: Int) -> [Int] { Array(low..<high) }
-        let all: [ParserState] = [.ground, .escape, .escapeIntermediate, .csiEntry, .csiParam, .csiIntermediate,
-                                  .csiIgnore, .sosPmApc, .oscString, .apcString, .dcsEntry, .dcsParam,
-                                  .dcsIgnore, .dcsIntermediate, .dcsPassthrough]
+        let all: [ParserState] = [
+            .ground, .escape, .escapeIntermediate, .csiEntry, .csiParam, .csiIntermediate,
+            .csiIgnore, .sosPmApc, .oscString, .apcString, .dcsEntry, .dcsParam,
+            .dcsIgnore, .dcsIntermediate, .dcsPassthrough,
+        ]
         for s in all { add(r(0, 0xA1), s, .error, .ground) }
         let printables = r(0x20, 0x7F)
         let executables = r(0x00, 0x19) + r(0x1C, 0x20)

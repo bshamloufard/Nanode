@@ -16,7 +16,8 @@ final class ChunkedHTTP: HTTPTransport {
     let gate = AsyncQueue<Int>()
     private let log = Mutex<[(URLRequest, Bool)]>([])
 
-    init(chunks: [Data], status: Int = 200, headers: [String: String] = [:], failAfter: Int? = nil, gated: Bool = false) {
+    init(chunks: [Data], status: Int = 200, headers: [String: String] = [:], failAfter: Int? = nil, gated: Bool = false)
+    {
         self.chunks = chunks
         self.status = status
         self.headers = headers
@@ -34,7 +35,8 @@ final class ChunkedHTTP: HTTPTransport {
     /// system's download task does; removes it when cut or cancelled.
     func download(_ request: URLRequest, followRedirects: Bool) async throws -> (URL, HTTPURLResponse) {
         log.withLock { $0.append((request, followRedirects)) }
-        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("chunked-\(UUID())")
         FileManager.default.createFile(atPath: file.path, contents: nil)
         temp.withLock { $0 = file }
@@ -130,7 +132,9 @@ final class ChunkedHTTP: HTTPTransport {
     @Test func overTheCapLeavesNoFile() async throws {
         let file = dir.appendingPathComponent("c")
         let streamed = ChunkedHTTP(chunks: [chunk(1), chunk(2), chunk(3)])
-        let error = await #expect(throws: APIError.self) { try await api(streamed).download(url, to: file, maxBytes: 2500) }
+        let error = await #expect(throws: APIError.self) {
+            try await api(streamed).download(url, to: file, maxBytes: 2500)
+        }
         #expect(error?.code == .payloadTooLarge)
         #expect(!exists(file))
         #expect(!exists(streamed.temporaryFile!))

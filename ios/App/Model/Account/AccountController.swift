@@ -290,7 +290,8 @@ final class AccountController {
         } catch {
             state.modelAccounts.isLoading = false
             if refused(error) { return }
-            state.modelAccounts.error = (error as? APIError)?.isNetwork == true
+            state.modelAccounts.error =
+                (error as? APIError)?.isNetwork == true
                 ? "Can't reach the server." : "The model accounts could not be read."
         }
         state.modelAccounts.isLoading = false
@@ -450,7 +451,8 @@ final class AccountController {
                 if let api = error as? APIError, api.code == .unavailable {
                     self.state.secrets.unavailable = true
                 } else {
-                    self.state.secrets.error = (error as? APIError)?.isNetwork == true
+                    self.state.secrets.error =
+                        (error as? APIError)?.isNetwork == true
                         ? "Can't reach the server." : "The secrets could not be read."
                 }
             }
@@ -554,7 +556,9 @@ final class AccountController {
         next.github.installations = (repos?.installations ?? []).map { installation in
             GitHubInstallationState(
                 id: String(installation.installationID), account: installation.account,
-                repos: installation.repos.map { RepoChoice(owner: $0.owner, name: $0.name, defaultBranch: $0.defaultBranch) })
+                repos: installation.repos.map {
+                    RepoChoice(owner: $0.owner, name: $0.name, defaultBranch: $0.defaultBranch)
+                })
         }
         next.secrets.secrets = (secrets ?? [])
             .sorted { $0.name < $1.name }
@@ -564,8 +568,9 @@ final class AccountController {
     }
 
     private static func keyState(_ key: APIKey, now: Date) -> KeyState {
-        KeyState(label: key.label, connected: "Connected " + Formats.ago(key.connectedAt.date, now: now),
-                 needsSignIn: key.status == .needsSignIn)
+        KeyState(
+            label: key.label, connected: "Connected " + Formats.ago(key.connectedAt.date, now: now),
+            needsSignIn: key.status == .needsSignIn)
     }
 
     private static func planState(_ plan: Plan, now: Date) -> PlanState {
@@ -589,8 +594,11 @@ final class AccountController {
                 $0.usage.modelCostUSDMicros + $0.usage.sandboxCostUSDMicros
                     > $1.usage.modelCostUSDMicros + $1.usage.sandboxCostUSDMicros
             }
-            .map { ThreadUsageRow(id: $0.threadID.rawValue, title: $0.title.isEmpty ? "Untitled thread" : $0.title,
-                                  figures: figures($0.usage)) }
+            .map {
+                ThreadUsageRow(
+                    id: $0.threadID.rawValue, title: $0.title.isEmpty ? "Untitled thread" : $0.title,
+                    figures: figures($0.usage))
+            }
         return state
     }
 

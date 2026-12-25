@@ -2,7 +2,6 @@ import Foundation
 import NanodeProto
 import NanodeSync
 
-
 /// What the engine tells the interface, in order.
 public enum EngineUpdate: Sendable, Hashable {
     case connection(ConnectionState)

@@ -21,15 +21,22 @@ struct MediaCardMappingTests {
     private func log() throws -> Log {
         var log = Log()
         try log.startTurn()
-        try log.add(.artifactCreated(ArtifactCreated(
-            artifactID: Self.shot, kind: .screenshot, title: "The board", mime: "image/png", bytes: 210_000,
-            stored: true)))
-        try log.add(.artifactCreated(ArtifactCreated(
-            artifactID: Self.video, kind: .video, title: "A game played", mime: "video/mp4", bytes: 3_100_000,
-            durationMs: 42_000, stored: true, expiresAt: Timestamp(Log.start.addingTimeInterval(30 * 86_400)))))
-        try log.add(.artifactCreated(ArtifactCreated(
-            artifactID: Self.gone, kind: .video, title: "Old", mime: "video/mp4", durationMs: 5_000, stored: true,
-            expiresAt: Timestamp(Log.start))))
+        try log.add(
+            .artifactCreated(
+                ArtifactCreated(
+                    artifactID: Self.shot, kind: .screenshot, title: "The board", mime: "image/png", bytes: 210_000,
+                    stored: true)))
+        try log.add(
+            .artifactCreated(
+                ArtifactCreated(
+                    artifactID: Self.video, kind: .video, title: "A game played", mime: "video/mp4", bytes: 3_100_000,
+                    durationMs: 42_000, stored: true, expiresAt: Timestamp(Log.start.addingTimeInterval(30 * 86_400)))))
+        try log.add(
+            .artifactCreated(
+                ArtifactCreated(
+                    artifactID: Self.gone, kind: .video, title: "Old", mime: "video/mp4", durationMs: 5_000,
+                    stored: true,
+                    expiresAt: Timestamp(Log.start))))
         return log
     }
 

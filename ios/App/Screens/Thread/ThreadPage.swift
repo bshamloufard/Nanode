@@ -128,10 +128,11 @@ final class ThreadPage {
 
     /// One that is a single step has nothing more to say open.
     private func stretches(of only: Only) -> Set<Folding.Thing> {
-        Set(only.rows.compactMap { id in
-            guard case .entry(.work(let work))? = byID[id]?.content, WorkStory(work).only == nil else { return nil }
-            return .stretch(work.id)
-        })
+        Set(
+            only.rows.compactMap { id in
+                guard case .entry(.work(let work))? = byID[id]?.content, WorkStory(work).only == nil else { return nil }
+                return .stretch(work.id)
+            })
     }
 
     /// What is new belongs to it too, and a new run ends it.
@@ -189,7 +190,8 @@ final class ThreadPage {
             look = Look(share: 1 - look.share, sharpness: 1 - open.smooth(0, 0.24))
             look.gap = row.foldedGap * look.share
         case .story:
-            look.gap = row.folds ? row.gap * look.share : row.foldedGap + (row.gap - row.foldedGap) * open.smooth(0.2, 1)
+            look.gap =
+                row.folds ? row.gap * look.share : row.foldedGap + (row.gap - row.foldedGap) * open.smooth(0.2, 1)
         case .steps:
             guard case .entry(.work(let work)) = row.content else { return nil }
             if !work.isLive { look.share *= folding.share(.stretch(work.id)) }

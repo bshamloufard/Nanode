@@ -47,13 +47,15 @@ public final class URLSessionSocketTransport: SocketTransport {
     private let configuration: URLSessionConfiguration
 
     public init(configuration: URLSessionConfiguration? = nil) {
-        self.configuration = configuration ?? {
-            let c = URLSessionConfiguration.ephemeral
-            c.httpShouldSetCookies = false
-            c.urlCache = nil
-            c.waitsForConnectivity = false
-            return c
-        }()
+        self.configuration =
+            configuration
+            ?? {
+                let c = URLSessionConfiguration.ephemeral
+                c.httpShouldSetCookies = false
+                c.urlCache = nil
+                c.waitsForConnectivity = false
+                return c
+            }()
     }
 
     public func connect(url: URL, headers: [String: String]) async throws -> any SocketConnection {

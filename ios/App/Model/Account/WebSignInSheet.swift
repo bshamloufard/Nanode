@@ -5,9 +5,10 @@ import UIKit
 /// Opens the system's sign-in sheet at an address. `ended` hears where the
 /// page sent the sheet, or nil when it closed without that. The answer
 /// closes the sheet; nil when it did not open. A test hands in one of its own.
-typealias OpensSignInSheet = @MainActor (
-    _ url: URL, _ ended: @escaping @MainActor (URL?) -> Void
-) -> (@MainActor () -> Void)?
+typealias OpensSignInSheet =
+    @MainActor (
+        _ url: URL, _ ended: @escaping @MainActor (URL?) -> Void
+    ) -> (@MainActor () -> Void)?
 
 /// One sign-in's sheet, and how long the address it opened at is good for.
 /// What the sheet comes back with is for the sign-in to check: each has a

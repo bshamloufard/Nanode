@@ -130,8 +130,12 @@ struct TaskProblemTests {
         let output = TaskOutput(
             taskID: "t", text: "GET / 200\n", offset: 0, nextOffset: 10, totalBytes: 10, state: .stopped)
         let page = TaskOutputPage(output, stoppedBy: .user)
-        #expect(page == TaskOutputPage(text: "GET / 200\n", offset: 0, nextOffset: 10, totalBytes: 10, status: .stopped(by: .user)))
-        let failed = TaskOutput(taskID: "t", text: "", offset: 4, nextOffset: 4, totalBytes: 4, state: .exited, exitCode: 2)
+        #expect(
+            page
+                == TaskOutputPage(
+                    text: "GET / 200\n", offset: 0, nextOffset: 10, totalBytes: 10, status: .stopped(by: .user)))
+        let failed = TaskOutput(
+            taskID: "t", text: "", offset: 4, nextOffset: 4, totalBytes: 4, state: .exited, exitCode: 2)
         #expect(TaskOutputPage(failed, stoppedBy: nil).status == .failed(exitCode: 2))
     }
 }

@@ -23,17 +23,18 @@ struct StatusMarkStill: View {
 nonisolated extension StatusMarkState {
     /// The drawing for the `n`th thing that happened in this status.
     func beat(_ n: Int) -> LineDrawing {
-        let beats: [Double] = switch self {
-        case .boot: [50, 58]
-        case .think: [12, 28]
-        case .read: [14, 22]
-        case .write: [16, 22, 30]
-        case .look: [12, 25, 34]
-        case .test: [13, 17]
-        case .work: [13, 19, 27]
-        case .wait: [22, 50]
-        case .rest, .sleep, .help, .ask, .ship, .done, .fail, .stop, .offline: [act.still]
-        }
+        let beats: [Double] =
+            switch self {
+            case .boot: [50, 58]
+            case .think: [12, 28]
+            case .read: [14, 22]
+            case .write: [16, 22, 30]
+            case .look: [12, 25, 34]
+            case .test: [13, 17]
+            case .work: [13, 19, 27]
+            case .wait: [22, 50]
+            case .rest, .sleep, .help, .ask, .ship, .done, .fail, .stop, .offline: [act.still]
+            }
         return act.drawing(beats[(n % beats.count + beats.count) % beats.count])
     }
 }
@@ -46,12 +47,13 @@ nonisolated struct PointPath: Shape {
     init(path: CGPath) {
         var points: [CGPoint] = [], parts: [CGPathElementType] = []
         path.applyWithBlock { element in
-            let count = switch element.pointee.type {
-            case .moveToPoint, .addLineToPoint: 1
-            case .addQuadCurveToPoint: 2
-            case .addCurveToPoint: 3
-            default: 0
-            }
+            let count =
+                switch element.pointee.type {
+                case .moveToPoint, .addLineToPoint: 1
+                case .addQuadCurveToPoint: 2
+                case .addCurveToPoint: 3
+                default: 0
+                }
             points += (0..<count).map { element.pointee.points[$0] }
             parts.append(element.pointee.type)
         }
@@ -96,10 +98,11 @@ nonisolated struct PointPath: Shape {
 
         /// Of two that are not as long, what one lacks counts as zero.
         private static func combine(_ a: Points, _ b: Points, _ f: (Double, Double) -> Double) -> Points {
-            Points((0..<max(a.all.count, b.all.count)).map { i in
-                let p = i < a.all.count ? a.all[i] : .zero, q = i < b.all.count ? b.all[i] : .zero
-                return CGPoint(x: f(p.x, q.x), y: f(p.y, q.y))
-            })
+            Points(
+                (0..<max(a.all.count, b.all.count)).map { i in
+                    let p = i < a.all.count ? a.all[i] : .zero, q = i < b.all.count ? b.all[i] : .zero
+                    return CGPoint(x: f(p.x, q.x), y: f(p.y, q.y))
+                })
         }
     }
 }

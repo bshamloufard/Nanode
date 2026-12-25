@@ -9,15 +9,21 @@ private let thread = UUIDString("11111111-1111-4111-8111-111111111111")
 private let other = UUIDString("22222222-2222-4222-8222-222222222222")
 private let approval = UUIDString("33333333-3333-4333-8333-333333333333")
 private let began = Timestamp(millisecondsSince1970: 1_800_000_000_000)
-private func later(_ seconds: Int64) -> Timestamp { Timestamp(millisecondsSince1970: began.millisecondsSince1970 + seconds * 1000) }
+private func later(_ seconds: Int64) -> Timestamp {
+    Timestamp(millisecondsSince1970: began.millisecondsSince1970 + seconds * 1000)
+}
 
 private func call(
     _ tool: String, _ input: [String: JSONValue], channel: ToolChannel = .shell, status: ToolStatus = .running,
     output: String? = nil, truncated: Bool = false, exit: Int? = nil
 ) -> Item {
-    Item(id: "i", title: tool, detail: .toolCall(ToolCall(
-        tool: tool, channel: channel, input: .object(input), status: status,
-        output: output.map { ToolOutput(text: $0, truncated: truncated, totalBytes: Int64($0.utf8.count)) }, exitCode: exit)))
+    Item(
+        id: "i", title: tool,
+        detail: .toolCall(
+            ToolCall(
+                tool: tool, channel: channel, input: .object(input), status: status,
+                output: output.map { ToolOutput(text: $0, truncated: truncated, totalBytes: Int64($0.utf8.count)) },
+                exitCode: exit)))
 }
 
 private func working(_ id: UUIDString = thread, last: Item? = nil, now: Item? = nil) -> LiveThread {
@@ -25,13 +31,17 @@ private func working(_ id: UUIDString = thread, last: Item? = nil, now: Item? = 
 }
 
 private func asking(_ details: [String: JSONValue] = ["command": "pnpm run deploy --env=staging"]) -> LiveThread {
-    LiveThread(id: thread, title: "Fix the promo code total", phase: .asking, since: began, until: later(188),
-               ask: ApprovalRequested(approvalID: approval, kind: .deploy, summary: "Put it on staging?", details: details))
+    LiveThread(
+        id: thread, title: "Fix the promo code total", phase: .asking, since: began, until: later(188),
+        ask: ApprovalRequested(approvalID: approval, kind: .deploy, summary: "Put it on staging?", details: details))
 }
 
-private func ended(_ end: TurnCompleted, said: String? = nil, last: Item? = nil, pull: UUIDString? = nil, video: UUIDString? = nil) -> LiveThread {
-    LiveThread(id: thread, title: "Fix the promo code total", phase: .ended, since: began, until: later(305),
-               last: last, end: end, said: said, pullRequest: pull, video: video)
+private func ended(
+    _ end: TurnCompleted, said: String? = nil, last: Item? = nil, pull: UUIDString? = nil, video: UUIDString? = nil
+) -> LiveThread {
+    LiveThread(
+        id: thread, title: "Fix the promo code total", phase: .ended, since: began, until: later(305),
+        last: last, end: end, said: said, pullRequest: pull, video: video)
 }
 
 private func story(_ threads: LiveThread..., more: Int = 0, hand: LiveHand? = nil, lost: Bool = false) -> LiveStory {
@@ -49,9 +59,10 @@ struct LiveCardTests {
     }
 
     @Test func workingSaysWhatItDidAndWhatItIsAt() {
-        let card = card(working(
-            last: call("bash", ["command": "pnpm test"], status: .ok, output: "Tests  38 passed (38)\n"),
-            now: call("edit", ["path": "/workspace/shop/src/promo.ts"], channel: .files)))
+        let card = card(
+            working(
+                last: call("bash", ["command": "pnpm test"], status: .ok, output: "Tests  38 passed (38)\n"),
+                now: call("edit", ["path": "/workspace/shop/src/promo.ts"], channel: .files)))
         #expect(card.small == .did("Ran the tests · 38 passed"))
         #expect(card.big == "Editing promo.ts")
         #expect(card.mark == .write)
@@ -66,9 +77,12 @@ struct LiveCardTests {
 
     /// cargo tells a run in parts: the end of it is not the whole.
     @Test func aCutOutputNeverGivesAWrongCount() {
-        let run = call("bash", ["command": "cargo test"], status: .ok, output: "test result: ok. 3 passed; 0 failed\n", truncated: true)
+        let run = call(
+            "bash", ["command": "cargo test"], status: .ok, output: "test result: ok. 3 passed; 0 failed\n",
+            truncated: true)
         #expect(card(working(last: run)).small == .did("Ran the tests"))
-        let jest = call("bash", ["command": "pnpm test"], status: .ok, output: "Tests:  63 passed, 63 total\n", truncated: true)
+        let jest = call(
+            "bash", ["command": "pnpm test"], status: .ok, output: "Tests:  63 passed, 63 total\n", truncated: true)
         #expect(card(working(last: jest)).small == .did("Ran the tests · 63 passed"))
     }
 
@@ -87,7 +101,9 @@ struct LiveCardTests {
     }
 
     @Test func aPushToTheMainBranchNamesIt() {
-        let push = PushDefaultBranchDetails(repo: "acme/shop", ref: "refs/heads/main", oldSHA: String(repeating: "a", count: 40), newSHA: String(repeating: "b", count: 40))
+        let push = PushDefaultBranchDetails(
+            repo: "acme/shop", ref: "refs/heads/main", oldSHA: String(repeating: "a", count: 40),
+            newSHA: String(repeating: "b", count: 40))
         #expect(card(asking(push.details)).detail == .code("acme/shop → main"))
     }
 
@@ -108,24 +124,28 @@ struct LiveCardTests {
         #expect(card(asking(["command": "make deploy", "target": "production"])).buttons.last == .review)
     }
 
-    @Test(arguments: [
-        ["command": "make deploy…[90 bytes cut]"],
-        ["command": .null],
-        ["amount": 500],
-        ["command": "make deploy", "env": .null],
-    ] as [[String: JSONValue]])
+    @Test(
+        arguments: [
+            ["command": "make deploy…[90 bytes cut]"],
+            ["command": .null],
+            ["amount": 500],
+            ["command": "make deploy", "env": .null],
+        ] as [[String: JSONValue]])
     func whatIsNotToldWholeIsNotApprovedHere(details: [String: JSONValue]) {
         #expect(card(asking(details)).buttons == [.deny(approval: approval.rawValue), .review])
     }
 
     @Test func aPushWithMoreToItIsNotApprovedHere() {
-        let push = PushDefaultBranchDetails(repo: "acme/shop", ref: "refs/heads/main", oldSHA: String(repeating: "a", count: 40), newSHA: String(repeating: "b", count: 40))
+        let push = PushDefaultBranchDetails(
+            repo: "acme/shop", ref: "refs/heads/main", oldSHA: String(repeating: "a", count: 40),
+            newSHA: String(repeating: "b", count: 40))
         #expect(card(asking(push.details)).buttons.last == .approve(approval: approval.rawValue))
         #expect(card(asking(push.details.merging(["force": true]) { $1 })).buttons.last == .review)
     }
 
     @Test func aLongResultTakesThePlaceOfTheLastStep() {
-        let end = TurnCompleted(status: .completed, durationMs: 1), long = "Every price on the checkout page now follows the currency."
+        let end = TurnCompleted(status: .completed, durationMs: 1),
+            long = "Every price on the checkout page now follows the currency."
         let passed = call("bash", ["command": "pnpm test"], status: .ok)
         #expect(card(ended(end, said: long, last: passed)).small == nil)
         #expect(card(ended(end, said: "Total is fixed.", last: passed)).small != nil)
@@ -147,14 +167,20 @@ struct LiveCardTests {
         // Left alone, it is taken back.
         #expect(card(working(last: last), hand: .askedToStop(thread: id, turn: turn, at: began.date)).big == "Thinking")
         // About a turn that is over: void.
-        #expect(card(working(last: last), hand: .askedToStop(thread: id, turn: Int(later(-60).millisecondsSince1970), at: later(50).date)).buttons.first == .stop(turn: turn))
+        #expect(
+            card(
+                working(last: last),
+                hand: .askedToStop(thread: id, turn: Int(later(-60).millisecondsSince1970), at: later(50).date)
+            ).buttons.first == .stop(turn: turn))
     }
 
     @Test func doneSaysWhatCameOfIt() {
-        let card = card(ended(
-            TurnCompleted(status: .completed, durationMs: 305_000),
-            said: "**Total is fixed.** The discount was applied twice.\n\nMore.",
-            last: call("bash", ["command": "pnpm test"], status: .ok, output: "Tests  38 passed (38)"), pull: other, video: approval))
+        let card = card(
+            ended(
+                TurnCompleted(status: .completed, durationMs: 305_000),
+                said: "**Total is fixed.** The discount was applied twice.\n\nMore.",
+                last: call("bash", ["command": "pnpm test"], status: .ok, output: "Tests  38 passed (38)"), pull: other,
+                video: approval))
         #expect(card.mark == .done && card.big == "Total is fixed")
         #expect(card.small == .did("Ran the tests · 38 passed"))
         #expect(card.clock == .words("Took 5 min"))
@@ -167,7 +193,11 @@ struct LiveCardTests {
     }
 
     @Test func failedSaysWhy() {
-        let card = card(ended(TurnCompleted(status: .failed, error: ErrorInfo(code: .modelError, message: "The password was refused"), durationMs: 1)))
+        let card = card(
+            ended(
+                TurnCompleted(
+                    status: .failed, error: ErrorInfo(code: .modelError, message: "The password was refused"),
+                    durationMs: 1)))
         #expect(card.mark == .fail && card.big == "Something went wrong")
         #expect(card.detail == .words("The password was refused"))
         #expect(card.word == "Help")
@@ -205,8 +235,11 @@ struct LiveStoryTests {
         #expect(story.card?.mark == .ask)
         #expect(story.card?.clock == .words("1 other working"))
         // Answered: the list is back.
-        #expect(LiveStory(LiveNews(n: 1, at: began, threads: [asking(), working(other)]),
-                          hand: .answered(approval: approval.rawValue, approved: false)).card == nil)
+        #expect(
+            LiveStory(
+                LiveNews(n: 1, at: began, threads: [asking(), working(other)]),
+                hand: .answered(approval: approval.rawValue, approved: false)
+            ).card == nil)
     }
 }
 

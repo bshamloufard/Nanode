@@ -24,7 +24,8 @@ nonisolated struct MachineStory: Equatable {
     }
 
     init(
-        power: MachinePowerState, view: MachineViewState, shown: LiveViewPhase, canRetry: Bool, doing: MachineWork.Doing?
+        power: MachinePowerState, view: MachineViewState, shown: LiveViewPhase, canRetry: Bool,
+        doing: MachineWork.Doing?
     ) {
         self.init(title: "", next: .wait)
         tell(power, view, shown, canRetry, doing)
@@ -59,17 +60,23 @@ nonisolated struct MachineStory: Equatable {
             self = Self(title: "Waiting for a machine", detail: "It starts by itself when one is free.", next: .wait)
         case .asleep:
             let gone = power.phase == .shutDown || power.phase == .shuttingDown
-            self = Self(title: gone ? "The machine is shut down" : "The machine is asleep",
-                        detail: gone ? "Your work is saved and comes back with it." : "Your work is as you left it.", next: .start)
+            self = Self(
+                title: gone ? "The machine is shut down" : "The machine is asleep",
+                detail: gone ? "Your work is saved and comes back with it." : "Your work is as you left it.",
+                next: .start)
         case .unavailable:
-            self = Self(title: "No screen right now", detail: "The machine has none to show at the moment.", next: canRetry ? .retry : .wait)
+            self = Self(
+                title: "No screen right now", detail: "The machine has none to show at the moment.",
+                next: canRetry ? .retry : .wait)
         case .failed:
-            self = Self(title: "The thread failed", detail: "Its next message tries again on a new machine.", next: .wait)
+            self = Self(
+                title: "The thread failed", detail: "Its next message tries again on a new machine.", next: .wait)
         case .error(let text):
             self = Self(title: text, next: canRetry ? .retry : .wait)
         case .showing, .sample:
             if view.controlFromElsewhere {
-                self = Self(title: "Driven from elsewhere", detail: "You have control on another device.", next: .continueHere)
+                self = Self(
+                    title: "Driven from elsewhere", detail: "You have control on another device.", next: .continueHere)
             } else if view.control == .user {
                 self = Self(title: "You're driving", detail: "The agent sees this too", next: .handBack)
             } else {

@@ -295,9 +295,10 @@ nonisolated extension LiveCard {
     /// "Ran the tests · 241 passed".
     private static func lastStep(_ thread: LiveThread) -> String? {
         guard let item = thread.last, case .toolCall(let call) = item.detail else { return nil }
-        let words = StepWords(StepState(
-            id: item.id, action: StepAction(call, title: item.title), status: StepStatus(ended: call.status),
-            output: call.output?.text, outputTruncated: call.output?.truncated ?? false, exitCode: call.exitCode))
+        let words = StepWords(
+            StepState(
+                id: item.id, action: StepAction(call, title: item.title), status: StepStatus(ended: call.status),
+                output: call.output?.text, outputTruncated: call.output?.truncated ?? false, exitCode: call.exitCode))
         return [words.then, words.outcome].compactMap { $0 }.joined(separator: " · ")
     }
 
@@ -306,7 +307,8 @@ nonisolated extension LiveCard {
         let words = MarkdownBlocks.words(said)
         guard let line = words.split(whereSeparator: \.isNewline).first.map(String.init) else { return nil }
         var sentence = line[...]
-        line.enumerateSubstrings(in: line.startIndex..., options: [.bySentences, .substringNotRequired]) { _, range, _, stop in
+        line.enumerateSubstrings(in: line.startIndex..., options: [.bySentences, .substringNotRequired]) {
+            _, range, _, stop in
             sentence = line[range]
             stop = true
         }

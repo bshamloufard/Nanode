@@ -71,7 +71,9 @@ private struct FoldLayout: SwiftUI.Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for text in subviews { text.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: nil)) }
+        for text in subviews {
+            text.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: nil))
+        }
     }
 }
 

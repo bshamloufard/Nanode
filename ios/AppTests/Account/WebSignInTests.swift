@@ -34,9 +34,12 @@ struct GitHubLinkerTests {
 
     private func linker(goodFor seconds: TimeInterval = 600, scheme: String = "https") async throws -> GitHubLinker {
         let end = Timestamp(Date().addingTimeInterval(seconds)).rfc3339
-        server.answer(Self.start, .ok("""
-            {"url":"\(scheme)://github.test/install","authorize_url":"\(scheme)://github.test/authorize","expires_at":"\(end)"}
-            """))
+        server.answer(
+            Self.start,
+            .ok(
+                """
+                {"url":"\(scheme)://github.test/install","authorize_url":"\(scheme)://github.test/authorize","expires_at":"\(end)"}
+                """))
         server.answer(Self.link, .ok())
         let linker = GitHubLinker(openSheet: sheet.open)
         linker.attach(api: try await server.client())
@@ -163,8 +166,10 @@ struct GitHubLinkerTests {
         #expect(linker.state == GitHubLinkingState())
     }
 
-    @Test(arguments: ["nanode://github-link", "nanode://github-link?code=", "nanode://github-link?code=a&code=b",
-                      "nanode://github-link?code=a%20b", "nanode://github-link?state=abc"])
+    @Test(arguments: [
+        "nanode://github-link", "nanode://github-link?code=", "nanode://github-link?code=a&code=b",
+        "nanode://github-link?code=a%20b", "nanode://github-link?state=abc",
+    ])
     func aSheetThatComesBackWithoutACodeSendsNothing(address: String) async throws {
         let linker = try await opened()
         sheet.end(at: address)
@@ -193,7 +198,8 @@ struct GitHubLinkerTests {
     @Test func aPastedCodeIsCheckedAndTakenWhileItIsGood() async throws {
         let linker = try await opened()
         sheet.end()
-        #expect(linker.state.message == "If the GitHub page showed you a link code, paste it here. Otherwise start again.")
+        #expect(
+            linker.state.message == "If the GitHub page showed you a link code, paste it here. Otherwise start again.")
         linker.submit(pasted: "not a code")
         #expect(linker.state.phase == .waitingForCode)
         #expect(linker.state.message == "That is not a link code. Copy the code the GitHub page shows.")
@@ -279,7 +285,9 @@ struct ChatGPTSignInTests {
     private static let finish = "POST /v1/model-accounts/openai/chatgpt/finish"
     private static let account = #"{"provider":"openai","name":"OpenAI","methods":["chatgpt","api_key"]}"#
 
-    private func signIn(goodFor seconds: TimeInterval = 600, address: String = "https://auth.test/authorize?state=expected")
+    private func signIn(
+        goodFor seconds: TimeInterval = 600, address: String = "https://auth.test/authorize?state=expected"
+    )
         async throws -> ChatGPTSignIn
     {
         let end = Timestamp(Date().addingTimeInterval(seconds)).rfc3339
@@ -310,8 +318,10 @@ struct ChatGPTSignInTests {
         receiver.receive(items)
     }
 
-    @Test(arguments: ["http://auth.test/authorize?state=expected", "https://auth.test/authorize",
-                      "https://auth.test/authorize?state=a&state=b"])
+    @Test(arguments: [
+        "http://auth.test/authorize?state=expected", "https://auth.test/authorize",
+        "https://auth.test/authorize?state=a&state=b",
+    ])
     func anAddressThatCannotBeCheckedIsNotOpened(address: String) async throws {
         let signIn = try await signIn(address: address)
         signIn.start()
@@ -337,8 +347,10 @@ struct ChatGPTSignInTests {
     }
 
     @Test(arguments: [
-        (AccountServer.Answer.refusal(503, "unavailable"),
-         "This server does not offer ChatGPT sign-in. Use an OpenAI API key.", false),
+        (
+            AccountServer.Answer.refusal(503, "unavailable"),
+            "This server does not offer ChatGPT sign-in. Use an OpenAI API key.", false
+        ),
         (.refusal(500, "internal"), "Sign-in did not start. Try again.", true),
         (.lost, "Can't reach the server. Try again.", true),
     ])
@@ -404,8 +416,10 @@ struct ChatGPTSignInTests {
         #expect(try JSONValue(data: Data(sent[0].utf8)) == ["state": "expected", "code": "abc", "client_id": "app"])
     }
 
-    @Test(arguments: ["state=other&code=abc", "code=abc", "state=expected", "state=expected&code=",
-                      "state=expected&state=expected&code=abc"])
+    @Test(arguments: [
+        "state=other&code=abc", "code=abc", "state=expected", "state=expected&code=",
+        "state=expected&state=expected&code=abc",
+    ])
     func aCallbackThatIsNotThisSignInsSendsNothing(query: String) async throws {
         let signIn = try await opened()
         try await comeBack(query)
@@ -423,8 +437,10 @@ struct ChatGPTSignInTests {
     }
 
     @Test(arguments: [
-        (AccountServer.Answer.refusal(400, "plan_not_eligible"),
-         "This ChatGPT account's plan can't be used here: it takes ChatGPT Plus or Pro."),
+        (
+            AccountServer.Answer.refusal(400, "plan_not_eligible"),
+            "This ChatGPT account's plan can't be used here: it takes ChatGPT Plus or Pro."
+        ),
         (.lost, "Can't reach the server. Start again."),
         (.refusal(502, "model_error"), "ChatGPT sign-in did not finish. Start again."),
     ])

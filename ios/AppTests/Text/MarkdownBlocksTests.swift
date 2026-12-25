@@ -5,47 +5,49 @@ import Testing
 nonisolated struct MarkdownBlocksTests {
     @Test func everyKindOfBlock() {
         let source = """
-        ## What changed
+            ## What changed
 
-        The limiter is **atomic** now.
-        It runs one script.
+            The limiter is **atomic** now.
+            It runs one script.
 
-        - One
-          - Inside
-        - [x] Done
-        1. First
+            - One
+              - Inside
+            - [x] Done
+            1. First
 
-        > Quoted
+            > Quoted
 
-        | File | Lines |
-        | --- | ---: |
-        | a.ts | 3 |
+            | File | Lines |
+            | --- | ---: |
+            | a.ts | 3 |
 
-        ```ts
-        const a = 1
+            ```ts
+            const a = 1
 
-        const b = 2
-        ```
-        ---
-        """
+            const b = 2
+            ```
+            ---
+            """
         let blocks = MarkdownBlocks.split(source)
-        #expect(blocks == [
-            .heading("What changed", level: 2),
-            .paragraph("The limiter is **atomic** now.\nIt runs one script."),
-            .item(.init(marker: .bullet, depth: 0, text: "One")),
-            .item(.init(marker: .bullet, depth: 1, text: "Inside")),
-            .item(.init(marker: .task(done: true), depth: 0, text: "Done")),
-            .item(.init(marker: .number("1."), depth: 0, text: "First")),
-            .quote("Quoted"),
-            .table([["File", "Lines"], ["a.ts", "3"]], hasHeader: true),
-            .code("const a = 1\n\nconst b = 2", language: "ts"),
-            .rule,
-        ])
+        #expect(
+            blocks == [
+                .heading("What changed", level: 2),
+                .paragraph("The limiter is **atomic** now.\nIt runs one script."),
+                .item(.init(marker: .bullet, depth: 0, text: "One")),
+                .item(.init(marker: .bullet, depth: 1, text: "Inside")),
+                .item(.init(marker: .task(done: true), depth: 0, text: "Done")),
+                .item(.init(marker: .number("1."), depth: 0, text: "First")),
+                .quote("Quoted"),
+                .table([["File", "Lines"], ["a.ts", "3"]], hasHeader: true),
+                .code("const a = 1\n\nconst b = 2", language: "ts"),
+                .rule,
+            ])
     }
 
     @Test func aFenceStillStreamingShowsWhatHasArrived() {
-        #expect(MarkdownBlocks.split("Here:\n```ts\nconst a")
-            == [.paragraph("Here:"), .code("const a", language: "ts")])
+        #expect(
+            MarkdownBlocks.split("Here:\n```ts\nconst a")
+                == [.paragraph("Here:"), .code("const a", language: "ts")])
     }
 
     @Test func aMessageThatGrowsKeepsItsBlocks() {
@@ -87,9 +89,16 @@ nonisolated struct MarkdownBlocksTests {
     }
 
     @Test func whatInterruptsAParagraph() {
-        #expect(MarkdownBlocks.split("Words\n# Title\nmore") == [.paragraph("Words"), .heading("Title", level: 1), .paragraph("more")])
-        #expect(MarkdownBlocks.split("Words\n- item") == [.paragraph("Words"), .item(.init(marker: .bullet, depth: 0, text: "item"))])
-        #expect(MarkdownBlocks.split("Words\n> said\nmore") == [.paragraph("Words"), .quote("said"), .paragraph("more")])
+        #expect(
+            MarkdownBlocks.split("Words\n# Title\nmore") == [
+                .paragraph("Words"), .heading("Title", level: 1), .paragraph("more"),
+            ])
+        #expect(
+            MarkdownBlocks.split("Words\n- item") == [
+                .paragraph("Words"), .item(.init(marker: .bullet, depth: 0, text: "item")),
+            ])
+        #expect(
+            MarkdownBlocks.split("Words\n> said\nmore") == [.paragraph("Words"), .quote("said"), .paragraph("more")])
         #expect(MarkdownBlocks.split("Words\n| a |") == [.paragraph("Words"), .table([["a"]], hasHeader: false)])
         // A line of dashes under words is a rule here, and never their heading.
         #expect(MarkdownBlocks.split("Words\n---") == [.paragraph("Words"), .rule])
@@ -103,10 +112,14 @@ nonisolated struct MarkdownBlocksTests {
     }
 
     @Test func aFenceHoldsWhateverIsInIt() {
-        #expect(MarkdownBlocks.split("~~~\n# not a title\n\n```\n~~~\nafter")
-            == [.code("# not a title\n\n```", language: nil), .paragraph("after")])
+        #expect(
+            MarkdownBlocks.split("~~~\n# not a title\n\n```\n~~~\nafter")
+                == [.code("# not a title\n\n```", language: nil), .paragraph("after")])
         // It ends with as many marks or more, and nothing after them.
-        #expect(MarkdownBlocks.split("````md\n```\ncode\n````` \nafter") == [.code("```\ncode", language: "md"), .paragraph("after")])
+        #expect(
+            MarkdownBlocks.split("````md\n```\ncode\n````` \nafter") == [
+                .code("```\ncode", language: "md"), .paragraph("after"),
+            ])
         #expect(MarkdownBlocks.split("```\na\n``` no\n```") == [.code("a\n``` no", language: nil)])
         // Its own indent is taken off its lines, and no more than that.
         #expect(MarkdownBlocks.split("  ```js {1}\n    a\n b\n  ```") == [.code("  a\nb", language: "js")])
@@ -122,14 +135,26 @@ nonisolated struct MarkdownBlocksTests {
         }
         #expect(MarkdownBlocks.split("- one\nstill one\n- two") == [item("one still one"), item("two")])
         // A paragraph set in under it is more of it, also after a gap.
-        #expect(MarkdownBlocks.split("- one\n\n  more\n  and more\n\nafter") == [item("one\nmore and more"), .paragraph("after")])
-        #expect(MarkdownBlocks.split("- a\n  - b\n    - c\n  - d\n- e") == [item("a"), item("b", 1), item("c", 2), item("d", 1), item("e")])
+        #expect(
+            MarkdownBlocks.split("- one\n\n  more\n  and more\n\nafter") == [
+                item("one\nmore and more"), .paragraph("after"),
+            ])
+        #expect(
+            MarkdownBlocks.split("- a\n  - b\n    - c\n  - d\n- e") == [
+                item("a"), item("b", 1), item("c", 2), item("d", 1), item("e"),
+            ])
         #expect(MarkdownBlocks.split("9) nine\n1234. no") == [item("nine 1234. no", 0, .number("9)"))])
-        #expect(MarkdownBlocks.split("- [X] done\n- [ ] not") == [item("done", 0, .task(done: true)), item("not", 0, .task(done: false))])
+        #expect(
+            MarkdownBlocks.split("- [X] done\n- [ ] not") == [
+                item("done", 0, .task(done: true)), item("not", 0, .task(done: false)),
+            ])
     }
 
     @Test func aTablesCells() {
-        #expect(MarkdownBlocks.split("| a \\| b | `x|y` |\n|---|:-:|\n| 1 |") == [.table([["a | b", "`x|y`"], ["1"]], hasHeader: true)])
+        #expect(
+            MarkdownBlocks.split("| a \\| b | `x|y` |\n|---|:-:|\n| 1 |") == [
+                .table([["a | b", "`x|y`"], ["1"]], hasHeader: true)
+            ])
         #expect(MarkdownBlocks.split("| a | b") == [.table([["a", "b"]], hasHeader: false)])
     }
 
@@ -177,7 +202,10 @@ nonisolated struct MarkdownBlocksTests {
     }
 
     @Test func linesMayEndAsWindowsEndsThem() {
-        #expect(MarkdownBlocks.split("# One\r\n\r\ntwo\r\nthree\r\n") == [.heading("One", level: 1), .paragraph("two\nthree")])
+        #expect(
+            MarkdownBlocks.split("# One\r\n\r\ntwo\r\nthree\r\n") == [
+                .heading("One", level: 1), .paragraph("two\nthree"),
+            ])
     }
 
     @Test func aMarkerInCodeMarksNothing() {

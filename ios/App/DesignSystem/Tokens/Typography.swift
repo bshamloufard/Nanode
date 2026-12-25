@@ -5,22 +5,22 @@ import UIKit
 /// Each size scales with Dynamic Type relative to a text style, so the
 /// layout keeps its proportions at the default sizes and grows sensibly.
 enum TypeStyle {
-    case display        // 30 bold, the new-thread headline
-    case sum            // 52 semibold, what a thread has cost
-    case place          // 24 medium, what the machine's side says of it
-    case sheetTitle     // 22 bold
-    case glance         // 20 semibold, the one line a Live Activity is read for
-    case headline       // 17 regular, composer input; semibold for a card's or an empty state's title
-    case body           // 16 regular, timeline text
-    case rowTitle       // 15 medium
-    case button         // 15 semibold
-    case callout        // 14 medium
-    case subtitle       // 13 regular
-    case label          // 13 medium, section labels
-    case caption        // 12 regular
-    case mono           // 13 monospaced
-    case monoSmall      // 11.5 monospaced
-    case monoTiny       // 11 monospaced
+    case display  // 30 bold, the new-thread headline
+    case sum  // 52 semibold, what a thread has cost
+    case place  // 24 medium, what the machine's side says of it
+    case sheetTitle  // 22 bold
+    case glance  // 20 semibold, the one line a Live Activity is read for
+    case headline  // 17 regular, composer input; semibold for a card's or an empty state's title
+    case body  // 16 regular, timeline text
+    case rowTitle  // 15 medium
+    case button  // 15 semibold
+    case callout  // 14 medium
+    case subtitle  // 13 regular
+    case label  // 13 medium, section labels
+    case caption  // 12 regular
+    case mono  // 13 monospaced
+    case monoSmall  // 11.5 monospaced
+    case monoTiny  // 11 monospaced
 
     var size: CGFloat {
         switch self {

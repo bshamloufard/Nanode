@@ -20,9 +20,11 @@ nonisolated struct ModelChoice: Identifiable, Hashable, Sendable {
     /// provider). Pickers offer only these.
     var available: Bool = true
 
-    init(id: String, name: String, description: String? = nil, efforts: [String] = [],
-         defaultEffort: String? = nil, featured: Bool = true, provider: ModelProvider = .anthropic,
-         available: Bool = true) {
+    init(
+        id: String, name: String, description: String? = nil, efforts: [String] = [],
+        defaultEffort: String? = nil, featured: Bool = true, provider: ModelProvider = .anthropic,
+        available: Bool = true
+    ) {
         self.id = id
         self.name = name
         self.description = description
@@ -34,9 +36,10 @@ nonisolated struct ModelChoice: Identifiable, Hashable, Sendable {
     }
 
     init(_ info: ModelInfo) {
-        self.init(id: info.id, name: info.name, description: info.description, efforts: info.efforts,
-                  defaultEffort: info.defaultEffort, featured: info.featured, provider: info.provider,
-                  available: info.available)
+        self.init(
+            id: info.id, name: info.name, description: info.description, efforts: info.efforts,
+            defaultEffort: info.defaultEffort, featured: info.featured, provider: info.provider,
+            available: info.available)
     }
 
     /// The model a new thread starts on: the pick, else the user's default,

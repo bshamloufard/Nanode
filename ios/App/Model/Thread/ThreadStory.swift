@@ -69,14 +69,17 @@ nonisolated struct ThreadStory {
         let timeline = input.timeline
         turnIsOpen = timeline.openTurn != nil
         queued = input.thread.map { $0.state.isAsleep } ?? false ? .waitingForWake : turnIsOpen ? .waiting : .sent
-        owners = Set(timeline.entries.compactMap { entry -> String? in
-            guard case .item(let item) = entry.kind, case .toolCall(let call) = item.item.detail,
-                  call.channel == .agent else { return nil }
-            return item.item.id
-        })
+        owners = Set(
+            timeline.entries.compactMap { entry -> String? in
+                guard case .item(let item) = entry.kind, case .toolCall(let call) = item.item.detail,
+                    call.channel == .agent
+                else { return nil }
+                return item.item.id
+            })
         told = Self.callsTold(timeline.entries)
         taskOfItem = Dictionary(
-            input.tasks.compactMap { task in task.itemID.map { ($0, task.id) } }, uniquingKeysWith: { first, _ in first })
+            input.tasks.compactMap { task in task.itemID.map { ($0, task.id) } },
+            uniquingKeysWith: { first, _ in first })
         taskTitles = Dictionary(input.tasks.map { ($0.id, $0.info.title) }, uniquingKeysWith: { first, _ in first })
 
         for entry in timeline.entries {
@@ -217,15 +220,21 @@ nonisolated struct ThreadStory {
 
         case .userMessage(let message, let fate):
             clientMsgIDs.insert(message.clientMsgID)
-            addInput(entry, as: .userMessage(UserMessageState(
-                id: message.clientMsgID, text: message.text, isSteer: message.mode == .steer,
-                fate: Map.fate(fate, queued: queued))))
+            addInput(
+                entry,
+                as: .userMessage(
+                    UserMessageState(
+                        id: message.clientMsgID, text: message.text, isSteer: message.mode == .steer,
+                        fate: Map.fate(fate, queued: queued))))
 
         case .trigger(let trigger, let fate):
-            addInput(entry, as: .trigger(TriggerState(
-                id: String(entry.seq), source: Map.sourceName(trigger.source), summary: trigger.summary,
-                prompt: Map.triggerPrompt(trigger),
-                runURL: entry.runURL.flatMap(Map.webURL), fate: Map.fate(fate, queued: queued))))
+            addInput(
+                entry,
+                as: .trigger(
+                    TriggerState(
+                        id: String(entry.seq), source: Map.sourceName(trigger.source), summary: trigger.summary,
+                        prompt: Map.triggerPrompt(trigger),
+                        runURL: entry.runURL.flatMap(Map.webURL), fate: Map.fate(fate, queued: queued))))
 
         case .approval(let request, let resolution):
             var state = Map.approval(request, resolution: resolution)
@@ -243,7 +252,9 @@ nonisolated struct ThreadStory {
         case .notice(let notice):
             // Waiting for a machine is the header's to say.
             if notice.code == .providerBusy { return }
-            add(.notice(NoticeState(id: String(entry.seq), level: Map.level(notice.level), text: Map.noticeText(notice))))
+            add(
+                .notice(
+                    NoticeState(id: String(entry.seq), level: Map.level(notice.level), text: Map.noticeText(notice))))
 
         case .gitPushed(let push): addLandmark(Map.pushed(push), at: entry, step: toldSteps[entry.seq])
         case .compacted(let compaction):
@@ -336,8 +347,9 @@ nonisolated struct ThreadStory {
                 if let call = request.itemID { told[call] = entry.seq }
             case .artifact, .gitPushed:
                 guard let (item, call) = latest, call.agentID == nil, told[item.item.id] == nil,
-                      made(entry.kind, by: StepAction(call, title: item.item.title)),
-                      Map.stepStatus(item.state, tool: call.status) != .error else { continue }
+                    made(entry.kind, by: StepAction(call, title: item.item.title)),
+                    Map.stepStatus(item.state, tool: call.status) != .error
+                else { continue }
                 told[item.item.id] = entry.seq
             default: continue
             }

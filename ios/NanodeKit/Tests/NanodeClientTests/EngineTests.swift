@@ -75,7 +75,9 @@ struct Harness {
             Array(trace.prefix(5)) == [
                 "ws connect", "ws> presence foreground", "http GET /v1/threads", "ws> subscribe 2", "ws> send \(id)",
             ])
-        #expect(h.server.transport.lastURL?.absoluteString == "ws://nanode.test/v1/ws?device_id=00000000-0000-0000-0000-0000000000d1")
+        #expect(
+            h.server.transport.lastURL?.absoluteString
+                == "ws://nanode.test/v1/ws?device_id=00000000-0000-0000-0000-0000000000d1")
         #expect(h.server.transport.connections[0].headers["Authorization"] == "Bearer at-1")
         try await eventually("stored 1…4") { try h.storedSeqs(tid) == [1, 2, 3, 4] }
         #expect(try await engine.verify(tid).ok)
@@ -198,7 +200,10 @@ struct Harness {
         try await h.reconnect(engine)
         try await h.waitLive(engine, tid)
         try await eventually("snapshot text") { updates.streaming.last?.text == "One, two" }
-        #expect(await engine.snapshot(threadID: tid)?.streaming == [StreamingText(itemID: "it_1", kind: .text, text: "One, two", base: 0)])
+        #expect(
+            await engine.snapshot(threadID: tid)?.streaming == [
+                StreamingText(itemID: "it_1", kind: .text, text: "One, two", base: 0)
+            ])
         // Live deltas continue from there.
         h.server.delta(tid, "it_1", offset: 8, ", three")
         try await eventually("more") { updates.streaming.last?.text == "One, two, three" }
@@ -275,7 +280,8 @@ struct Harness {
         h.server.dropSockets()
         try await h.reconnect(engine)
         try await eventually("acked") {
-            updates.all.last { if case .outbox(tid, _) = $0 { true } else { false } } == .outbox(threadID: tid, rows: [])
+            updates.all.last { if case .outbox(tid, _) = $0 { true } else { false } }
+                == .outbox(threadID: tid, rows: [])
         }
         let sockets = h.server.transport.connections
         #expect(sockets.count == 2)
@@ -331,7 +337,9 @@ struct Harness {
         // A message over 128 KiB fails at once, without a request.
         let big = await engine.send(threadID: tid, text: String(repeating: "x", count: 128 * 1024 + 1))
         #expect(try h.store.outboxRows().map(\.clientMsgID) == [big])
-        #expect(try h.store.outboxRows().first?.state == .failed(code: .payloadTooLarge, message: "The message is over 128 KiB."))
+        #expect(
+            try h.store.outboxRows().first?.state
+                == .failed(code: .payloadTooLarge, message: "The message is over 128 KiB."))
         await engine.discardOutbox(clientMsgID: big)
         #expect(try h.store.outboxRows().isEmpty)
         await engine.stop()
@@ -387,7 +395,8 @@ struct Harness {
         h.server.append(tid, "notice", ["level": "info", "code": "extension_notify", "message": "6"])
         h.server.update { $0.ackSends = true }
 
-        let auth2 = AuthSession(config: h.server.config, keychain: h.keychain, http: h.server.httpTransport, clock: h.clock)
+        let auth2 = AuthSession(
+            config: h.server.config, keychain: h.keychain, http: h.server.httpTransport, clock: h.clock)
         #expect(try await auth2.restore()?.userID == h.server.userID)
         let second = try Store(url: file)
         let engine2 = SyncEngine(
@@ -555,7 +564,9 @@ struct Harness {
         try await h.waitLive(engine, tid)
         try await eventually("created") { await engine.currentThreads().first?.state == .waking }
         #expect(h.server.subscribes(tid) == [0])
-        try await eventually("history") { await engine.snapshot(threadID: tid)?.events.map(\.type) == ["thread.created", "message.user"] }
+        try await eventually("history") {
+            await engine.snapshot(threadID: tid)?.events.map(\.type) == ["thread.created", "message.user"]
+        }
         #expect(try h.store.outboxRows().isEmpty)
         #expect(h.server.messageCount == 1)
         await engine.stop()
@@ -606,7 +617,10 @@ struct Harness {
             if case .presence(let p) = m { return p }
             return nil
         }
-        #expect(presences == [Presence(state: .foreground), Presence(state: .foreground, threadID: tid), Presence(state: .background)])
+        #expect(
+            presences == [
+                Presence(state: .foreground), Presence(state: .foreground, threadID: tid), Presence(state: .background),
+            ])
         #expect(await engine.connectionState == .idle)
         await engine.setForeground(true)
         try await h.waitLive(engine)
@@ -753,10 +767,14 @@ struct Harness {
         try await eventually("first") { updates.streaming.map(\.text) == ["a"] }
         h.server.delta(tid, "it_2", offset: 0, "x")
         h.server.delta(tid, "it_1", offset: 1, "b")
-        try await eventually("both held") { await engine.snapshot(threadID: tid)?.streaming.map(\.text) == ["ab", "x"] }
+        try await eventually("both held") {
+            await engine.snapshot(threadID: tid)?.streaming.map(\.text) == ["ab", "x"]
+        }
         h.clock.advance(by: .milliseconds(34))
         try await eventually("the second flush") { updates.streaming.count == 3 }
-        let last = updates.all.last { if case .streaming = $0 { true } else if case .streamingTexts = $0 { true } else { false } }
+        let last = updates.all.last {
+            if case .streaming = $0 { true } else if case .streamingTexts = $0 { true } else { false }
+        }
         guard case .streamingTexts(tid, let texts) = last else {
             Issue.record("two updates for one flush")
             return

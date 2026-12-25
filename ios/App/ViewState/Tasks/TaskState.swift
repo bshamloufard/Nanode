@@ -128,8 +128,9 @@ nonisolated enum TaskProblem: Error, Sendable, Hashable {
 /// shows it and kept nowhere else.
 struct TaskActions {
     /// With no offset, the last `limit` bytes.
-    var read: @MainActor (_ threadID: String, _ taskID: String, _ offset: Int64?, _ limit: Int) async
-        -> Result<TaskOutputPage, TaskProblem>
+    var read:
+        @MainActor (_ threadID: String, _ taskID: String, _ offset: Int64?, _ limit: Int) async
+            -> Result<TaskOutputPage, TaskProblem>
     /// Stop a task. Safe to repeat. Nil when it was taken.
     var stop: @MainActor (_ threadID: String, _ taskID: String) async -> TaskProblem?
     /// The thread's running tasks are on screen (true) or no longer are
@@ -173,17 +174,18 @@ nonisolated extension TaskMomentState {
     /// "pnpm test finished · 5.0s", "You stopped dev server · 3.2s".
     var text: String {
         let name = title.cut(60)
-        let line: String = switch kind {
-        case .started: "Started \(name)"
-        case .ended(.running): name
-        case .ended(.finished): "\(name) finished"
-        case .ended(.failed(let code)): code.map { "\(name) failed · exit \($0)" } ?? "\(name) failed"
-        case .ended(.stopped(.user)): "You stopped \(name)"
-        case .ended(.stopped(.agent)): "The agent stopped \(name)"
-        case .ended(.stopped(nil)): "\(name) was stopped"
-        case .ended(.timedOut): "\(name) ran out of time"
-        case .ended(.lost): "\(name) was lost with its machine"
-        }
+        let line: String =
+            switch kind {
+            case .started: "Started \(name)"
+            case .ended(.running): name
+            case .ended(.finished): "\(name) finished"
+            case .ended(.failed(let code)): code.map { "\(name) failed · exit \($0)" } ?? "\(name) failed"
+            case .ended(.stopped(.user)): "You stopped \(name)"
+            case .ended(.stopped(.agent)): "The agent stopped \(name)"
+            case .ended(.stopped(nil)): "\(name) was stopped"
+            case .ended(.timedOut): "\(name) ran out of time"
+            case .ended(.lost): "\(name) was lost with its machine"
+            }
         return [line, durationText].compactMap { $0 }.joined(separator: " · ")
     }
 }

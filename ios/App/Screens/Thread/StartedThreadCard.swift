@@ -10,7 +10,9 @@ struct StartedThreadCard: View {
 
     var body: some View {
         if let row = state.row {
-            Button { open(state.threadID) } label: {
+            Button {
+                open(state.threadID)
+            } label: {
                 HStack(spacing: Spacing.s) {
                     words(of: row)
                     TrailingChevron()
@@ -57,7 +59,9 @@ struct OriginChip: View {
     private static let height: CGFloat = 30
 
     var body: some View {
-        Button { open(origin.threadID) } label: {
+        Button {
+            open(origin.threadID)
+        } label: {
             HStack(spacing: Spacing.snug) {
                 Image(systemName: "arrow.turn.left.up")
                     .icon(.micro)

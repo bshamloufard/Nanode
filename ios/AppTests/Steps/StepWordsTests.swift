@@ -49,13 +49,13 @@ struct ShellWordsTests {
 
     @Test func aCommitSaysItsFirstLine() {
         let command = """
-        git add -A && git commit -m "$(cat <<'EOF'
-        Use one Redis script for the limiter
+            git add -A && git commit -m "$(cat <<'EOF'
+            Use one Redis script for the limiter
 
-        The old one read and wrote in two round trips.
-        EOF
-        )"
-        """
+            The old one read and wrote in two round trips.
+            EOF
+            )"
+            """
         #expect(StepWords(step(shell(command))).then == "Committed “Use one Redis script for the limiter”")
     }
 
@@ -138,10 +138,12 @@ struct StepWordsTests {
             StepAction(ToolCall(tool: tool, channel: .files, input: input, status: .ok), title: "t")
         }
         let change = [TextChange(old: "a", new: "b")]
-        #expect(action("Edit", ["file_path": "x.ts", "old_string": "a", "new_string": "b"])
-            == .edit(path: "x.ts", changes: change))
-        #expect(action("edit", ["path": "x.ts", "edits": [["oldText": "a", "newText": "b"]]])
-            == .edit(path: "x.ts", changes: change))
+        #expect(
+            action("Edit", ["file_path": "x.ts", "old_string": "a", "new_string": "b"])
+                == .edit(path: "x.ts", changes: change))
+        #expect(
+            action("edit", ["path": "x.ts", "edits": [["oldText": "a", "newText": "b"]]])
+                == .edit(path: "x.ts", changes: change))
         #expect(action("Read", ["file_path": "x.ts"]) == action("read", ["path": "x.ts"]))
         #expect(action("record_setup_step", ["command": "pnpm install"]) == .saveSetup(command: "pnpm install"))
         // A call that lacks what its words need keeps the machine's title.
@@ -152,7 +154,10 @@ struct StepWordsTests {
 @Suite("What an output says came of it")
 struct StepOutcomeTests {
     @Test(arguments: [
-        ("\u{1B}[2m      Tests \u{1B}[22m \u{1B}[1m\u{1B}[32m241 passed\u{1B}[39m\u{1B}[22m (241)", "241 passed", false),
+        (
+            "\u{1B}[2m      Tests \u{1B}[22m \u{1B}[1m\u{1B}[32m241 passed\u{1B}[39m\u{1B}[22m (241)", "241 passed",
+            false
+        ),
         ("Test Files  1 failed | 11 passed (12)\n     Tests  2 failed | 239 passed (241)", "2 failed", true),
         ("Tests:       63 passed, 63 total", "63 passed", false),
         ("=========== 38 passed, 1 failed in 9.21s ===========", "1 failed", true),

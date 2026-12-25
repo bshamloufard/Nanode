@@ -17,10 +17,12 @@ nonisolated struct PushTarget: Sendable, Hashable {
     /// malformed.
     init?(userInfo: [AnyHashable: Any]) {
         guard let thread = userInfo["thread_id"] as? String, let uuid = UUID(uuidString: thread),
-              thread.count == 36 else { return nil }
+            thread.count == 36
+        else { return nil }
         let seq: Int64
         if let number = userInfo["seq"] as? NSNumber, CFNumberIsFloatType(number) == false,
-           CFGetTypeID(number) != CFBooleanGetTypeID() {
+            CFGetTypeID(number) != CFBooleanGetTypeID()
+        {
             seq = number.int64Value
         } else {
             return nil
@@ -143,8 +145,9 @@ final class PushCoordinator: NSObject, UNUserNotificationCenterDelegate {
     /// path a tap on that payload takes.
     func simulateTapFromLaunchArguments() {
         guard let path = LaunchArgument.value("-devPushTap"),
-              let data = FileManager.default.contents(atPath: path),
-              let payload = try? JSONSerialization.jsonObject(with: data) as? [AnyHashable: Any] else { return }
+            let data = FileManager.default.contents(atPath: path),
+            let payload = try? JSONSerialization.jsonObject(with: data) as? [AnyHashable: Any]
+        else { return }
         tapped(PushTarget(userInfo: payload))
     }
     #endif

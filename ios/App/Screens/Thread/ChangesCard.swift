@@ -36,7 +36,9 @@ struct ChangesCard: View {
     private func line(
         opens path: String?, padding: CGFloat = Spacing.snug, @ViewBuilder label: () -> some View
     ) -> some View {
-        Button { open(path) } label: {
+        Button {
+            open(path)
+        } label: {
             label()
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, Layout.cardPadding - Self.inset)

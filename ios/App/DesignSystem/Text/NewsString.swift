@@ -37,7 +37,11 @@ private struct PulledForNews: ViewModifier {
                 guard isAsked, phase != .interacting else { return }
                 (isAsked, freed) = (false, (pull, .now))
             }
-            .onScrollGeometryChange(for: CGFloat.self) { max(0, -$0.contentOffset.y - $0.contentInsets.top) } action: { pull = $1 }
+            .onScrollGeometryChange(for: CGFloat.self) {
+                max(0, -$0.contentOffset.y - $0.contentInsets.top)
+            } action: {
+                pull = $1
+            }
             .overlay(alignment: .top) {
                 if pull > 0 || freed != nil {
                     NewsString(pull: pull, freed: freed).transition(.opacity)
@@ -79,7 +83,8 @@ private struct NewsString: View {
     }
 
     private func string(in size: CGSize, since: Double) -> Path {
-        let dip = reduceMotion ? 0 : freed.map { min($0.pull, 110) * exp(-2.6 * since) * cos(45.8 * since) } ?? min(pull, 110)
+        let dip =
+            reduceMotion ? 0 : freed.map { min($0.pull, 110) * exp(-2.6 * since) * cos(45.8 * since) } ?? min(pull, 110)
         let hum = freed != nil && !reduceMotion ? 7 * min(1, since * 3) * sin(26 * since) : 0
         return Path { path in
             for step in 0...60 {

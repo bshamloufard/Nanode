@@ -36,13 +36,17 @@ struct AccountControllerTests {
     }
 
     private func account() async throws -> AccountController {
-        server.answer(Credential.key.route, .ok(#"{"provider":"openai","name":"OpenAI","methods":["chatgpt","api_key"]}"#))
-        server.answer(Credential.plan.route, .ok(#"{"provider":"anthropic","name":"Anthropic","methods":["claude_plan","api_key"]}"#))
+        server.answer(
+            Credential.key.route, .ok(#"{"provider":"openai","name":"OpenAI","methods":["chatgpt","api_key"]}"#))
+        server.answer(
+            Credential.plan.route,
+            .ok(#"{"provider":"anthropic","name":"Anthropic","methods":["claude_plan","api_key"]}"#))
         server.answer(Credential.secret.route, .ok())
         server.answer("GET /v1/models", .ok(#"{"models":[]}"#))
         server.answer("GET /v1/secrets", .ok(#"{"secrets":[]}"#))
         let account = AccountController(email: "dev@example.test", server: "https://nanode.test", version: "1")
-        account.attach(api: try await server.client(), email: "dev@example.test", server: "https://nanode.test", version: "1")
+        account.attach(
+            api: try await server.client(), email: "dev@example.test", server: "https://nanode.test", version: "1")
         return account
     }
 
@@ -105,7 +109,10 @@ struct AccountControllerTests {
         (Credential.key, AccountServer.Answer.refusal(400, "invalid_api_key"), "OpenAI did not accept that key."),
         (.key, .refusal(502, "model_error"), "OpenAI could not be reached to check the key. Try again."),
         (.key, .refusal(429, "rate_limited"), "Too many tries. Wait a minute and try again."),
-        (.plan, .refusal(400, "invalid_request"), "That is not what claude setup-token prints. It starts with sk-ant-oat."),
+        (
+            .plan, .refusal(400, "invalid_request"),
+            "That is not what claude setup-token prints. It starts with sk-ant-oat."
+        ),
         (.plan, .refusal(429, "rate_limited"), "Too many tries. Wait a minute and try again."),
         (.secret, .refusal(413, "payload_too_large"), "That value is too large: at most 64 KB."),
         (.secret, .refusal(503, "unavailable"), "Secrets are not available on this server."),

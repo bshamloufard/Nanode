@@ -17,12 +17,13 @@ import Testing
         @Bindable var page: Page
 
         var body: some View {
-            Color.clear.modifier(MadeInTurn(id: page.printed, document: $page.document) { [printed = page.printed] in
-                page.begun += 1
-                let turn = page.begun
-                while page.ended < turn { try? await Task.sleep(for: .milliseconds(1)) }
-                return CodeDocument([("\(printed)", .plain)])
-            })
+            Color.clear.modifier(
+                MadeInTurn(id: page.printed, document: $page.document) { [printed = page.printed] in
+                    page.begun += 1
+                    let turn = page.begun
+                    while page.ended < turn { try? await Task.sleep(for: .milliseconds(1)) }
+                    return CodeDocument([("\(printed)", .plain)])
+                })
         }
     }
 

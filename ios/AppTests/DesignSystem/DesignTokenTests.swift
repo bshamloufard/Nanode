@@ -51,21 +51,30 @@ struct DesignTokenTests {
     }
 
     /// The UIKit fields and rows built their fonts by hand.
-    @Test(arguments: [UIContentSizeCategory.extraSmall, .large, .extraExtraExtraLarge, .accessibilityExtraExtraExtraLarge])
+    @Test(arguments: [
+        UIContentSizeCategory.extraSmall, .large, .extraExtraExtraLarge, .accessibilityExtraExtraExtraLarge,
+    ])
     func uiFonts(size: UIContentSizeCategory) {
         UITraitCollection(preferredContentSizeCategory: size).performAsCurrent {
-            func scaled(_ points: CGFloat, _ weight: UIFont.Weight, _ style: UIFont.TextStyle) -> (UIFont, UIFontMetrics) {
+            func scaled(_ points: CGFloat, _ weight: UIFont.Weight, _ style: UIFont.TextStyle) -> (
+                UIFont, UIFontMetrics
+            ) {
                 (.systemFont(ofSize: points, weight: weight), UIFontMetrics(forTextStyle: style))
             }
             let (body, bodyMetrics) = scaled(16, .regular, .body)
             #expect(TypeStyle.body.uiFont() == bodyMetrics.scaledFont(for: body))
             let (large, largeMetrics) = scaled(24, .medium, .title2)
-            #expect(TypeStyle.place.uiFont(weight: .medium, maximum: 30) == largeMetrics.scaledFont(for: large, maximumPointSize: 30))
+            #expect(
+                TypeStyle.place.uiFont(weight: .medium, maximum: 30)
+                    == largeMetrics.scaledFont(for: large, maximumPointSize: 30))
             let (row, rowMetrics) = scaled(17, .medium, .body)
-            #expect(TypeStyle.headline.uiFont(weight: .medium, maximum: 23) == rowMetrics.scaledFont(for: row, maximumPointSize: 23))
+            #expect(
+                TypeStyle.headline.uiFont(weight: .medium, maximum: 23)
+                    == rowMetrics.scaledFont(for: row, maximumPointSize: 23))
             // The search field took the default metrics, which are the body's.
-            #expect(TypeStyle.headline.uiFont(maximum: 23)
-                == UIFontMetrics.default.scaledFont(for: .systemFont(ofSize: 17), maximumPointSize: 23))
+            #expect(
+                TypeStyle.headline.uiFont(maximum: 23)
+                    == UIFontMetrics.default.scaledFont(for: .systemFont(ofSize: 17), maximumPointSize: 23))
         }
     }
 }

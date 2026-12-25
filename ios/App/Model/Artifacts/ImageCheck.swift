@@ -16,9 +16,11 @@ nonisolated enum ImageCheck {
         try? handle.close()
         guard let signature = signatureType(header) else { return nil }
         // The header alone: a source is made, nothing is decoded.
-        guard let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let type = CGImageSourceGetType(source) as String?,
-              type == signature else { return nil }
+        guard
+            let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+            let type = CGImageSourceGetType(source) as String?,
+            type == signature
+        else { return nil }
         return type
     }
 

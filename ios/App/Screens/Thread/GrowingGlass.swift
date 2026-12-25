@@ -61,7 +61,8 @@ struct GrowingGlass<Content: View, Title: View>: View, Animatable {
             StatusMark(state: cap.mark, size: .panel, width: line, helpers: cap.helpers, owner: cap.threadID)
                 .offset(
                     x: .mix(Spacing.s, (width - line) / 2, open),
-                    y: .mix((capHeight - LineSize.header.box.height) / 2, Self.openLineTop, open))
+                    y: .mix((capHeight - LineSize.header.box.height) / 2, Self.openLineTop, open)
+                )
                 .allowsHitTesting(false)
         }
         .frame(width: width, height: .mix(capHeight, height, open), alignment: .topLeading)

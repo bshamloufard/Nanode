@@ -93,7 +93,9 @@ struct StoryLine: View {
     let action: (() -> Void)?
 
     var body: some View {
-        Button { action?() } label: {
+        Button {
+            action?()
+        } label: {
             // It is told again each time a beat joins it.
             ChangingWords(told: spoken, alignment: .topLeading) {
                 words

@@ -47,7 +47,8 @@ nonisolated enum Formats {
         cleaned = cleaned.trimmingCharacters(in: .whitespaces)
         cleaned = String(cleaned.map { spaces.contains($0) ? " " : $0 })
         guard !cleaned.isEmpty, decimal.count == 1, grouping.count == 1, decimal != grouping,
-              let d = decimal.first, let g = grouping.first else { return nil }
+            let d = decimal.first, let g = grouping.first
+        else { return nil }
         // Only digits and the two separators.
         guard cleaned.allSatisfy({ $0.isASCIIDigit || $0 == d || $0 == g }) else { return nil }
         let parts = cleaned.split(separator: d, omittingEmptySubsequences: false)
@@ -65,9 +66,10 @@ nonisolated enum Formats {
             let middle: Set<Int> = [3, secondary]
             // A first group of 0 ("0,125") is not grouping: refused.
             guard let first = groups.first, (1...max(3, secondary)).contains(first.count),
-                  first.first != "0",
-                  groups.last?.count == 3,
-                  groups.dropFirst().dropLast().allSatisfy({ middle.contains($0.count) }) else { return nil }
+                first.first != "0",
+                groups.last?.count == 3,
+                groups.dropFirst().dropLast().allSatisfy({ middle.contains($0.count) })
+            else { return nil }
         }
         let digits = groups.joined()
         guard digits.allSatisfy(\.isASCIIDigit), digits.count <= 9 else { return nil }
@@ -93,7 +95,8 @@ nonisolated enum Formats {
     /// floating-point number), two to six decimals.
     static func dollarsPreview(_ micros: Int64, locale: Locale = .current) -> String {
         let amount = Decimal(sign: micros < 0 ? .minus : .plus, exponent: -6, significand: Decimal(abs(micros)))
-        return amount.formatted(.currency(code: "USD").locale(locale).grouping(.never).precision(.fractionLength(2...6)))
+        return amount.formatted(
+            .currency(code: "USD").locale(locale).grouping(.never).precision(.fractionLength(2...6)))
     }
 
     /// "12.50" with the locale's decimal separator, for the editor's hint.
@@ -250,8 +253,10 @@ nonisolated enum Formats {
     /// 9:12 AM", "Monday 2:05 PM" within the week, else "Dec 12, 2:05 PM".
     static func moment(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
         let time = date.formatted(date: .omitted, time: .shortened)
-        let days = calendar.dateComponents(
-            [.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day ?? 0
+        let days =
+            calendar.dateComponents(
+                [.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)
+            ).day ?? 0
         switch days {
         case ...0: return "Today \(time)"
         case 1: return "Yesterday \(time)"
@@ -265,7 +270,8 @@ nonisolated enum Formats {
     static func resets(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
         let time = date.formatted(date: .omitted, time: .shortened)
         if calendar.isDate(date, inSameDayAs: now) { return "at \(time)" }
-        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(date, inSameDayAs: tomorrow) {
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(date, inSameDayAs: tomorrow)
+        {
             return "tomorrow at \(time)"
         }
         return "on \(date.formatted(.dateTime.month(.abbreviated).day())) at \(time)"

@@ -245,7 +245,8 @@ final class TerminalController {
     private func openNew() {
         guard wanted, let engine, let threadID else { return }
         guard connected else {
-            state.phase = .stopped(message: "Not connected. A new terminal opens once the connection is back.", retry: false)
+            state.phase = .stopped(
+                message: "Not connected. A new terminal opens once the connection is back.", retry: false)
             return
         }
         leave(keepPhase: true)
@@ -286,7 +287,8 @@ final class TerminalController {
     /// appeared since is the one it made.
     private func adoptNewTerminal() {
         guard let known = newSince,
-              let new = infos.first(where: { $0.owner == .user && !known.contains($0.terminalID) }) else { return }
+            let new = infos.first(where: { $0.owner == .user && !known.contains($0.terminalID) })
+        else { return }
         newSince = nil
         setSelected(new.terminalID)
         reattachBudget = 1
@@ -321,7 +323,8 @@ final class TerminalController {
             let id = state.selectedID
             infos.removeAll { $0.terminalID == id }
             state.terminals = Self.tabs(infos)
-            state.notice = "\(id == TerminalPanelState.agentID ? "The agent's terminal" : "The terminal") exited with code \(code)."
+            state.notice =
+                "\(id == TerminalPanelState.agentID ? "The agent's terminal" : "The terminal") exited with code \(code)."
             state.phase = .stopped(message: "Exited with code \(code).", retry: id == TerminalPanelState.agentID)
             setSelected(TerminalPanelState.agentID)
         case .detached:
@@ -334,7 +337,8 @@ final class TerminalController {
                 attachSelected()
             } else {
                 state.phase = .stopped(
-                    message: "The terminal closed. The machine may be paused: typing a message wakes it, and so does opening the terminal again.",
+                    message:
+                        "The terminal closed. The machine may be paused: typing a message wakes it, and so does opening the terminal again.",
                     retry: true)
             }
         case .connectionLost:
@@ -351,7 +355,12 @@ final class TerminalController {
         }
         if api.isNetwork || api.code == .clientNotConnected {
             state.phase = .connecting
-            if connected { Task { try? await Task.sleep(for: .seconds(1)); if case .connecting = self.state.phase { self.attachSelected(wake: woke) } } }
+            if connected {
+                Task {
+                    try? await Task.sleep(for: .seconds(1));
+                    if case .connecting = self.state.phase { self.attachSelected(wake: woke) }
+                }
+            }
             return
         }
         switch api.code {
@@ -378,7 +387,8 @@ final class TerminalController {
         case .unavailable:
             state.phase = .stopped(message: "The machine did not wake in time.", retry: true)
         default:
-            state.phase = .stopped(message: api.message.isEmpty ? "The terminal did not open." : api.message, retry: true)
+            state.phase = .stopped(
+                message: api.message.isEmpty ? "The terminal did not open." : api.message, retry: true)
         }
     }
 

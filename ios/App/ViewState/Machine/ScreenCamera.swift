@@ -115,10 +115,16 @@ nonisolated struct ScreenCamera: Equatable, Sendable {
         let point = viewPoint(of: pointer)
         let low = CGPoint(x: margin, y: margin)
         let high = CGPoint(x: viewport.width - margin, y: viewport.height - margin)
-        if point.x < low.x { centre.x += (point.x - low.x) / zoom }
-        else if point.x > high.x { centre.x += (point.x - high.x) / zoom }
-        if point.y < low.y { centre.y += (point.y - low.y) / zoom }
-        else if point.y > high.y { centre.y += (point.y - high.y) / zoom }
+        if point.x < low.x {
+            centre.x += (point.x - low.x) / zoom
+        } else if point.x > high.x {
+            centre.x += (point.x - high.x) / zoom
+        }
+        if point.y < low.y {
+            centre.y += (point.y - low.y) / zoom
+        } else if point.y > high.y {
+            centre.y += (point.y - high.y) / zoom
+        }
         clamp()
     }
 
@@ -144,7 +150,8 @@ nonisolated struct ScreenCamera: Equatable, Sendable {
     /// The part of the desktop the frame shows, in pixels.
     var visible: CGRect {
         let size = CGSize(width: viewport.width / zoom, height: viewport.height / zoom)
-        let shown = CGRect(x: centre.x - size.width / 2, y: centre.y - size.height / 2, width: size.width, height: size.height)
+        let shown = CGRect(
+            x: centre.x - size.width / 2, y: centre.y - size.height / 2, width: size.width, height: size.height)
         return shown.intersection(CGRect(origin: .zero, size: Self.desktop))
     }
 

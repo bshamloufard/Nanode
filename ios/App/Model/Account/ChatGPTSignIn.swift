@@ -64,7 +64,8 @@ final class ChatGPTSignIn {
                 let answer = try await api.startChatGPTSignIn(redirectURI: redirect)
                 guard mine == self.generation else { return }
                 guard let url = URL(string: answer.authorizeURL.value), url.scheme == "https",
-                      let expected = Self.query(url, "state") else {
+                    let expected = Self.query(url, "state")
+                else {
                     self.finish(message: "The server answered an address that cannot be opened.", error: true)
                     return
                 }
@@ -100,8 +101,9 @@ final class ChatGPTSignIn {
             state = ChatGPTSignInState()
             onRefused(error)
         default:
-            finish(message: error.isNetwork ? "Can't reach the server. Try again." : "Sign-in did not start. Try again.",
-                   error: true)
+            finish(
+                message: error.isNetwork ? "Can't reach the server. Try again." : "Sign-in did not start. Try again.",
+                error: true)
         }
     }
 
@@ -137,12 +139,14 @@ final class ChatGPTSignIn {
             // it out, and the server knows which it needs.
             let clientID = callback.value("client_id").flatMap { $0.isEmpty ? nil : $0 }
             guard callback.value("state") == expected,
-                  let code = callback.value("code"), !code.isEmpty else {
+                let code = callback.value("code"), !code.isEmpty
+            else {
                 self.finish(message: "ChatGPT did not hand back a sign-in. Start again.", error: true)
                 return
             }
-            self.send(ChatGPTSignInFinish(state: Secret(expected), code: Secret(code), clientID: clientID),
-                      generation: mine)
+            self.send(
+                ChatGPTSignInFinish(state: Secret(expected), code: Secret(code), clientID: clientID),
+                generation: mine)
         }
     }
 
@@ -166,9 +170,10 @@ final class ChatGPTSignIn {
                         message: "This ChatGPT account's plan can't be used here: it takes ChatGPT Plus or Pro.",
                         error: true)
                 default:
-                    self.finish(message: error.isNetwork
-                                ? "Can't reach the server. Start again."
-                                : "ChatGPT sign-in did not finish. Start again.", error: true)
+                    self.finish(
+                        message: error.isNetwork
+                            ? "Can't reach the server. Start again."
+                            : "ChatGPT sign-in did not finish. Start again.", error: true)
                 }
             } catch {
                 guard mine == self.generation else { return }

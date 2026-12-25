@@ -143,7 +143,8 @@ struct TriggerRow: View {
                     HStack(spacing: Spacing.l) {
                         if state.prompt != nil {
                             DisclosureButton("Prompt", expanded: promptOpen) { toggle(promptID) }
-                                .accessibilityHint(promptOpen ? "Hides what the agent was told" : "Shows what the agent was told")
+                                .accessibilityHint(
+                                    promptOpen ? "Hides what the agent was told" : "Shows what the agent was told")
                         }
                         if let url = state.runURL { run(url) }
                     }
@@ -169,7 +170,7 @@ struct TriggerRow: View {
 
     private func run(_ url: URL) -> some View {
         Button {
-            openURL(url) // routed to the thread's link confirmation
+            openURL(url)  // routed to the thread's link confirmation
         } label: {
             Text(url.host() ?? "Run")
                 .type(.label)

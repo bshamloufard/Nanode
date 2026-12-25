@@ -5,7 +5,8 @@ struct DiffParserTests {
     private func parse(_ text: String) -> DiffState { DiffParser.parse(text) }
 
     @Test func eachFileHasItsNameCountsAndLines() {
-        let diff = parse("""
+        let diff = parse(
+            """
             diff --git a/src/cart/useCart.ts b/src/cart/useCart.ts
             index 4e1c9a2..9b07d3f 100644
             --- a/src/cart/useCart.ts
@@ -25,18 +26,21 @@ struct DiffParserTests {
             +# The cart
             """)
         #expect(diff.preface.isEmpty)
-        #expect(diff.files.map(\.change) == [
-            FileChangeState(path: "src/cart/useCart.ts", added: 2, removed: 1),
-            FileChangeState(path: "README.md", added: 1, removed: 1),
-        ])
-        #expect(diff.files[0].lines.first == DiffLine(text: "Line 8 · export function useCart(id: string) {", kind: .hunk))
+        #expect(
+            diff.files.map(\.change) == [
+                FileChangeState(path: "src/cart/useCart.ts", added: 2, removed: 1),
+                FileChangeState(path: "README.md", added: 1, removed: 1),
+            ])
+        #expect(
+            diff.files[0].lines.first == DiffLine(text: "Line 8 · export function useCart(id: string) {", kind: .hunk))
         #expect(diff.files[0].lines.map(\.kind) == [.hunk, .context, .removed, .added, .added, .context])
         // That it starts at the top goes without saying.
         #expect(diff.files[1].lines.map(\.text) == ["-# Cart", "+# The cart"])
     }
 
     @Test func whatBecameOfAFileIsSaid() {
-        let diff = parse("""
+        let diff = parse(
+            """
             diff --git a/src/limiter.ts b/src/limiter.ts
             new file mode 100644
             index 0000000..9b07d3f
@@ -63,15 +67,20 @@ struct DiffParserTests {
             old mode 100644
             new mode 100755
             """)
-        #expect(diff.files.map(\.change.path) == ["src/limiter.ts", "types/fetch.d.ts", "src/upload.ts", "logo.png", "bin/run"])
-        #expect(diff.files.map(\.notes) == [["new"], ["deleted"], ["was src/upload.js"], ["binary"], ["now executable"]])
+        #expect(
+            diff.files.map(\.change.path) == [
+                "src/limiter.ts", "types/fetch.d.ts", "src/upload.ts", "logo.png", "bin/run",
+            ])
+        #expect(
+            diff.files.map(\.notes) == [["new"], ["deleted"], ["was src/upload.js"], ["binary"], ["now executable"]])
         #expect(diff.files[0].lines.map(\.kind) == [.added, .added])
         #expect(diff.files[1].lines.map(\.kind) == [.removed])
     }
 
     /// A line taken out that reads like a header is one of the file's lines.
     @Test func aLineThatReadsLikeAHeaderStaysInItsFile() {
-        let diff = parse("""
+        let diff = parse(
+            """
             diff --git a/schema.sql b/schema.sql
             --- a/schema.sql
             +++ b/schema.sql
@@ -87,7 +96,8 @@ struct DiffParserTests {
     }
 
     @Test func aMissingLastNewlineIsNotALine() {
-        let diff = parse("""
+        let diff = parse(
+            """
             diff --git a/.nvmrc b/.nvmrc
             --- a/.nvmrc
             +++ b/.nvmrc
@@ -101,7 +111,8 @@ struct DiffParserTests {
     }
 
     @Test func aDiffThatIsNotGitsHasItsFilesToo() {
-        let diff = parse("""
+        let diff = parse(
+            """
             Two small fixes.
 
             --- a.txt\t2026-12-16 10:00:00
@@ -122,7 +133,8 @@ struct DiffParserTests {
 
     /// `git format-patch` writes a mail around each commit.
     @Test func aPatchKeepsItsMessageAndNotItsSignature() {
-        let diff = parse("""
+        let diff = parse(
+            """
             From 9b07d3f Mon Sep 17 00:00:00 2001
             Subject: [PATCH] Wait for the promo code
             ---
@@ -145,7 +157,8 @@ struct DiffParserTests {
 
     /// A model counts badly: what it wrote is still shown.
     @Test func aHunkLongerThanItSaysIsReadToItsEnd() {
-        let diff = parse("""
+        let diff = parse(
+            """
             --- a/x
             +++ b/x
             @@ -1,1 +1,1 @@

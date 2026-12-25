@@ -224,7 +224,8 @@ struct WaitingStatusTests {
         let devServer = Log.task("task_2", title: "Dev server", notify: false)
         try log.taskStarted("task_2", title: "Dev server", notify: false, inTurn: false)
         try log.taskEnded("task_2", .stopped, by: .user, durationMs: 3_200)
-        let quietEnd = ThreadMapper.screen(log.inputs(tasks: [testSuite, devServer]), now: log.now.addingTimeInterval(5))
+        let quietEnd = ThreadMapper.screen(
+            log.inputs(tasks: [testSuite, devServer]), now: log.now.addingTimeInterval(5))
         #expect(quietEnd.status?.text == "Waiting for Test suite")
 
         var told = try waitingLog()
@@ -276,8 +277,11 @@ struct WaitingStatusTests {
 
     @Test func aPendingApprovalComesFirst() throws {
         var log = try waitingLog()
-        try log.add(.approvalRequested(ApprovalRequested(
-            approvalID: "0193a6c9-0000-7000-8000-000000000001", kind: .deploy, summary: "Deploy?", details: [:])))
+        try log.add(
+            .approvalRequested(
+                ApprovalRequested(
+                    approvalID: "0193a6c9-0000-7000-8000-000000000001", kind: .deploy, summary: "Deploy?", details: [:])
+            ))
         let screen = ThreadMapper.screen(log.inputs(tasks: [testSuite]), now: log.now.addingTimeInterval(5))
         #expect(screen.status?.text == "Needs your decision")
     }
@@ -305,8 +309,9 @@ struct WaitingStatusTests {
             let samples = sample.map { ["task_1": $0] } ?? [:]
             return ThreadMapper.screen(log.inputs(tasks: [task], samples: samples), now: now).status?.line
         }
-        #expect(line(bytes: 120, TaskSample(lastLine: "✓ 41 passed", quietSince: now.addingTimeInterval(-600)))
-            == .output("✓ 41 passed"))
+        #expect(
+            line(bytes: 120, TaskSample(lastLine: "✓ 41 passed", quietSince: now.addingTimeInterval(-600)))
+                == .output("✓ 41 passed"))
         #expect(line(bytes: 0, TaskSample(quietSince: now.addingTimeInterval(-600))) == .note("No output yet"))
         #expect(line(bytes: 120, nil) == nil)
         #expect(line(bytes: 120, TaskSample(quietSince: now.addingTimeInterval(-59))) == nil)
@@ -366,7 +371,8 @@ struct TaskRowsTests {
             Log.task("l", state: .lost, startedAfter: 1, ranFor: 0),
             Log.task("f", state: .exited, exitCode: 2, startedAfter: 2, ranFor: 223.706),
         ]
-        let sample = TaskSample(activity: [0, 0.4], lastLine: "GET / 200", lastOutputAt: Log.start, quietSince: Log.start)
+        let sample = TaskSample(
+            activity: [0, 0.4], lastLine: "GET / 200", lastOutputAt: Log.start, quietSince: Log.start)
         let state = ThreadMapper.tasks(Log().inputs(tasks: tasks, samples: ["r2": sample, "e1": sample]))
 
         #expect(state.running.map(\.id) == ["r1", "r2"])
@@ -420,12 +426,14 @@ struct TaskMomentTests {
         try log.taskStarted("task_2", title: "Dev server", notify: false, inTurn: false)
         try log.taskEnded("task_2", .stopped, by: .user, durationMs: 3_200)
         let screen = ThreadMapper.screen(log.inputs(), now: log.now)
-        #expect(screen.moments == [
-            TaskMomentState(id: "event:1", taskID: "task_2", title: "Dev server", kind: .started, durationText: nil),
-            TaskMomentState(
-                id: "event:2", taskID: "task_2", title: "Dev server", kind: .ended(.stopped(by: .user)),
-                durationText: "3.2s"),
-        ])
+        #expect(
+            screen.moments == [
+                TaskMomentState(
+                    id: "event:1", taskID: "task_2", title: "Dev server", kind: .started, durationText: nil),
+                TaskMomentState(
+                    id: "event:2", taskID: "task_2", title: "Dev server", kind: .ended(.stopped(by: .user)),
+                    durationText: "3.2s"),
+            ])
         #expect(screen.moments.map(\.text) == ["Started Dev server", "You stopped Dev server · 3.2s"])
     }
 
@@ -442,13 +450,14 @@ struct TaskMomentTests {
         try log.taskStarted("t5", title: "Server", item: "toolu_5")
         try log.taskEnded("t5", .lost, durationMs: 0)
         let screen = ThreadMapper.screen(log.inputs(), now: log.now)
-        #expect(screen.moments.map(\.text) == [
-            "Test suite failed · exit 1 · 3m 43s",
-            "Test suite finished · 5.0s",
-            "The agent stopped Watcher · 19m 58s",
-            "Soak ran out of time · 1h",
-            "Server was lost with its machine",
-        ])
+        #expect(
+            screen.moments.map(\.text) == [
+                "Test suite failed · exit 1 · 3m 43s",
+                "Test suite finished · 5.0s",
+                "The agent stopped Watcher · 19m 58s",
+                "Soak ran out of time · 1h",
+                "Server was lost with its machine",
+            ])
     }
 
     @Test func anEndWhoseStartIsNotHeldTakesItsTitleFromTheList() throws {
@@ -502,7 +511,9 @@ struct StartedThreadTests {
         #expect(started.id == "event:1")
         #expect(started.threadID == Self.childID.rawValue)
         #expect(started.title == "Upgrade the date library")
-        let row = ThreadMapper.rows([me, child], needsDecision: [], now: Log.start).first { $0.id == Self.childID.rawValue }
+        let row = ThreadMapper.rows([me, child], needsDecision: [], now: Log.start).first {
+            $0.id == Self.childID.rawValue
+        }
         #expect(started.row == row)
         #expect(started.row?.origin == "Fix flaky login test")
         #expect(started.row?.mark == .work)
@@ -513,18 +524,20 @@ struct StartedThreadTests {
         try log.startTurn()
         try log.run(.shell("c1", "ls"))
         try log.run(.startThread("c2", title: "Upgrade the date library"))
-        try log.add(.threadSpawned(ThreadSpawned(threadID: Self.childID, title: "Upgrade the date library", itemID: "c2")))
+        try log.add(
+            .threadSpawned(ThreadSpawned(threadID: Self.childID, title: "Upgrade the date library", itemID: "c2")))
         // One that failed started nothing: its step stays, to say so.
         try log.run(.startThread("c3", title: "Another"))
         let screen = ThreadMapper.screen(log.inputs(), now: log.now)
-        #expect(screen.entries.map { entry -> String in
-            switch entry {
-            case .userMessage: "user"
-            case .work: "work"
-            case .startedThread: "started"
-            default: "other"
-            }
-        } == ["user", "work", "started", "work"])
+        #expect(
+            screen.entries.map { entry -> String in
+                switch entry {
+                case .userMessage: "user"
+                case .work: "work"
+                case .startedThread: "started"
+                default: "other"
+                }
+            } == ["user", "work", "started", "work"])
         #expect(screen.works.map { $0.parts.map(\.id) } == [["c1"], ["c3"]])
     }
 
@@ -558,26 +571,39 @@ struct StartedThreadTests {
 
     @Test func aTriggerFromAThreadShowsOnlyThePromptTheAgentWrote() throws {
         var log = Log()
-        try log.add(.triggerReceived(TriggerReceived(
-            triggerID: "thread:1", source: .thread,
-            text: "This thread was started by the agent working in the thread \"Fix flaky login test\". Your task:\n\nUpgrade date-fns to version 4.\n\nOpen a pull request.",
-            summary: "Started by \"Fix flaky login test\"", ref: ["parent_thread_id": .string(Self.parentID.rawValue)])),
+        try log.add(
+            .triggerReceived(
+                TriggerReceived(
+                    triggerID: "thread:1", source: .thread,
+                    text:
+                        "This thread was started by the agent working in the thread \"Fix flaky login test\". Your task:\n\nUpgrade date-fns to version 4.\n\nOpen a pull request.",
+                    summary: "Started by \"Fix flaky login test\"",
+                    ref: ["parent_thread_id": .string(Self.parentID.rawValue)])),
             inTurn: false)
-        try log.add(.triggerReceived(TriggerReceived(
-            triggerID: "ci:1", source: .githubCI, text: "CI failed.\n\nFix it.", summary: "CI failed")), inTurn: false)
+        try log.add(
+            .triggerReceived(
+                TriggerReceived(
+                    triggerID: "ci:1", source: .githubCI, text: "CI failed.\n\nFix it.", summary: "CI failed")),
+            inTurn: false)
         let screen = ThreadMapper.screen(log.inputs(), now: Log.start)
         let triggers = screen.entries.compactMap { if case .trigger(let t) = $0 { t } else { nil } }
         #expect(triggers.map(\.source) == ["Thread", "CI"])
         #expect(triggers.map(\.summary) == ["Started by \"Fix flaky login test\"", "CI failed"])
-        #expect(triggers.map(\.prompt) == ["Upgrade date-fns to version 4.\n\nOpen a pull request.", "CI failed.\n\nFix it."])
+        #expect(
+            triggers.map(\.prompt) == [
+                "Upgrade date-fns to version 4.\n\nOpen a pull request.", "CI failed.\n\nFix it.",
+            ])
     }
 
     @Test func aChildShowsWhereItCameFromWhileItsParentIsListed() {
         let parent = Log.thread(Self.parentID, title: "Fix flaky login test", state: .warm)
-        let me = Log.thread(title: "Upgrade the date library", parent: Self.parentID, activeAt: Log.start.addingTimeInterval(5))
+        let me = Log.thread(
+            title: "Upgrade the date library", parent: Self.parentID, activeAt: Log.start.addingTimeInterval(5))
         let screen = ThreadMapper.screen(Log().inputs(thread: me, threads: [me, parent]), now: Log.start)
-        #expect(screen.origin == ThreadOriginState(
-            threadID: Self.parentID.rawValue, title: "Fix flaky login test"))
+        #expect(
+            screen.origin
+                == ThreadOriginState(
+                    threadID: Self.parentID.rawValue, title: "Fix flaky login test"))
         let rows = ThreadMapper.rows([parent, me], needsDecision: [], now: Log.start)
         #expect(rows.map(\.id) == [Log.threadID.rawValue, Self.parentID.rawValue])
         #expect(rows.map(\.origin) == ["Fix flaky login test", nil])
@@ -621,8 +647,10 @@ struct NoBackgroundWorkTests {
             .work(WorkState(id: "item:c1", parts: steps.map(WorkPart.step), isLive: true)),
         ]
         #expect(open.entries == expected)
-        #expect(open.status == ThreadStatusState(
-            tone: .agent, mark: .think, text: "Working", since: log.turnStartedAt.map { Timestamp($0).date }))
+        #expect(
+            open.status
+                == ThreadStatusState(
+                    tone: .agent, mark: .think, text: "Working", since: log.turnStartedAt.map { Timestamp($0).date }))
         #expect(open.tasks == .none)
         #expect(open.origin == nil)
         #expect(ThreadMapper.nextChange(log.inputs(), now: log.now.addingTimeInterval(30)) == nil)
@@ -630,10 +658,11 @@ struct NoBackgroundWorkTests {
         try log.say("m2", "Fixed.")
         try log.endTurn()
         let done = ThreadMapper.screen(log.inputs(), now: log.now)
-        #expect(Array(done.entries.suffix(2)) == [
-            .agentText(AgentTextState(id: "m2", text: "Fixed.", streaming: false)),
-            .turnEnd(TurnEndState(id: "13", outcome: .completed, detail: "1s")),
-        ])
+        #expect(
+            Array(done.entries.suffix(2)) == [
+                .agentText(AgentTextState(id: "m2", text: "Fixed.", streaming: false)),
+                .turnEnd(TurnEndState(id: "13", outcome: .completed, detail: "1s")),
+            ])
         #expect(done.status == ThreadStatusState(tone: .done, mark: .done, text: "Done in 1s", since: nil))
         #expect(done.tasks == .none)
     }

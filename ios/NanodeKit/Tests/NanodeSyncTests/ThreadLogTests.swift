@@ -243,7 +243,8 @@ struct ThreadLogAdditionTests {
         #expect(log.terminals.map(\.terminalID) == ["agent"])
         #expect(log.desktop == DesktopInfo(running: true, control: .user))
         _ = log.onEvent(
-            event(1, "terminal.opened", ["terminal_id": "u1", "title": "bash", "owner": "user", "cols": 80, "rows": 24]))
+            event(
+                1, "terminal.opened", ["terminal_id": "u1", "title": "bash", "owner": "user", "cols": 80, "rows": 24]))
         _ = log.onEvent(event(2, "terminal.closed", ["terminal_id": "agent", "exit_code": 0]))
         _ = log.onEvent(event(3, "desktop.state", ["running": false, "control": "agent", "reason": "stopped"]))
         #expect(log.terminals.map(\.terminalID) == ["u1"])
@@ -394,7 +395,9 @@ struct ThreadLogAdditionTests {
     /// character across deltas (an accent, a skin tone, a flag).
     @Test func anyDeltasLeaveTheTextTheirOffsetsSay() {
         var random = SystemRandomNumberGenerator()
-        let pieces = ["a", "é", "e", "\u{301}", "👍", "\u{1F3FD}", "\u{1F1EB}", "\u{1F1F7}", "\r", "\n", "", "two words"]
+        let pieces = [
+            "a", "é", "e", "\u{301}", "👍", "\u{1F3FD}", "\u{1F1EB}", "\u{1F1F7}", "\r", "\n", "", "two words",
+        ]
         for round in 0..<200 {
             var log = live()
             var base = Int64.random(in: 0...6, using: &random)
@@ -573,8 +576,10 @@ struct BackgroundTaskTests {
     @Test func eventsInHistoryWithoutASnapshot() {
         // Seeded from the store: the events build the list, before any caught_up.
         let seed = ThreadLogSeed(
-            lastApplied: 4, events: [
-                taskStarted(1, "a", item: "toolu_a"), taskStarted(2, "b"), taskEnded(3, "a", "timed_out", ms: 3_600_000),
+            lastApplied: 4,
+            events: [
+                taskStarted(1, "a", item: "toolu_a"), taskStarted(2, "b"),
+                taskEnded(3, "a", "timed_out", ms: 3_600_000),
                 note(4),
             ])
         let log = ThreadLog(threadID: tid, seed: seed)

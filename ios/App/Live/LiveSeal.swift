@@ -11,12 +11,15 @@ nonisolated enum LiveSeal {
 
     static func open(_ sealed: Data, with key: Data) -> LiveNews? {
         guard let box = try? AES.GCM.SealedBox(combined: sealed),
-              let plain = try? AES.GCM.open(box, using: SymmetricKey(data: key), authenticating: liveNewsSealContext) else { return nil }
+            let plain = try? AES.GCM.open(box, using: SymmetricKey(data: key), authenticating: liveNewsSealContext)
+        else { return nil }
         return try? JSONDecoder().decode(LiveNews.self, from: plain)
     }
 
     /// For what the app itself puts up, before the control plane has news.
     static func seal(_ news: LiveNews, with key: Data) throws -> Data {
-        try AES.GCM.seal(JSONEncoder().encode(news), using: SymmetricKey(data: key), authenticating: liveNewsSealContext).combined ?? Data()
+        try AES.GCM.seal(
+            JSONEncoder().encode(news), using: SymmetricKey(data: key), authenticating: liveNewsSealContext
+        ).combined ?? Data()
     }
 }

@@ -235,13 +235,15 @@ private struct MarkdownTable: View {
     private func cell(_ row: Int, _ column: Int) -> some View {
         let isHeader = hasHeader && row == 0
         return AtMost(width: Self.widestCell) {
-            Text(MarkdownBlocks.inline(
-                rows[row].indices.contains(column) ? rows[row][column] : "",
-                code: .system(size: codeSize, design: .monospaced)))
-                .type(.callout, weight: isHeader ? .semibold : .regular, leading: .prose)
-                .foregroundStyle(isHeader || column == 0 ? Palette.text : Palette.textStrong)
-                .tint(Palette.text)
-                .textSelection(.enabled)
+            Text(
+                MarkdownBlocks.inline(
+                    rows[row].indices.contains(column) ? rows[row][column] : "",
+                    code: .system(size: codeSize, design: .monospaced))
+            )
+            .type(.callout, weight: isHeader ? .semibold : .regular, leading: .prose)
+            .foregroundStyle(isHeader || column == 0 ? Palette.text : Palette.textStrong)
+            .tint(Palette.text)
+            .textSelection(.enabled)
         }
         .padding(.vertical, Spacing.sm)
     }

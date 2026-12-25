@@ -26,7 +26,8 @@ struct MachineStoryTests {
     @Test func atRestItSaysWhenItPauses() {
         let pauses = Date(timeIntervalSince1970: 60)
         #expect(story(.sample, power: MachinePowerState(phase: .running, pausesAt: pauses)).pausesAt == pauses)
-        #expect(story(.sample, power: MachinePowerState(phase: .running, turnOpen: true, pausesAt: pauses)).pausesAt == nil)
+        #expect(
+            story(.sample, power: MachinePowerState(phase: .running, turnOpen: true, pausesAt: pauses)).pausesAt == nil)
     }
 
     @Test func whatTheAgentDoesIsKnownBeforeItsScreen() {
@@ -41,13 +42,17 @@ struct MachineStoryTests {
 
     @Test func controlHeldHereCanAlwaysBeHandedBack() {
         for shown in [LiveViewPhase.sample, .loading, .unavailable, .error("The screen stopped answering")] {
-            let mine = story(shown) { $0.control = .user; $0.takenHere = true }
+            let mine = story(shown) {
+                $0.control = .user; $0.takenHere = true
+            }
             #expect(mine.next == .handBack, "\(shown)")
         }
     }
 
     @Test func controlHeldElsewhereIsTakenOverHere() {
-        let other = story(.sample) { $0.control = .user; $0.takenHere = false }
+        let other = story(.sample) {
+            $0.control = .user; $0.takenHere = false
+        }
         #expect(other.title == "Driven from elsewhere" && other.next == .continueHere)
     }
 

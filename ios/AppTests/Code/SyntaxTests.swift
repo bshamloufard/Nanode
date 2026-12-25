@@ -33,13 +33,13 @@ struct SyntaxTests {
     @Test func colorsPython() throws {
         let python = try #require(CodeLanguage.of(fileName: "a.py"))
         let text = """
-        @dataclass
-        class Result:
-            \"\"\"One request.\"\"\"
-            status: int = 200  # the code
-            def done(self) -> bool:
-                return self.status < 400 and not None
-        """
+            @dataclass
+            class Result:
+                \"\"\"One request.\"\"\"
+                status: int = 200  # the code
+                def done(self) -> bool:
+                    return self.status < 400 and not None
+            """
         #expect(kinds(of: "class", in: text, as: python) == [.keyword])
         #expect(kinds(of: "return", in: text, as: python) == [.keyword])
         #expect(kinds(of: "200", in: text, as: python) == [.number])
@@ -57,12 +57,12 @@ struct SyntaxTests {
     @Test func colorsHTMLAndWhatItEmbeds() throws {
         let html = try #require(CodeLanguage.of(fileName: "index.html"))
         let text = """
-        <!DOCTYPE html>
-        <!-- the page -->
-        <a href="/orders" class="nav">Orders &amp; returns</a>
-        <style>.cart { gap: 12px; }</style>
-        <script>const total = 0; // none yet</script>
-        """
+            <!DOCTYPE html>
+            <!-- the page -->
+            <a href="/orders" class="nav">Orders &amp; returns</a>
+            <style>.cart { gap: 12px; }</style>
+            <script>const total = 0; // none yet</script>
+            """
         let source = text as NSString
         func at(_ needle: String) -> SyntaxKind? {
             kind(at: source.range(of: needle).location, in: text, as: html)
@@ -84,11 +84,11 @@ struct SyntaxTests {
     @Test func colorsSwift() throws {
         let swift = try #require(CodeLanguage.of(fileName: "a.swift"))
         let text = """
-        struct Reader: View {
-            let name = "Nanode" // shown
-            var body: some View { Text(name).padding(4) }
-        }
-        """
+            struct Reader: View {
+                let name = "Nanode" // shown
+                var body: some View { Text(name).padding(4) }
+            }
+            """
         #expect(kinds(of: "struct", in: text, as: swift) == [.keyword])
         #expect(kinds(of: "Reader", in: text, as: swift) == [.type])
         #expect(kinds(of: "\"Nanode\"", in: text, as: swift) == [.string])
@@ -115,7 +115,8 @@ struct SyntaxTests {
                 for span in language.spans(in: text).sorted(by: { $0.location < $1.location }) {
                     #expect(span.length > 0)
                     #expect(span.location >= end, "\(name): overlapping spans in \(text.debugDescription)")
-                    #expect(span.location + span.length <= length, "\(name): span past the end of \(text.debugDescription)")
+                    #expect(
+                        span.location + span.length <= length, "\(name): span past the end of \(text.debugDescription)")
                     end = span.location + span.length
                 }
             }

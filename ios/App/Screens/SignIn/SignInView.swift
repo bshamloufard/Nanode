@@ -112,10 +112,15 @@ struct SignInView: View {
 
             if showServer {
                 VStack(alignment: .leading, spacing: Spacing.m) {
-                    ServerField(label: "Control plane URL", text: $server.controlPlaneURL, placeholder: "https://nanode.example.com")
-                        .focused($field, equals: .controlPlane)
-                    ServerField(label: "Supabase URL", text: $server.supabaseURL, placeholder: "https://project.supabase.co")
-                        .focused($field, equals: .supabase)
+                    ServerField(
+                        label: "Control plane URL", text: $server.controlPlaneURL,
+                        placeholder: "https://nanode.example.com"
+                    )
+                    .focused($field, equals: .controlPlane)
+                    ServerField(
+                        label: "Supabase URL", text: $server.supabaseURL, placeholder: "https://project.supabase.co"
+                    )
+                    .focused($field, equals: .supabase)
                     ServerField(label: "Publishable key", text: $server.publishableKey, placeholder: "sb_publishable_…")
                         .focused($field, equals: .key)
                     Button {

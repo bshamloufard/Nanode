@@ -105,7 +105,9 @@ struct MachineRowsTests {
     }
 
     @Test func withTheUsersHandsOnItTheScreenAndThePadShareThePage() {
-        for (height, safeTop, keyboard) in [(667, 20, 260), (844, 47, 335), (956, 62, 346)] as [(CGFloat, CGFloat, CGFloat)] {
+        for (height, safeTop, keyboard) in [(667, 20, 260), (844, 47, 335), (956, 62, 346)]
+            as [(CGFloat, CGFloat, CGFloat)]
+        {
             var rows = rows(open: .screen, height: height, safeTop: safeTop)
             rows.setHands(true, still: true)
             let screen = rows.gap(under: .screen)

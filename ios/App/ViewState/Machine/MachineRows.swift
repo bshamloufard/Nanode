@@ -20,7 +20,9 @@ nonisolated struct MachineRows: Sendable, Equatable {
 
     private(set) var open = MachineRow.screen
     /// Each row's share of the gap.
-    private var gaps = MachineRow.allCases.map { Damped($0 == .screen ? 1 : 0, goal: $0 == .screen ? 1 : 0, pace: 10.5) }
+    private var gaps = MachineRow.allCases.map {
+        Damped($0 == .screen ? 1 : 0, goal: $0 == .screen ? 1 : 0, pace: 10.5)
+    }
     /// How far the open row has the whole page.
     private(set) var whole = Damped(0, pace: 11)
     /// How far the screen is turned to fill the phone.
@@ -253,7 +255,8 @@ nonisolated struct MachineRows: Sendable, Equatable {
             var clear = own.ramp(0, 0.34) * arrived.smooth(0.4, 1) * (1 - asks.value.unit)
             if row == .screen { clear *= 1 - mist.value.unit }
             let gap = gap(under: row)
-            return GlassHole(from: gap.lowerBound, to: gap.upperBound, clear: clear, fades: row == open ? flow.value.unit : 0)
+            return GlassHole(
+                from: gap.lowerBound, to: gap.upperBound, clear: clear, fades: row == open ? flow.value.unit : 0)
         }
     }
 }

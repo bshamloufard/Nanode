@@ -83,7 +83,8 @@ struct LiveTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("nanode-live-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let socket = RecordingSocket()
-        let session = try NanodeSession.make(config: config, keychain: InMemoryKeychain(), socket: socket, storeRoot: root)
+        let session = try NanodeSession.make(
+            config: config, keychain: InMemoryKeychain(), socket: socket, storeRoot: root)
         let start = ContinuousClock.now
         func at() -> String { String(format: "%.2fs", (ContinuousClock.now - start).seconds) }
 
@@ -165,8 +166,12 @@ struct LiveTests {
         #expect(snapshot.streaming.isEmpty, "held text left for completed items: \(snapshot.streaming)")
         let types = Dictionary(grouping: snapshot.events, by: \.type).mapValues(\.count)
         liveLog("events by type: \(types.sorted { $0.key < $1.key })")
-        for (i, c) in socket.connections.enumerated() { liveLog("socket \(i + 1) received ops: \(c.ops.sorted { $0.key < $1.key })") }
-        liveLog("dropped frames: \(await engine.droppedFrames); failures: \(updates.all.filter { if case .failure = $0 { true } else { false } })")
+        for (i, c) in socket.connections.enumerated() {
+            liveLog("socket \(i + 1) received ops: \(c.ops.sorted { $0.key < $1.key })")
+        }
+        liveLog(
+            "dropped frames: \(await engine.droppedFrames); failures: \(updates.all.filter { if case .failure = $0 { true } else { false } })"
+        )
         await engine.stop()
     }
 
@@ -190,10 +195,13 @@ struct LiveTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("nanode-live-term-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let socket = RecordingSocket()
-        let session = try NanodeSession.make(config: config, keychain: InMemoryKeychain(), socket: socket, storeRoot: root)
+        let session = try NanodeSession.make(
+            config: config, keychain: InMemoryKeychain(), socket: socket, storeRoot: root)
         let start = ContinuousClock.now
         func at() -> String { String(format: "%.2fs", (ContinuousClock.now - start).seconds) }
-        func took(_ since: ContinuousClock.Instant) -> String { String(format: "%.2fs", (ContinuousClock.now - since).seconds) }
+        func took(_ since: ContinuousClock.Instant) -> String {
+            String(format: "%.2fs", (ContinuousClock.now - since).seconds)
+        }
         let signedIn = try await session.signIn(
             email: env["DEV_EMAIL"] ?? "dev@example.test", password: env["DEV_PASSWORD"] ?? "pw-dev")
         let engine = signedIn.engine
@@ -222,7 +230,9 @@ struct LiveTests {
         // A terminal of the user's own, on the active thread.
         t = ContinuousClock.now
         let user = try await engine.openTerminal(threadID: tid, terminalID: nil, cols: 80, rows: 24)
-        liveLog("\(at()) term.open (new) on the active thread answered in \(took(t)): \(user.terminalID), channel \(user.channel)")
+        liveLog(
+            "\(at()) term.open (new) on the active thread answered in \(took(t)): \(user.terminalID), channel \(user.channel)"
+        )
         let userReader = TerminalReader(user)
         await engine.sendInput(channel: user.channel, Data("echo nanode-term-$((6*7))\n".utf8))
         t = ContinuousClock.now

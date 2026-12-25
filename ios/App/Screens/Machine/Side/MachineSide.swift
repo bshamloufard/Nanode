@@ -72,7 +72,9 @@ struct MachineSide: View, Equatable {
     private var hasShell: Bool { rows.open == .terminal && rows.isWhole && thread.isOn }
 
     private var story: MachineStory {
-        MachineStory(power: thread.power, view: view, shown: shown, canRetry: pageState != .disconnected, doing: thread.work.doing)
+        MachineStory(
+            power: thread.power, view: view, shown: shown, canRetry: pageState != .disconnected,
+            doing: thread.work.doing)
     }
 
     var body: some View {
@@ -93,8 +95,9 @@ struct MachineSide: View, Equatable {
             MachineFoot(
                 story: story, motion: rows, asking: asking, isDriving: isDriving, isTurned: turned != nil, isLit: isLit,
                 isBusy: view.controlPending, keyboardUp: $hands.keyboardUp, shell: hasShell ? actions.terminal : nil,
-                act: act, dismiss: { asking = false }, confirm: confirm, enlarge: enlarge, rest: rest)
-                .accessibilitySortPriority(10)
+                act: act, dismiss: { asking = false }, confirm: confirm, enlarge: enlarge, rest: rest
+            )
+            .accessibilitySortPriority(10)
         }
         .foregroundStyle(Palette.text)
         // The app switcher's snapshot shows nothing of the machine: covered
@@ -128,9 +131,11 @@ struct MachineSide: View, Equatable {
     private var pages: some View {
         ZStack(alignment: .topLeading) {
             MachineScreen(
-                view: view, hands: hands, motion: rows, isLit: isLit, isDriving: isDriving, turned: turned, tap: tappedScreen,
-                gestures: isNear || isDriving || turned != nil, picture: picture, pageState: $pageState)
-                .modifier(BehindRow(row: .screen, motion: rows))
+                view: view, hands: hands, motion: rows, isLit: isLit, isDriving: isDriving, turned: turned,
+                tap: tappedScreen,
+                gestures: isNear || isDriving || turned != nil, picture: picture, pageState: $pageState
+            )
+            .modifier(BehindRow(row: .screen, motion: rows))
             FilesPage(thread: thread, motion: rows, list: actions.workspace.list)
                 .modifier(BehindRow(row: .files, motion: rows))
             ChangesPage(thread: thread, motion: rows, diff: actions.workspace.diff)
@@ -316,14 +321,17 @@ struct MachineSide: View, Equatable {
     private func menu(_ row: MachineRow) -> RowMenu? {
         let work = thread.work
         func copy(_ text: String?) -> (() -> Void)? {
-            text.map { text in {
-                UIPasteboard.general.string = text
-                copied += 1
-            } }
+            text.map { text in
+                {
+                    UIPasteboard.general.string = text
+                    copied += 1
+                }
+            }
         }
         switch row {
         case .files: return RowMenu(wraps: $wraps)
-        case .changes: return RowMenu(wraps: $wraps, copy: copy(work.changes?.repos.map(\.text).joined(separator: "\n")))
+        case .changes:
+            return RowMenu(wraps: $wraps, copy: copy(work.changes?.repos.map(\.text).joined(separator: "\n")))
         case .terminal:
             guard hasShell else { return RowMenu(wraps: $wraps, copy: copy(work.commands.last?.output)) }
             return RowMenu(terminals: actions.terminal)
@@ -335,10 +343,14 @@ struct MachineSide: View, Equatable {
 
     /// The thread's edge: the way back for who does not swipe.
     private var back: some View {
-        Button { motion.showMachine(false, true) } label: { Color.clear.frame(width: Self.backWidth).contentShape(.rect) }
-            .accessibilityLabel("Back to thread")
-            .disabled(isDriving || turned != nil)
-            .accessibilitySortPriority(1)
+        Button {
+            motion.showMachine(false, true)
+        } label: {
+            Color.clear.frame(width: Self.backWidth).contentShape(.rect)
+        }
+        .accessibilityLabel("Back to thread")
+        .disabled(isDriving || turned != nil)
+        .accessibilitySortPriority(1)
     }
 }
 
@@ -356,12 +368,15 @@ nonisolated struct MachineThread: Equatable {
 
     func values(isLit: Bool) -> [MachineRow: MachineValue] {
         let helping = work.helpers.filter { $0.status == .running }.count
-        let screen = power.phase == .starting || power.phase == .waitingForMachine ? "Starting" : isOn ? work.page ?? "On" : "Off"
+        let screen =
+            power.phase == .starting || power.phase == .waitingForMachine
+            ? "Starting" : isOn ? work.page ?? "On" : "Off"
         let task = tasks.running.last?.title ?? (helping > 0 ? Formats.plural(Int64(helping), "helper") : "None")
         return [
             .screen: MachineValue(text: screen),
             .files: MachineValue(text: work.lastRead ?? power.repo?.split(separator: "/").last.map(String.init) ?? ""),
-            .changes: work.hasChanges ? MachineValue(added: work.added, removed: work.removed) : MachineValue(text: "None"),
+            .changes: work.hasChanges
+                ? MachineValue(added: work.added, removed: work.removed) : MachineValue(text: "None"),
             .terminal: MachineValue(text: work.lastCommand ?? "None"),
             .tasks: MachineValue(text: task),
             .power: MachineValue(text: power.cost ?? ""),

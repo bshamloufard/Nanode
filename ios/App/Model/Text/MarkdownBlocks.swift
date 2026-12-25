@@ -90,7 +90,8 @@ nonisolated enum MarkdownBlocks {
         let line = source[start...]
         if BlockReader.isBareMarker(line) { return String(source[..<start]) }
         if let turn = line.range(of: "](", options: .backwards), !line[turn.upperBound...].contains(")"),
-           let open = line[..<turn.lowerBound].lastIndex(of: "[") {
+            let open = line[..<turn.lowerBound].lastIndex(of: "[")
+        {
             return String(source[..<open] + line[line.index(after: open)..<turn.lowerBound])
         }
         // One that closes something is put back by `closed`.

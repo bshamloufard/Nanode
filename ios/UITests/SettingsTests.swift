@@ -47,7 +47,8 @@ final class SettingsTests: XCTestCase {
         app.buttons["Connect"].tap()
         pull(app)
         // Refused, and still there to be put right.
-        let refusal = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "didn't accept that key")).firstMatch
+        let refusal = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "didn't accept that key"))
+            .firstMatch
         XCTAssertTrue(refusal.waitForExistence(timeout: 5))
         XCTAssertTrue(field.exists)
 
@@ -64,7 +65,9 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(bar(app, "Settings").waitForExistence(timeout: 10))
         app.swipeUp()
         app.buttons["Sign out"].firstMatch.tap()
-        let asked = app.sheets.buttons["Sign out"].exists ? app.sheets.buttons["Sign out"] : app.buttons.matching(identifier: "Sign out").element(boundBy: 1)
+        let asked =
+            app.sheets.buttons["Sign out"].exists
+            ? app.sheets.buttons["Sign out"] : app.buttons.matching(identifier: "Sign out").element(boundBy: 1)
         XCTAssertTrue(asked.waitForExistence(timeout: 3))
         asked.tap()
         let password = app.secureTextFields.firstMatch

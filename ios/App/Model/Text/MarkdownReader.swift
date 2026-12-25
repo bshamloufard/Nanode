@@ -90,7 +90,8 @@ nonisolated struct BlockReader {
         let indent = line[..<trimmed.startIndex].reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
 
         if case .code(var lines, let fence) = open {
-            if trimmed.hasPrefix(fence.mark), trimmed.drop(while: { $0 == fence.mark.first }).allSatisfy(\.isWhitespace) {
+            if trimmed.hasPrefix(fence.mark), trimmed.drop(while: { $0 == fence.mark.first }).allSatisfy(\.isWhitespace)
+            {
                 close()
             } else {
                 // Held once, the lines grow where they are.
@@ -224,7 +225,8 @@ nonisolated struct BlockReader {
         }
         let digits = line.prefix(while: \.isNumber)
         guard (1...3).contains(digits.count), let end = line.dropFirst(digits.count).first, end == "." || end == ")",
-              line.dropFirst(digits.count + 1).first == " " else { return nil }
+            line.dropFirst(digits.count + 1).first == " "
+        else { return nil }
         return (.number(digits + String(end)), line.dropFirst(digits.count + 1).drop { $0 == " " })
     }
 

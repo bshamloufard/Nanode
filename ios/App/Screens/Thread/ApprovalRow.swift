@@ -90,12 +90,14 @@ struct ApprovalRow: View {
 
     /// Says plainly what Nanode does, or does not do, with this approval.
     private var note: some View {
-        Text(state.enforced
-            ? "Nanode lets exactly this push through, once."
-            : "Written by the agent. Nanode doesn't check or enforce it.")
-            .type(.caption)
-            .foregroundStyle(Palette.textTertiary)
-            .fixedSize(horizontal: false, vertical: true)
+        Text(
+            state.enforced
+                ? "Nanode lets exactly this push through, once."
+                : "Written by the agent. Nanode doesn't check or enforce it."
+        )
+        .type(.caption)
+        .foregroundStyle(Palette.textTertiary)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 

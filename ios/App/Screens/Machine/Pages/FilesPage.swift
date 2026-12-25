@@ -58,7 +58,9 @@ struct FilesPage: View {
         guard !Task.isCancelled else { return }
         // It is gone: back to the folder it was in.
         if case .failure(.notFound) = answer, !path.isEmpty { return self.path = Self.parent(of: path) }
-        if path.isEmpty, case .success(.directory(let entries, _)) = answer, entries.count == 1, entries[0].kind == .directory {
+        if path.isEmpty, case .success(.directory(let entries, _)) = answer, entries.count == 1,
+            entries[0].kind == .directory
+        {
             root = entries[0].name
             return self.path = root
         }
@@ -84,12 +86,19 @@ struct FilesPage: View {
                 ForEach(entries) { entry in
                     switch entry.kind {
                     case .directory, .file:
-                        Button { path = [path ?? "", entry.name].filter { !$0.isEmpty }.joined(separator: "/") } label: {
-                            PlainRow(name: DisplayText.name(entry.name) + (entry.kind == .directory ? "/" : ""), value: entry.size ?? "")
+                        Button {
+                            path = [path ?? "", entry.name].filter { !$0.isEmpty }.joined(separator: "/")
+                        } label: {
+                            PlainRow(
+                                name: DisplayText.name(entry.name) + (entry.kind == .directory ? "/" : ""),
+                                value: entry.size ?? "")
                         }
                         .buttonStyle(.press(.row))
                     // A link is listed, not followed.
-                    case .symlink, .other: PlainRow(name: DisplayText.name(entry.name), value: entry.kind == .symlink ? "link" : "other", isQuiet: true)
+                    case .symlink, .other:
+                        PlainRow(
+                            name: DisplayText.name(entry.name), value: entry.kind == .symlink ? "link" : "other",
+                            isQuiet: true)
                     }
                 }
                 if truncated { PlainRow(name: "There is more than is shown here.", isQuiet: true) }
@@ -110,8 +119,12 @@ struct FilesPage: View {
             RowScroll(row: .files, motion: motion) {
                 ForEach(thread.work.reads.reversed()) { step in
                     let words = StepWords(step)
-                    Button { stepID = step.id } label: { PlainRow(name: words.object, value: words.outcome ?? "") }
-                        .buttonStyle(.press(.row))
+                    Button {
+                        stepID = step.id
+                    } label: {
+                        PlainRow(name: words.object, value: words.outcome ?? "")
+                    }
+                    .buttonStyle(.press(.row))
                 }
             }
         }
@@ -155,7 +168,9 @@ private extension StepState {
             guard case .file(let path, let text, let firstLine)? = StepEvidence.all(of: [.step(self)]).first else {
                 return await .made { CodeDocument([CodeRun(command: "", output: output ?? "")]) }
             }
-            return await .made { CodeDocument(file: text, language: .of(fileName: path), firstLine: firstLine, under: path) }
+            return await .made {
+                CodeDocument(file: text, language: .of(fileName: path), firstLine: firstLine, under: path)
+            }
         }
     }
 }

@@ -54,9 +54,10 @@ struct ChangesPage: View {
         }
         // What it read stands for the moment it was read at.
         .onChange(of: motion.isWhole) { _, on in if !on { whole = nil } }
-        .modifier(Made(id: Shown(edits: thread.work.edits, changes: thread.work.changes, whole: whole), document: $document) {
-            let work = thread.work, whole = whole
-            return await .made { CodeDocument(whole.map { DiffState(files: $0.files) } ?? work.diff) }
-        })
+        .modifier(
+            Made(id: Shown(edits: thread.work.edits, changes: thread.work.changes, whole: whole), document: $document) {
+                let work = thread.work, whole = whole
+                return await .made { CodeDocument(whole.map { DiffState(files: $0.files) } ?? work.diff) }
+            })
     }
 }

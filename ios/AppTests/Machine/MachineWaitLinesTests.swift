@@ -27,8 +27,9 @@ struct MachineWaitLinesTests {
         for _ in 0..<4 {
             try log.add(.threadState(ThreadStateChanged(state: .waking, reason: .capacity)), inTurn: false)
             try log.add(
-                .threadState(ThreadStateChanged(
-                    state: .cold, reason: .capacity, detail: "The sandbox provider has no machine free.")),
+                .threadState(
+                    ThreadStateChanged(
+                        state: .cold, reason: .capacity, detail: "The sandbox provider has no machine free.")),
                 inTurn: false)
         }
         try log.add(
@@ -50,18 +51,20 @@ struct MachineWaitLinesTests {
 
         let screen = ThreadMapper.screen(log.inputs(), now: log.now)
 
-        #expect(screen.lines == [
-            "Machine paused",
-            "Machine shut down for another thread · work saved",
-            "Machine shut down · work saved",
-        ])
+        #expect(
+            screen.lines == [
+                "Machine paused",
+                "Machine shut down for another thread · work saved",
+                "Machine shut down · work saved",
+            ])
     }
 
     @Test func waitingTooLongStillFailsWithItsReason() throws {
         var log = Log()
         try log.add(
-            .threadState(ThreadStateChanged(
-                state: .failed, reason: .capacity, detail: "The sandbox provider had no machine free for an hour.")),
+            .threadState(
+                ThreadStateChanged(
+                    state: .failed, reason: .capacity, detail: "The sandbox provider had no machine free for an hour.")),
             inTurn: false)
 
         let screen = ThreadMapper.screen(log.inputs(), now: log.now)

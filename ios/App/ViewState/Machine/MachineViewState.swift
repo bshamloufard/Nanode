@@ -16,7 +16,8 @@ nonisolated struct LiveViewPage: Sendable, Hashable, CustomStringConvertible, Cu
 
     init?(url: URL) {
         guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
-              let host = url.host(percentEncoded: false), !host.isEmpty else { return nil }
+            let host = url.host(percentEncoded: false), !host.isEmpty
+        else { return nil }
         self.id = UUID()
         self.url = url
         self.origin = "\(scheme)://\(host)" + (url.port.map { ":\($0)" } ?? "")

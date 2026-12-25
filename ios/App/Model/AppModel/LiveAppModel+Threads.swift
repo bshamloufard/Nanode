@@ -41,8 +41,9 @@ extension LiveAppModel {
         let id = UUIDString.random()
         let ref = repo.map { choice in
             let base = branch?.trimmingCharacters(in: .whitespaces)
-            return RepoRef(owner: choice.owner, name: choice.name,
-                           baseBranch: (base?.isEmpty ?? true) || base == choice.defaultBranch ? nil : base)
+            return RepoRef(
+                owner: choice.owner, name: choice.name,
+                baseBranch: (base?.isEmpty ?? true) || base == choice.defaultBranch ? nil : base)
         }
         restoreThread = nil
         push.requestPermissionIfNeeded()

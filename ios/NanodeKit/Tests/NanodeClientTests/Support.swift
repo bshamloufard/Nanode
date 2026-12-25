@@ -80,7 +80,9 @@ final class ManualClock: EngineClock {
             }
         } onCancel: {
             let c = state.withLock { s -> CheckedContinuation<Void, any Error>? in
-                if let i = s.sleepers.firstIndex(where: { $0.id == id }) { return s.sleepers.remove(at: i).continuation }
+                if let i = s.sleepers.firstIndex(where: { $0.id == id }) {
+                    return s.sleepers.remove(at: i).continuation
+                }
                 s.cancelled.insert(id)
                 return nil
             }
@@ -132,7 +134,8 @@ final class StubHTTP: HTTPTransport {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         log.withLock { $0.append(request) }
         let (status, headers, data) = try await handler(request)
-        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
         return (data, response)
     }
 }
@@ -213,7 +216,9 @@ final class FakeConnection: SocketConnection {
     }
 
     var sent: [String] { sentLog.withLock { $0 } }
-    var sentMessages: [ClientMessage] { sent.compactMap { try? NanodeJSON.decode(ClientMessage.self, from: Data($0.utf8)) } }
+    var sentMessages: [ClientMessage] {
+        sent.compactMap { try? NanodeJSON.decode(ClientMessage.self, from: Data($0.utf8)) }
+    }
     var closedByClient: Int? { clientClose.withLock { $0 } }
     var isClosed: Bool { inbox.isFinished }
 

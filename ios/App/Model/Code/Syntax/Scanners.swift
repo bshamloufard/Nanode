@@ -94,7 +94,8 @@ nonisolated struct CodeScanner {
             lineStart = false
 
             if let directive = grammar.directive, c == directive, atLineStart,
-               i + 1 < end, U.isLetter(units[i + 1]) {
+                i + 1 < end, U.isLetter(units[i + 1])
+            {
                 let stop = units.lineEnd(from: i, before: end)
                 emit(i, stop, .meta)
                 i = stop
@@ -126,7 +127,8 @@ nonisolated struct CodeScanner {
                 continue
             }
             if c == grammar.decorator || c == grammar.variable,
-               i + 1 < end, U.isWordStart(units[i + 1]) || units[i + 1] == U.openBracket || units[i + 1] == 0x7B {
+                i + 1 < end, U.isWordStart(units[i + 1]) || units[i + 1] == U.openBracket || units[i + 1] == 0x7B
+            {
                 var stop = i + 1
                 if units[stop] == U.openBracket {
                     // `#[derive(Debug)]`: to the bracket that closes it.
@@ -188,7 +190,10 @@ nonisolated struct CodeScanner {
 
     private func wordEnd(from start: Int, before end: Int) -> Int {
         var j = start
-        while j < end, U.isWord(units[j]) || grammar.identifierExtra.contains(units[j]) || grammar.identifierStart.contains(units[j]) {
+        while j < end,
+            U.isWord(units[j]) || grammar.identifierExtra.contains(units[j])
+                || grammar.identifierStart.contains(units[j])
+        {
             j += 1
         }
         // A word does not end in an extra: `a-` in `a-b` is `a-b`, `key.` is `key`.
@@ -222,7 +227,8 @@ nonisolated struct CodeScanner {
         }
         if grammar.callsAreFunctions, next < end, units[next] == U.openParen { return .function }
         if grammar.capitalizedAreTypes, U.isUpper(units[start]), stop - start > 1,
-           units[start..<stop].contains(where: { $0 >= 0x61 && $0 <= 0x7A }) {
+            units[start..<stop].contains(where: { $0 >= 0x61 && $0 <= 0x7A })
+        {
             return .type
         }
         return nil
@@ -320,7 +326,9 @@ nonisolated struct MarkupScanner {
             }
             if U.isWordStart(c) || c == 0x3A || c == 0x40 {
                 let start = j
-                while j < end, U.isWord(units[j]) || units[j] == 0x2D || units[j] == 0x3A || units[j] == U.dot || units[j] == 0x40 { j += 1 }
+                while j < end,
+                    U.isWord(units[j]) || units[j] == 0x2D || units[j] == 0x3A || units[j] == U.dot || units[j] == 0x40
+                { j += 1 }
                 out.append(SyntaxSpan(location: start, length: j - start, kind: .property))
                 continue
             }
@@ -377,7 +385,8 @@ nonisolated struct MarkdownScanner {
                 emit(first, lineEnd, .comment)
             } else {
                 if let marker = line.first, marker == 0x2D || marker == U.star || marker == 0x2B,
-                   line.count > 1, line[1] == U.space {
+                    line.count > 1, line[1] == U.space
+                {
                     emit(first, first + 1, .meta)
                 }
                 inline(from: first, to: lineEnd, into: &out)
@@ -397,7 +406,8 @@ nonisolated struct MarkdownScanner {
                 continue
             }
             if c == U.closeBracket, j + 1 < end, units[j + 1] == U.openParen,
-               let close = units.find([0x29], from: j + 2, before: end) {
+                let close = units.find([0x29], from: j + 2, before: end)
+            {
                 out.append(SyntaxSpan(location: j + 1, length: close + 1 - (j + 1), kind: .function))
                 j = close + 1
                 continue

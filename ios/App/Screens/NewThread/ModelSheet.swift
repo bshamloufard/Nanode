@@ -65,14 +65,17 @@ struct ModelSheet: View {
                 ChoiceLink(name: "Effort", detail: EffortLabel.name(current)) { page = .effort }
             }
             if !others.isEmpty {
-                ChoiceLink(name: "More models", detail: selected.flatMap { others.contains($0) ? $0.name : nil }) { page = .more }
+                ChoiceLink(name: "More models", detail: selected.flatMap { others.contains($0) ? $0.name : nil }) {
+                    page = .more
+                }
             }
         }
     }
 
     private func rows(_ models: [ModelChoice]) -> some View {
         ForEach(models) { model in
-            ChoiceRow(name: model.name, detail: model.description, value: model.id, chosen: modelID, checks: checks) { id in
+            ChoiceRow(name: model.name, detail: model.description, value: model.id, chosen: modelID, checks: checks) {
+                id in
                 withAnimation(ChoiceMotion.check) { modelID = id }
             }
         }
@@ -92,7 +95,9 @@ struct ModelSheet: View {
                 ) { level in
                     withAnimation(ChoiceMotion.check, completionCriteria: .logicallyComplete) {
                         effort = isDefault ? nil : level
-                    } completion: { goBack() }
+                    } completion: {
+                        goBack()
+                    }
                 }
             }
             Text("More effort thinks longer and costs more.")

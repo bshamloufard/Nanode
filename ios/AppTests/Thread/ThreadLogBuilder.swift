@@ -60,8 +60,9 @@ struct ThreadLogBuilder {
     mutating func add(_ body: EventBody, inTurn: Bool = true, after seconds: TimeInterval = 1) throws -> Int64 {
         now = now.addingTimeInterval(seconds)
         let seq = Int64(events.count) + 1
-        events.append(try Event(
-            threadID: Self.threadID, seq: seq, ts: Timestamp(now), turnID: inTurn ? Self.turnID : nil, body: body))
+        events.append(
+            try Event(
+                threadID: Self.threadID, seq: seq, ts: Timestamp(now), turnID: inTurn ? Self.turnID : nil, body: body))
         return seq
     }
 
@@ -74,7 +75,8 @@ struct ThreadLogBuilder {
 
     @discardableResult
     mutating func userMessage(_ text: String, mode: MessageMode = .queue) throws -> Int64 {
-        try add(.messageUser(MessageUser(clientMsgID: "msg-\(events.count + 1)", text: text, mode: mode)), inTurn: false)
+        try add(
+            .messageUser(MessageUser(clientMsgID: "msg-\(events.count + 1)", text: text, mode: mode)), inTurn: false)
     }
 
     /// The agent takes a message into the turn it is in.
@@ -125,14 +127,18 @@ struct ThreadLogBuilder {
         _ id: String, _ status: TaskEndStatus, exitCode: Int? = nil, by: TaskStoppedBy? = nil, durationMs: Int64
     ) throws {
         try add(
-            .taskEnded(TaskEnded(taskID: id, status: status, exitCode: exitCode, stoppedBy: by, durationMs: durationMs)),
+            .taskEnded(
+                TaskEnded(taskID: id, status: status, exitCode: exitCode, stoppedBy: by, durationMs: durationMs)),
             inTurn: false)
     }
 
     func item(_ call: Call, status: ToolStatus, output: String?, durationMs: Int64?) -> Item {
-        Item(id: call.id, title: call.title, detail: .toolCall(ToolCall(
-            tool: call.tool, channel: call.channel, input: call.input, status: status,
-            output: output.map { ToolOutput(full: $0) }, durationMs: durationMs, agentID: call.agent)))
+        Item(
+            id: call.id, title: call.title,
+            detail: .toolCall(
+                ToolCall(
+                    tool: call.tool, channel: call.channel, input: call.input, status: status,
+                    output: output.map { ToolOutput(full: $0) }, durationMs: durationMs, agentID: call.agent)))
     }
 }
 

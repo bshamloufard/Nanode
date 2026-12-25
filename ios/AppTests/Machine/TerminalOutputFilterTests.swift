@@ -29,33 +29,57 @@ nonisolated struct TerminalOutputFilterTests {
     }
 
     static let dropped: [Dropped] = [
-        Dropped(name: "iTerm2 image, BEL", input: b("ab") + iterm + [0x07] + b("cd"),
-                output: b("ab") + [esc, sub] + b("cd")),
-        Dropped(name: "iTerm2 image, ESC \\", input: b("ab") + iterm + [esc, 0x5C] + b("cd"),
-                output: b("ab") + [esc, sub] + b("cd")),
-        Dropped(name: "iTerm2 image, 8-bit ST", input: b("ab") + iterm + [0x9C] + b("cd"),
-                output: b("ab") + [esc, sub] + b("cd")),
-        Dropped(name: "iTerm2 image, 8-bit OSC after ESC [", input: b("\u{1b}[1") + [0x9D] + b("1337;File=x:AA") + [0x9C] + b("ok"),
-                output: b("\u{1b}[1") + [sub] + b("ok")),
-        Dropped(name: "OSC 01337 (leading zero)", input: b("\u{1b}]01337;File=x:AA\u{07}ok"),
-                output: [esc, sub] + b("ok")),
-        Dropped(name: "OSC 13<SOH>37 (an ignored control inside the number)", input: b("\u{1b}]13\u{01}37;File=x:AA\u{07}ok"),
-                output: [esc, sub] + b("ok")),
+        Dropped(
+            name: "iTerm2 image, BEL", input: b("ab") + iterm + [0x07] + b("cd"),
+            output: b("ab") + [esc, sub] + b("cd")),
+        Dropped(
+            name: "iTerm2 image, ESC \\", input: b("ab") + iterm + [esc, 0x5C] + b("cd"),
+            output: b("ab") + [esc, sub] + b("cd")),
+        Dropped(
+            name: "iTerm2 image, 8-bit ST", input: b("ab") + iterm + [0x9C] + b("cd"),
+            output: b("ab") + [esc, sub] + b("cd")),
+        Dropped(
+            name: "iTerm2 image, 8-bit OSC after ESC [",
+            input: b("\u{1b}[1") + [0x9D] + b("1337;File=x:AA") + [0x9C] + b("ok"),
+            output: b("\u{1b}[1") + [sub] + b("ok")),
+        Dropped(
+            name: "OSC 01337 (leading zero)", input: b("\u{1b}]01337;File=x:AA\u{07}ok"),
+            output: [esc, sub] + b("ok")),
+        Dropped(
+            name: "OSC 13<SOH>37 (an ignored control inside the number)",
+            input: b("\u{1b}]13\u{01}37;File=x:AA\u{07}ok"),
+            output: [esc, sub] + b("ok")),
         Dropped(name: "OSC 1337 with no payload", input: b("\u{1b}]1337\u{07}ok"), output: [esc, sub] + b("ok")),
-        Dropped(name: "OSC with 100 leading zeros", input: b("\u{1b}]") + Array(repeating: 0x30, count: 100) + b("1337;x\u{07}ok"),
-                output: [esc, sub] + b("ok")),
-        Dropped(name: "sixel, ESC \\", input: b("ab") + sixel + [esc, 0x5C] + b("cd"), output: b("ab") + [esc, sub] + b("cd")),
-        Dropped(name: "sixel, 8-bit ST", input: b("ab") + sixel + [0x9C] + b("cd"), output: b("ab") + [esc, sub] + b("cd")),
+        Dropped(
+            name: "OSC with 100 leading zeros",
+            input: b("\u{1b}]") + Array(repeating: 0x30, count: 100) + b("1337;x\u{07}ok"),
+            output: [esc, sub] + b("ok")),
+        Dropped(
+            name: "sixel, ESC \\", input: b("ab") + sixel + [esc, 0x5C] + b("cd"),
+            output: b("ab") + [esc, sub] + b("cd")),
+        Dropped(
+            name: "sixel, 8-bit ST", input: b("ab") + sixel + [0x9C] + b("cd"), output: b("ab") + [esc, sub] + b("cd")),
         Dropped(name: "sixel with parameters", input: b("\u{1b}P0;1;8q#0~~\u{1b}\\ok"), output: [esc, sub] + b("ok")),
-        Dropped(name: "sixel, 8-bit DCS after ESC", input: [esc, 0x90] + b("q#0~~") + [0x9C] + b("ok"), output: [esc, sub] + b("ok")),
+        Dropped(
+            name: "sixel, 8-bit DCS after ESC", input: [esc, 0x90] + b("q#0~~") + [0x9C] + b("ok"),
+            output: [esc, sub] + b("ok")),
         // An 8-bit DCS inside the header starts it again: what was collected is gone.
-        Dropped(name: "sixel, ESC P $ 0x90 q", input: b("\u{1b}P$") + [0x90] + b("q#0~~\u{1b}\\ok"), output: [esc, sub] + b("ok")),
-        Dropped(name: "sixel, ESC P ? 0x90 q", input: b("\u{1b}P?") + [0x90] + b("q#0~~\u{1b}\\ok"), output: [esc, sub] + b("ok")),
-        Dropped(name: "sixel, ESC P SP 0x90 q", input: b("\u{1b}P ") + [0x90] + b("q#0~~\u{1b}\\ok"), output: [esc, sub] + b("ok")),
-        Dropped(name: "image inside ordinary output", input: b("line 1\r\n\u{1b}[31mred\u{1b}[0m ") + iterm + [0x07] + b(" after\r\n"),
-                output: b("line 1\r\n\u{1b}[31mred\u{1b}[0m ") + [esc, sub] + b(" after\r\n")),
-        Dropped(name: "an image ended by the next sequence's ESC", input: iterm + b("\u{1b}[1mbold"),
-                output: [esc, sub] + b("\u{1b}[1mbold")),
+        Dropped(
+            name: "sixel, ESC P $ 0x90 q", input: b("\u{1b}P$") + [0x90] + b("q#0~~\u{1b}\\ok"),
+            output: [esc, sub] + b("ok")),
+        Dropped(
+            name: "sixel, ESC P ? 0x90 q", input: b("\u{1b}P?") + [0x90] + b("q#0~~\u{1b}\\ok"),
+            output: [esc, sub] + b("ok")),
+        Dropped(
+            name: "sixel, ESC P SP 0x90 q", input: b("\u{1b}P ") + [0x90] + b("q#0~~\u{1b}\\ok"),
+            output: [esc, sub] + b("ok")),
+        Dropped(
+            name: "image inside ordinary output",
+            input: b("line 1\r\n\u{1b}[31mred\u{1b}[0m ") + iterm + [0x07] + b(" after\r\n"),
+            output: b("line 1\r\n\u{1b}[31mred\u{1b}[0m ") + [esc, sub] + b(" after\r\n")),
+        Dropped(
+            name: "an image ended by the next sequence's ESC", input: iterm + b("\u{1b}[1mbold"),
+            output: [esc, sub] + b("\u{1b}[1mbold")),
         Dropped(name: "APC (kitty graphics)", input: b("\u{1b}_Gf=100;AAAA\u{1b}\\ok"), output: [esc, sub] + b("ok")),
     ]
 
@@ -151,7 +175,10 @@ nonisolated struct TerminalOutputFilterTests {
     /// A passed OSC longer than the limit is cancelled in the emulator.
     @Test func longOSCIsCut() {
         var filter = TerminalOutputFilter()
-        let long = Self.b("\u{1b}]8;;https://x/") + [UInt8](repeating: 0x61, count: TerminalOutputFilter.maxPassedOSC + 10) + [0x07] + Self.b("ok")
+        let long =
+            Self.b("\u{1b}]8;;https://x/") + [UInt8](repeating: 0x61, count: TerminalOutputFilter.maxPassedOSC + 10) + [
+                0x07
+            ] + Self.b("ok")
         let out = filter.filter(long)
         #expect(out.count < TerminalOutputFilter.maxPassedOSC + 20)
         #expect(out.suffix(3) == [Self.sub, 0x6F, 0x6B])
@@ -174,7 +201,10 @@ nonisolated struct TerminalOutputFilterTests {
         func linefeed(source: Terminal) {}
         func bufferActivated(source: Terminal) {}
         func createImageFromBitmap(source: Terminal, bytes: inout [UInt8], width: Int, height: Int) { sixels += 1 }
-        func createImage(source: Terminal, data: TerminalData, width: ImageSizeRequest, height: ImageSizeRequest, preserveAspectRatio: Bool) { iterm += 1 }
+        func createImage(
+            source: Terminal, data: TerminalData, width: ImageSizeRequest, height: ImageSizeRequest,
+            preserveAspectRatio: Bool
+        ) { iterm += 1 }
     }
 
     /// The app's options (`TerminalSurfaceView`).
@@ -201,14 +231,15 @@ nonisolated struct TerminalOutputFilterTests {
 
     /// Pieces that start, end, split and disguise sequences, and the
     /// bodies of an iTerm2 image and a sixel.
-    static let vocabulary: [[UInt8]] = [
-        [esc], [0x5D], [0x50], [0x5B], [0x5F], [0x58], [0x20], [0x9D], [0x90], [0x9B], [0x9C], [0x9F], [0x98],
-        [0x07], [0x18], [0x1A], [0x19], [0x01], [0x1C], [0x7F], [0x5C],
-        b("1337"), b("01337"), b("133"), b("7"), b(";"), b("q"), b("$"), b("+"), b("?"), b(":"), b("1"), b("0"),
-        [0xE2], [0xE2, 0x9D], [0x9D, 0x9D], [0xC3], [0xA0], [0xF0, 0x9F], b("é"),
-        b("8;;http://x"), b("6973;x"), b("File=inline=1:iVBORw0KGgo="), b("#0;2;100;0;0#0~~~~~~-~~~~~~"),
-        b("a"), b("[1m"), [esc, 0x5C],
-    ] + (0x80...0x9F).map { [UInt8($0)] }
+    static let vocabulary: [[UInt8]] =
+        [
+            [esc], [0x5D], [0x50], [0x5B], [0x5F], [0x58], [0x20], [0x9D], [0x90], [0x9B], [0x9C], [0x9F], [0x98],
+            [0x07], [0x18], [0x1A], [0x19], [0x01], [0x1C], [0x7F], [0x5C],
+            b("1337"), b("01337"), b("133"), b("7"), b(";"), b("q"), b("$"), b("+"), b("?"), b(":"), b("1"), b("0"),
+            [0xE2], [0xE2, 0x9D], [0x9D, 0x9D], [0xC3], [0xA0], [0xF0, 0x9F], b("é"),
+            b("8;;http://x"), b("6973;x"), b("File=inline=1:iVBORw0KGgo="), b("#0;2;100;0;0#0~~~~~~-~~~~~~"),
+            b("a"), b("[1m"), [esc, 0x5C],
+        ] + (0x80...0x9F).map { [UInt8($0)] }
 
     /// A DCS header made of random header bytes (intermediates, parameters,
     /// private markers, C0 and every 8-bit C1 control) before a sixel's `q`.

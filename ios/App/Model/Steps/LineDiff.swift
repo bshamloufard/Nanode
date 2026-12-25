@@ -43,7 +43,8 @@ nonisolated enum LineDiff {
         while head < old.count, head < new.count, old[head] == new[head] { head += 1 }
         var tail = 0
         while tail < old.count - head, tail < new.count - head,
-              old[old.count - 1 - tail] == new[new.count - 1 - tail] { tail += 1 }
+            old[old.count - 1 - tail] == new[new.count - 1 - tail]
+        { tail += 1 }
         let before = old[head..<(old.count - tail)], after = new[head..<(new.count - tail)]
 
         var out = old[..<head].map { DiffLine(text: " " + $0, kind: .context) }

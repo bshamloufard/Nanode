@@ -8,7 +8,9 @@ import UniformTypeIdentifiers
 nonisolated struct DisplayTextTests {
     @Test func escapesBidiAndInvisibles() {
         #expect(DisplayText.visible("report\u{202E}fdp.exe") == "report[U+202E]fdp.exe")
-        #expect(DisplayText.visible("a\u{2066}b\u{2069}\u{200B}c\u{FEFF}\u{061C}") == "a[U+2066]b[U+2069][U+200B]c[U+FEFF][U+061C]")
+        #expect(
+            DisplayText.visible("a\u{2066}b\u{2069}\u{200B}c\u{FEFF}\u{061C}")
+                == "a[U+2066]b[U+2069][U+200B]c[U+FEFF][U+061C]")
         #expect(DisplayText.visible("bell\u{07}\u{1b}[31m") == "bell[U+0007][U+001B][31m")
         // Kept: tab, letters of any direction, joiners inside emoji.
         #expect(DisplayText.visible("a\tb عربي 👩‍💻") == "a\tb عربي 👩‍💻")
@@ -43,11 +45,12 @@ nonisolated struct DisplayTextTests {
         #expect(shown.utf8.count < 3 * DisplayText.lineLimit)
         #expect(shown.contains("more on this line]"))
         // A line of exactly the limit passes whole; one scalar more is cut.
-        let exact = String(repeating: "é", count: DisplayText.lineLimit / 2) // 2 bytes each
+        let exact = String(repeating: "é", count: DisplayText.lineLimit / 2)  // 2 bytes each
         #expect(DisplayText.line(exact) == exact)
         let over = String(repeating: "\u{1F600}", count: DisplayText.lineLimit + 1)
         #expect(DisplayText.line(over).contains("more on this line]"))
-        #expect(DisplayText.line(String(repeating: "\u{1F600}", count: DisplayText.lineLimit)).contains("more") == false)
+        #expect(
+            DisplayText.line(String(repeating: "\u{1F600}", count: DisplayText.lineLimit)).contains("more") == false)
     }
 
     struct LinkCase: CustomTestStringConvertible, Sendable {
@@ -59,19 +62,24 @@ nonisolated struct DisplayTextTests {
     }
 
     static let links: [LinkCase] = [
-        LinkCase(raw: "https://github.com/acme/web/pull/1", opens: true, host: "github.com",
-                 address: "https://github.com/acme/web/pull/1"),
+        LinkCase(
+            raw: "https://github.com/acme/web/pull/1", opens: true, host: "github.com",
+            address: "https://github.com/acme/web/pull/1"),
         // A Cyrillic "а": the host is shown as sent, in punycode.
-        LinkCase(raw: "https://\u{0430}pple.com/login", opens: true, host: "xn--pple-43d.com",
-                 address: "https://xn--pple-43d.com/login"),
+        LinkCase(
+            raw: "https://\u{0430}pple.com/login", opens: true, host: "xn--pple-43d.com",
+            address: "https://xn--pple-43d.com/login"),
         // A right-to-left override in the path is escaped as it is sent.
-        LinkCase(raw: "https://example.com/\u{202E}gpj.exe", opens: true, host: "example.com",
-                 address: "https://example.com/%E2%80%AEgpj.exe"),
+        LinkCase(
+            raw: "https://example.com/\u{202E}gpj.exe", opens: true, host: "example.com",
+            address: "https://example.com/%E2%80%AEgpj.exe"),
         // The user part does not hide the host.
-        LinkCase(raw: "https://github.com@evil.example/x", opens: true, host: "evil.example",
-                 address: "https://github.com@evil.example/x"),
+        LinkCase(
+            raw: "https://github.com@evil.example/x", opens: true, host: "evil.example",
+            address: "https://github.com@evil.example/x"),
         // A percent escape in the host is not a web address.
-        LinkCase(raw: "https://google.com%2Eevil.com/", opens: false, host: nil, address: "https://google.com%2Eevil.com/"),
+        LinkCase(
+            raw: "https://google.com%2Eevil.com/", opens: false, host: nil, address: "https://google.com%2Eevil.com/"),
         LinkCase(raw: "https://google%E3%80%82com/", opens: false, host: nil, address: "https://google%E3%80%82com/"),
         LinkCase(raw: "file:///etc/passwd", opens: false, host: nil, address: "file:///etc/passwd"),
         LinkCase(raw: "javascript:alert(1)\u{202E}", opens: false, host: nil, address: "javascript:alert(1)[U+202E]"),
@@ -114,8 +122,9 @@ nonisolated struct DisplayTextTests {
 @Suite("Image check")
 struct ImageCheckTests {
     static func encoded(_ type: UTType) -> Data {
-        let context = CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
-                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        let context = CGContext(
+            data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         context.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
         let image = context.makeImage()!

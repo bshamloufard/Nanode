@@ -127,7 +127,9 @@ extension AnyTransition {
     }
 
     /// Out of focus and gone, or back.
-    static var focus: AnyTransition { .modifier(active: Soft(amount: 1, opacity: 0), identity: Soft(amount: 0, opacity: 0)) }
+    static var focus: AnyTransition {
+        .modifier(active: Soft(amount: 1, opacity: 0), identity: Soft(amount: 0, opacity: 0))
+    }
 
     /// The same for words that something fits itself to: the new ones come
     /// once it has the room for them (`Motion.refit`), so that its edge

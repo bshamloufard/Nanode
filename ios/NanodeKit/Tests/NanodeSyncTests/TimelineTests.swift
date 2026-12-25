@@ -83,7 +83,8 @@ private struct Conversation {
         let ci = try s.fixture("trigger.received__github_ci", "trigger.received")
         s.add("turn.started", turn2, ["trigger": "trigger", "input_seqs": [.int(ci)]])
         s.item("item.started", turn2, "a2", kind: "agent_message", text: "")
-        let plan = s.add("item.started", turn2, ["item": ["id": "plan_3", "kind": "plan", "title": "Plan", "steps": []]])
+        let plan = s.add(
+            "item.started", turn2, ["item": ["id": "plan_3", "kind": "plan", "title": "Plan", "steps": []]])
         try s.fixture("item.completed__unknown_kind", "item.completed", turn2)
         try s.fixture("notice__model_retry", "notice", turn2)
         s.add("plan.updated", turn2, ["steps": []])
@@ -136,19 +137,25 @@ struct TimelineTests {
 
         // Items: completed, interrupted, open, unknown kind.
         #expect(t.itemEntry(id: "r1")?.item?.state == .completed)
-        guard case .reasoning(let thought) = t.itemEntry(id: "r1")?.item?.item.detail else { Issue.record("r1"); return }
+        guard case .reasoning(let thought) = t.itemEntry(id: "r1")?.item?.item.detail else {
+            Issue.record("r1"); return
+        }
         #expect(thought == "A race.")
         let tool = try #require(t.itemEntry(id: "toolu_01FzK8w2")?.item)
-        #expect(tool.state == .completed && tool.deltaKind == .toolOutput && tool.startedAt != nil && tool.completedAt != nil)
+        #expect(
+            tool.state == .completed && tool.deltaKind == .toolOutput && tool.startedAt != nil
+                && tool.completedAt != nil)
         guard case .toolCall(let call) = tool.item.detail else { Issue.record("tool"); return }
         #expect(call.status == .ok && call.output != nil)
         #expect(t.itemEntry(id: "a2")?.item?.state == .interrupted)
         let plan = try #require(t.itemEntry(id: "plan_3"))
-        #expect(plan.seq == c.plan && plan.item?.state == .completed && plan.item?.item.title == "Plan: 2 of 3 steps done")
+        #expect(
+            plan.seq == c.plan && plan.item?.state == .completed && plan.item?.item.title == "Plan: 2 of 3 steps done")
         #expect(t.itemEntry(id: "a3")?.item?.state == .open)
         #expect(
             t.openItems == [
-                TimelineOpenItem(itemID: "a3", deltaKinds: [.text]), TimelineOpenItem(itemID: "t3", deltaKinds: [.reasoning]),
+                TimelineOpenItem(itemID: "a3", deltaKinds: [.text]),
+                TimelineOpenItem(itemID: "t3", deltaKinds: [.reasoning]),
             ])
 
         // Approvals, the push that one let through, and the pending one.
@@ -156,7 +163,9 @@ struct TimelineTests {
             Issue.record("push approval")
             return
         }
-        #expect(push.kind == .pushDefaultBranch && resolution.resolved.decision == .approved && resolution.resolved.by == .user)
+        #expect(
+            push.kind == .pushDefaultBranch && resolution.resolved.decision == .approved
+                && resolution.resolved.by == .user)
         guard case .approval(_, nil) = t.approvalEntry(id: deployApproval)?.kind else { Issue.record("deploy"); return }
         #expect(t.pendingApprovals.map(\.approvalID) == [deployApproval])
         let pushed = try #require(t.entries.first { if case .gitPushed = $0.kind { true } else { false } })
@@ -196,7 +205,8 @@ struct TimelineTests {
         #expect(
             kinds == [
                 "message", "state", "state", "item", "item", "message", "approval", "pushed", "approval", "artifact",
-                "item", "compacted", "ended", "message", "trigger", "item", "item", "notice", "ended", "restored", "notice", "message",
+                "item", "compacted", "ended", "message", "trigger", "item", "item", "notice", "ended", "restored",
+                "notice", "message",
                 "message", "item", "item",
             ])
         #expect(Set(t.entries.map(\.id)).count == t.entries.count, "ids are unique")
@@ -346,8 +356,12 @@ struct TimelineTests {
 
     @Test func unknownTypesAndKindsAddNothingBroken() throws {
         var t = ThreadTimeline()
-        t.apply(Event(threadID: tl, seq: 1, ts: Timestamp(millisecondsSince1970: 0), type: "plan.updated", data: ["a": 1]))
-        t.apply(Event(threadID: tl, seq: 2, ts: Timestamp(millisecondsSince1970: 0), type: "item.completed", data: ["item": 3]))
+        t.apply(
+            Event(threadID: tl, seq: 1, ts: Timestamp(millisecondsSince1970: 0), type: "plan.updated", data: ["a": 1]))
+        t.apply(
+            Event(
+                threadID: tl, seq: 2, ts: Timestamp(millisecondsSince1970: 0), type: "item.completed", data: ["item": 3]
+            ))
         t.apply(Event(threadID: tl, seq: 3, ts: Timestamp(millisecondsSince1970: 0), type: "notice", data: .null))
         #expect(t.entries.isEmpty && t.highSeq == 3 && t.lowSeq == 1)
         t.apply(
@@ -418,7 +432,9 @@ struct TimelineTests {
         // loaded: the rows are there, unjoined, until it is.
         let split = s.events.firstIndex { $0.seq == failed }!
         var history = ThreadTimeline(events: Array(s.events[split...]))
-        guard case .taskEnded(_, nil) = history.entries.first?.kind else { Issue.record("joined without a start"); return }
+        guard case .taskEnded(_, nil) = history.entries.first?.kind else {
+            Issue.record("joined without a start"); return
+        }
         #expect(history.entries.filter { if case .taskEnded = $0.kind { true } else { false } }.count == 3)
         history.prepend(Array(s.events[..<split]))
         #expect(history == t)
@@ -440,7 +456,8 @@ struct TimelineTests {
         #expect(call("toolu_01FzK8w2")?.agentID == nil)
         #expect(call("toolu_01ChildGrep")?.agentID == "toolu_01Subagent")
         #expect(call("toolu_01Subagent")?.channel == .agent && call("toolu_01Subagent")?.agentID == nil)
-        #expect(t.entries.compactMap(\.item?.item.id) == ["toolu_01FzK8w2", "toolu_01ChildGrep", "a1", "toolu_01Subagent"])
+        #expect(
+            t.entries.compactMap(\.item?.item.id) == ["toolu_01FzK8w2", "toolu_01ChildGrep", "a1", "toolu_01Subagent"])
     }
 
     @Test func applyStaysFastOnALongThread() {
@@ -449,7 +466,9 @@ struct TimelineTests {
         var seq: Int64 = 0
         func next(_ type: String, _ data: JSONValue) -> Event {
             seq += 1
-            return Event(threadID: tl, seq: seq, ts: Timestamp(millisecondsSince1970: seq), type: type, turnID: turn1, data: data)
+            return Event(
+                threadID: tl, seq: seq, ts: Timestamp(millisecondsSince1970: seq), type: type, turnID: turn1, data: data
+            )
         }
         for i in 0..<3000 {
             let id = JSONValue.string("i\(i)")

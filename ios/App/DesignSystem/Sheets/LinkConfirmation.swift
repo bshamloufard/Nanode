@@ -38,10 +38,13 @@ private struct ConfirmsLinks: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .environment(\.openURL, OpenURLAction { url in
-                link = url.absoluteString
-                return .handled
-            })
+            .environment(
+                \.openURL,
+                OpenURLAction { url in
+                    link = url.absoluteString
+                    return .handled
+                }
+            )
             .linkConfirmation($link) { url in openURL(url) }
     }
 }

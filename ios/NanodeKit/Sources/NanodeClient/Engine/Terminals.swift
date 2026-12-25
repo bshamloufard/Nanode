@@ -196,7 +196,8 @@ extension SyncEngine {
         try Self.checkSize(cols: cols, rows: rows)
         try Task.checkCancellation()
         guard readySeen, conn != nil else {
-            throw APIError(status: 0, code: .clientNotConnected, message: "Not connected: the terminal cannot open now.")
+            throw APIError(
+                status: 0, code: .clientNotConnected, message: "Not connected: the terminal cannot open now.")
         }
         let reqID = newLowercasedUUID()
         let connection = connID

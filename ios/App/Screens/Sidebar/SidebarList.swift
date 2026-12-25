@@ -108,15 +108,18 @@ final class SidebarList: UIView, UICollectionViewDelegateFlowLayout {
             next.appendItems(section, toSection: index)
         }
         let shown = source.snapshot()
-        next.reconfigureItems(shown.itemIdentifiers.filter { item in
-            switch item {
-            case .thread(let id): threads[id] != nil && threads[id] != old[id]
-            case .message: sections.isEmpty
-            case .home, .more, .heading: false
-            }
-        })
-        guard next.itemIdentifiers != shown.itemIdentifiers || next.numberOfSections != shown.numberOfSections
-            || !next.reconfiguredItemIdentifiers.isEmpty else { return }
+        next.reconfigureItems(
+            shown.itemIdentifiers.filter { item in
+                switch item {
+                case .thread(let id): threads[id] != nil && threads[id] != old[id]
+                case .message: sections.isEmpty
+                case .home, .more, .heading: false
+                }
+            })
+        guard
+            next.itemIdentifiers != shown.itemIdentifiers || next.numberOfSections != shown.numberOfSections
+                || !next.reconfiguredItemIdentifiers.isEmpty
+        else { return }
         source.apply(next, animatingDifferences: false)
         softenTitles()
     }
@@ -149,15 +152,22 @@ final class SidebarList: UIView, UICollectionViewDelegateFlowLayout {
 
     private func height(_ item: Item?) -> CGFloat { item == .home || item == .more ? Self.largeRow : Self.row }
 
-    func collectionView(_ view: UICollectionView, layout: UICollectionViewLayout, sizeForItemAt path: IndexPath) -> CGSize {
-        CGSize(width: max(1, bounds.width - Self.margin - 2 * Self.inset), height: height(source.itemIdentifier(for: path)))
+    func collectionView(_ view: UICollectionView, layout: UICollectionViewLayout, sizeForItemAt path: IndexPath)
+        -> CGSize
+    {
+        CGSize(
+            width: max(1, bounds.width - Self.margin - 2 * Self.inset), height: height(source.itemIdentifier(for: path))
+        )
     }
 
-    func collectionView(_ view: UICollectionView, layout: UICollectionViewLayout, insetForSectionAt section: Int) -> UIEdgeInsets {
+    func collectionView(_ view: UICollectionView, layout: UICollectionViewLayout, insetForSectionAt section: Int)
+        -> UIEdgeInsets
+    {
         let first = source.itemIdentifier(for: IndexPath(item: 0, section: section))
         // The first row's middle is at the same height, whichever row it is.
         return UIEdgeInsets(
-            top: section == 0 ? top + Self.firstMiddle - height(first) / 2 : 0, left: Self.inset, bottom: Self.gap, right: Self.margin + Self.inset)
+            top: section == 0 ? top + Self.firstMiddle - height(first) / 2 : 0, left: Self.inset, bottom: Self.gap,
+            right: Self.margin + Self.inset)
     }
 
     // MARK: Edges
@@ -179,19 +189,24 @@ final class SidebarList: UIView, UICollectionViewDelegateFlowLayout {
         let width = bounds.width
         if edges.frame.width != width, width > 0 {
             let top: CGFloat = 61, bottom: CGFloat = 32, height = top + 1 + bottom
-            edges.contents = UIGraphicsImageRenderer(size: CGSize(width: width, height: height)).image { renderer in
-                func fade(_ stops: [(at: CGFloat, alpha: CGFloat)], to end: CGPoint, length: CGFloat) {
-                    let colors = stops.map { UIColor(white: 0, alpha: $0.alpha).cgColor } as CFArray
-                    guard let gradient = CGGradient(
-                        colorsSpace: nil, colors: colors, locations: stops.map { $0.at / length }) else { return }
-                    renderer.cgContext.drawLinearGradient(gradient, start: .zero, end: end, options: [])
-                }
-                fade([(0, 0), (33, 0.80), (top, 1), (top + 1, 1), (height - 15, 0.63), (height, 0)],
-                     to: CGPoint(x: 0, y: height), length: height)
-                renderer.cgContext.setBlendMode(.destinationIn)
-                fade([(0, 1), (width - Self.margin - 24, 1), (width - Self.margin, 0), (width, 0)],
-                     to: CGPoint(x: width, y: 0), length: width)
-            }.cgImage
+            edges.contents =
+                UIGraphicsImageRenderer(size: CGSize(width: width, height: height)).image { renderer in
+                    func fade(_ stops: [(at: CGFloat, alpha: CGFloat)], to end: CGPoint, length: CGFloat) {
+                        let colors = stops.map { UIColor(white: 0, alpha: $0.alpha).cgColor } as CFArray
+                        guard
+                            let gradient = CGGradient(
+                                colorsSpace: nil, colors: colors, locations: stops.map { $0.at / length })
+                        else { return }
+                        renderer.cgContext.drawLinearGradient(gradient, start: .zero, end: end, options: [])
+                    }
+                    fade(
+                        [(0, 0), (33, 0.80), (top, 1), (top + 1, 1), (height - 15, 0.63), (height, 0)],
+                        to: CGPoint(x: 0, y: height), length: height)
+                    renderer.cgContext.setBlendMode(.destinationIn)
+                    fade(
+                        [(0, 1), (width - Self.margin - 24, 1), (width - Self.margin, 0), (width, 0)],
+                        to: CGPoint(x: width, y: 0), length: width)
+                }.cgImage
             edges.contentsCenter = CGRect(x: 0, y: top / height, width: 1, height: 1 / height)
             edges.contentsScale = traitCollection.displayScale
         }

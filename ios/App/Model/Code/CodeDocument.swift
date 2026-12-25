@@ -144,7 +144,8 @@ nonisolated struct CodeDocument: Sendable {
         var fileStarts: [String: Int] = [:]
         for file in diff.files {
             if !lines.isEmpty { lines.append(("", .plain)) }
-            let heading = CodeHeading(path: file.change.path, notes: file.notes, added: file.change.added, removed: file.change.removed)
+            let heading = CodeHeading(
+                path: file.change.path, notes: file.notes, added: file.change.added, removed: file.change.removed)
             fileStarts[file.change.path] = lines.count
             headings[lines.count] = heading
             lines.append((heading.text, .header))
@@ -170,7 +171,9 @@ nonisolated struct CodeDocument: Sendable {
                 var place = offset
                 for piece in line.runs {
                     let length = piece.text.utf16.count
-                    if let color = piece.color, color > 0 { inks.append(CodeInk(location: place, length: length, color: color)) }
+                    if let color = piece.color, color > 0 {
+                        inks.append(CodeInk(location: place, length: length, color: color))
+                    }
                     place += length
                 }
                 add(line.text, .output)
@@ -185,8 +188,9 @@ nonisolated struct CodeDocument: Sendable {
         fileStarts: [String: Int] = [:]
     ) {
         let tones = lines.map(\.tone)
-        self.init(lines: lines.map { DisplayText.line($0.text) }, tones: tones.allSatisfy { $0 == .plain } ? [] : tones,
-                  inks: inks, headings: headings, fileStarts: fileStarts)
+        self.init(
+            lines: lines.map { DisplayText.line($0.text) }, tones: tones.allSatisfy { $0 == .plain } ? [] : tones,
+            inks: inks, headings: headings, fileStarts: fileStarts)
     }
 
     private init(
@@ -214,7 +218,11 @@ nonisolated struct CodeDocument: Sendable {
                 let isSign = signed && columns == 0
                 let width = isSign ? 2 : scalar == "\t" ? 4 - columns % 4 : (scalar.value < 0x1100 ? 1 : 2)
                 if leading {
-                    if isSign || scalar == " " || scalar == "\t" { indent += width; indentLength += 1 } else { leading = false }
+                    if isSign || scalar == " " || scalar == "\t" {
+                        indent += width; indentLength += 1
+                    } else {
+                        leading = false
+                    }
                 }
                 columns += width
             }
@@ -254,7 +262,9 @@ nonisolated struct CodeDocument: Sendable {
     /// How many of its first lines read and look just as `old`'s do, where
     /// both are what commands printed: more of it leaves them as they were.
     func linesKept(from old: CodeDocument) -> Int {
-        for one in [self, old] where one.numbered || one.tones.isEmpty || !one.spans.isEmpty || !one.headings.isEmpty { return 0 }
+        for one in [self, old] where one.numbered || one.tones.isEmpty || !one.spans.isEmpty || !one.headings.isEmpty {
+            return 0
+        }
         var a = text, b = old.text
         // Lines that are whole in both: each ends in both with its newline.
         var kept = a.withUTF8 { a in

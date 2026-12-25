@@ -14,7 +14,9 @@ struct TasksPage: View {
         } else {
             RowScroll(row: .tasks, motion: motion) {
                 ForEach(helpers) { helper in
-                    Button { openWork.wrappedValue = .helper(helper.id) } label: {
+                    Button {
+                        openWork.wrappedValue = .helper(helper.id)
+                    } label: {
                         PlainRow(name: helper.title, value: helper.standing)
                     }
                     .buttonStyle(.press(.row))
@@ -27,7 +29,9 @@ struct TasksPage: View {
                         .padding(.vertical, Spacing.s)
                 }
                 ForEach(tasks.running + tasks.ended) { task in
-                    TaskRow(threadID: thread.id, task: task, reach: tasks.reach, actions: actions) { openWork.wrappedValue = .task(task.id) }
+                    TaskRow(threadID: thread.id, task: task, reach: tasks.reach, actions: actions) {
+                        openWork.wrappedValue = .task(task.id)
+                    }
                 }
             }
         }

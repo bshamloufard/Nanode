@@ -106,10 +106,12 @@ nonisolated enum DisplayText {
         // way here ("google.com%2Eevil.com") and resolve another, and
         // "%E3%80%82" is a full stop to some resolvers.
         if let parsed = URL(string: trimmed),
-           let scheme = parsed.scheme?.lowercased(), scheme == "http" || scheme == "https",
-           let sent = URL(string: parsed.absoluteString),
-           let host = sent.host(percentEncoded: true), !host.isEmpty, !host.contains("%") {
-            return Link(url: sent, host: hostShown(visible(host)), address: middleTruncated(visible(sent.absoluteString)))
+            let scheme = parsed.scheme?.lowercased(), scheme == "http" || scheme == "https",
+            let sent = URL(string: parsed.absoluteString),
+            let host = sent.host(percentEncoded: true), !host.isEmpty, !host.contains("%")
+        {
+            return Link(
+                url: sent, host: hostShown(visible(host)), address: middleTruncated(visible(sent.absoluteString)))
         }
         return Link(url: nil, host: nil, address: middleTruncated(visible(trimmed)))
     }

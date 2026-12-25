@@ -12,7 +12,9 @@ nonisolated struct GlassHole: Sendable, Equatable {
 
 nonisolated extension [GlassHole] {
     /// How the blur falls off at a gap's edge: points outside it, softness.
-    private static let edge: [(out: CGFloat, soft: CGFloat)] = [(-10, 0), (4, 4 / 18), (12, 8 / 18), (24, 13 / 18), (40, 1)]
+    private static let edge: [(out: CGFloat, soft: CGFloat)] = [
+        (-10, 0), (4, 4 / 18), (12, 8 / 18), (24, 13 / 18), (40, 1),
+    ]
     /// How soft lines are that were read already, by their distance to the
     /// gap's upper edge.
     private static let older: [(out: CGFloat, soft: CGFloat)] = [(-150, 0), (-62, 3 / 18), (-26, 9 / 18), (0, 1)]

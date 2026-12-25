@@ -39,11 +39,14 @@ nonisolated struct WorkStory: Sendable, Equatable {
         isTrouble = Self.endsBadly(steps)
         let clauses = isRun ? Self.summary(steps) : Self.clauses(steps)
         outcome = clauses.last?.outcome
-        sentence = clauses.enumerated().map { index, clause in
-            // Away from the end, only a check's result is worth the words.
-            guard index < clauses.count - 1, clause.sort == .check, let outcome = clause.outcome else { return clause.text }
-            return "\(clause.text) (\(outcome))"
-        }.joined(separator: ", ").sentenceStart
+        sentence =
+            clauses.enumerated().map { index, clause in
+                // Away from the end, only a check's result is worth the words.
+                guard index < clauses.count - 1, clause.sort == .check, let outcome = clause.outcome else {
+                    return clause.text
+                }
+                return "\(clause.text) (\(outcome))"
+            }.joined(separator: ", ").sentenceStart
     }
 
     private static func thought(_ parts: [WorkPart]) -> String {
@@ -188,13 +191,15 @@ private nonisolated extension WorkBeat {
     init(_ told: ToldPart) {
         switch told.part {
         case .thought(let thought):
-            self.init(id: thought.id, kind: .thought, text: ThoughtWords.plain(thought.text),
-                      time: thought.durationMs.flatMap(Formats.elapsed), parts: [told.part])
+            self.init(
+                id: thought.id, kind: .thought, text: ThoughtWords.plain(thought.text),
+                time: thought.durationMs.flatMap(Formats.elapsed), parts: [told.part])
         case .step(let step):
             let words = told.words ?? StepWords(step)
-            self.init(id: step.id, kind: .step(words.kind), text: words.then, outcome: words.outcome,
-                      added: words.added, removed: words.removed,
-                      time: step.durationMs.flatMap(Formats.elapsed), isTrouble: words.isTrouble, parts: [told.part])
+            self.init(
+                id: step.id, kind: .step(words.kind), text: words.then, outcome: words.outcome,
+                added: words.added, removed: words.removed,
+                time: step.durationMs.flatMap(Formats.elapsed), isTrouble: words.isTrouble, parts: [told.part])
         }
     }
 
@@ -239,17 +244,21 @@ private nonisolated extension WorkStory {
         // rest was done from.
         let looks = steps.filter(\.isLook)
         if let file = onlyFile(looks), file == onlyFile(of(.edit)), of(.create).isEmpty,
-           let edit = told.firstIndex(where: { $0.sort == .change && $0.text.hasPrefix("edited") }) {
+            let edit = told.firstIndex(where: { $0.sort == .change && $0.text.hasPrefix("edited") })
+        {
             told[edit].text = "read and " + told[edit].text
         } else if !looks.isEmpty {
-            told.insert(Clause(sort: .look, text: looked(looks), at: -1,
-                               outcome: looks.count == 1 ? looks[0].words?.outcome : nil), at: 0)
+            told.insert(
+                Clause(
+                    sort: .look, text: looked(looks), at: -1,
+                    outcome: looks.count == 1 ? looks[0].words?.outcome : nil), at: 0)
         }
         if told.isEmpty, let last = steps.last, let words = last.words {
             return [Clause(sort: .note, text: words.clause, at: 0, outcome: words.outcome)]
         }
         while told.count > most,
-              let least = told.indices.min(by: { told[$0].sort.rawValue < told[$1].sort.rawValue }) {
+            let least = told.indices.min(by: { told[$0].sort.rawValue < told[$1].sort.rawValue })
+        {
             told.remove(at: least)
         }
         return told
@@ -260,10 +269,11 @@ private nonisolated extension WorkStory {
         let checks = steps.filter { $0.words?.kind == .check }
         // Once something was changed, what was read for it goes without saying.
         let changed = steps.contains { $0.words?.kind.isChange == true && $0.words?.isTrouble == false }
-        var told = clauses(steps.filter { step in
-            if step.words?.kind == .check { return step.index == checks.last?.index }
-            return !changed || !step.isLook
-        })
+        var told = clauses(
+            steps.filter { step in
+                if step.words?.kind == .check { return step.index == checks.last?.index }
+                return !changed || !step.isLook
+            })
         if let change = told.firstIndex(where: { $0.sort == .change }) { told.insert(told.remove(at: change), at: 0) }
         return told
     }
@@ -302,7 +312,11 @@ private nonisolated extension WorkStory {
         if files.count == 2 { return "read \(StepWords.name(files[0])) and \(StepWords.name(files[1]))" }
         var said: [String] = []
         if let file = files.first { said.append("read " + StepWords.name(file)) }
-        if searches.count > 1 { said.append("searched the code") } else if let one = searches.first { said.append(one.clause) }
+        if searches.count > 1 {
+            said.append("searched the code")
+        } else if let one = searches.first {
+            said.append(one.clause)
+        }
         if web.count > 1 { said.append("looked on the web") } else if let one = web.first { said.append(one.clause) }
         if said.isEmpty {
             // Only folders, the machine, what changed.
@@ -339,8 +353,11 @@ private nonisolated extension WorkStory {
         if files.count == 2, files[0].verb == files[1].verb, files[0].words.path != nil, files[1].words.path != nil {
             return [Clause(sort: .change, text: "\(files[0].words.clause) and \(files[1].words.object)", at: at)]
         }
-        return [Clause(sort: .change, text: files.map(\.words.clause).joined(separator: " and "), at: at,
-                       outcome: files.count == 1 ? files[0].words.outcome : nil)]
+        return [
+            Clause(
+                sort: .change, text: files.map(\.words.clause).joined(separator: " and "), at: at,
+                outcome: files.count == 1 ? files[0].words.outcome : nil)
+        ]
     }
 
     /// "ran the tests twice", "checked types". The result is the last one's.
@@ -373,8 +390,11 @@ private nonisolated extension WorkStory {
             }
         }
         let join = last.words?.isTrouble == true ? " but " : " and "
-        return [Clause(sort: .ship, text: said.suffix(2).joined(separator: join), at: last.index,
-                       outcome: last.words?.outcome)]
+        return [
+            Clause(
+                sort: .ship, text: said.suffix(2).joined(separator: join), at: last.index,
+                outcome: last.words?.outcome)
+        ]
     }
 
     /// "installed packages, seeded the database", "ran 5 commands".
@@ -402,8 +422,9 @@ private nonisolated extension WorkStory {
         }
         return acts.map { act, objects, last in
             let what = objects.count > 2 ? "\(objects.count) tasks" : objects.joined(separator: " and ")
-            return Clause(sort: .task, text: "\(act) \(what)", at: last.index,
-                          outcome: objects.count == 1 ? last.words?.outcome : nil)
+            return Clause(
+                sort: .task, text: "\(act) \(what)", at: last.index,
+                outcome: objects.count == 1 ? last.words?.outcome : nil)
         }
     }
 
@@ -429,7 +450,8 @@ private nonisolated extension WorkStory {
         var last: [ToldPart] = []
         for step in steps.reversed() {
             let same = last.contains { kept in
-                step.words?.kind == .check ? kept.words?.check == step.words?.check : kept.words?.verb == step.words?.verb
+                step.words?.kind == .check
+                    ? kept.words?.check == step.words?.check : kept.words?.verb == step.words?.verb
             }
             if !same { last.append(step) }
         }

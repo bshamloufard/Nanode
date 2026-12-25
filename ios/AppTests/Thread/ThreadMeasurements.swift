@@ -38,7 +38,9 @@ struct ThreadMeasurements {
         let others = TimelineLayout.rows(same.entries, status: same.status)
         Self.measure("compare two such lists of rows") { #expect(rows == others) }
         let events = log.events
-        Self.measure("reduce its last 400 events") { #expect(!ThreadTimeline(events: events.suffix(400)).entries.isEmpty) }
+        Self.measure("reduce its last 400 events") {
+            #expect(!ThreadTimeline(events: events.suffix(400)).entries.isEmpty)
+        }
     }
 
     /// What a word costs, where the thread is not drawn again for it.
@@ -63,15 +65,22 @@ struct ThreadMeasurements {
     }
 
     @Test func splittingALongMessage() {
-        let code = (0..<3_000).map { "    let value\($0) = compute(\($0), scale: 2) // step \($0)" }.joined(separator: "\n")
-        let prose = (0..<120).map { "Paragraph \($0) says **something** about `name\($0)` and goes on for a while.\n\n- one\n- two\n" }
-            .joined(separator: "\n")
+        let code = (0..<3_000).map { "    let value\($0) = compute(\($0), scale: 2) // step \($0)" }.joined(
+            separator: "\n")
+        let prose = (0..<120).map {
+            "Paragraph \($0) says **something** about `name\($0)` and goes on for a while.\n\n- one\n- two\n"
+        }
+        .joined(separator: "\n")
         let long = prose + "\n```swift\n" + code + "\n```\n"
         #expect(long.utf8.count > 170_000)
-        Self.measure("split a \(long.utf8.count / 1_000) KB message") { #expect(MarkdownBlocks.split(long).count > 300) }
+        Self.measure("split a \(long.utf8.count / 1_000) KB message") {
+            #expect(MarkdownBlocks.split(long).count > 300)
+        }
 
-        let words = (0..<60).map { "## Part \($0)\n\nIt **reads** the `file` and then\nwrites it.\n\n- one\n- two\n\n```sh\nmake \($0)\n```\n" }
-            .joined(separator: "\n")
+        let words = (0..<60).map {
+            "## Part \($0)\n\nIt **reads** the `file` and then\nwrites it.\n\n- one\n- two\n\n```sh\nmake \($0)\n```\n"
+        }
+        .joined(separator: "\n")
         let step = words.count / 1_000
         let prefixes = (1...1_000).map { String(words.prefix($0 * step)) }
         Self.measure("split 1,000 growing prefixes, to \(words.utf8.count) bytes", runs: 5) {
@@ -104,11 +113,21 @@ enum LongThread {
             case 0: try log.think("i\(i)", "**Reading the limiter** first, then the tests that cover it.")
             case 1, 4: try log.run(.shell("i\(i)", "pnpm vitest run tests/unit/limiter-\(i).test.ts"), output: output)
             case 2, 3:
-                try log.run(.init(id: "i\(i)", title: "src/\(i).ts", tool: "Read", channel: .files, input: ["file_path": .string("src/\(i).ts")]), output: output)
-            case 5: try log.run(.edit("i\(i)", "src/limiter.ts", from: "const a = \(i)", to: "const a = \(i + 1)\nconst b = 2"))
+                try log.run(
+                    .init(
+                        id: "i\(i)", title: "src/\(i).ts", tool: "Read", channel: .files,
+                        input: ["file_path": .string("src/\(i).ts")]), output: output)
+            case 5:
+                try log.run(
+                    .edit("i\(i)", "src/limiter.ts", from: "const a = \(i)", to: "const a = \(i + 1)\nconst b = 2"))
             case 6:
-                try log.run(.init(id: "i\(i)", title: "Look something up", tool: "mcp__docs__lookup", channel: .nanode, input: ["topic": "limits", "depth": 3]), output: output)
-            default: try log.say("i\(i)", "The limiter is **atomic** now. It runs one script, `limit.lua`, and nothing else.")
+                try log.run(
+                    .init(
+                        id: "i\(i)", title: "Look something up", tool: "mcp__docs__lookup", channel: .nanode,
+                        input: ["topic": "limits", "depth": 3]), output: output)
+            default:
+                try log.say(
+                    "i\(i)", "The limiter is **atomic** now. It runs one script, `limit.lua`, and nothing else.")
             }
         }
         try log.add(.itemStarted(Item(id: "open", title: "Message", detail: .agentMessage(text: ""))))

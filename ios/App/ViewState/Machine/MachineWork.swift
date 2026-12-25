@@ -77,7 +77,9 @@ nonisolated struct MachineWork: Sendable, Equatable {
         }
     }
 
-    private mutating func take(_ step: StepState, _ words: StepWords, _ open: Set<MachineRow> = Set(MachineRow.allCases)) {
+    private mutating func take(
+        _ step: StepState, _ words: StepWords, _ open: Set<MachineRow> = Set(MachineRow.allCases)
+    ) {
         guard let row = words.kind.row, open.contains(row) else { return }
         switch row {
         case .files:
@@ -160,11 +162,12 @@ nonisolated extension MachineWork {
         if let changes { return DiffState(files: changes.repos.files) }
         var files: [FileDiffState] = []
         for step in edits {
-            let (path, lines): (String, [DiffLine]) = switch step.action {
-            case .edit(let path, let changes): (path, LineDiff.lines(changes))
-            case .write(let path, let text): (path, LineDiff.lines([TextChange(old: "", new: text)]))
-            default: ("", [])
-            }
+            let (path, lines): (String, [DiffLine]) =
+                switch step.action {
+                case .edit(let path, let changes): (path, LineDiff.lines(changes))
+                case .write(let path, let text): (path, LineDiff.lines([TextChange(old: "", new: text)]))
+                default: ("", [])
+                }
             guard !lines.isEmpty else { continue }
             if let i = files.firstIndex(where: { $0.change.path == path }) {
                 files[i].add("⋯", .hunk)
