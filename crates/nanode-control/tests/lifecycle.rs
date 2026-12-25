@@ -169,7 +169,13 @@ async fn a_fatal_provider_error_fails_the_thread() {
 #[tokio::test]
 async fn no_capacity_leaves_the_thread_waiting_and_the_tick_wakes_it() {
     let db = need_db!();
-    let app = TestApp::start(db).await;
+    // Only the test ends the back-off: one that ran out by itself would let
+    // the slot given back start the queue before the states are read.
+    let app = TestApp::start_with(db, |t| {
+        t.capacity_backoff = Duration::from_secs(3600);
+        t.capacity_backoff_max = t.capacity_backoff;
+    })
+    .await;
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     app.provider.with(|s| s.capacity = true);
@@ -178,6 +184,11 @@ async fn no_capacity_leaves_the_thread_waiting_and_the_tick_wakes_it() {
     app.wait_state(thread, "cold").await;
     assert_eq!(app.states(thread).await, vec!["waking", "cold"]);
     app.provider.with(|s| s.capacity = false);
+    sqlx::query("UPDATE threads SET capacity_retry_at = now() - interval '1 second' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
     app.core.tick().await.unwrap();
     app.provider.boot(1).await;
     assert_eq!(app.state(thread).await, "waking");
