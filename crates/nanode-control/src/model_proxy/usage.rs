@@ -18,8 +18,13 @@
 //! body. The provider bills what it generated before the connection closed,
 //! so the estimate leans high rather than low.
 
-use serde::Deserialize;
+use std::borrow::Cow;
+use std::fmt;
 
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+
+use super::sse::{self, Line, Lines};
 use super::wire::Wire;
 use crate::pricing::MeteredUsage;
 
@@ -70,14 +75,14 @@ impl OpenAiUsage {
 
 /// An OpenAI Responses stream event, as far as metering reads it.
 #[derive(Deserialize)]
-struct OpenAiEvent {
-    #[serde(rename = "type")]
-    kind: String,
+struct OpenAiEvent<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
     #[serde(default)]
     response: Option<OpenAiBody>,
     /// A `*.delta` event's text.
     #[serde(default)]
-    delta: Option<serde_json::Value>,
+    delta: TextBytes,
 }
 
 /// An OpenAI response object (a JSON answer, or an event's `response`).
@@ -123,10 +128,11 @@ struct ServerToolUse {
     web_search_requests: Option<i64>,
 }
 
+/// An Anthropic Messages stream event, as far as metering reads it.
 #[derive(Deserialize)]
-struct SseData {
-    #[serde(rename = "type")]
-    kind: String,
+struct AnthropicEvent<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
     #[serde(default)]
     message: Option<MessageHead>,
     #[serde(default)]
@@ -143,20 +149,69 @@ struct SseData {
 #[derive(Deserialize)]
 struct ContentJson {
     #[serde(default)]
-    text: Option<String>,
+    text: TextBytes,
     #[serde(default)]
-    thinking: Option<String>,
+    thinking: TextBytes,
     #[serde(default)]
-    partial_json: Option<String>,
+    partial_json: TextBytes,
 }
 
 impl ContentJson {
     fn bytes(&self) -> u64 {
-        [&self.text, &self.thinking, &self.partial_json]
-            .into_iter()
-            .flatten()
-            .map(|s| s.len() as u64)
-            .sum()
+        self.text.0 + self.thinking.0 + self.partial_json.0
+    }
+}
+
+/// How many bytes a JSON string holds, without keeping it; 0 for any other
+/// value.
+#[derive(Default)]
+struct TextBytes(u64);
+
+impl<'de> Deserialize<'de> for TextBytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = TextBytes;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_str<E>(self, text: &str) -> Result<TextBytes, E> {
+                Ok(TextBytes(text.len() as u64))
+            }
+
+            fn visit_unit<E>(self) -> Result<TextBytes, E> {
+                Ok(TextBytes(0))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<TextBytes, E> {
+                Ok(TextBytes(0))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<TextBytes, E> {
+                Ok(TextBytes(0))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<TextBytes, E> {
+                Ok(TextBytes(0))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<TextBytes, E> {
+                Ok(TextBytes(0))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<TextBytes, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(TextBytes(0))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<TextBytes, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(TextBytes(0))
+            }
+        }
+        deserializer.deserialize_any(V)
     }
 }
 
@@ -258,25 +313,97 @@ pub(super) enum BodyKind {
 pub(super) struct UsageReader {
     kind: BodyKind,
     wire: Wire,
-    running: Running,
-    line: Vec<u8>,
-    skipping_line: bool,
+    lines: Lines,
     json: Vec<u8>,
     json_too_large: bool,
+    seen: Seen,
+}
+
+/// What the answer has said so far.
+#[derive(Debug, Default)]
+struct Seen {
+    running: Running,
     /// `message_start` with usage was seen (or a whole JSON message).
-    saw_start: bool,
+    start: bool,
     /// The provider's final counts were seen: a `message_delta` with usage,
     /// or a whole JSON message.
-    saw_final: bool,
+    last: bool,
     /// The provider ended the stream with an `error` event.
-    saw_error: bool,
+    error: bool,
     /// The stream ended on a `response.failed` that says a ChatGPT plan is
     /// used up ([`super::plan_limit`]).
-    saw_plan_used_up: bool,
+    plan_used_up: bool,
     /// Bytes of generated content seen (SSE), or of the body (JSON). Lines
     /// too long to parse count whole, but for OpenAI's, whose long lines
     /// repeat what the deltas said.
     content_bytes: u64,
+}
+
+impl Seen {
+    fn content(&mut self, bytes: u64) {
+        self.content_bytes = self.content_bytes.saturating_add(bytes);
+    }
+
+    fn anthropic_event(&mut self, data: &[u8]) {
+        let Ok(event) = serde_json::from_slice::<AnthropicEvent>(data) else {
+            return;
+        };
+        match &*event.kind {
+            "message_start" => {
+                if let Some(u) = event.message.and_then(|m| m.usage) {
+                    self.start = true;
+                    self.running.merge(u);
+                }
+            }
+            "message_delta" => {
+                if let Some(u) = event.usage {
+                    self.last = true;
+                    self.running.merge(u);
+                }
+            }
+            "content_block_start" => {
+                if let Some(c) = event.content_block {
+                    self.content(c.bytes());
+                }
+            }
+            "content_block_delta" => {
+                if let Some(c) = event.delta {
+                    self.content(c.bytes());
+                }
+            }
+            "error" => self.error = true,
+            _ => {}
+        }
+    }
+
+    fn openai_event(&mut self, data: &[u8]) {
+        let Ok(event) = serde_json::from_slice::<OpenAiEvent>(data) else {
+            return;
+        };
+        match &*event.kind {
+            "response.completed" | "response.incomplete" | "response.failed" => {
+                self.last = true;
+                if event.kind == "response.failed" {
+                    self.error = true;
+                }
+                let response = event.response;
+                if response
+                    .as_ref()
+                    .and_then(|r| r.error.as_ref())
+                    .is_some_and(super::plan_limit::used_up)
+                {
+                    self.plan_used_up = true;
+                }
+                if let Some(u) = response.and_then(|r| r.usage) {
+                    self.start = true;
+                    self.running.merge(u.into_usage());
+                }
+            }
+            "error" => self.error = true,
+            kind if kind.ends_with(".delta") => self.content(event.delta.0),
+            _ => {}
+        }
+    }
 }
 
 /// What a call is charged, and whether part of it is an estimate.
@@ -302,16 +429,10 @@ impl UsageReader {
         Self {
             kind,
             wire,
-            running: Running::default(),
-            line: Vec::new(),
-            skipping_line: false,
+            lines: Lines::up_to(max_line(wire)),
             json: Vec::new(),
             json_too_large: false,
-            saw_start: false,
-            saw_final: false,
-            saw_error: false,
-            saw_plan_used_up: false,
-            content_bytes: 0,
+            seen: Seen::default(),
         }
     }
 
@@ -322,14 +443,14 @@ impl UsageReader {
 
     /// Whether the answer ended on a used-up ChatGPT plan.
     pub(super) fn saw_plan_used_up(&self) -> bool {
-        self.saw_plan_used_up
+        self.seen.plan_used_up
     }
 
     pub(super) fn observe(&mut self, chunk: &[u8]) {
         match self.kind {
             BodyKind::Sse => self.observe_sse(chunk),
             BodyKind::Json => {
-                self.content_bytes = self.content_bytes.saturating_add(chunk.len() as u64);
+                self.seen.content(chunk.len() as u64);
                 if self.json.len() + chunk.len() > MAX_JSON_BODY {
                     self.json_too_large = true;
                     self.json = Vec::new();
@@ -342,111 +463,23 @@ impl UsageReader {
     }
 
     fn observe_sse(&mut self, mut chunk: &[u8]) {
-        while !chunk.is_empty() {
-            let (part, rest, ended) = match chunk.iter().position(|&b| b == b'\n') {
-                Some(i) => (&chunk[..i], &chunk[i + 1..], true),
-                None => (chunk, &[][..], false),
-            };
-            chunk = rest;
-            if self.skipping_line {
-                self.count_unread(part.len());
-            } else if self.line.len() + part.len() > max_line(self.wire) {
-                self.skipping_line = true;
-                self.count_unread(self.line.len() + part.len());
-                self.line = Vec::new();
-            } else {
-                self.line.extend_from_slice(part);
+        while let Some(line) = self.lines.next(&mut chunk) {
+            match (self.wire, line) {
+                (Wire::Anthropic, Line::Whole(line)) => {
+                    if let Some(data) = sse::data(line) {
+                        self.seen.anthropic_event(data);
+                    }
+                }
+                (Wire::OpenAi, Line::Whole(line)) => {
+                    if let Some(data) = sse::data(line) {
+                        self.seen.openai_event(data);
+                    }
+                }
+                // Toward an estimate, all of Anthropic's long lines count as
+                // if they were content, none of OpenAI's.
+                (Wire::Anthropic, Line::Unread(bytes)) => self.seen.content(bytes as u64),
+                (Wire::OpenAi, Line::Unread(_)) => {}
             }
-            if ended {
-                if !self.skipping_line {
-                    let line = std::mem::take(&mut self.line);
-                    self.sse_line(&line);
-                }
-                self.skipping_line = false;
-                self.line.clear();
-            }
-        }
-    }
-
-    /// Count `bytes` of a line too long to read toward an estimate: all of
-    /// Anthropic's as if they were content, none of OpenAI's.
-    fn count_unread(&mut self, bytes: usize) {
-        if self.wire == Wire::Anthropic {
-            self.content_bytes = self.content_bytes.saturating_add(bytes as u64);
-        }
-    }
-
-    fn sse_line(&mut self, line: &[u8]) {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let Some(data) = line.strip_prefix(b"data:") else {
-            return;
-        };
-        let data = data.strip_prefix(b" ").unwrap_or(data);
-        if self.wire == Wire::OpenAi {
-            self.openai_event(data);
-            return;
-        }
-        let Ok(event) = serde_json::from_slice::<SseData>(data) else {
-            return;
-        };
-        match event.kind.as_str() {
-            "message_start" => {
-                if let Some(u) = event.message.and_then(|m| m.usage) {
-                    self.saw_start = true;
-                    self.running.merge(u);
-                }
-            }
-            "message_delta" => {
-                if let Some(u) = event.usage {
-                    self.saw_final = true;
-                    self.running.merge(u);
-                }
-            }
-            "content_block_start" => {
-                if let Some(c) = event.content_block {
-                    self.content_bytes = self.content_bytes.saturating_add(c.bytes());
-                }
-            }
-            "content_block_delta" => {
-                if let Some(c) = event.delta {
-                    self.content_bytes = self.content_bytes.saturating_add(c.bytes());
-                }
-            }
-            "error" => self.saw_error = true,
-            _ => {}
-        }
-    }
-
-    fn openai_event(&mut self, data: &[u8]) {
-        let Ok(event) = serde_json::from_slice::<OpenAiEvent>(data) else {
-            return;
-        };
-        match event.kind.as_str() {
-            "response.completed" | "response.incomplete" | "response.failed" => {
-                self.saw_final = true;
-                if event.kind == "response.failed" {
-                    self.saw_error = true;
-                }
-                let response = event.response;
-                if response
-                    .as_ref()
-                    .and_then(|r| r.error.as_ref())
-                    .is_some_and(super::plan_limit::used_up)
-                {
-                    self.saw_plan_used_up = true;
-                }
-                if let Some(u) = response.and_then(|r| r.usage) {
-                    self.saw_start = true;
-                    self.running.merge(u.into_usage());
-                }
-            }
-            "error" => self.saw_error = true,
-            kind if kind.ends_with(".delta") => {
-                if let Some(serde_json::Value::String(s)) = event.delta {
-                    self.content_bytes = self.content_bytes.saturating_add(s.len() as u64);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -459,8 +492,8 @@ impl UsageReader {
         let cut_short = match self.kind {
             // A stream the provider ended with an error is a failed call,
             // charged only what it reported.
-            BodyKind::Sse => !self.saw_final && !self.saw_error,
-            BodyKind::Json => !self.saw_final,
+            BodyKind::Sse => !self.seen.last && !self.seen.error,
+            BodyKind::Json => !self.seen.last,
             BodyKind::None => false,
         };
         if !cut_short {
@@ -469,12 +502,12 @@ impl UsageReader {
                 estimated: false,
             };
         }
-        let mut output = tokens_of(self.content_bytes);
+        let mut output = tokens_of(self.seen.content_bytes);
         if let Some(max) = max_tokens {
             output = output.min(max.max(0));
         }
         usage.output_tokens = usage.output_tokens.max(output);
-        if !self.saw_start {
+        if !self.seen.start {
             usage.input_tokens = usage.input_tokens.max(tokens_of(request_bytes as u64));
         }
         Charged {
@@ -497,13 +530,13 @@ impl UsageReader {
             };
             if let Some(u) = usage {
                 // A whole message: its usage is the provider's final count.
-                self.saw_start = true;
-                self.saw_final = true;
-                self.running.merge(u);
+                self.seen.start = true;
+                self.seen.last = true;
+                self.seen.running.merge(u);
             }
             self.json = Vec::new();
         }
-        self.running.metered()
+        self.seen.running.metered()
     }
 }
 
@@ -575,7 +608,7 @@ mod tests {
             "a".repeat(MAX_CONTENT_LINE + 10)
         );
         r.observe(big.as_bytes());
-        assert!(r.line.capacity() <= MAX_CONTENT_LINE + 64 * 1024);
+        assert!(r.lines.room() <= MAX_CONTENT_LINE + 64 * 1024);
         r.observe(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n");
         assert_eq!(r.finish().output_tokens, 4);
     }
@@ -665,7 +698,7 @@ mod tests {
         for _ in 0..=MAX_JSON_BODY / (1 << 20) {
             r.observe(&vec![b'a'; 1 << 20]);
         }
-        assert!(r.line.capacity() <= MAX_JSON_BODY, "the line is let go");
+        assert!(r.lines.room() <= MAX_JSON_BODY, "the line is let go");
         r.observe(b"\"}}\n\n");
         let c = r.charge(30, None);
         assert!(c.estimated);

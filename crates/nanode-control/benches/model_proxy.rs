@@ -19,6 +19,8 @@
 mod plan_limit;
 #[path = "../src/model_proxy/request.rs"]
 mod request;
+#[path = "../src/model_proxy/sse.rs"]
+mod sse;
 #[path = "../src/model_proxy/usage.rs"]
 mod usage;
 #[path = "../src/http"]
