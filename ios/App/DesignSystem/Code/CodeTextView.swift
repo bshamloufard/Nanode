@@ -100,6 +100,9 @@ final class CodeTextView: UITextView {
             let start = document.lineStarts[kept]
             textStorage.replaceCharacters(
                 in: NSRange(location: start, length: textStorage.length - start), with: metrics.attributed(document, from: kept))
+            // An empty last line has the height of what would be typed there,
+            // which setting all of the text takes from its end.
+            typingAttributes = textStorage.attributes(at: textStorage.length - 1, effectiveRange: nil)
         } else {
             attributedText = metrics.attributed(document)
         }

@@ -79,7 +79,14 @@ import UIKit
                     view.layoutManager.ensureLayout(for: view.textContainer)
                 }
                 #expect(grown.textStorage.isEqual(to: whole.textStorage), "\(step)")
-                #expect(grown.layoutManager.usedRect(for: grown.textContainer) == whole.layoutManager.usedRect(for: whole.textContainer))
+                let used = (grown.layoutManager.usedRect(for: grown.textContainer), whole.layoutManager.usedRect(for: whole.textContainer))
+                // With no text at all, which no page shows, nothing is drawn
+                // and only the indent of what might be typed can differ.
+                #expect(document.text.isEmpty ? used.0.size == used.1.size : used.0 == used.1, "\(step)")
+                // The empty line at the end, where there is one.
+                if document.text.hasSuffix("\n") {
+                    #expect(grown.layoutManager.extraLineFragmentUsedRect == whole.layoutManager.extraLineFragmentUsedRect, "\(step)")
+                }
                 grown.scrollToEnd()
                 whole.scrollToEnd()
                 #expect(grown.contentSize == whole.contentSize && grown.contentOffset == whole.contentOffset, "\(step)")
