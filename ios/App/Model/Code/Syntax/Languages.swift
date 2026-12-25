@@ -47,6 +47,15 @@ nonisolated struct CodeLanguage: Sendable, Hashable {
         case markdown
     }
 
+    init(name: String, family: Family) {
+        self.name = name
+        self.family = family
+    }
+
+    init(name: String, code grammar: Grammar) {
+        self.init(name: name, family: .code(grammar))
+    }
+
     /// The language of a file called `fileName` ("src/app.py",
     /// "Dockerfile"), or nil for plain text.
     static func of(fileName: String) -> CodeLanguage? {
@@ -140,7 +149,7 @@ nonisolated extension CodeLanguage {
     ]
     static let jsConstants: Set<String> = ["true", "false", "null", "undefined", "NaN", "Infinity"]
 
-    static let swift = CodeLanguage(name: "Swift", family: .code(Grammar(
+    static let swift = CodeLanguage(name: "Swift", code: Grammar(
         keywords: [
             "actor", "associatedtype", "async", "await", "break", "case", "catch", "class", "continue", "default",
             "defer", "deinit", "do", "else", "enum", "extension", "fallthrough", "fileprivate", "final", "for",
@@ -152,22 +161,22 @@ nonisolated extension CodeLanguage {
         ],
         constants: ["true", "false", "nil"],
         strings: [.init("\"\"\"", multiline: true), .init("\"")],
-        decorator: "@", directive: "#")))
+        decorator: "@", directive: "#"))
 
-    static let javaScript = CodeLanguage(name: "JavaScript", family: .code(Grammar(
+    static let javaScript = CodeLanguage(name: "JavaScript", code: Grammar(
         keywords: jsKeywords, constants: jsConstants,
-        strings: [.init("\""), .init("'"), .init("`", multiline: true)], decorator: "@", identifierStart: "$")))
+        strings: [.init("\""), .init("'"), .init("`", multiline: true)], decorator: "@", identifierStart: "$"))
 
-    static let typeScript = CodeLanguage(name: "TypeScript", family: .code(Grammar(
+    static let typeScript = CodeLanguage(name: "TypeScript", code: Grammar(
         keywords: jsKeywords.union([
             "interface", "type", "enum", "implements", "namespace", "declare", "abstract", "readonly", "private",
             "protected", "public", "keyof", "satisfies", "infer", "is", "asserts", "override",
         ]),
         constants: jsConstants,
         types: ["string", "number", "boolean", "any", "unknown", "never", "void", "object", "bigint", "symbol"],
-        strings: [.init("\""), .init("'"), .init("`", multiline: true)], decorator: "@", identifierStart: "$")))
+        strings: [.init("\""), .init("'"), .init("`", multiline: true)], decorator: "@", identifierStart: "$"))
 
-    static let python = CodeLanguage(name: "Python", family: .code(Grammar(
+    static let python = CodeLanguage(name: "Python", code: Grammar(
         keywords: [
             "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else",
             "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not",
@@ -177,9 +186,9 @@ nonisolated extension CodeLanguage {
         types: ["int", "float", "str", "bytes", "bool", "list", "dict", "set", "tuple", "object", "type"],
         lineComments: ["#"], blockComments: [],
         strings: [.init("\"\"\"", multiline: true), .init("'''", multiline: true), .init("\""), .init("'")],
-        decorator: "@")))
+        decorator: "@"))
 
-    static let rust = CodeLanguage(name: "Rust", family: .code(Grammar(
+    static let rust = CodeLanguage(name: "Rust", code: Grammar(
         keywords: [
             "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "fn",
             "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
@@ -190,9 +199,9 @@ nonisolated extension CodeLanguage {
             "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
             "bool", "char", "str",
         ],
-        strings: [.init("\"", multiline: true)], decorator: "#", macros: true)))
+        strings: [.init("\"", multiline: true)], decorator: "#", macros: true))
 
-    static let go = CodeLanguage(name: "Go", family: .code(Grammar(
+    static let go = CodeLanguage(name: "Go", code: Grammar(
         keywords: [
             "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func",
             "go", "goto", "if", "import", "interface", "map", "package", "range", "return", "select", "struct",
@@ -203,7 +212,7 @@ nonisolated extension CodeLanguage {
             "bool", "byte", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16",
             "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "any",
         ],
-        strings: [.init("\""), .init("'"), .init("`", multiline: true, escapes: false)])))
+        strings: [.init("\""), .init("'"), .init("`", multiline: true, escapes: false)]))
 
     static let javaLike: Set<String> = [
         "abstract", "assert", "break", "case", "catch", "class", "continue", "default", "do", "else", "enum",
@@ -212,12 +221,12 @@ nonisolated extension CodeLanguage {
         "synchronized", "this", "throw", "throws", "try", "var", "volatile", "while", "record", "sealed", "yield",
     ]
 
-    static let java = CodeLanguage(name: "Java", family: .code(Grammar(
+    static let java = CodeLanguage(name: "Java", code: Grammar(
         keywords: javaLike, constants: ["true", "false", "null"],
         types: ["boolean", "byte", "char", "double", "float", "int", "long", "short", "void"],
-        strings: [.init("\"\"\"", multiline: true), .init("\""), .init("'")], decorator: "@")))
+        strings: [.init("\"\"\"", multiline: true), .init("\""), .init("'")], decorator: "@"))
 
-    static let kotlin = CodeLanguage(name: "Kotlin", family: .code(Grammar(
+    static let kotlin = CodeLanguage(name: "Kotlin", code: Grammar(
         keywords: [
             "as", "break", "class", "continue", "do", "else", "for", "fun", "if", "in", "interface", "is", "object",
             "package", "return", "super", "this", "throw", "try", "typealias", "val", "var", "when", "while", "by",
@@ -225,36 +234,36 @@ nonisolated extension CodeLanguage {
             "lateinit", "open", "override", "private", "protected", "public", "sealed", "suspend", "inline",
         ],
         constants: ["true", "false", "null"],
-        strings: [.init("\"\"\"", multiline: true), .init("\""), .init("'")], decorator: "@")))
+        strings: [.init("\"\"\"", multiline: true), .init("\""), .init("'")], decorator: "@"))
 
-    static let c = CodeLanguage(name: "C", family: .code(Grammar(
+    static let c = CodeLanguage(name: "C", code: Grammar(
         keywords: cKeywords, constants: ["true", "false", "NULL"], types: cTypes,
-        strings: [.init("\""), .init("'")], directive: "#")))
+        strings: [.init("\""), .init("'")], directive: "#"))
 
-    static let cpp = CodeLanguage(name: "C++", family: .code(Grammar(
+    static let cpp = CodeLanguage(name: "C++", code: Grammar(
         keywords: cKeywords.union([
             "class", "namespace", "template", "typename", "public", "private", "protected", "virtual", "override",
             "new", "delete", "this", "using", "try", "catch", "throw", "constexpr", "noexcept", "operator",
             "friend", "explicit", "mutable", "nullptr", "co_await", "co_return", "co_yield", "concept", "requires",
         ]),
         constants: ["true", "false", "nullptr", "NULL"], types: cTypes.union(["auto", "string", "vector"]),
-        strings: [.init("\""), .init("'")], directive: "#")))
+        strings: [.init("\""), .init("'")], directive: "#"))
 
-    static let objectiveC = CodeLanguage(name: "Objective-C", family: .code(Grammar(
+    static let objectiveC = CodeLanguage(name: "Objective-C", code: Grammar(
         keywords: cKeywords.union(["self", "super", "id", "nil", "YES", "NO", "in"]),
         constants: ["YES", "NO", "nil", "NULL", "true", "false"], types: cTypes,
-        strings: [.init("\""), .init("'")], decorator: "@", directive: "#")))
+        strings: [.init("\""), .init("'")], decorator: "@", directive: "#"))
 
-    static let cSharp = CodeLanguage(name: "C#", family: .code(Grammar(
+    static let cSharp = CodeLanguage(name: "C#", code: Grammar(
         keywords: javaLike.union([
             "namespace", "using", "async", "await", "readonly", "ref", "out", "params", "override", "virtual",
             "struct", "get", "set", "init", "is", "as", "base", "lock", "event", "delegate", "internal", "where",
         ]),
         constants: ["true", "false", "null"],
         types: ["bool", "byte", "char", "decimal", "double", "float", "int", "long", "object", "string", "void"],
-        strings: [.init("\""), .init("'")], directive: "#")))
+        strings: [.init("\""), .init("'")], directive: "#"))
 
-    static let php = CodeLanguage(name: "PHP", family: .code(Grammar(
+    static let php = CodeLanguage(name: "PHP", code: Grammar(
         keywords: [
             "abstract", "and", "as", "break", "case", "catch", "class", "clone", "const", "continue", "declare",
             "default", "do", "echo", "else", "elseif", "enum", "extends", "final", "finally", "fn", "for",
@@ -263,9 +272,9 @@ nonisolated extension CodeLanguage {
             "switch", "throw", "trait", "try", "use", "while", "yield",
         ],
         constants: ["true", "false", "null", "TRUE", "FALSE", "NULL"],
-        lineComments: ["//", "#"], strings: [.init("\""), .init("'")], variable: "$")))
+        lineComments: ["//", "#"], strings: [.init("\""), .init("'")], variable: "$"))
 
-    static let ruby = CodeLanguage(name: "Ruby", family: .code(Grammar(
+    static let ruby = CodeLanguage(name: "Ruby", code: Grammar(
         keywords: [
             "alias", "and", "begin", "break", "case", "class", "def", "defined?", "do", "else", "elsif", "end",
             "ensure", "for", "if", "in", "module", "next", "not", "or", "redo", "rescue", "retry", "return",
@@ -273,15 +282,15 @@ nonisolated extension CodeLanguage {
             "attr_accessor", "private", "puts",
         ],
         constants: ["true", "false", "nil"],
-        lineComments: ["#"], blockComments: [], strings: [.init("\""), .init("'")], variable: "@")))
+        lineComments: ["#"], blockComments: [], strings: [.init("\""), .init("'")], variable: "@"))
 
-    static let dart = CodeLanguage(name: "Dart", family: .code(Grammar(
+    static let dart = CodeLanguage(name: "Dart", code: Grammar(
         keywords: javaLike.union(["async", "await", "late", "required", "mixin", "with", "factory", "get", "set"]),
         constants: ["true", "false", "null"], types: ["int", "double", "num", "bool", "void", "dynamic"],
         strings: [.init("'''", multiline: true), .init("\"\"\"", multiline: true), .init("\""), .init("'")],
-        decorator: "@")))
+        decorator: "@"))
 
-    static let scala = CodeLanguage(name: "Scala", family: .code(Grammar(
+    static let scala = CodeLanguage(name: "Scala", code: Grammar(
         keywords: [
             "abstract", "case", "catch", "class", "def", "do", "else", "extends", "final", "finally", "for", "if",
             "implicit", "import", "lazy", "match", "new", "object", "override", "package", "private", "protected",
@@ -289,22 +298,22 @@ nonisolated extension CodeLanguage {
             "yield", "given", "using", "enum", "then",
         ],
         constants: ["true", "false", "null"],
-        strings: [.init("\"\"\"", multiline: true), .init("\"")], decorator: "@")))
+        strings: [.init("\"\"\"", multiline: true), .init("\"")], decorator: "@"))
 
-    static let groovy = CodeLanguage(name: "Groovy", family: .code(Grammar(
+    static let groovy = CodeLanguage(name: "Groovy", code: Grammar(
         keywords: javaLike.union(["def", "in", "as", "trait"]), constants: ["true", "false", "null"],
         strings: [.init("\"\"\"", multiline: true), .init("'''", multiline: true), .init("\""), .init("'")],
-        decorator: "@")))
+        decorator: "@"))
 
-    static let lua = CodeLanguage(name: "Lua", family: .code(Grammar(
+    static let lua = CodeLanguage(name: "Lua", code: Grammar(
         keywords: [
             "and", "break", "do", "else", "elseif", "end", "for", "function", "goto", "if", "in", "local", "not",
             "or", "repeat", "return", "then", "until", "while",
         ],
         constants: ["true", "false", "nil"],
-        lineComments: ["--"], blockComments: [("--[[", "]]")], strings: [.init("\""), .init("'")])))
+        lineComments: ["--"], blockComments: [("--[[", "]]")], strings: [.init("\""), .init("'")]))
 
-    static let shell = CodeLanguage(name: "Shell", family: .code(Grammar(
+    static let shell = CodeLanguage(name: "Shell", code: Grammar(
         keywords: [
             "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "case", "esac", "while", "until",
             "function", "return", "export", "local", "readonly", "set", "unset", "source", "exit", "shift",
@@ -312,26 +321,26 @@ nonisolated extension CodeLanguage {
         ],
         constants: ["true", "false"],
         lineComments: ["#"], blockComments: [], strings: [.init("\"", multiline: true), .init("'", multiline: true, escapes: false)],
-        variable: "$", callsAreFunctions: false, identifierExtra: "-")))
+        variable: "$", callsAreFunctions: false, identifierExtra: "-"))
 
-    static let make = CodeLanguage(name: "Makefile", family: .code(Grammar(
+    static let make = CodeLanguage(name: "Makefile", code: Grammar(
         keywords: ["ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "include", "define", "endef", "export"],
         lineComments: ["#"], blockComments: [], strings: [.init("\""), .init("'")], variable: "$",
-        callsAreFunctions: false, keySeparators: [":"], identifierExtra: "-.")))
+        callsAreFunctions: false, keySeparators: [":"], identifierExtra: "-."))
 
-    static let dockerfile = CodeLanguage(name: "Dockerfile", family: .code(Grammar(
+    static let dockerfile = CodeLanguage(name: "Dockerfile", code: Grammar(
         keywords: [
             "FROM", "RUN", "CMD", "LABEL", "EXPOSE", "ENV", "ADD", "COPY", "ENTRYPOINT", "VOLUME", "USER",
             "WORKDIR", "ARG", "ONBUILD", "STOPSIGNAL", "HEALTHCHECK", "SHELL", "AS", "as",
         ],
         lineComments: ["#"], blockComments: [], strings: [.init("\""), .init("'")], variable: "$",
-        callsAreFunctions: false, capitalizedAreTypes: false)))
+        callsAreFunctions: false, capitalizedAreTypes: false))
 
-    static let ignoreFile = CodeLanguage(name: "Ignore file", family: .code(Grammar(
+    static let ignoreFile = CodeLanguage(name: "Ignore file", code: Grammar(
         lineComments: ["#"], blockComments: [], strings: [], numbers: false, callsAreFunctions: false,
-        capitalizedAreTypes: false)))
+        capitalizedAreTypes: false))
 
-    static let sql = CodeLanguage(name: "SQL", family: .code(Grammar(
+    static let sql = CodeLanguage(name: "SQL", code: Grammar(
         keywords: [
             "select", "from", "where", "and", "or", "not", "in", "is", "null", "as", "on", "join", "left", "right",
             "inner", "outer", "full", "cross", "group", "by", "order", "having", "limit", "offset", "insert",
@@ -349,28 +358,28 @@ nonisolated extension CodeLanguage {
             "bigserial", "bytea", "interval",
         ],
         lineComments: ["--"], strings: [.init("'"), .init("\"")], caseInsensitive: true,
-        capitalizedAreTypes: false)))
+        capitalizedAreTypes: false))
 
-    static let json = CodeLanguage(name: "JSON", family: .code(Grammar(
+    static let json = CodeLanguage(name: "JSON", code: Grammar(
         constants: ["true", "false", "null"], strings: [.init("\"")], callsAreFunctions: false,
-        capitalizedAreTypes: false, keySeparators: [":"])))
+        capitalizedAreTypes: false, keySeparators: [":"]))
 
-    static let yaml = CodeLanguage(name: "YAML", family: .code(Grammar(
+    static let yaml = CodeLanguage(name: "YAML", code: Grammar(
         constants: ["true", "false", "null", "yes", "no", "on", "off", "True", "False", "Null", "~"],
         lineComments: ["#"], blockComments: [], strings: [.init("\""), .init("'")], decorator: "&",
-        callsAreFunctions: false, capitalizedAreTypes: false, keySeparators: [":"], identifierExtra: "-./")))
+        callsAreFunctions: false, capitalizedAreTypes: false, keySeparators: [":"], identifierExtra: "-./"))
 
-    static let toml = CodeLanguage(name: "TOML", family: .code(Grammar(
+    static let toml = CodeLanguage(name: "TOML", code: Grammar(
         constants: ["true", "false"], lineComments: ["#"], blockComments: [],
         strings: [.init("\"\"\"", multiline: true), .init("'''", multiline: true), .init("\""), .init("'")],
-        callsAreFunctions: false, capitalizedAreTypes: false, keySeparators: ["="], identifierExtra: "-.")))
+        callsAreFunctions: false, capitalizedAreTypes: false, keySeparators: ["="], identifierExtra: "-."))
 
-    static let ini = CodeLanguage(name: "Config", family: .code(Grammar(
+    static let ini = CodeLanguage(name: "Config", code: Grammar(
         constants: ["true", "false", "yes", "no", "on", "off"], lineComments: ["#", ";"], blockComments: [],
         strings: [.init("\""), .init("'")], callsAreFunctions: false, capitalizedAreTypes: false,
-        keySeparators: ["=", ":"], identifierExtra: "-.")))
+        keySeparators: ["=", ":"], identifierExtra: "-."))
 
-    static let css = CodeLanguage(name: "CSS", family: .code(cssGrammar))
+    static let css = CodeLanguage(name: "CSS", code: cssGrammar)
 
     static let cssGrammar = Grammar(
         keywords: ["important", "and", "not", "only", "from", "to"],
@@ -378,7 +387,7 @@ nonisolated extension CodeLanguage {
         lineComments: [], strings: [.init("\""), .init("'")], decorator: "@", callsAreFunctions: true,
         capitalizedAreTypes: false, keySeparators: [":"], identifierExtra: "-", unitsAfterNumbers: true)
 
-    static let protobuf = CodeLanguage(name: "Protocol Buffers", family: .code(Grammar(
+    static let protobuf = CodeLanguage(name: "Protocol Buffers", code: Grammar(
         keywords: [
             "syntax", "package", "import", "option", "message", "enum", "service", "rpc", "returns", "repeated",
             "optional", "required", "oneof", "map", "reserved", "stream",
@@ -388,23 +397,23 @@ nonisolated extension CodeLanguage {
             "double", "float", "int32", "int64", "uint32", "uint64", "sint32", "sint64", "fixed32", "fixed64",
             "bool", "string", "bytes",
         ],
-        strings: [.init("\""), .init("'")])))
+        strings: [.init("\""), .init("'")]))
 
-    static let graphQL = CodeLanguage(name: "GraphQL", family: .code(Grammar(
+    static let graphQL = CodeLanguage(name: "GraphQL", code: Grammar(
         keywords: [
             "query", "mutation", "subscription", "fragment", "on", "type", "interface", "union", "enum", "input",
             "scalar", "schema", "extend", "implements", "directive",
         ],
         constants: ["true", "false", "null"], lineComments: ["#"], blockComments: [],
-        strings: [.init("\"\"\"", multiline: true), .init("\"")], decorator: "@", variable: "$")))
+        strings: [.init("\"\"\"", multiline: true), .init("\"")], decorator: "@", variable: "$"))
 
-    static let terraform = CodeLanguage(name: "Terraform", family: .code(Grammar(
+    static let terraform = CodeLanguage(name: "Terraform", code: Grammar(
         keywords: [
             "resource", "data", "variable", "output", "module", "provider", "terraform", "locals", "for_each",
             "count", "depends_on", "lifecycle", "dynamic", "for", "in", "if",
         ],
         constants: ["true", "false", "null"], lineComments: ["#", "//"],
-        strings: [.init("\"")], keySeparators: ["="], identifierExtra: "-")))
+        strings: [.init("\"")], keySeparators: ["="], identifierExtra: "-"))
 
     static let html = CodeLanguage(name: "HTML", family: .markup)
     static let xml = CodeLanguage(name: "XML", family: .markup)

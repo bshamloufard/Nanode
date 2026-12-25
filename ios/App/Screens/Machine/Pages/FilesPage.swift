@@ -130,7 +130,8 @@ struct FilesPage: View {
             if let path { self.path = Self.parent(of: path) } else { stepID = nil }
         } label: {
             HStack(spacing: 0) {
-                Glyph("chevron.left", size: .small).frame(width: CodeBehind.textX - Layout.machineEdge, alignment: .leading)
+                Glyph("chevron.left", size: .small)
+                    .frame(width: CodeBehind.textX - Layout.machineEdge, alignment: .leading)
                 Text(DisplayText.name(place)).type(.rowTitle, weight: .regular).lineLimit(1).truncationMode(.head)
                 Spacer(minLength: Layout.machineTrailing)
             }

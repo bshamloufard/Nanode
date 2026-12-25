@@ -113,7 +113,8 @@ private struct MachineRowLabel: View {
 
     private func words(_ value: MachineValue) -> Text {
         guard value.added + value.removed > 0 else {
-            return Text(value.text).foregroundStyle(value.isBright ? Palette.text : value.isAgents ? Tone.agent.color : Palette.textTertiary)
+            return Text(value.text)
+                .foregroundStyle(value.isBright ? Palette.text : value.isAgents ? Tone.agent.color : Palette.textTertiary)
         }
         return Text("\(Text.added(value.added)) \(Text.removed(value.removed))")
     }

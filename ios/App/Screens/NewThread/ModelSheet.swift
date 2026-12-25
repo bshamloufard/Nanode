@@ -86,7 +86,8 @@ struct ModelSheet: View {
                 let isDefault = level == model.defaultEffort
                 ChoiceRow(
                     name: EffortLabel.name(level),
-                    detail: [isDefault ? "Default" : nil, EffortLabel.detail(level)].compactMap { $0 }.joined(separator: " · "),
+                    detail: [isDefault ? "Default" : nil, EffortLabel.detail(level)].compactMap { $0 }
+                        .joined(separator: " · "),
                     value: level, chosen: model.effort(effort), checks: checks
                 ) { level in
                     withAnimation(ChoiceMotion.check, completionCriteria: .logicallyComplete) {

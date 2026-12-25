@@ -105,8 +105,8 @@ nonisolated struct ThreadStory {
         // What the user sent that the log does not hold yet.
         for send in input.pending where !clientMsgIDs.contains(send.clientMsgID) {
             let fate: MessageFate = send.failure.map { .cancelled(reason: "Not sent: \($0)") } ?? queued
-            entries.append(.userMessage(UserMessageState(
-                id: send.clientMsgID, text: send.text, isSteer: send.isSteer, fate: fate)))
+            let message = UserMessageState(id: send.clientMsgID, text: send.text, isSteer: send.isSteer, fate: fate)
+            entries.append(.userMessage(message))
         }
         return entries
     }
@@ -193,22 +193,27 @@ nonisolated struct ThreadStory {
         case .taskStarted(let started):
             // A task a step started is that step's to show.
             guard started.itemID == nil else { return }
-            addLine(.taskMoment(TaskMomentState(
-                id: entry.id, taskID: started.taskID, title: started.title, kind: .started, durationText: nil)))
+            let moment = TaskMomentState(
+                id: entry.id, taskID: started.taskID, title: started.title, kind: .started, durationText: nil)
+            addLine(.taskMoment(moment))
 
         case .taskEnded(let ended, let started):
             let known = input.tasks.first { $0.id == ended.taskID }
             let status = Map.taskStatus(ended.status.taskState, exitCode: ended.exitCode, stoppedBy: ended.stoppedBy)
-            addLine(.taskMoment(TaskMomentState(
+            let moment = TaskMomentState(
                 id: entry.id, taskID: ended.taskID, title: started?.title ?? known?.info.title ?? "A task",
-                kind: .ended(status), durationText: Map.taskDurationText(ended.durationMs, status: status))))
+                kind: .ended(status), durationText: Map.taskDurationText(ended.durationMs, status: status))
+            addLine(.taskMoment(moment))
 
         case .threadSpawned(let spawned):
             let thread = listed[spawned.threadID]
-            add(.startedThread(StartedThreadState(
-                id: entry.id, threadID: spawned.threadID.rawValue, title: spawned.title,
-                row: thread.flatMap { Map.listedRow($0, listed: listed, needsDecision: input.needsDecision, now: now) },
-                archived: thread?.archived ?? false)))
+            let row = thread.flatMap {
+                Map.listedRow($0, listed: listed, needsDecision: input.needsDecision, now: now)
+            }
+            let card = StartedThreadState(
+                id: entry.id, threadID: spawned.threadID.rawValue, title: spawned.title, row: row,
+                archived: thread?.archived ?? false)
+            add(.startedThread(card))
 
         case .userMessage(let message, let fate):
             clientMsgIDs.insert(message.clientMsgID)
@@ -280,9 +285,10 @@ nonisolated struct ThreadStory {
             }
 
         case .unknown:
-            addWork(.step(StepState(
+            let step = StepState(
                 id: id, action: .other(title: item.item.title.isEmpty ? "a tool" : item.item.title, input: nil),
-                status: Map.stepStatus(item.state, tool: nil))), entryID: entry.id)
+                status: Map.stepStatus(item.state, tool: nil))
+            addWork(.step(step), entryID: entry.id)
 
         case .agentMessage(let text):
             if item.state == .open { doing = .speaking }
@@ -293,9 +299,10 @@ nonisolated struct ThreadStory {
             add(.agentText(AgentTextState(id: id, text: shown, streaming: item.state == .open)))
 
         case .reasoning(let text):
-            addWork(.thought(ThoughtState(
+            let thought = ThoughtState(
                 id: id, text: held(.reasoning) ?? text, streaming: item.state == .open,
-                durationMs: Map.milliseconds(from: item.startedAt, to: item.completedAt))), entryID: entry.id)
+                durationMs: Map.milliseconds(from: item.startedAt, to: item.completedAt))
+            addWork(.thought(thought), entryID: entry.id)
         }
     }
 

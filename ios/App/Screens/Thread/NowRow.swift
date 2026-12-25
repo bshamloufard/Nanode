@@ -197,7 +197,8 @@ struct NowRow: View {
         switch state {
         case .doing(let status, _):
             let words = Words(state)
-            return [words.text.isEmpty ? status.text : words.text, words.line?.text].compactMap { $0 }.joined(separator: ": ")
+            return [words.text.isEmpty ? status.text : words.text, words.line?.text].compactMap { $0 }
+                .joined(separator: ": ")
         case .ended(let end):
             var parts = [end.outcome.words, end.detail].compactMap { $0 }
             if case .failed(let message) = end.outcome { parts.append(message) }

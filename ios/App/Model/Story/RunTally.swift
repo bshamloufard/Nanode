@@ -123,7 +123,8 @@ nonisolated struct RunTally: Sendable, Equatable {
         let last = steps.last { $0.kind == .check }
         let page = steps.contains { $0.kind == .screen } ? "the page" : nil
         return Count(
-            text: [page, last.map { $0.outcome?.sentenceMiddle ?? $0.clause }].compactMap { $0 }.joined(separator: ", "),
+            text: [page, last.map { $0.outcome?.sentenceMiddle ?? $0.clause }].compactMap { $0 }
+                .joined(separator: ", "),
             isTrouble: last?.isTrouble == true)
     }
 }

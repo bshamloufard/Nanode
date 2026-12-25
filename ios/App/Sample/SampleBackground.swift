@@ -128,7 +128,8 @@ enum SampleBackground {
         t.pass(2)
         t.run(
             DemoCall.grep("total", in: "src", "src/cart/reducer.ts:31\nsrc/receipt/email.ts:12").by("ag-1"),
-            DemoCall.bash("git show 9b07d3f --stat", "Read the promo fix", " src/cart/promo.ts | 8 ++--", took: 0.4).by("ag-2"),
+            DemoCall.bash("git show 9b07d3f --stat", "Read the promo fix", " src/cart/promo.ts | 8 ++--", took: 0.4)
+                .by("ag-2"),
             DemoCall.read("src/cart/reducer.ts").by("ag-1"),
             DemoCall.write("packages/money/test/total.prop.test.ts", "test(\"totals agree for any cart\", () => {\n  fc.assert(fc.property(cart, (c) => web(c) === api(c)));\n});").by("ag-2"),
             DemoCall.read("api/src/orders/build.ts").by("ag-1"),
