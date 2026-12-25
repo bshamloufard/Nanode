@@ -57,7 +57,7 @@ final class ArtifactOpener {
             if error.code == .artifactNotFound || error.status == 404 { return .expired }
             if error.isNetwork { return .failed("Can't reach the server.") }
             if error.code == .payloadTooLarge { return .failed("This file is too large to open on the phone.") }
-            return .failed(error.message.isEmpty ? error.code.rawValue : error.message)
+            return .failed(error.code.words(error.message))
         } catch {
             return .failed("The file could not be saved on this phone.")
         }

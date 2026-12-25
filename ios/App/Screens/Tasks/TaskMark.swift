@@ -67,8 +67,8 @@ struct TaskStatusText: View {
         if task.status.isRunning && frozen {
             Text("Paused with the machine")
         } else if task.status.isRunning {
-            TimelineView(.periodic(from: task.startedAt, by: 1)) { context in
-                Text("Running · \(Formats.clock(context.date.timeIntervalSince(task.startedAt)))")
+            EverySecond(from: task.startedAt) { now in
+                Text("Running · \(Formats.clock(now.timeIntervalSince(task.startedAt)))")
                     .monospacedDigit()
             }
         } else {

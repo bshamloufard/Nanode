@@ -93,9 +93,7 @@ private struct AgentRow: View {
         switch agent.status {
         case .running:
             if let start = agent.startedAt {
-                TimelineView(.periodic(from: start, by: 1)) { context in
-                    Text(Formats.clock(context.date.timeIntervalSince(start)))
-                }
+                EverySecond(from: start) { now in Text(Formats.clock(now.timeIntervalSince(start))) }
             }
         case .ok:
             if let time = agent.durationText { Text(time) }

@@ -19,7 +19,7 @@ nonisolated extension TaskProblem {
         case .threadNotActive: self = .asleep
         case .notFound: self = .gone
         case .unavailable: self = .unavailable
-        default: self = .other(api.message.isEmpty ? api.code.rawValue : api.message)
+        default: self = .other(api.code.words(api.message))
         }
     }
 }

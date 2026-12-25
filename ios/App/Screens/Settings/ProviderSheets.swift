@@ -70,7 +70,6 @@ struct ClaudePlanSheet: View {
     let save: (_ token: String) async -> String?
     @State private var hasToken = false
     @State private var sending = Sending()
-    @State private var copies = 0
     @State private var field = SecretFieldHandle()
     @Environment(\.leave) private var leave
 
@@ -80,10 +79,7 @@ struct ClaudePlanSheet: View {
         SettingsEntry(title: "Claude plan", isSending: sending.isSending) {
             EntryNote("On a computer with Claude Code, run this command. It opens Anthropic's sign-in page, then prints a token that lasts a year.")
             LabeledField("Command") {
-                Button {
-                    UIPasteboard.general.string = Self.command
-                    copies += 1
-                } label: {
+                CopyButton(text: Self.command) { copies in
                     HStack(spacing: Spacing.m) {
                         Text(Self.command)
                             .type(.mono)
@@ -113,7 +109,6 @@ struct ClaudePlanSheet: View {
             Text("Nanode keeps the token encrypted and gives it only to Claude Code in your own machines. Your plan's limits apply, shared with your other Claude use.")
                 .smallPrint()
         }
-        .sensoryFeedback(.success, trigger: copies)
         .onDisappear { field.clear() }
     }
 

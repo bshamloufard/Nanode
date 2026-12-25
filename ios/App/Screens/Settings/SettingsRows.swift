@@ -136,7 +136,7 @@ struct SettingsLinkRow: View {
                         .lineLimit(1)
                         .flagged(flag)
                 }
-                Glyph("chevron.right", size: .micro, color: Palette.textFaint)
+                TrailingChevron()
             }
             .listRow()
         }

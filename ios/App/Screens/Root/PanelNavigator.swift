@@ -32,7 +32,7 @@ struct PanelNavigator: View {
         .statusBarHidden(motion.rows.isTurned)
         .alert(
             "Delete this thread?",
-            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+            isPresented: Binding(isPresent: $pendingDelete),
             presenting: pendingDelete
         ) { row in
             Button("Delete", role: .destructive) { model.appActions.delete(row.id) }

@@ -206,7 +206,7 @@ private struct TerminalQuestions: ViewModifier {
             .linkConfirmation($hands.pendingLink) { url in openURL(url) }
             .confirmationDialog(
                 "Paste into the terminal?",
-                isPresented: Binding(get: { hands.pendingPaste != nil }, set: { if !$0 { hands.pendingPaste = nil } }),
+                isPresented: Binding(isPresent: $hands.pendingPaste),
                 titleVisibility: .visible,
                 presenting: hands.pendingPaste
             ) { text in

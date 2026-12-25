@@ -90,13 +90,11 @@ struct MachineFoot: View {
     }
 
     private func label(_ title: String, busy: Bool = false) -> some View {
-        ZStack {
+        ChangingWords(told: title) {
             BusyLabel(title, busy: busy)
                 .type(.body, weight: .semibold)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-                .id(title)
-                .transition(.words)
         }
         .animation(Motion.swapIn, value: title)
         .frame(maxWidth: .infinity)

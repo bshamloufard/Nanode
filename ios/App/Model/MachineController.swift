@@ -397,7 +397,7 @@ final class MachineController {
             // The connection pill says so; try again once it is back.
             if api.isNetwork { return .seconds(5) }
             parked = true
-            state.phase = .error(api.message.isEmpty ? api.code.rawValue : api.message)
+            state.phase = .error(api.code.words(api.message))
         }
         return nil
     }
@@ -472,7 +472,7 @@ final class MachineController {
         case .desktopUnavailable: return "The machine has no screen right now"
         case .threadNotActive: return "The machine isn't running"
         case .rateLimited: return "Too many requests; try again in a moment"
-        default: return api.isNetwork ? "Can't reach the server" : (api.message.isEmpty ? api.code.rawValue : api.message)
+        default: return api.isNetwork ? "Can't reach the server" : api.code.words(api.message)
         }
     }
 }

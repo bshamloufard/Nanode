@@ -13,7 +13,7 @@ enum AppEnvironment {
     /// (sample data and a scripted agent, for judging the design).
     static var current: AppEnvironment {
         #if DEBUG
-        ProcessInfo.processInfo.arguments.contains("-demoScene") ? .demo : .live
+        LaunchArgument.has("-demoScene") ? .demo : .live
         #else
         // Release builds always talk to a server; the demo is not reachable.
         .live

@@ -102,12 +102,8 @@ extension LiveAppModel {
     /// hold a script for the fake model, which has line breaks the
     /// composer's field cannot take.
     private func startDebugThread() {
-        let arguments = ProcessInfo.processInfo.arguments
-        func value(_ name: String) -> String? {
-            arguments.firstIndex(of: name).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
-        }
-        guard let text = value("-devNewThread"), !text.isEmpty else { return }
-        let parts = (value("-devRepo") ?? "").split(separator: "/").map(String.init)
+        guard let text = LaunchArgument.value("-devNewThread"), !text.isEmpty else { return }
+        let parts = (LaunchArgument.value("-devRepo") ?? "").split(separator: "/").map(String.init)
         let repo = parts.count == 2 ? RepoChoice(owner: parts[0], name: parts[1], defaultBranch: "") : nil
         createThread(repo: repo, branch: nil, modelID: nil, effort: nil, text: text)
     }

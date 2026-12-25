@@ -21,7 +21,7 @@ struct PowerPage: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, Spacing.s)
             if power.counts {
-                TimelineView(.periodic(from: .now, by: 1)) { context in facts(now: context.date) }
+                EverySecond { now in facts(now: now) }
             } else {
                 facts(now: .now)
             }

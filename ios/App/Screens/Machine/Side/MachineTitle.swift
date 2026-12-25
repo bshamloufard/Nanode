@@ -6,21 +6,17 @@ struct MachineTitle: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.xxs) {
-            ZStack(alignment: .leading) {
+            ChangingWords(told: story.title, alignment: .leading) {
                 Text(story.title)
                     .type(.place)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
-                    .id(story.title)
-                    .transition(.words)
             }
-            ZStack(alignment: .leading) {
+            ChangingWords(told: story.detail ?? "", alignment: .leading) {
                 detail
                     .type(.rowTitle, weight: .regular)
                     .lineLimit(1)
                     .foregroundStyle(Palette.textSecondary)
-                    .id(story.detail)
-                    .transition(.words)
             }
         }
         .padding(.horizontal, Layout.machineEdge)
@@ -31,8 +27,8 @@ struct MachineTitle: View {
 
     @ViewBuilder private var detail: some View {
         if let pausesAt = story.pausesAt {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let left = MachinePowerState.countdown(pausesAt.timeIntervalSince(context.date))
+            EverySecond { now in
+                let left = MachinePowerState.countdown(pausesAt.timeIntervalSince(now))
                 Text(left.map { "It pauses in \($0)." } ?? "It pauses soon.").monospacedDigit()
             }
         } else {
