@@ -17,7 +17,7 @@
 //! - `finish` uses up the state, exchanges the code (no client secret),
 //!   requires the `chatgpt.tokens.use.direct` scope, checks the ID token
 //!   and stores the tokens sealed.
-//! - [`usable_token`] refreshes under the account row's lock: refresh
+//! - [`refreshed_token`] refreshes under the account row's lock: refresh
 //!   tokens rotate, and using one twice ends the sign-in, so only one
 //!   refresh per account may run.
 //!
@@ -295,28 +295,18 @@ pub(super) async fn finish(
             tracing::warn!(%user_id, error = %e, "a sign-in verifier does not open");
             sign_in_refused()
         })?;
-    let response = core
-        .model_accounts
-        .http
-        .post(format!(
-            "{}/api/accounts/oauth/token",
-            trimmed(&core.config.openai.auth_url)
-        ))
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", client_id.as_str()),
-            ("code", body.code.expose()),
-            ("code_verifier", verifier.expose()),
-            ("redirect_uri", pending.redirect_uri.as_str()),
-            ("resource", RESOURCE),
-        ])
-        .timeout(PROVIDER_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| {
-            tracing::warn!(%user_id, error = %e.without_url(), "the ChatGPT code exchange failed");
-            openai_unreachable()
-        })?;
+    let grant = [
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id.as_str()),
+        ("code", body.code.expose()),
+        ("code_verifier", verifier.expose()),
+        ("redirect_uri", pending.redirect_uri.as_str()),
+        ("resource", RESOURCE),
+    ];
+    let response = ask_for_tokens(&core, &grant).await.map_err(|e| {
+        tracing::warn!(%user_id, error = %e, "the ChatGPT code exchange failed");
+        openai_unreachable()
+    })?;
     let status = response.status();
     if status.is_client_error() {
         tracing::info!(%user_id, status = status.as_u16(), "OpenAI refused the ChatGPT code");
@@ -466,6 +456,22 @@ fn checked_identity(
     })
 }
 
+/// Ask OpenAI's token endpoint for `grant`. An error does not name the
+/// address.
+async fn ask_for_tokens(core: &Core, grant: &[(&str, &str)]) -> Result<reqwest::Response, reqwest::Error> {
+    core.model_accounts
+        .http
+        .post(format!(
+            "{}/api/accounts/oauth/token",
+            trimmed(&core.config.openai.auth_url)
+        ))
+        .form(grant)
+        .timeout(PROVIDER_TIMEOUT)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+}
+
 /// What one refresh came to.
 enum Refreshed {
     Tokens(TokenAnswer),
@@ -476,26 +482,16 @@ enum Refreshed {
 }
 
 async fn refresh(core: &Core, user_id: Uuid, client_id: &str, refresh_token: &str) -> Refreshed {
-    let response = core
-        .model_accounts
-        .http
-        .post(format!(
-            "{}/api/accounts/oauth/token",
-            trimmed(&core.config.openai.auth_url)
-        ))
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", client_id),
-            ("refresh_token", refresh_token),
-            ("resource", RESOURCE),
-        ])
-        .timeout(PROVIDER_TIMEOUT)
-        .send()
-        .await;
-    let response = match response {
+    let grant = [
+        ("grant_type", "refresh_token"),
+        ("client_id", client_id),
+        ("refresh_token", refresh_token),
+        ("resource", RESOURCE),
+    ];
+    let response = match ask_for_tokens(core, &grant).await {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(%user_id, error = %e.without_url(), "refreshing a ChatGPT sign-in failed");
+            tracing::warn!(%user_id, error = %e, "refreshing a ChatGPT sign-in failed");
             return Refreshed::Failed;
         }
     };
@@ -517,7 +513,7 @@ async fn refresh(core: &Core, user_id: Uuid, client_id: &str, refresh_token: &st
     }
 }
 
-fn plan_credential(access_token: &str, row: &ModelAccountRow) -> UserCredential {
+fn on_plan(access_token: &str, row: &ModelAccountRow) -> UserCredential {
     UserCredential::Usable(ModelCredential {
         secret: Secret::new(access_token),
         paid_by: PaidBy::Plan,
@@ -525,27 +521,30 @@ fn plan_credential(access_token: &str, row: &ModelAccountRow) -> UserCredential 
     })
 }
 
-/// A ChatGPT account's access token for a call: the stored one while more
-/// than five minutes are left (or OpenAI's earliest refresh has not come),
-/// else a refreshed one. The refresh runs with the account's row locked and
-/// reads the row again under the lock, so a second caller waits and then
-/// uses what the first stored.
-pub(super) async fn usable_token(
+/// Whether the access token is good for a call: more than five minutes are
+/// left, or some are and OpenAI's earliest refresh has not come.
+fn is_fresh(row: &ModelAccountRow, now: DateTime<Utc>) -> bool {
+    let expires = row.access_expires_at.unwrap_or(now);
+    expires - now > REFRESH_AHEAD || (row.refresh_not_before.is_some_and(|t| t > now) && expires > now)
+}
+
+/// The stored access token as a call's credential, when it is good for one.
+/// `secret` is the row's, opened.
+pub(super) fn stored_token(row: &ModelAccountRow, secret: &Secret) -> Option<UserCredential> {
+    if !is_fresh(row, Utc::now()) {
+        return None;
+    }
+    Some(on_plan(&Tokens::parse(secret)?.access_token, row))
+}
+
+/// A ChatGPT account's access token, refreshed. The refresh runs with the
+/// account's row locked and reads the row again under the lock, so a second
+/// caller waits and then uses what the first stored.
+pub(super) async fn refreshed_token(
     core: &Core,
     ring: &KeyRing,
     user_id: Uuid,
-    row: ModelAccountRow,
-    secret: Secret,
 ) -> Result<UserCredential, CredentialError> {
-    let fresh = |row: &ModelAccountRow, now: DateTime<Utc>| {
-        let expires = row.access_expires_at.unwrap_or(now);
-        expires - now > REFRESH_AHEAD || (row.refresh_not_before.is_some_and(|t| t > now) && expires > now)
-    };
-    if fresh(&row, Utc::now())
-        && let Some(tokens) = Tokens::parse(&secret)
-    {
-        return Ok(plan_credential(&tokens.access_token, &row));
-    }
     let outcome = core
         .store
         .with_model_account_locked(
@@ -568,11 +567,11 @@ pub(super) async fn usable_token(
                 return (AccountUpdate::NeedsSignIn, Ok(UserCredential::Refused));
             };
             let now = Utc::now();
-            if fresh(&row, now) {
+            if is_fresh(&row, now) {
                 // Refreshed by another call while this one waited.
                 return (
                     AccountUpdate::Keep,
-                    Ok(plan_credential(&tokens.access_token, &row)),
+                    Ok(on_plan(&tokens.access_token, &row)),
                 );
             }
             let Some(client_id) = row.client_id.as_deref() else {
@@ -617,7 +616,7 @@ pub(super) async fn usable_token(
                     // Not expired yet: use it, and refresh at a later call.
                     (
                         AccountUpdate::Keep,
-                        Ok(plan_credential(&tokens.access_token, &row)),
+                        Ok(on_plan(&tokens.access_token, &row)),
                     )
                 }
                 Refreshed::Failed => (AccountUpdate::Keep, Err(CredentialError::Refresh)),
