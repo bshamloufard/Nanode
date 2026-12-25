@@ -29,8 +29,10 @@ final class SidebarTools: UIView {
         alert.layer.borderColor = UIColor(Palette.backdrop).cgColor
         alert.frame = CGRect(x: 37, y: 1, width: Self.dot, height: Self.dot)
 
-        let magnifier = UIImageView(image: UIImage(systemName: "magnifyingglass",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: Self.magnifier, weight: .medium)))
+        let magnifier = UIImageView(
+            image: UIImage(
+                systemName: "magnifyingglass",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: Self.magnifier, weight: .medium)))
         magnifier.tintColor = UIColor(Palette.textSecondary)
         let leading = UIView(frame: CGRect(x: 0, y: 0, width: Self.magnifierRoom, height: Layout.barButton))
         magnifier.center = CGPoint(x: Layout.barButton / 2, y: Layout.barButton / 2)
@@ -38,9 +40,11 @@ final class SidebarTools: UIView {
         search.leftView = leading
         search.leftViewMode = .always
         search.accessibilityLabel = "Search threads"
-        search.attributedPlaceholder = NSAttributedString(string: "Search", attributes: [
-            .foregroundColor: UIColor(Palette.textSecondary)
-        ])
+        search.attributedPlaceholder = NSAttributedString(
+            string: "Search",
+            attributes: [
+                .foregroundColor: UIColor(Palette.textSecondary)
+            ])
         search.textColor = foreground
         search.tintColor = foreground
         search.font = TypeStyle.headline.uiFont(maximum: SidebarRow.largestText)
@@ -54,8 +58,11 @@ final class SidebarTools: UIView {
 
         create.accessibilityLabel = "New thread"
         create.tintColor = UIColor(Palette.onPrimary)
-        create.setImage(UIImage(systemName: "square.and.pencil",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: IconSize.large.points, weight: .medium)), for: .normal)
+        create.setImage(
+            UIImage(
+                systemName: "square.and.pencil",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: IconSize.large.points, weight: .medium)),
+            for: .normal)
         create.backgroundColor = foreground
         create.layer.cornerRadius = Layout.barButton / 2
 
@@ -70,7 +77,7 @@ final class SidebarTools: UIView {
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
             account.widthAnchor.constraint(equalTo: heightAnchor),
-            create.widthAnchor.constraint(equalTo: heightAnchor)
+            create.widthAnchor.constraint(equalTo: heightAnchor),
         ])
     }
 
@@ -99,7 +106,7 @@ final class SidebarTools: UIView {
             control.topAnchor.constraint(equalTo: glass.contentView.topAnchor),
             control.bottomAnchor.constraint(equalTo: glass.contentView.bottomAnchor),
             control.leadingAnchor.constraint(equalTo: glass.contentView.leadingAnchor),
-            control.trailingAnchor.constraint(equalTo: glass.contentView.trailingAnchor)
+            control.trailingAnchor.constraint(equalTo: glass.contentView.trailingAnchor),
         ])
         return glass
     }

@@ -19,7 +19,8 @@ extension View {
     ) -> some View {
         glassSheet(
             Binding(get: { isPresented.wrappedValue ? OnePage() : nil }, set: { isPresented.wrappedValue = $0 != nil }),
-            look: look) { _ in page() }
+            look: look
+        ) { _ in page() }
     }
 
     /// A page with a bar of its own on a glass sheet: the way out is at
@@ -84,7 +85,9 @@ private struct GlassSheet<Item: Identifiable, Page: View>: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .fullScreenCover(isPresented: Binding(get: { shown != nil }, set: { if !$0 { (shown, item) = (nil, nil) } })) {
+            .fullScreenCover(
+                isPresented: Binding(get: { shown != nil }, set: { if !$0 { (shown, item) = (nil, nil) } })
+            ) {
                 GlassPage(isOpen: item != nil, look: look, leave: { item = nil }, gone: { show(nil) }) {
                     if let up = item ?? shown {
                         PageSwap(up.id) { page(up) }
@@ -142,7 +145,11 @@ private struct GlassPage<Page: View>: View {
         if open { pull = 0 }
         withAnimation(open ? GlassMotion.words : GlassMotion.wordsOut) { words = open ? 1 : 0 }
         withAnimation(open ? GlassMotion.up : GlassMotion.wordsOut) { rise = open ? 0 : GlassMotion.rise }
-        withAnimation(GlassMotion.haze) { haze = open ? 1 : 0 } completion: { if !isOpen { gone() } }
+        withAnimation(GlassMotion.haze) {
+            haze = open ? 1 : 0
+        } completion: {
+            if !isOpen { gone() }
+        }
     }
 
     private func release(_ distance: CGFloat, _ speed: CGFloat) {

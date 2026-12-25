@@ -15,13 +15,17 @@ struct DefaultModelRow: View {
             VStack(spacing: 0) {
                 SettingsLinkRow(
                     label: "Default model", detail: name, isSaving: state.saving.contains(.defaultModel),
-                    opens: .other { choosing = true })
+                    opens: .other { choosing = true }
+                )
                 .disabled(runnable.isEmpty)
                 .accessibilityLabel("Default model, \(name)")
                 if let error = state.errors[.defaultModel] {
                     SettingsMessage(text: error)
                 } else if let current, !current.available {
-                    SettingsMessage(text: "Nothing runs \(current.name) yet. Connect \(ProviderCopy.name(current.provider)) above, or pick another.")
+                    SettingsMessage(
+                        text:
+                            "Nothing runs \(current.name) yet. Connect \(ProviderCopy.name(current.provider)) above, or pick another."
+                    )
                 }
             }
             .glassSheet(isPresented: $choosing, look: .rising) {
@@ -60,7 +64,9 @@ private struct DefaultModelChoice: View {
                     .padding(.horizontal, Layout.edge)
                     .padding(.top, Spacing.m)
                 ForEach(group.models) { model in
-                    ChoiceRow(name: model.name, detail: model.description, value: model.id, chosen: chosen, checks: checks) { id in
+                    ChoiceRow(
+                        name: model.name, detail: model.description, value: model.id, chosen: chosen, checks: checks
+                    ) { id in
                         withAnimation(ChoiceMotion.check) { choose(id) }
                     }
                 }

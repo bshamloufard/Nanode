@@ -63,7 +63,9 @@ struct Outbox {
 
     /// Move a row to `state`; the row as it is then, or nil when nothing changed.
     mutating func setState(_ id: String, _ state: OutboxRow.State) -> OutboxRow? {
-        guard let index = rows.firstIndex(where: { $0.clientMsgID == id }), rows[index].state != state else { return nil }
+        guard let index = rows.firstIndex(where: { $0.clientMsgID == id }), rows[index].state != state else {
+            return nil
+        }
         rows[index].state = state
         return rows[index]
     }

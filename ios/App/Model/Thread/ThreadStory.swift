@@ -68,15 +68,18 @@ nonisolated struct ThreadStory {
         self.now = now
         let timeline = input.timeline
         turnIsOpen = timeline.openTurn != nil
-        queued = input.thread.map { Map.isAsleep($0.state) } ?? false ? .waitingForWake : turnIsOpen ? .waiting : .sent
-        owners = Set(timeline.entries.compactMap { entry -> String? in
-            guard case .item(let item) = entry.kind, case .toolCall(let call) = item.item.detail,
-                  call.channel == .agent else { return nil }
-            return item.item.id
-        })
+        queued = input.thread.map { $0.state.isAsleep } ?? false ? .waitingForWake : turnIsOpen ? .waiting : .sent
+        owners = Set(
+            timeline.entries.compactMap { entry -> String? in
+                guard case .item(let item) = entry.kind, case .toolCall(let call) = item.item.detail,
+                    call.channel == .agent
+                else { return nil }
+                return item.item.id
+            })
         told = Self.callsTold(timeline.entries)
         taskOfItem = Dictionary(
-            input.tasks.compactMap { task in task.itemID.map { ($0, task.id) } }, uniquingKeysWith: { first, _ in first })
+            input.tasks.compactMap { task in task.itemID.map { ($0, task.id) } },
+            uniquingKeysWith: { first, _ in first })
         taskTitles = Dictionary(input.tasks.map { ($0.id, $0.info.title) }, uniquingKeysWith: { first, _ in first })
 
         for entry in timeline.entries {
@@ -105,8 +108,8 @@ nonisolated struct ThreadStory {
         // What the user sent that the log does not hold yet.
         for send in input.pending where !clientMsgIDs.contains(send.clientMsgID) {
             let fate: MessageFate = send.failure.map { .cancelled(reason: "Not sent: \($0)") } ?? queued
-            entries.append(.userMessage(UserMessageState(
-                id: send.clientMsgID, text: send.text, isSteer: send.isSteer, fate: fate)))
+            let message = UserMessageState(id: send.clientMsgID, text: send.text, isSteer: send.isSteer, fate: fate)
+            entries.append(.userMessage(message))
         }
         return entries
     }
@@ -193,34 +196,45 @@ nonisolated struct ThreadStory {
         case .taskStarted(let started):
             // A task a step started is that step's to show.
             guard started.itemID == nil else { return }
-            addLine(.taskMoment(TaskMomentState(
-                id: entry.id, taskID: started.taskID, title: started.title, kind: .started, durationText: nil)))
+            let moment = TaskMomentState(
+                id: entry.id, taskID: started.taskID, title: started.title, kind: .started, durationText: nil)
+            addLine(.taskMoment(moment))
 
         case .taskEnded(let ended, let started):
             let known = input.tasks.first { $0.id == ended.taskID }
             let status = Map.taskStatus(ended.status.taskState, exitCode: ended.exitCode, stoppedBy: ended.stoppedBy)
-            addLine(.taskMoment(TaskMomentState(
+            let moment = TaskMomentState(
                 id: entry.id, taskID: ended.taskID, title: started?.title ?? known?.info.title ?? "A task",
-                kind: .ended(status), durationText: Map.taskDurationText(ended.durationMs, status: status))))
+                kind: .ended(status), durationText: Map.taskDurationText(ended.durationMs, status: status))
+            addLine(.taskMoment(moment))
 
         case .threadSpawned(let spawned):
             let thread = listed[spawned.threadID]
-            add(.startedThread(StartedThreadState(
-                id: entry.id, threadID: spawned.threadID.rawValue, title: spawned.title,
-                row: thread.flatMap { Map.listedRow($0, listed: listed, needsDecision: input.needsDecision, now: now) },
-                archived: thread?.archived ?? false)))
+            let row = thread.flatMap {
+                Map.listedRow($0, listed: listed, needsDecision: input.needsDecision, now: now)
+            }
+            let card = StartedThreadState(
+                id: entry.id, threadID: spawned.threadID.rawValue, title: spawned.title, row: row,
+                archived: thread?.archived ?? false)
+            add(.startedThread(card))
 
         case .userMessage(let message, let fate):
             clientMsgIDs.insert(message.clientMsgID)
-            addInput(entry, as: .userMessage(UserMessageState(
-                id: message.clientMsgID, text: message.text, isSteer: message.mode == .steer,
-                fate: Map.fate(fate, queued: queued))))
+            addInput(
+                entry,
+                as: .userMessage(
+                    UserMessageState(
+                        id: message.clientMsgID, text: message.text, isSteer: message.mode == .steer,
+                        fate: Map.fate(fate, queued: queued))))
 
         case .trigger(let trigger, let fate):
-            addInput(entry, as: .trigger(TriggerState(
-                id: String(entry.seq), source: Map.sourceName(trigger.source), summary: trigger.summary,
-                prompt: Map.triggerPrompt(trigger),
-                runURL: entry.runURL.flatMap(Map.webURL), fate: Map.fate(fate, queued: queued))))
+            addInput(
+                entry,
+                as: .trigger(
+                    TriggerState(
+                        id: String(entry.seq), source: Map.sourceName(trigger.source), summary: trigger.summary,
+                        prompt: Map.triggerPrompt(trigger),
+                        runURL: entry.runURL.flatMap(Map.webURL), fate: Map.fate(fate, queued: queued))))
 
         case .approval(let request, let resolution):
             var state = Map.approval(request, resolution: resolution)
@@ -238,7 +252,9 @@ nonisolated struct ThreadStory {
         case .notice(let notice):
             // Waiting for a machine is the header's to say.
             if notice.code == .providerBusy { return }
-            add(.notice(NoticeState(id: String(entry.seq), level: Map.level(notice.level), text: Map.noticeText(notice))))
+            add(
+                .notice(
+                    NoticeState(id: String(entry.seq), level: Map.level(notice.level), text: Map.noticeText(notice))))
 
         case .gitPushed(let push): addLandmark(Map.pushed(push), at: entry, step: toldSteps[entry.seq])
         case .compacted(let compaction):
@@ -280,9 +296,10 @@ nonisolated struct ThreadStory {
             }
 
         case .unknown:
-            addWork(.step(StepState(
+            let step = StepState(
                 id: id, action: .other(title: item.item.title.isEmpty ? "a tool" : item.item.title, input: nil),
-                status: Map.stepStatus(item.state, tool: nil))), entryID: entry.id)
+                status: Map.stepStatus(item.state, tool: nil))
+            addWork(.step(step), entryID: entry.id)
 
         case .agentMessage(let text):
             if item.state == .open { doing = .speaking }
@@ -293,9 +310,10 @@ nonisolated struct ThreadStory {
             add(.agentText(AgentTextState(id: id, text: shown, streaming: item.state == .open)))
 
         case .reasoning(let text):
-            addWork(.thought(ThoughtState(
+            let thought = ThoughtState(
                 id: id, text: held(.reasoning) ?? text, streaming: item.state == .open,
-                durationMs: Map.milliseconds(from: item.startedAt, to: item.completedAt))), entryID: entry.id)
+                durationMs: Map.milliseconds(from: item.startedAt, to: item.completedAt))
+            addWork(.thought(thought), entryID: entry.id)
         }
     }
 
@@ -329,8 +347,9 @@ nonisolated struct ThreadStory {
                 if let call = request.itemID { told[call] = entry.seq }
             case .artifact, .gitPushed:
                 guard let (item, call) = latest, call.agentID == nil, told[item.item.id] == nil,
-                      made(entry.kind, by: StepAction(call, title: item.item.title)),
-                      Map.stepStatus(item.state, tool: call.status) != .error else { continue }
+                    made(entry.kind, by: StepAction(call, title: item.item.title)),
+                    Map.stepStatus(item.state, tool: call.status) != .error
+                else { continue }
                 told[item.item.id] = entry.seq
             default: continue
             }

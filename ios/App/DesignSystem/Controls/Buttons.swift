@@ -3,7 +3,7 @@ import SwiftUI
 // Every button in the app is one of four things:
 //
 // - an action button (`.buttonStyle(.action(…))`): a capsule with a title;
-// - an icon button (`IconButton`, `Controls.swift`): a circle with a symbol;
+// - an icon button (`IconButton`, `IconButton.swift`): a circle with a symbol;
 // - a row (`.buttonStyle(.row())`): a wide target that highlights;
 // - a bare pressable (`.buttonStyle(.press())`): a card, a chip or a custom
 //   label, with only the shared press response.

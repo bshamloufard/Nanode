@@ -41,15 +41,20 @@ struct ArtifactCard: View {
                         .foregroundStyle(state.expired ? Palette.textTertiary : Palette.text)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
-                    Text(([kindName] + [state.expired ? "Expired" : state.detail].compactMap { $0 }).joined(separator: " · "))
-                        .type(.caption)
-                        .foregroundStyle(Palette.textTertiary)
-                        .lineLimit(1)
+                    Text(
+                        ([kindName] + [state.expired ? "Expired" : state.detail].compactMap { $0 })
+                            .joined(separator: " · ")
+                    )
+                    .type(.caption)
+                    .foregroundStyle(Palette.textTertiary)
+                    .lineLimit(1)
                 }
                 Spacer(minLength: 0)
                 if !state.expired {
-                    Glyph(state.link != nil ? "arrow.up.right" : "chevron.right", size: .small, color: Palette.textFaint)
-                        .padding(.trailing, Spacing.s)
+                    Glyph(
+                        state.link != nil ? "arrow.up.right" : "chevron.right", size: .small, color: Palette.textFaint
+                    )
+                    .padding(.trailing, Spacing.s)
                 }
             }
             .padding(Self.rowInset)
@@ -60,7 +65,9 @@ struct ArtifactCard: View {
         .buttonStyle(.row())
         .disabled(state.expired)
         .card(padding: Self.inset, joins: joins)
-        .accessibilityLabel("\(kindName): \(state.title)\(state.expired ? ", expired" : state.detail.map { ", \($0)" } ?? "")")
+        .accessibilityLabel(
+            "\(kindName): \(state.title)\(state.expired ? ", expired" : state.detail.map { ", \($0)" } ?? "")"
+        )
         .accessibilityHint(state.link != nil ? "Shows the link before opening it" : "Opens it")
     }
 

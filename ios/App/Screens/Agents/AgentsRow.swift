@@ -38,11 +38,12 @@ struct AgentsRow: View {
     /// "3 helpers finished, 1 failed".
     private var summary: String {
         if state.agents.count == 1, let only = state.agents.first {
-            let end = switch only.status {
-            case .error: "failed"
-            case .interrupted: "interrupted"
-            case .ok, .running: only.durationText
-            }
+            let end =
+                switch only.status {
+                case .error: "failed"
+                case .interrupted: "interrupted"
+                case .ok, .running: only.durationText
+                }
             return [only.title, end].compactMap { $0 }.joined(separator: " · ")
         }
         let ends: [(StepStatus, String)] = [(.ok, "finished"), (.error, "failed"), (.interrupted, "interrupted")]

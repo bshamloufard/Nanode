@@ -274,9 +274,9 @@ xcodebuild test -project ios/Nanode.xcodeproj -scheme NanodeAppTests \
   -skipPackagePluginValidation            # the app's own tests, in a simulator
 ```
 
-The app's tests cover its pure parts (the terminal's two filters, the
-paste gate, what is shown of a link or a long line, typed amounts). They
-run from Xcode's default build folder: with `-derivedDataPath` under
+The app's tests cover what is under its screens: how a thread, a machine
+and an account are read and worded, the terminal's two filters, the design
+system's sizes and motion. They run from Xcode's default build folder: with `-derivedDataPath` under
 `~/Documents` the test bundle does not load.
 
 The one package from outside is the terminal emulator, SwiftTerm, pinned

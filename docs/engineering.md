@@ -48,6 +48,9 @@ For everyone, human or agent, who changes this repository.
 - `scripts/check.sh` is clean: it runs what CI's lint job runs (`cargo
   fmt`, `clippy` with warnings as errors, the extension's types, the
   documents' links, the scripts' own tests).
+- Swift is laid out by Xcode's swift-format (`ios/.swift-format`): in `ios/`,
+  `xcrun swift-format format -i --recursive App AppTests UITests Widget NanodeKit`.
+  CI's iOS job fails on what `lint --strict` would change.
 
 ## Tests
 

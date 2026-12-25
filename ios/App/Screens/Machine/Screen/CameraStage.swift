@@ -65,10 +65,11 @@ struct CameraStage<Content: View>: View {
                 // the pointer's other side, so the frame never cuts it.
                 PointerMark(
                     tagLeads: point.x > camera.viewport.width - PointerMark.tagReach.width,
-                    tagRises: point.y > camera.viewport.height - PointerMark.tagReach.height)
-                    .offset(x: point.x, y: point.y)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+                    tagRises: point.y > camera.viewport.height - PointerMark.tagReach.height
+                )
+                .offset(x: point.x, y: point.y)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
     }
@@ -104,8 +105,11 @@ private struct PointerMark: View {
                 .fixedSize()
                 // Hung from the corner of an empty frame, so either side
                 // works without knowing the tag's size.
-                .frame(width: 0, height: 0, alignment: Alignment(
-                    horizontal: tagLeads ? .trailing : .leading, vertical: tagRises ? .bottom : .top))
+                .frame(
+                    width: 0, height: 0,
+                    alignment: Alignment(
+                        horizontal: tagLeads ? .trailing : .leading, vertical: tagRises ? .bottom : .top)
+                )
                 .offset(x: tagLeads ? -Spacing.xxs : Spacing.m, y: tagRises ? -Spacing.xxs : Self.arrow.width)
         }
     }
@@ -120,9 +124,10 @@ private nonisolated struct PointerArrow: Shape {
             CGPoint(x: 8.4, y: 16), CGPoint(x: 6.1, y: 10.8), CGPoint(x: 11, y: 10.8),
         ]
         var path = Path()
-        path.addLines(points.map {
-            CGPoint(x: rect.minX + $0.x * rect.width / 12, y: rect.minY + $0.y * rect.height / 17)
-        })
+        path.addLines(
+            points.map {
+                CGPoint(x: rect.minX + $0.x * rect.width / 12, y: rect.minY + $0.y * rect.height / 17)
+            })
         path.closeSubpath()
         return path
     }
@@ -189,7 +194,8 @@ private struct CameraPan: UIGestureRecognizerRepresentable {
                 state.touches = recognizer.numberOfTouches
                 return
             }
-            let step = CGSize(width: translation.x - state.lastTranslation.x, height: translation.y - state.lastTranslation.y)
+            let step = CGSize(
+                width: translation.x - state.lastTranslation.x, height: translation.y - state.lastTranslation.y)
             state.lastTranslation = translation
             onChanged(step)
         default:

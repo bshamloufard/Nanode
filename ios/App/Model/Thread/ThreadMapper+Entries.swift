@@ -54,7 +54,8 @@ nonisolated extension ThreadMapper {
             result: item.state == .completed && !(output?.isEmpty ?? true) ? output : nil,
             startedAt: item.startedAt?.date,
             durationText: item.state == .open
-                ? nil : (call.durationMs.map(Formats.shortDuration) ?? duration(from: item.startedAt, to: item.completedAt)))
+                ? nil
+                : (call.durationMs.map(Formats.shortDuration) ?? duration(from: item.startedAt, to: item.completedAt)))
     }
 
     static func stepStatus(_ state: ItemState, tool: ToolStatus?) -> StepStatus {
@@ -98,7 +99,10 @@ nonisolated extension ThreadMapper {
             details = [
                 ApprovalDetail(label: "Repository", value: push.repo, mono: true),
                 ApprovalDetail(label: "Branch", value: push.ref.branchName, mono: true),
-                ApprovalDetail(label: "Commits", value: "\(shortSHA(push.oldSHA, created: true)) → \(shortSHA(push.newSHA, created: false))", mono: true),
+                ApprovalDetail(
+                    label: "Commits",
+                    value: "\(shortSHA(push.oldSHA, created: true)) → \(shortSHA(push.newSHA, created: false))",
+                    mono: true),
             ]
         } else {
             details = request.details.keys.sorted().map { key in
@@ -224,7 +228,9 @@ nonisolated extension ThreadMapper {
     static func pushed(_ push: GitPushed) -> LandmarkKind {
         let zeros = String(repeating: "0", count: 40)
         let new = String(push.newSHA.prefix(7))
-        let commits = push.newSHA == zeros ? "deleted"
+        let commits =
+            push.newSHA == zeros
+            ? "deleted"
             : push.oldSHA == zeros ? "new at \(new)" : "\(push.oldSHA.prefix(7)) → \(new)"
         return .pushed(repo: push.repo, branch: push.ref.branchName, commits: commits)
     }
@@ -239,7 +245,9 @@ nonisolated extension ThreadMapper {
         case .string(let s): return s
         case .null: return ""
         default:
-            guard let data = try? JSONEncoder().encode(value), let text = String(data: data, encoding: .utf8) else { return "" }
+            guard let data = try? JSONEncoder().encode(value), let text = String(data: data, encoding: .utf8) else {
+                return ""
+            }
             return text
         }
     }
@@ -247,7 +255,8 @@ nonisolated extension ThreadMapper {
     /// Only `http` and `https` links are offered, and only for a tap.
     static func webURL(_ string: String) -> URL? {
         guard let url = URL(string: string), let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http", url.host != nil else { return nil }
+            scheme == "https" || scheme == "http", url.host != nil
+        else { return nil }
         return url
     }
 

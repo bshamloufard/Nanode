@@ -8,7 +8,9 @@ private struct OutsideLink: View {
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        Button { openURL(url) } label: {
+        Button {
+            openURL(url)
+        } label: {
             HStack(spacing: Spacing.xs) {
                 Text(title)
                 Glyph("arrow.up.right", size: .micro, color: Palette.textSecondary)
@@ -37,16 +39,22 @@ struct APIKeySheet: View {
 
     var body: some View {
         SettingsEntry(title: "\(ProviderCopy.name(provider)) API key", isSending: sending.isSending) {
-            EntryNote("Nanode checks the key with \(ProviderCopy.company(provider)), then keeps it encrypted on your server. It is never shown again, and never enters a machine.")
+            EntryNote(
+                "Nanode checks the key with \(ProviderCopy.company(provider)), then keeps it encrypted on your server. It is never shown again, and never enters a machine."
+            )
             LabeledField("API key") {
-                SecretValueField(handle: field, hasText: $hasKey, placeholder: source.placeholder,
-                                 label: "\(ProviderCopy.name(provider)) API key")
-                    .inputField()
+                SecretValueField(
+                    handle: field, hasText: $hasKey, placeholder: source.placeholder,
+                    label: "\(ProviderCopy.name(provider)) API key"
+                )
+                .inputField()
                 if let url = source.url { OutsideLink(title: source.page, url: url) }
             }
             if let error = sending.problem { SettingsMessage(text: error) }
             Button(action: submit) {
-                BusyLabel(sending.isSending ? "Checking with \(ProviderCopy.company(provider))…" : "Connect", busy: sending.isSending)
+                BusyLabel(
+                    sending.isSending ? "Checking with \(ProviderCopy.company(provider))…" : "Connect",
+                    busy: sending.isSending)
             }
             .buttonStyle(.action(.primary, size: .large))
             .disabled(sending.isSending || !hasKey)
@@ -57,7 +65,11 @@ struct APIKeySheet: View {
     private func submit() {
         // Refused, the key is gone from the field: it is pasted again.
         guard !sending.isSending, let key = field.take() else { return }
-        sending.send { await save(provider, key) } taken: { leave() }
+        sending.send {
+            await save(provider, key)
+        } taken: {
+            leave()
+        }
     }
 }
 
@@ -77,7 +89,9 @@ struct ClaudePlanSheet: View {
 
     var body: some View {
         SettingsEntry(title: "Claude plan", isSending: sending.isSending) {
-            EntryNote("On a computer with Claude Code, run this command. It opens Anthropic's sign-in page, then prints a token that lasts a year.")
+            EntryNote(
+                "On a computer with Claude Code, run this command. It opens Anthropic's sign-in page, then prints a token that lasts a year."
+            )
             LabeledField("Command") {
                 CopyButton(text: Self.command) { copies in
                     HStack(spacing: Spacing.m) {
@@ -98,22 +112,30 @@ struct ClaudePlanSheet: View {
                 }
             }
             LabeledField("Token") {
-                SecretValueField(handle: field, hasText: $hasToken, placeholder: "sk-ant-oat01-…",
-                                 label: "Claude Code token")
-                    .inputField()
+                SecretValueField(
+                    handle: field, hasText: $hasToken, placeholder: "sk-ant-oat01-…",
+                    label: "Claude Code token"
+                )
+                .inputField()
             }
             if let error = sending.problem { SettingsMessage(text: error) }
             Button(action: submit) { BusyLabel(sending.isSending ? "Connecting…" : "Connect", busy: sending.isSending) }
                 .buttonStyle(.action(.primary, size: .large))
                 .disabled(sending.isSending || !hasToken)
-            Text("Nanode keeps the token encrypted and gives it only to Claude Code in your own machines. Your plan's limits apply, shared with your other Claude use.")
-                .smallPrint()
+            Text(
+                "Nanode keeps the token encrypted and gives it only to Claude Code in your own machines. Your plan's limits apply, shared with your other Claude use."
+            )
+            .smallPrint()
         }
         .onDisappear { field.clear() }
     }
 
     private func submit() {
         guard !sending.isSending, let token = field.take() else { return }
-        sending.send { await save(token) } taken: { leave() }
+        sending.send {
+            await save(token)
+        } taken: {
+            leave()
+        }
     }
 }

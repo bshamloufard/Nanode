@@ -38,10 +38,12 @@ struct MachineScreen: View {
     @ViewBuilder private var content: some View {
         switch view.phase {
         case .showing(let page):
-            LiveViewScreen(page: page, interactive: view.userInControl && pageState == .ready, remote: hands.remote,
-                           onState: { state in pageState = state })
-                .id(page.id)
-                .onChange(of: page.id) { _, _ in pageState = .loading }
+            LiveViewScreen(
+                page: page, interactive: view.userInControl && pageState == .ready, remote: hands.remote,
+                onState: { state in pageState = state }
+            )
+            .id(page.id)
+            .onChange(of: page.id) { _, _ in pageState = .loading }
         case .sample: SampleMachineScreen()
         default: Color.clear
         }

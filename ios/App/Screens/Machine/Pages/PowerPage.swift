@@ -43,10 +43,12 @@ struct PowerPage: View {
             Button {
                 pausing = true
                 Task { if await !pause() { pausing = false } }
-            } label: { BusyLabel("Pause now", busy: pausing).type(.button).frame(minHeight: Layout.tapTarget) }
-                .buttonStyle(.press())
-                .disabled(pausing)
-                .accessibilityHint("Stops the machine and keeps its disk")
+            } label: {
+                BusyLabel("Pause now", busy: pausing).type(.button).frame(minHeight: Layout.tapTarget)
+            }
+            .buttonStyle(.press())
+            .disabled(pausing)
+            .accessibilityHint("Stops the machine and keeps its disk")
         } else if power.turnOpen {
             Button("Stop the turn", action: stopTurn)
                 .type(.button)

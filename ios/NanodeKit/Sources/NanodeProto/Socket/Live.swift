@@ -103,7 +103,8 @@ public struct LiveThread: Codable, Hashable, Sendable, Identifiable {
 
     public init(
         id: UUIDString, title: String, phase: LivePhase, since: Timestamp, until: Timestamp? = nil, last: Item? = nil,
-        now: Item? = nil, task: String? = nil, ask: ApprovalRequested? = nil, end: TurnCompleted? = nil, said: String? = nil,
+        now: Item? = nil, task: String? = nil, ask: ApprovalRequested? = nil, end: TurnCompleted? = nil,
+        said: String? = nil,
         problem: String? = nil, pullRequest: UUIDString? = nil, video: UUIDString? = nil
     ) {
         self.id = id

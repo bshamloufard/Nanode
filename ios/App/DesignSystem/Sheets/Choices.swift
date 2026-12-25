@@ -18,8 +18,11 @@ struct ChoicePage<Rows: View>: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                Button { leave() } label: {
-                    Color.clear.frame(minHeight: Layout.tapTarget, maxHeight: isSearched ? Layout.tapTarget : .infinity).contentShape(.rect)
+                Button {
+                    leave()
+                } label: {
+                    Color.clear.frame(minHeight: Layout.tapTarget, maxHeight: isSearched ? Layout.tapTarget : .infinity)
+                        .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close")
@@ -80,7 +83,9 @@ struct ChoiceRow<Value: Hashable>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Button { choose(value) } label: {
+        Button {
+            choose(value)
+        } label: {
             ChoiceLabel(name: name, detail: detail) {
                 if value == chosen {
                     Glyph("checkmark", size: .small)

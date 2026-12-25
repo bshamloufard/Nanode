@@ -216,7 +216,11 @@ final class SidebarGestureTests: XCTestCase {
         XCTAssertTrue(app.button(startsWith: "Files").waitForExistence(timeout: 2))
         take.tap()
         XCTAssertTrue(app.buttons["Not now"].waitForExistence(timeout: 2))
-        XCTAssertTrue(wait(until: { take.tap(); return app.buttons["Hand back"].waitForExistence(timeout: 2) }))
+        XCTAssertTrue(
+            wait(until: {
+                take.tap()
+                return app.buttons["Hand back"].waitForExistence(timeout: 2)
+            }))
         app.swipeRight()
         XCTAssertTrue(app.buttons["Hand back"].isHittable)
         app.buttons["Hand back"].tap()
@@ -227,8 +231,9 @@ final class SidebarGestureTests: XCTestCase {
 
     private func pull(_ row: XCUIElement, by distance: CGFloat) {
         let from = row.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5))
-        from.press(forDuration: 0.02, thenDragTo: from.withOffset(CGVector(dx: 0, dy: distance)),
-                   withVelocity: .fast, thenHoldForDuration: 0.2)
+        from.press(
+            forDuration: 0.02, thenDragTo: from.withOffset(CGVector(dx: 0, dy: distance)),
+            withVelocity: .fast, thenHoldForDuration: 0.2)
     }
 
     private func wait(until isDone: () -> Bool) -> Bool {

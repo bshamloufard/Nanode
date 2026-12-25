@@ -159,9 +159,6 @@ final class TerminalBuffer: Sendable {
         }
         waiter?.resume(returning: nil)
     }
-
-    var isEnded: Bool { state.withLock { $0.ended } }
-    var bufferedBytes: Int { state.withLock { $0.bytes } }
 }
 
 /// Calls back when the stream that holds it is let go.
@@ -199,7 +196,8 @@ extension SyncEngine {
         try Self.checkSize(cols: cols, rows: rows)
         try Task.checkCancellation()
         guard readySeen, conn != nil else {
-            throw APIError(status: 0, code: .clientNotConnected, message: "Not connected: the terminal cannot open now.")
+            throw APIError(
+                status: 0, code: .clientNotConnected, message: "Not connected: the terminal cannot open now.")
         }
         let reqID = newLowercasedUUID()
         let connection = connID

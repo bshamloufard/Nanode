@@ -51,7 +51,8 @@ final class FocusGlass: UIView {
     private func draw() {
         guard bounds.height > 0 else { return }
         (blur.softness, veil.contents) = Strip.glass(
-            height: bounds.height, grey: Palette.glassGrey, density: Self.density) { [focus] y in
+            height: bounds.height, grey: Palette.glassGrey, density: Self.density
+        ) { [focus] y in
             let soft = max(focus.from - y, y - focus.to).ramp(0, 28)
             return (soft, soft)
         }

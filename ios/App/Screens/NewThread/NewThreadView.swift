@@ -149,11 +149,12 @@ struct NewThreadView: View {
             if state.connection == .connecting {
                 do { try await Task.sleep(for: Self.patience) } catch { return }
             }
-            trouble = switch state.connection {
-            case .live: nil
-            case .connecting: "Connecting…"
-            case .offline: "Offline"
-            }
+            trouble =
+                switch state.connection {
+                case .live: nil
+                case .connecting: "Connecting…"
+                case .offline: "Offline"
+                }
         }
     }
 
@@ -182,9 +183,13 @@ struct NewThreadView: View {
             }
             .buttonStyle(.press())
         } else {
-            Button { choosing = .repo } label: { repoLabel }
-                .buttonStyle(.press())
-                .accessibilityLabel("Repository: \(repo?.fullName ?? "none")")
+            Button {
+                choosing = .repo
+            } label: {
+                repoLabel
+            }
+            .buttonStyle(.press())
+            .accessibilityLabel("Repository: \(repo?.fullName ?? "none")")
         }
     }
 
@@ -216,10 +221,14 @@ struct NewThreadView: View {
                 .padding(.horizontal, Layout.rowPadding)
                 .frame(minHeight: Layout.choiceRow)
             ForEach(Array(state.recent.enumerated()), id: \.element.id) { index, row in
-                Button { selectThread(row.id) } label: { RecentRow(row: row) }
-                    .buttonStyle(.row())
-                    .accessibilityLabel(row.accessibilityText)
-                    .riseOnAppear(delay: Self.landing(index))
+                Button {
+                    selectThread(row.id)
+                } label: {
+                    RecentRow(row: row)
+                }
+                .buttonStyle(.row())
+                .accessibilityLabel(row.accessibilityText)
+                .riseOnAppear(delay: Self.landing(index))
             }
         }
     }

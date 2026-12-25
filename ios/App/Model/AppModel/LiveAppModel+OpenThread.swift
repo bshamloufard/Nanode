@@ -114,7 +114,8 @@ extension LiveAppModel {
 
     func markRead() {
         guard foreground, let current = open, let seq = current.timeline.highSeq,
-              let engine = signedIn?.engine else { return }
+            let engine = signedIn?.engine
+        else { return }
         Task { await engine.markRead(threadID: current.id, seq: seq) }
     }
 
@@ -142,8 +143,10 @@ extension LiveAppModel {
                 }
                 return .success(.directory(entries: entries, truncated: listing.truncated))
             case .file(let file):
-                return .success(.file(path: file.path, size: Formats.bytes(file.bytes), text: file.text,
-                                      truncated: file.truncated))
+                return .success(
+                    .file(
+                        path: file.path, size: Formats.bytes(file.bytes), text: file.text,
+                        truncated: file.truncated))
             }
         } catch {
             return .failure(workspaceProblem(error))
@@ -166,7 +169,8 @@ extension LiveAppModel {
     /// or an empty diff shows nothing.
     func loadChanges(after turnEndID: String) {
         guard let current = open, current.changes[turnEndID] == nil,
-              listed(current.id)?.state == .active else { return }
+            listed(current.id)?.state == .active
+        else { return }
         open?.changes[turnEndID] = []
         let threadID = current.id
         Task {

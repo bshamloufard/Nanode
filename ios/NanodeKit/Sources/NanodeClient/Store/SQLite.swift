@@ -12,9 +12,9 @@ final class SQLiteDatabase {
     init(path: String) throws {
         var flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         #if os(iOS)
-            // Complete until first user authentication: readable for a
-            // reconnect in the background, not before the first unlock.
-            flags |= SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION
+        // Complete until first user authentication: readable for a
+        // reconnect in the background, not before the first unlock.
+        flags |= SQLITE_OPEN_FILEPROTECTION_COMPLETEUNTILFIRSTUSERAUTHENTICATION
         #endif
         var db: OpaquePointer?
         let rc = sqlite3_open_v2(path, &db, flags, nil)

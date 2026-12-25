@@ -13,7 +13,8 @@ struct SecurityPage: View {
         SettingsPageScroll(title: "Password and security") { _ in
             SettingsSection(
                 title: "Sign-in",
-                footer: "Model keys, plan sign-ins and secrets are stored encrypted on your server. Keys and ChatGPT sign-ins never enter a machine; secrets are given to the agent, which can read them."
+                footer:
+                    "Model keys, plan sign-ins and secrets are stored encrypted on your server. Keys and ChatGPT sign-ins never enter a machine; secrets are given to the agent, which can read them."
             ) {
                 SettingsValueRow(label: "Email", value: email)
                 SettingsValueRow(label: "Server", value: server, mono: true)
@@ -76,6 +77,10 @@ private struct ChangePasswordSheet: View {
     }
 
     private func submit() {
-        sending.send { await change(old, new) } taken: { leave() }
+        sending.send {
+            await change(old, new)
+        } taken: {
+            leave()
+        }
     }
 }

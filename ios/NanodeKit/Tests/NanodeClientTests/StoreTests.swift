@@ -65,7 +65,8 @@ func th(_ tid: UUIDString, rev: Int64, lastSeq: Int64 = 0, title: String = "t") 
         #expect(try store.events(tid, before: 6, limit: 2).map(\.seq) == [4, 5])
         // A thread holding nothing takes a page that ends at its position.
         let other = UUIDString.random()
-        #expect(try store.prepend(threadID: other, events: [ev(other, 9), ev(other, 10)], positionIfEmpty: 11) == false)
+        #expect(
+            try store.prepend(threadID: other, events: [ev(other, 9), ev(other, 10)], positionIfEmpty: 11) == false)
         #expect(try store.prepend(threadID: other, events: [ev(other, 9), ev(other, 10)], positionIfEmpty: 10) == true)
         let row = try #require(try store.thread(other))
         #expect(row.lowSeq == 9)
@@ -155,7 +156,8 @@ func th(_ tid: UUIDString, rev: Int64, lastSeq: Int64 = 0, title: String = "t") 
         for id in ["a", "b"] {
             try store.insertOutbox(
                 OutboxRow(
-                    clientMsgID: id, threadID: tid, kind: .message(NewMessage(clientMsgID: id, text: id)), createdAt: t0))
+                    clientMsgID: id, threadID: tid, kind: .message(NewMessage(clientMsgID: id, text: id)), createdAt: t0
+                ))
         }
         try store.execForTests("UPDATE outbox SET body = 'not json' WHERE client_msg_id = 'a'")
         #expect(try store.outboxRows().map(\.clientMsgID) == ["b"])
@@ -168,7 +170,8 @@ func th(_ tid: UUIDString, rev: Int64, lastSeq: Int64 = 0, title: String = "t") 
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("nanode-version-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let config = ServerConfig(
-            nanodeURL: URL(string: "http://nanode.test")!, supabaseURL: URL(string: "http://s.test")!, publishableKey: "k")
+            nanodeURL: URL(string: "http://nanode.test")!, supabaseURL: URL(string: "http://s.test")!,
+            publishableKey: "k")
         let user = UUIDString.random()
         let store = try Store.open(config: config, userID: user, root: root)
         try store.apply(event: ev(tid, 1), lastApplied: 1)
@@ -183,7 +186,8 @@ func th(_ tid: UUIDString, rev: Int64, lastSeq: Int64 = 0, title: String = "t") 
     @Test func outboxRowsUpdateTogetherOrNotAtAll() throws {
         let store = try Store()
         let rows = ["a", "b"].map {
-            OutboxRow(clientMsgID: $0, threadID: tid, kind: .message(NewMessage(clientMsgID: $0, text: $0)), createdAt: t0)
+            OutboxRow(
+                clientMsgID: $0, threadID: tid, kind: .message(NewMessage(clientMsgID: $0, text: $0)), createdAt: t0)
         }
         for row in rows { try store.insertOutbox(row) }
         let other = UUIDString.random()
@@ -204,8 +208,11 @@ func th(_ tid: UUIDString, rev: Int64, lastSeq: Int64 = 0, title: String = "t") 
         let store = try Store()
         try store.apply(
             events: [
-                ev(tid, 1, "item.started", ["item": ["id": "it_1", "kind": "agent_message", "title": "M", "text": ""]]),
-                ev(tid, 2, "item.completed", ["item": ["id": "it_1", "kind": "agent_message", "title": "M", "text": "x"]]),
+                ev(
+                    tid, 1, "item.started", ["item": ["id": "it_1", "kind": "agent_message", "title": "M", "text": ""]]),
+                ev(
+                    tid, 2, "item.completed",
+                    ["item": ["id": "it_1", "kind": "agent_message", "title": "M", "text": "x"]]),
             ], threadID: tid)
         #expect(try store.completedItemIDs(tid) == ["it_1"])
     }
@@ -232,7 +239,9 @@ func th(_ tid: UUIDString, rev: Int64, lastSeq: Int64 = 0, title: String = "t") 
         _ = try Store.open(config: config, userID: other, root: root)
         try Store.removeOtherStores(keeping: config, userID: user, root: root)
         #expect(FileManager.default.fileExists(atPath: url.path))
-        #expect(!FileManager.default.fileExists(atPath: url.deletingLastPathComponent().appendingPathComponent("\(other).sqlite").path))
+        #expect(
+            !FileManager.default.fileExists(
+                atPath: url.deletingLastPathComponent().appendingPathComponent("\(other).sqlite").path))
 
         try store.wipe()
         #expect(!FileManager.default.fileExists(atPath: url.path))
@@ -241,8 +250,12 @@ func th(_ tid: UUIDString, rev: Int64, lastSeq: Int64 = 0, title: String = "t") 
     }
 
     @Test func theCacheKeyIsStable() {
-        let a = ServerConfig(nanodeURL: URL(string: "https://API.nanode.example/")!, supabaseURL: URL(string: "https://s")!, publishableKey: "k")
-        let b = ServerConfig(nanodeURL: URL(string: "https://api.nanode.example")!, supabaseURL: URL(string: "https://t")!, publishableKey: "j")
+        let a = ServerConfig(
+            nanodeURL: URL(string: "https://API.nanode.example/")!, supabaseURL: URL(string: "https://s")!,
+            publishableKey: "k")
+        let b = ServerConfig(
+            nanodeURL: URL(string: "https://api.nanode.example")!, supabaseURL: URL(string: "https://t")!,
+            publishableKey: "j")
         #expect(a.cacheKey == b.cacheKey)
         #expect(a.cacheKey.count == 32)
         #expect(a.socketURL(deviceID: "d")?.absoluteString == "wss://API.nanode.example/v1/ws?device_id=d")

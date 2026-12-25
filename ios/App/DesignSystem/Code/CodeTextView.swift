@@ -24,9 +24,10 @@ final class CodeTextView: UITextView {
         alwaysBounceVertical = true
         tintColor = UIColor(Palette.text)
         textDragInteraction?.isEnabled = false
-        rows.tints = Dictionary(uniqueKeysWithValues: [CodeTone.added, .removed, .hunk].compactMap { tone in
-            tone.background.map { (tone, UIColor($0).cgColor) }
-        })
+        rows.tints = Dictionary(
+            uniqueKeysWithValues: [CodeTone.added, .removed, .hunk].compactMap { tone in
+                tone.background.map { (tone, UIColor($0).cgColor) }
+            })
     }
 
     @available(*, unavailable)
@@ -99,7 +100,8 @@ final class CodeTextView: UITextView {
         if kept > 0 {
             let start = document.lineStarts[kept]
             textStorage.replaceCharacters(
-                in: NSRange(location: start, length: textStorage.length - start), with: metrics.attributed(document, from: kept))
+                in: NSRange(location: start, length: textStorage.length - start),
+                with: metrics.attributed(document, from: kept))
             // An empty last line has the height of what would be typed there,
             // which setting all of the text takes from its end.
             typingAttributes = textStorage.attributes(at: textStorage.length - 1, effectiveRange: nil)
@@ -114,7 +116,8 @@ final class CodeTextView: UITextView {
     func visibleLineNumbers(_ document: CodeDocument) -> [(number: Int, top: CGFloat)] {
         guard textStorage.length > 0 else { return [] }
         let origin = CGPoint(x: textContainerInset.left, y: textContainerInset.top)
-        let visible = CGRect(x: 0, y: contentOffset.y - origin.y, width: textContainer.size.width, height: bounds.height)
+        let visible = CGRect(
+            x: 0, y: contentOffset.y - origin.y, width: textContainer.size.width, height: bounds.height)
         let glyphs = rows.glyphRange(forBoundingRect: visible, in: textContainer)
         let string = textStorage.string as NSString
         var out: [(Int, CGFloat)] = []
@@ -139,8 +142,10 @@ final class CodeTextView: UITextView {
     /// What is off the screen may not be laid out yet, and is only said to
     /// be over it or under it.
     func tops(ofLines lines: [Int], in document: CodeDocument) -> [CGFloat] {
-        let visible = CGRect(x: 0, y: contentOffset.y - textContainerInset.top, width: textContainer.size.width, height: bounds.height)
-        let shown = rows.characterRange(forGlyphRange: rows.glyphRange(forBoundingRect: visible, in: textContainer), actualGlyphRange: nil)
+        let visible = CGRect(
+            x: 0, y: contentOffset.y - textContainerInset.top, width: textContainer.size.width, height: bounds.height)
+        let shown = rows.characterRange(
+            forGlyphRange: rows.glyphRange(forBoundingRect: visible, in: textContainer), actualGlyphRange: nil)
         return lines.map { line in
             let start = document.lineStarts[line]
             guard shown.contains(start) else { return start < shown.location ? -.infinity : .infinity }

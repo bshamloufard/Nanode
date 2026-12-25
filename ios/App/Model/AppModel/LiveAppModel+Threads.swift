@@ -10,7 +10,7 @@ extension LiveAppModel {
         restoreThread = nil
         if open?.id == threadID { return }
         let previous = open?.id
-        open = OpenThread(id: threadID)
+        open = ThreadOnScreen(id: threadID)
         sidebar.selectedID = id
         defaults.set(id, forKey: Keys.lastThread)
         redrawThread()
@@ -41,14 +41,15 @@ extension LiveAppModel {
         let id = UUIDString.random()
         let ref = repo.map { choice in
             let base = branch?.trimmingCharacters(in: .whitespaces)
-            return RepoRef(owner: choice.owner, name: choice.name,
-                           baseBranch: (base?.isEmpty ?? true) || base == choice.defaultBranch ? nil : base)
+            return RepoRef(
+                owner: choice.owner, name: choice.name,
+                baseBranch: (base?.isEmpty ?? true) || base == choice.defaultBranch ? nil : base)
         }
         restoreThread = nil
         push.requestPermissionIfNeeded()
         activity.began(id, title: text)
         let previous = open?.id
-        open = OpenThread(id: id)
+        open = ThreadOnScreen(id: id)
         sidebar.selectedID = id.rawValue
         defaults.set(id.rawValue, forKey: Keys.lastThread)
         redrawThread()

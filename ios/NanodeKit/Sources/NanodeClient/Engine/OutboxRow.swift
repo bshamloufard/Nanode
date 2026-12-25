@@ -1,7 +1,6 @@
 import Foundation
 import NanodeProto
 
-
 /// A message or a new thread written by the user and not yet acknowledged
 /// by the control plane. Written when the user taps send; removed on `ack`
 /// (or 202, or 200/201 for a thread); sent again with the same id after any

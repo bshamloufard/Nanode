@@ -39,10 +39,11 @@ final class SidebarView: UIView {
         addSubview(strip)
 
         addSubview(tools)
-        tools.account.addAction(UIAction { [weak self] _ in
-            self?.endEditing(true)
-            self?.onSettings?()
-        }, for: .touchUpInside)
+        tools.account.addAction(
+            UIAction { [weak self] _ in
+                self?.endEditing(true)
+                self?.onSettings?()
+            }, for: .touchUpInside)
         tools.create.addAction(UIAction { [weak self] _ in self?.goHome() }, for: .touchUpInside)
         tools.search.addTarget(self, action: #selector(searchChanged), for: .editingChanged)
         tools.search.addAction(UIAction { [weak self] _ in self?.onSearch?() }, for: .editingDidBegin)
@@ -55,7 +56,7 @@ final class SidebarView: UIView {
             tools.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Layout.edge),
             tools.heightAnchor.constraint(equalToConstant: Layout.barButton),
             tools.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -Self.toolsBottom),
-            bottom
+            bottom,
         ])
     }
 
@@ -95,7 +96,7 @@ final class SidebarView: UIView {
             },
             UIAction(title: "Delete…", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
                 self?.confirmDelete?(row)
-            }
+            },
         ])
     }
 
@@ -121,7 +122,8 @@ final class SidebarView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        strip.frame = CGRect(x: bounds.width - SidebarList.margin, y: 0, width: SidebarList.margin, height: bounds.height)
+        strip.frame = CGRect(
+            x: bounds.width - SidebarList.margin, y: 0, width: SidebarList.margin, height: bounds.height)
         // The search field spans the row. The list ends above it, so neither
         // text nor an invisible thread hit target sits behind a glass control.
         let height = max(0, tools.frame.minY)

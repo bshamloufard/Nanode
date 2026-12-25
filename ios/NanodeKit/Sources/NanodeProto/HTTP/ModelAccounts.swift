@@ -66,8 +66,10 @@ public struct Plan: Codable, Hashable, Sendable {
     public var status: PlanStatus
     public var resetsAt: Timestamp?
 
-    public init(kind: ModelAccountKind, label: String? = nil, name: String? = nil, connectedAt: Timestamp,
-                status: PlanStatus = .ok, resetsAt: Timestamp? = nil) {
+    public init(
+        kind: ModelAccountKind, label: String? = nil, name: String? = nil, connectedAt: Timestamp,
+        status: PlanStatus = .ok, resetsAt: Timestamp? = nil
+    ) {
         self.kind = kind
         self.label = label
         self.name = name
@@ -116,8 +118,10 @@ public struct ProviderAccount: Codable, Hashable, Sendable {
     /// The user's own key, used when the plan is used up or absent.
     public var key: APIKey?
 
-    public init(provider: ModelProvider, name: String, methods: [ModelAccountKind], plan: Plan? = nil,
-                key: APIKey? = nil) {
+    public init(
+        provider: ModelProvider, name: String, methods: [ModelAccountKind], plan: Plan? = nil,
+        key: APIKey? = nil
+    ) {
         self.provider = provider
         self.name = name
         self.methods = methods

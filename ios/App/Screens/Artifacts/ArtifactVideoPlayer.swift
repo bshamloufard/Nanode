@@ -43,7 +43,9 @@ struct ArtifactVideoPlayer: UIViewControllerRepresentable {
 
         /// Shows what the viewer is now, and again whenever it changes.
         private func follow() {
-            let next = withObservationTracking { read() } onChange: { [weak self] in
+            let next = withObservationTracking {
+                read()
+            } onChange: { [weak self] in
                 Task { @MainActor in self?.follow() }
             }
             if next != state || (next != nil && player == nil) { show(next) }
@@ -125,7 +127,8 @@ struct ArtifactVideoPlayer: UIViewControllerRepresentable {
             case .ready(let content):
                 message.hide()
                 guard case .video(let file) = content,
-                      (player.player?.currentItem?.asset as? AVURLAsset)?.url != file else { return }
+                    (player.player?.currentItem?.asset as? AVURLAsset)?.url != file
+                else { return }
                 player.player?.replaceCurrentItem(with: AVPlayerItem(url: file))
                 player.player?.play()
             }

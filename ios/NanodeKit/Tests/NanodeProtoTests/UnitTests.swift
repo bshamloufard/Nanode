@@ -76,7 +76,8 @@ struct TextTests {
         #expect(text.utf8.count <= WireText.toolOutputCapBytes)
         #expect(text.hasPrefix("日"))
         #expect(text.hasSuffix("xxxxxxxxxx"))
-        #expect(WireText.prefix(text, bytes: WireText.toolOutputHeadBytes).utf8.count == WireText.toolOutputHeadBytes - 2)
+        #expect(
+            WireText.prefix(text, bytes: WireText.toolOutputHeadBytes).utf8.count == WireText.toolOutputHeadBytes - 2)
     }
 }
 
@@ -100,10 +101,14 @@ struct TimeTests {
     @Test func anyOffsetReadsAsUTC() throws {
         let t = try NanodeJSON.decode(T.self, from: json(#"{"at": "2026-12-03T03:02:03.5+02:00"}"#))
         #expect(String(decoding: try NanodeJSON.encode(t), as: UTF8.self) == #"{"at":"2026-12-03T01:02:03.500Z"}"#)
-        #expect(throws: (any Error).self) { try NanodeJSON.decode(T.self, from: json(#"{"at": "2026-12-03 01:02:03"}"#)) }
+        #expect(throws: (any Error).self) {
+            try NanodeJSON.decode(T.self, from: json(#"{"at": "2026-12-03 01:02:03"}"#))
+        }
         #expect(Timestamp(rfc3339: "2026-12-03T01:02:03-00:30")?.rfc3339 == "2026-12-03T01:32:03.000Z")
         #expect(Timestamp(rfc3339: "2026-12-03t01:02:03z") != nil)
-        for bad in ["2026-13-03T01:02:03Z", "2026-02-30T01:02:03Z", "2026-12-03T24:00:00Z", "2026-12-03T01:02:03.Z", "x"] {
+        for bad in [
+            "2026-13-03T01:02:03Z", "2026-02-30T01:02:03Z", "2026-12-03T24:00:00Z", "2026-12-03T01:02:03.Z", "x",
+        ] {
             #expect(Timestamp(rfc3339: bad) == nil, "\(bad)")
         }
     }
@@ -142,6 +147,11 @@ struct CommonTests {
         #expect(ThreadState.failed.summary == .cold)
     }
 
+    @Test func aThreadIsAsleepWhileItsMachineIsPausedOrGone() {
+        #expect(ThreadState.known.filter(\.isAsleep) == [.cold, .warm, .archiving])
+        #expect(ThreadState.known.filter(\.isAsleepOrPausing) == [.cold, .pausing, .warm, .archiving])
+    }
+
     @Test func switchOverAnOpenEnum() {
         func label(_ s: ThreadState) -> String {
             switch s {
@@ -173,7 +183,9 @@ struct CommonTests {
         #expect(UUIDString(bad) == nil)
         #expect(throws: (any Error).self) { try NanodeJSON.decode(UUIDString.self, from: json(#""nope""#)) }
         let decoded = try NanodeJSON.decode(UUIDString.self, from: json(#""0193A6C2-7B1E-7C3A-9F00-5B1D2C3E4F01""#))
-        #expect(String(decoding: try NanodeJSON.encode(decoded), as: UTF8.self) == #""0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01""#)
+        #expect(
+            String(decoding: try NanodeJSON.encode(decoded), as: UTF8.self)
+                == #""0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01""#)
         let fresh = UUIDString.random()
         #expect(fresh.rawValue == fresh.rawValue.lowercased())
         let made = newLowercasedUUID()
@@ -215,7 +227,14 @@ struct CommonTests {
 
     @Test func secretsAreRedactedWhenPrinted() throws {
         let op = ClientMessage.auth(Auth(token: "nanode-dummy-access-token"))
-        for printed in ["\(op)", String(reflecting: op), { var s = ""; dump(op, to: &s); return s }()] {
+        for printed in [
+            "\(op)", String(reflecting: op),
+            {
+                var s = ""
+                dump(op, to: &s)
+                return s
+            }(),
+        ] {
             #expect(!printed.contains("nanode-dummy-access-token"), "\(printed)")
         }
         #expect("\(op)".contains("[redacted]"))
@@ -257,7 +276,8 @@ struct EventTests {
         let typed = try event.parse()
         guard case .unknown(let type, _) = typed else { Issue.record("not unknown"); return }
         #expect(type == "plan.updated")
-        let rebuilt = try Event(threadID: event.threadID, seq: event.seq, ts: event.ts, turnID: event.turnID, body: typed)
+        let rebuilt = try Event(
+            threadID: event.threadID, seq: event.seq, ts: event.ts, turnID: event.turnID, body: typed)
         #expect(try JSONValue(encoding: rebuilt) == raw)
     }
 
@@ -369,7 +389,8 @@ struct MessageTests {
     }
 
     @Test func unknownFieldsAreIgnored() throws {
-        let text = #"{"op": "ack", "client_msg_id": "m1", "seq": 4, "future": [1, 2], "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01"}"#
+        let text =
+            #"{"op": "ack", "client_msg_id": "m1", "seq": 4, "future": [1, 2], "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01"}"#
         let msg = try ServerMessage(jsonString: text)
         guard case .ack(let ack) = msg else { Issue.record("not an ack"); return }
         #expect(ack.seq == 4)
@@ -381,13 +402,17 @@ struct MessageTests {
     }
 
     @Test func missingTagIsAnError() {
-        #expect(throws: (any Error).self) { try NanodeJSON.decode(ClientMessage.self, from: json(#"{"thread_id": "x"}"#)) }
+        #expect(throws: (any Error).self) {
+            try NanodeJSON.decode(ClientMessage.self, from: json(#"{"thread_id": "x"}"#))
+        }
         #expect(throws: (any Error).self) { try NanodeJSON.decode(ClientMessage.self, from: json(#"{"op": 3}"#)) }
         #expect(throws: (any Error).self) { try ServerMessage(jsonString: #"{"seq": 1}"#) }
     }
 
     @Test func aKnownOpWithAWrongPayloadIsAnError() {
-        #expect(throws: (any Error).self) { try NanodeJSON.decode(ClientMessage.self, from: json(#"{"op": "subscribe"}"#)) }
+        #expect(throws: (any Error).self) {
+            try NanodeJSON.decode(ClientMessage.self, from: json(#"{"op": "subscribe"}"#))
+        }
         #expect(throws: (any Error).self) { try ServerMessage(jsonString: #"{"op": "ack"}"#) }
     }
 
@@ -407,8 +432,10 @@ struct MessageTests {
         let limits = Limits(maxActiveThreads: 10)
         #expect(SettingsPatch(idleToWarmSecs: 60, maxActiveThreads: 10).checkRanges(limits: limits) == nil)
         for bad in [
-            SettingsPatch(idleToWarmSecs: 59), SettingsPatch(warmToColdSecs: 2_592_001), SettingsPatch(maxActiveThreads: 0),
-            SettingsPatch(maxActiveThreads: 11), SettingsPatch(maxTurnSecs: 299), SettingsPatch(monthlyBudgetUSDMicros: -1),
+            SettingsPatch(idleToWarmSecs: 59), SettingsPatch(warmToColdSecs: 2_592_001),
+            SettingsPatch(maxActiveThreads: 0),
+            SettingsPatch(maxActiveThreads: 11), SettingsPatch(maxTurnSecs: 299),
+            SettingsPatch(monthlyBudgetUSDMicros: -1),
         ] {
             #expect(bad.checkRanges(limits: limits) == .settingOutOfRange, "\(bad)")
         }

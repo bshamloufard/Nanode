@@ -40,9 +40,10 @@ struct LiveViewScreen: UIViewRepresentable {
         configuration.limitsNavigationsToAppBoundDomains = false
         // The page's own control bar (settings that change the host,
         // clipboard, disconnect) is hidden: the panel is the control bar.
-        configuration.userContentController.addUserScript(WKUserScript(
-            source: Self.hideControlsScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true,
-            in: .page))
+        configuration.userContentController.addUserScript(
+            WKUserScript(
+                source: Self.hideControlsScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true,
+                in: .page))
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.isOpaque = false
@@ -112,7 +113,8 @@ struct LiveViewScreen: UIViewRepresentable {
     /// The same page, compared without its fragment.
     static func isThePage(_ url: URL?, _ page: LiveViewPage) -> Bool {
         guard let url, var a = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              var b = URLComponents(url: page.url, resolvingAgainstBaseURL: false) else { return false }
+            var b = URLComponents(url: page.url, resolvingAgainstBaseURL: false)
+        else { return false }
         a.fragment = nil
         b.fragment = nil
         return a.url == b.url
@@ -142,12 +144,14 @@ struct LiveViewScreen: UIViewRepresentable {
             ["trigger": ["url-filter": "^" + ws], "action": ["type": "ignore-previous-rules"]],
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: rules),
-              let json = String(data: data, encoding: .utf8) else { return nil }
+            let json = String(data: data, encoding: .utf8)
+        else { return nil }
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("nanode-rules-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         guard (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil,
-              let store = WKContentRuleListStore(url: directory) else { return nil }
+            let store = WKContentRuleListStore(url: directory)
+        else { return nil }
         // The compiled list is mapped into memory; the directory goes at once.
         return try? await store.compileContentRuleList(forIdentifier: "live-view", encodedContentRuleList: json)
     }
@@ -162,7 +166,8 @@ struct LiveViewScreen: UIViewRepresentable {
             for id in retiredRuleListIDs { store.removeContentRuleList(forIdentifier: id) { _ in } }
         }
         let tmp = FileManager.default.temporaryDirectory
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: tmp.path)) ?? [] where name.hasPrefix("nanode-rules-") {
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: tmp.path)) ?? []
+        where name.hasPrefix("nanode-rules-") {
             try? FileManager.default.removeItem(at: tmp.appendingPathComponent(name))
         }
     }
@@ -178,8 +183,10 @@ struct LiveViewScreen: UIViewRepresentable {
         weak var webView: WKWebView?
         private var loaded = false
 
-        init(page: LiveViewPage, remote: LiveViewRemote, interactive: Bool,
-             onState: @escaping (LiveViewRemote.PageState) -> Void) {
+        init(
+            page: LiveViewPage, remote: LiveViewRemote, interactive: Bool,
+            onState: @escaping (LiveViewRemote.PageState) -> Void
+        ) {
             self.page = page
             self.remote = remote
             self.interactive = interactive
@@ -193,14 +200,18 @@ struct LiveViewScreen: UIViewRepresentable {
             webView.load(URLRequest(url: LiveViewScreen.address(of: page)))
         }
 
-        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy
+        {
             // The given page, in the main frame, once; nothing else.
             guard action.targetFrame?.isMainFrame == true, LiveViewScreen.isThePage(action.request.url, page),
-                  webView.url == nil || LiveViewScreen.isThePage(webView.url, page) else { return .cancel }
+                webView.url == nil || LiveViewScreen.isThePage(webView.url, page)
+            else { return .cancel }
             return .allow
         }
 
-        func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
+        func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async
+            -> WKNavigationResponsePolicy
+        {
             guard response.isForMainFrame else { return .allow }
             if let http = response.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 onState(.failed)
@@ -219,7 +230,9 @@ struct LiveViewScreen: UIViewRepresentable {
             onState(.failed)
         }
 
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+        func webView(
+            _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error
+        ) {
             onState(.failed)
         }
 
@@ -228,8 +241,10 @@ struct LiveViewScreen: UIViewRepresentable {
         }
 
         /// No windows, ever.
-        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
-                     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        func webView(
+            _ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
             nil
         }
 
@@ -241,8 +256,10 @@ struct LiveViewScreen: UIViewRepresentable {
         }
 
         /// No camera, microphone or other device access.
-        func webView(_ webView: WKWebView, decideMediaCapturePermissionsFor origin: WKSecurityOrigin,
-                     initiatedBy frame: WKFrameInfo, type: WKMediaCaptureType) async -> WKPermissionDecision {
+        func webView(
+            _ webView: WKWebView, decideMediaCapturePermissionsFor origin: WKSecurityOrigin,
+            initiatedBy frame: WKFrameInfo, type: WKMediaCaptureType
+        ) async -> WKPermissionDecision {
             .deny
         }
     }

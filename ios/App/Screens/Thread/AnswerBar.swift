@@ -60,7 +60,9 @@ struct AnswerBar<Composer: View>: View {
 
     private func answer(_ word: String, approve: Bool) -> some View {
         Button {
-            guard let answers, let asked, asked.id == answers.approvalID, asked.since.duration(to: .now) >= Self.takesTapsAfter else { return }
+            guard let answers, let asked, asked.id == answers.approvalID,
+                asked.since.duration(to: .now) >= Self.takesTapsAfter
+            else { return }
             answers.decide(approve)
         } label: {
             Text(word)
@@ -73,9 +75,10 @@ struct AnswerBar<Composer: View>: View {
                 .contentShape(.capsule)
         }
         .buttonStyle(.press())
-        .transition(.asymmetric(
-            insertion: .focus.animation(Self.words),
-            removal: .focus.animation(Motion.swapOut)))
+        .transition(
+            .asymmetric(
+                insertion: .focus.animation(Self.words),
+                removal: .focus.animation(Motion.swapOut)))
     }
 }
 
@@ -101,24 +104,15 @@ private struct AnswerLayout: SwiftUI.Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let half = (bounds.width - Self.gap) / 2
         subviews[0].place(
-            at: bounds.origin, proposal: ProposedViewSize(width: bounds.width + (half - bounds.width) * open, height: bounds.height))
+            at: bounds.origin,
+            proposal: ProposedViewSize(width: bounds.width + (half - bounds.width) * open, height: bounds.height))
         // Out of the middle of the round button, in the bar's last line.
         let inset = Layout.barInset + (Layout.tapTarget - Self.round) / 2
-        let width = Self.round + (half - Self.round) * open, height = Self.round + (Layout.barHeight - Self.round) * open
+        let width = Self.round + (half - Self.round) * open,
+            height = Self.round + (Layout.barHeight - Self.round) * open
         subviews[1].place(
-            at: CGPoint(x: bounds.maxX - inset * (1 - open), y: bounds.maxY - inset * (1 - open)), anchor: .bottomTrailing,
+            at: CGPoint(x: bounds.maxX - inset * (1 - open), y: bounds.maxY - inset * (1 - open)),
+            anchor: .bottomTrailing,
             proposal: ProposedViewSize(width: width, height: height))
     }
-}
-
-/// Whether something stands where the composer does.
-enum ComposerCover {
-    case none
-    /// Its words are back, and it takes no taps yet.
-    case going
-    case whole
-}
-
-extension EnvironmentValues {
-    @Entry var composerCover = ComposerCover.none
 }

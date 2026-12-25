@@ -102,12 +102,17 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
         h.clock.advance(by: .seconds(1))
         let result = await opening.result
         #expect((try? result.get()) == nil)
-        if case .failure(let e as APIError) = result { #expect(e.code == .unavailable) } else { Issue.record("not unavailable") }
+        if case .failure(let e as APIError) = result {
+            #expect(e.code == .unavailable)
+        } else {
+            Issue.record("not unavailable")
+        }
         #expect(h.server.sent("term.open").count == 1)
         // The server's answer after all: detached, not held.
         let open = try #require(h.server.state.withLock { $0.termOpens.first })
         h.server.current?.push(
-            .termAttached(TermAttached(reqID: open.reqID, threadID: tid, terminalID: "u1", channel: 1, cols: 80, rows: 24)))
+            .termAttached(
+                TermAttached(reqID: open.reqID, threadID: tid, terminalID: "u1", channel: 1, cols: 80, rows: 24)))
         try await eventually("let go") { h.server.sent("term.detach").count == 1 }
         await engine.stop()
     }
@@ -139,12 +144,19 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
         let (h, engine, _, tid) = try await live()
         let handle = try await engine.openTerminal(threadID: tid, terminalID: "agent", cols: 80, rows: 24)
         for (cols, rows) in [(1, 24), (501, 24), (80, 0), (80, 201)] {
-            await #expect(throws: APIError.self) { try await engine.resizeTerminal(channel: handle.channel, cols: cols, rows: rows) }
+            await #expect(throws: APIError.self) {
+                try await engine.resizeTerminal(channel: handle.channel, cols: cols, rows: rows)
+            }
         }
-        await #expect(throws: APIError.self) { try await engine.openTerminal(threadID: tid, terminalID: nil, cols: 600, rows: 24) }
+        await #expect(throws: APIError.self) {
+            try await engine.openTerminal(threadID: tid, terminalID: nil, cols: 600, rows: 24)
+        }
         try await engine.resizeTerminal(channel: handle.channel, cols: 2, rows: 200)
         try await engine.resizeTerminal(channel: handle.channel, cols: 500, rows: 1)
-        #expect(h.server.trace.filter { $0.hasPrefix("ws> term.resize") } == ["ws> term.resize 1 2x200", "ws> term.resize 1 500x1"])
+        #expect(
+            h.server.trace.filter { $0.hasPrefix("ws> term.resize") } == [
+                "ws> term.resize 1 2x200", "ws> term.resize 1 500x1",
+            ])
         #expect(h.server.sent("term.open").count == 1)
         await engine.stop()
     }
@@ -241,9 +253,12 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
         let (h, engine, updates, tid) = try await live()
         await engine.open(tid)
         try await eventually("caught up") { await engine.snapshot(threadID: tid)?.phase == .live }
-        h.server.append(tid, "terminal.opened", ["terminal_id": "u1", "title": "u1", "owner": "user", "cols": 80, "rows": 24])
+        h.server.append(
+            tid, "terminal.opened", ["terminal_id": "u1", "title": "u1", "owner": "user", "cols": 80, "rows": 24])
         try await eventually("opened") {
-            updates.all.contains { if case .live(tid, let t, _, _) = $0 { t.map(\.terminalID) == ["u1"] } else { false } }
+            updates.all.contains {
+                if case .live(tid, let t, _, _) = $0 { t.map(\.terminalID) == ["u1"] } else { false }
+            }
         }
         h.server.append(tid, "terminal.closed", ["terminal_id": "u1", "exit_code": 0])
         try await eventually("closed") {
@@ -290,7 +305,8 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
         // A fresh list brings what only the machine knows, and keeps the item.
         h.server.update { $0.tasks[tid]![1].outputBytes = 106 }
         let fresh = try await engine.refreshTasks(tid)
-        #expect(fresh.map(\.id) == ["early", "dev"] && fresh[1].info.outputBytes == 106 && fresh[1].itemID == "toolu_dev")
+        #expect(
+            fresh.map(\.id) == ["early", "dev"] && fresh[1].info.outputBytes == 106 && fresh[1].itemID == "toolu_dev")
         try await eventually("sent") { self.lastTasks(updates, tid) == fresh }
 
         // Stopped by the user: the answer at once, then the event's facts.
@@ -383,7 +399,8 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
         #expect(done.withLock { $0 } is CancellationError)
         let open = try #require(h.server.state.withLock { $0.termOpens.first })
         h.server.current?.push(
-            .termAttached(TermAttached(reqID: open.reqID, threadID: tid, terminalID: "u1", channel: 1, cols: 80, rows: 24)))
+            .termAttached(
+                TermAttached(reqID: open.reqID, threadID: tid, terminalID: "u1", channel: 1, cols: 80, rows: 24)))
         try await eventually("let go") { h.server.sent("term.detach").count == 1 }
         await engine.stop()
     }

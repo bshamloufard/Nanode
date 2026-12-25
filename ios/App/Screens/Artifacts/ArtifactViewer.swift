@@ -43,8 +43,9 @@ struct ArtifactViewer: View {
         case .loading:
             EmptyState(mark: .progress, title: "", detail: "Downloading…")
         case .expired:
-            EmptyState(mark: .symbol("clock.badge.xmark"), title: "Expired",
-                       detail: "Stored files are kept for 30 days. This one is gone.")
+            EmptyState(
+                mark: .symbol("clock.badge.xmark"), title: "Expired",
+                detail: "Stored files are kept for 30 days. This one is gone.")
         case .failed(let text):
             EmptyState(mark: .symbol("exclamationmark.triangle"), title: "Couldn't open it", detail: text)
         case .ready(let content):
@@ -55,10 +56,15 @@ struct ArtifactViewer: View {
             case .text(let text, let diff, let truncated):
                 ArtifactText(name: state.title, text: text, diff: diff, truncated: truncated)
             case .pdf(let file):
-                PDFKitView(file: file, link: { url in
-                    // A link in the PDF shows its URL first; only http(s) is offered.
-                    if let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" { pendingLink = url.absoluteString }
-                })
+                PDFKitView(
+                    file: file,
+                    link: { url in
+                        // A link in the PDF shows its URL first; only http(s) is offered.
+                        if let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
+                            pendingLink = url.absoluteString
+                        }
+                    }
+                )
                 .ignoresSafeArea(edges: .bottom)
             case .file(let file, let name, let bytes): ArtifactFile(file: file, name: name, bytes: bytes)
             }
@@ -95,7 +101,8 @@ private struct ZoomableImage: UIViewRepresentable {
             image.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
         ])
         context.coordinator.image = image
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap(_:)))
+        let doubleTap = UITapGestureRecognizer(
+            target: context.coordinator, action: #selector(Coordinator.doubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         scroll.addGestureRecognizer(doubleTap)
         return scroll
@@ -106,13 +113,17 @@ private struct ZoomableImage: UIViewRepresentable {
     /// Decoded at most 4096 pixels on its longer side, without reading the
     /// whole full-size bitmap into memory.
     static func downsampled(_ file: URL) -> UIImage? {
-        guard let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                  kCGImageSourceCreateThumbnailFromImageAlways: true,
-                  kCGImageSourceCreateThumbnailWithTransform: true,
-                  kCGImageSourceShouldCacheImmediately: true,
-                  kCGImageSourceThumbnailMaxPixelSize: 4096,
-              ] as CFDictionary) else { return nil }
+        guard
+            let source = CGImageSourceCreateWithURL(file as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+            let image = CGImageSourceCreateThumbnailAtIndex(
+                source, 0,
+                [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 4096,
+                ] as CFDictionary)
+        else { return nil }
         return UIImage(cgImage: image)
     }
 
@@ -128,8 +139,10 @@ private struct ZoomableImage: UIViewRepresentable {
             } else {
                 let point = gesture.location(in: image)
                 let size = CGSize(width: scroll.bounds.width / 3, height: scroll.bounds.height / 3)
-                scroll.zoom(to: CGRect(origin: CGPoint(x: point.x - size.width / 2, y: point.y - size.height / 2),
-                                       size: size), animated: true)
+                scroll.zoom(
+                    to: CGRect(
+                        origin: CGPoint(x: point.x - size.width / 2, y: point.y - size.height / 2),
+                        size: size), animated: true)
             }
         }
     }
@@ -210,7 +223,8 @@ private struct ArtifactFile: View {
     var body: some View {
         EmptyState(
             mark: .symbol("doc.zipper"), title: name,
-            detail: "\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)). Nanode doesn't open files like this one. Save it to Files to look at it elsewhere."
+            detail:
+                "\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)). Nanode doesn't open files like this one. Save it to Files to look at it elsewhere."
         ) {
             Button(saved ? "Saved" : "Save to Files") { exporting = true }
                 .buttonStyle(.action(.primary, size: .large))

@@ -31,7 +31,7 @@ final class LiveAppModel: AppModel {
     @ObservationIgnored var updatesTask: Task<Void, Never>?
     @ObservationIgnored var threads: [NanodeThread] = []
     @ObservationIgnored var connection: ConnectionStatus = .connecting
-    @ObservationIgnored var open: OpenThread?
+    @ObservationIgnored var open: ThreadOnScreen?
     /// What of the thread list `thread` was last drawn from.
     @ObservationIgnored var drawnFrom: ThreadsNearby?
     /// Threads known, from their own log on this device, to have an
@@ -84,12 +84,15 @@ final class LiveAppModel: AppModel {
         email = lastEmail ?? ""
         // Open on what is stored: a device that was signed in shows its
         // threads at once and corrects itself if the session is gone.
-        session = defaults.bool(forKey: Keys.signedIn) && server.isComplete
+        session =
+            defaults.bool(forKey: Keys.signedIn) && server.isComplete
             ? .signedIn : .signedOut(SignInState(server: server, lastEmail: lastEmail))
-        sidebar = SidebarState(rows: [], selectedID: nil, accountName: lastEmail ?? "", spendText: "",
-                               budgetFraction: nil, connection: .connecting)
-        newThread = NewThreadState(repos: [], models: [], defaultModelID: nil, recent: [],
-                                   connection: .connecting, githubLinked: false, isLoadingRepos: false)
+        sidebar = SidebarState(
+            rows: [], selectedID: nil, accountName: lastEmail ?? "", spendText: "",
+            budgetFraction: nil, connection: .connecting)
+        newThread = NewThreadState(
+            repos: [], models: [], defaultModelID: nil, recent: [],
+            connection: .connecting, githubLinked: false, isLoadingRepos: false)
         settings = SettingsState(email: lastEmail ?? "", server: server.controlPlaneURL, version: Self.version)
         account = AccountController(email: lastEmail ?? "", server: server.controlPlaneURL, version: Self.version)
         account.onChange = { [weak self] state in

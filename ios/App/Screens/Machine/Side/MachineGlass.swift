@@ -60,7 +60,8 @@ private final class MachineGlassView: UIView {
         guard bounds.height > 0 else { return }
         blur.radius = Self.radius * presence
         (blur.softness, veil.contents) = Strip.glass(
-            height: bounds.height, grey: Self.grey, density: Self.density) { [holes] in holes.glass(at: $0) }
+            height: bounds.height, grey: Self.grey, density: Self.density
+        ) { [holes] in holes.glass(at: $0) }
         veil.opacity = Float(presence)
     }
 }

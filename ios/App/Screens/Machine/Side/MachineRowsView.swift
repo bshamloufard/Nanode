@@ -16,7 +16,9 @@ struct MachineRowsView: View {
                 MachineRowLabel(row: row, value: values[row], motion: motion)
                     .contentShape(.rect)
                     .onTapGesture { tapped(row) }
-                    .gesture(VerticalPan(changed: { motion.pull(row, by: $0) }, ended: { motion.release(by: $0, speed: $1) }))
+                    .gesture(
+                        VerticalPan(changed: { motion.pull(row, by: $0) }, ended: { motion.release(by: $0, speed: $1) })
+                    )
                     .modifier(HeldMenu(menu: menu(row)))
                     .modifier(RowPlace(row: row, motion: motion))
                     .accessibilityElement(children: .combine)
@@ -113,10 +115,11 @@ private struct MachineRowLabel: View {
 
     private func words(_ value: MachineValue) -> Text {
         guard value.added + value.removed > 0 else {
-            return Text(value.text).foregroundStyle(value.isBright ? Palette.text : value.isAgents ? Tone.agent.color : Palette.textTertiary)
+            return Text(value.text)
+                .foregroundStyle(
+                    value.isBright ? Palette.text : value.isAgents ? Tone.agent.color : Palette.textTertiary)
         }
-        let added = Text("+\(value.added)").foregroundStyle(Tone.done.color)
-        return Text("\(added) \(Text("−\(value.removed)").foregroundStyle(Tone.failed.color))")
+        return Text("\(Text.added(value.added)) \(Text.removed(value.removed))")
     }
 }
 
@@ -235,11 +238,14 @@ struct RowCode: View {
     @State private var height: CGFloat = 0
 
     var body: some View {
-        CodeBehind(document: document, wraps: wraps, hidden: motion.hidden(row) + (isLive ? 0.18 * motion.room : 0),
-                   startsAtEnd: startsAtEnd, isLive: isLive, grew: { height = $0 })
-            // More than fits: the lines that were there first go soft.
-            .onChange(of: isLive && motion.open == row ? (height / motion.room).ramp(0.45, 0.8) : 0, initial: true) { old, now in
-                if old != now { motion.change { $0.setFlow(now, still: $1) } }
-            }
+        CodeBehind(
+            document: document, wraps: wraps, hidden: motion.hidden(row) + (isLive ? 0.18 * motion.room : 0),
+            startsAtEnd: startsAtEnd, isLive: isLive, grew: { height = $0 }
+        )
+        // More than fits: the lines that were there first go soft.
+        .onChange(of: isLive && motion.open == row ? (height / motion.room).ramp(0.45, 0.8) : 0, initial: true) {
+            old, now in
+            if old != now { motion.change { $0.setFlow(now, still: $1) } }
+        }
     }
 }

@@ -148,20 +148,28 @@ private struct BeatPage: View {
         let terminal = beat.steps.compactMap(\.terminalID).first
         let task = beat.steps.compactMap(\.taskID).first
         Menu {
-            if evidence.contains(where: \.isCode) {
-                Toggle(isOn: $wraps) { Label("Wrap lines", systemImage: "arrow.turn.down.left") }
-            }
+            CodeActions(wraps: evidence.contains(where: \.isCode) ? $wraps : nil)
             ForEach(Array(evidence.flatMap(\.copyable).enumerated()), id: \.offset) { _, piece in
                 Button {
                     UIPasteboard.general.string = piece.text
                     copies += 1
-                } label: { Label("Copy \(piece.name)", systemImage: "doc.on.doc") }
+                } label: {
+                    Label("Copy \(piece.name)", systemImage: "doc.on.doc")
+                }
             }
             if let task {
-                Button { openTask(task) } label: { Label("Open its output", systemImage: "text.alignleft") }
+                Button {
+                    openTask(task)
+                } label: {
+                    Label("Open its output", systemImage: "text.alignleft")
+                }
             }
             if let terminal {
-                Button { openTerminal(terminal) } label: { Label("Open in terminal", systemImage: "terminal") }
+                Button {
+                    openTerminal(terminal)
+                } label: {
+                    Label("Open in terminal", systemImage: "terminal")
+                }
             }
         } label: {
             Image(systemName: "ellipsis").accessibilityLabel("Options")
@@ -216,13 +224,14 @@ private extension StepEvidence {
 
     /// What its menu offers to copy.
     var copyable: [(name: String, text: String)] {
-        let all: [(String, String?)] = switch self {
-        case .prose(let text): [("thought", text)]
-        case .diff(_, let changes): [("new text", changes.map(\.new).joined(separator: "\n"))]
-        case .file(_, let text, _): [("text", text)]
-        case .run(let command, _, let output): [("command", command), ("output", output)]
-        case .answer(_, let output): [("answer", output)]
-        }
+        let all: [(String, String?)] =
+            switch self {
+            case .prose(let text): [("thought", text)]
+            case .diff(_, let changes): [("new text", changes.map(\.new).joined(separator: "\n"))]
+            case .file(_, let text, _): [("text", text)]
+            case .run(let command, _, let output): [("command", command), ("output", output)]
+            case .answer(_, let output): [("answer", output)]
+            }
         return all.compactMap { name, text in text.flatMap { $0.isEmpty ? nil : (name, $0) } }
     }
 }
@@ -250,15 +259,15 @@ private struct ReadingPage: View {
             FollowingScroll(following: $following, stride: .line, rows: Array(evidence.indices), id: \.self) { _, _ in
                 page(ScrollEnd(height: Spacing.l))
             }
-                .defaultScrollAnchor(.top, for: .alignment)
-                .overlay(alignment: .bottomTrailing) {
-                    if !following, isLive {
-                        FloatingPill("Latest", systemImage: "arrow.down") { following = true }
-                            .padding(.trailing, Layout.pageMargin)
-                            .transition(.pill(reduced: reduceMotion))
-                    }
+            .defaultScrollAnchor(.top, for: .alignment)
+            .overlay(alignment: .bottomTrailing) {
+                if !following, isLive {
+                    FloatingPill("Latest", systemImage: "arrow.down") { following = true }
+                        .padding(.trailing, Layout.pageMargin)
+                        .transition(.pill(reduced: reduceMotion))
                 }
-                .animation(Motion.pop(reduced: reduceMotion), value: following)
+            }
+            .animation(Motion.pop(reduced: reduceMotion), value: following)
         } else {
             ScrollView { page(Color.clear.frame(height: Spacing.l)) }
         }
@@ -358,7 +367,8 @@ private struct EvidenceExcerpt: View {
         switch evidence {
         case .diff(_, let changes): shown(LineDiff.lines(changes).prefix(40).map { $0.text[...] })
         case .file(_, let text, _):
-            text.isEmpty ? "Empty file" : shown(text.split(separator: "\n", omittingEmptySubsequences: false).prefix(40))
+            text.isEmpty
+                ? "Empty file" : shown(text.split(separator: "\n", omittingEmptySubsequences: false).prefix(40))
         case .prose, .run, .answer: ""
         }
     }

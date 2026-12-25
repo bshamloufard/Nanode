@@ -15,14 +15,15 @@ final class Glide {
     private var move: (_ top: CGFloat, _ goal: CGFloat) -> Void = { _, _ in }
     private var arrived: () -> Void = {}
 
-    private var link: CADisplayLink?
-    private var lastFrame: CFTimeInterval = 0
+    private var frames: Frames?
     /// Where the page goes, and where it was last asked to be: finer than
     /// where it is, which is on a whole pixel.
     private var goal: CGFloat = 0 {
-        didSet { if abs(goal - oldValue) > 0.5 { latest = lastFrame + Self.longest } }
+        didSet { if abs(goal - oldValue) > 0.5 { latest = now + Self.longest } }
     }
     private var asked: CGFloat = 0
+    /// When the frame being made is shown.
+    private var now: CFTimeInterval { frames?.last ?? 0 }
     /// Points a second.
     private var speed: CGFloat = 0
     /// When it is over, there or not: a page can go no further than its
@@ -39,31 +40,25 @@ final class Glide {
         self.room = room
         self.move = move
         self.arrived = arrived
-        lastFrame = CACurrentMediaTime()
-        latest = lastFrame + Self.longest
+        frames = Frames(fromNow: true) { [weak self] seconds in self?.step(seconds) }
+        latest = now + Self.longest
         goal = (page.place.top + page.place.past).rounded(.up) + room
         asked = atOnce ? goal : start
         speed = 0
-        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
-        link.preferredFrameRateRange = .full
-        link.add(to: .main, forMode: .common)
-        self.link = link
         move(asked, goal)
     }
 
     func stop() {
-        link?.invalidate()
-        link = nil
+        frames?.stop()
+        frames = nil
         page = nil
         move = { _, _ in }
         arrived = {}
     }
 
-    @objc private func tick(_ link: CADisplayLink) {
+    private func step(_ seconds: CGFloat) {
         guard let page else { return stop() }
         page.look()
-        let seconds = min(max(link.targetTimestamp - lastFrame, 0), 1 / 30)
-        lastFrame = link.targetTimestamp
 
         // Rows above were laid out and took the page with them.
         let drift = page.place.top - asked
@@ -75,7 +70,7 @@ final class Glide {
         if end > goal + 0.5 || room == 0 { goal = end + room }
 
         let left = goal - asked
-        guard lastFrame < latest, abs(left) > 0.5 || abs(speed) > 20 else {
+        guard now < latest, abs(left) > 0.5 || abs(speed) > 20 else {
             let arrived = arrived
             stop()
             return arrived()

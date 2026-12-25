@@ -101,6 +101,18 @@ struct ComposerBar<Accessories: View>: View {
     }
 }
 
+/// Whether something stands where the composer does.
+enum ComposerCover {
+    case none
+    /// Its words are back, and it takes no taps yet.
+    case going
+    case whole
+}
+
+extension EnvironmentValues {
+    @Entry var composerCover = ComposerCover.none
+}
+
 /// The bar's field: a text view in the body style that grows to six lines
 /// and then scrolls. It reports when it takes and gives up the keyboard
 /// (`editing`), and takes or gives it up when told to.
@@ -211,7 +223,8 @@ private struct ComposerField: UIViewRepresentable {
         func textChanged(_ view: UITextView) {
             placeholder?.isHidden = !view.text.isEmpty
             if let font = view.font {
-                view.isScrollEnabled = contentHeight(of: view, width: view.bounds.width) > ceil(font.lineHeight * ComposerField.lines)
+                view.isScrollEnabled =
+                    contentHeight(of: view, width: view.bounds.width) > ceil(font.lineHeight * ComposerField.lines)
             }
             view.invalidateIntrinsicContentSize()
         }

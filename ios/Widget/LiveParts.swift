@@ -29,7 +29,8 @@ extension View {
     /// The same for a line of words, whose next comes up into its place. The
     /// old does not go up too: it would cross the line above.
     func rolls(by what: String) -> some View {
-        modifier(Change(what: what, how: .asymmetric(insertion: .push(from: .bottom), removal: AnyTransition(.blurReplace))))
+        modifier(
+            Change(what: what, how: .asymmetric(insertion: .push(from: .bottom), removal: AnyTransition(.blurReplace))))
     }
 }
 
@@ -67,7 +68,8 @@ struct LiveMark: View {
                 StatusMarkStill(state: state, drawing: still, size: size).replaced(by: "\(state)")
             } else {
                 StatusMarkStill(state: state, drawing: isDimmed ? still : state.beat(beat), size: size)
-                    .animation(isDimmed ? nil : LiveMotion.mark, value: Beat(state: state, count: beat, owner: card?.id))
+                    .animation(
+                        isDimmed ? nil : LiveMotion.mark, value: Beat(state: state, count: beat, owner: card?.id))
             }
         }
         .accessibilityHidden(false)
@@ -178,7 +180,9 @@ private struct SmallLine: View {
             switch line {
             case .did(let words): Text(words)
             case .lastHeard(let date):
-                Text("Last heard from \(Text(.currentDate, format: .reference(to: date, allowedFields: [.minute, .hour])))")
+                Text(
+                    "Last heard from \(Text(.currentDate, format: .reference(to: date, allowedFields: [.minute, .hour])))"
+                )
             }
         }
         .type(.callout, weight: .regular)

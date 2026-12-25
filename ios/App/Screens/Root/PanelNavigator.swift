@@ -42,16 +42,19 @@ struct PanelNavigator: View {
         }
         // A recording opens in the system player alone; everything else in
         // the viewer. Never both, so one presentation comes and goes.
-        .fullScreenCover(item: Binding(
-            get: { model.artifactViewer.flatMap { $0.opensInPlayer ? nil : $0 } },
-            set: { if $0 == nil { model.artifactActions.close() } }
-        )) { viewer in
+        .fullScreenCover(
+            item: Binding(
+                get: { model.artifactViewer.flatMap { $0.opensInPlayer ? nil : $0 } },
+                set: { if $0 == nil { model.artifactActions.close() } }
+            )
+        ) { viewer in
             ArtifactViewer(state: viewer, close: model.artifactActions.close)
         }
         .background {
             ArtifactVideoPlayer(
                 state: { model.artifactViewer.flatMap { $0.opensInPlayer ? $0 : nil } },
-                close: model.artifactActions.close)
+                close: model.artifactActions.close
+            )
             .accessibilityHidden(true)
         }
         .task {
@@ -63,10 +66,12 @@ struct PanelNavigator: View {
             githubSheet = DemoLaunch.opensGitHub
         }
         .glassSheet($settingsSheet) { presentation in
-            SettingsSheet(state: model.settings, actions: model.settingsActions, signOut: {
-                settingsSheet = nil
-                model.appActions.signOut()
-            }, startPage: presentation.startPage)
+            SettingsSheet(
+                state: model.settings, actions: model.settingsActions,
+                signOut: {
+                    settingsSheet = nil
+                    model.appActions.signOut()
+                }, startPage: presentation.startPage)
         }
         .glassSheet(isPresented: $githubSheet) {
             GitHubSheet(state: model.settings.github, actions: model.settingsActions.github)
@@ -231,11 +236,12 @@ private struct MachineHost: View {
                 let whole = CGSize(width: size.width, height: size.height + keyboard)
                 MachineSide(
                     thread: read(thread), view: model.machineView, isShown: motion.machineShown, size: whole,
-                    safeTop: insets.top, keyboard: keyboard, motion: motion, actions: actions)
-                    .equatable()
-                    .id(thread.id)
-                    .frame(width: whole.width, height: whole.height)
-                    .frame(height: size.height, alignment: .top)
+                    safeTop: insets.top, keyboard: keyboard, motion: motion, actions: actions
+                )
+                .equatable()
+                .id(thread.id)
+                .frame(width: whole.width, height: whole.height)
+                .frame(height: size.height, alignment: .top)
             }
         }
         // The live view is asked for only while the side is shown, and
@@ -250,7 +256,8 @@ private struct MachineHost: View {
     private func read(_ thread: ThreadScreenState) -> MachineThread {
         MachineThread(
             id: thread.id, power: thread.power, tasks: thread.tasks,
-            work: reading.work(now: motion.machineVisible ? thread.with(model.liveWords?.texts ?? [:]) : nil, of: thread.id),
+            work: reading.work(
+                now: motion.machineVisible ? thread.with(model.liveWords?.texts ?? [:]) : nil, of: thread.id),
             isBusy: thread.status?.isUnderWay == true)
     }
 

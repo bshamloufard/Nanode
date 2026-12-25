@@ -107,9 +107,11 @@ struct TimelineList: View, Equatable {
         .overlay(alignment: .bottom) {
             ZStack {
                 if !page.follows {
-                    IconButton("arrow.down", label: "Go to the end", surface: .smokedGlass) { page.goToEnd(still: reduceMotion) }
-                        .padding(.bottom, Spacing.xs)
-                        .transition(.pill(reduced: reduceMotion))
+                    IconButton("arrow.down", label: "Go to the end", surface: .smokedGlass) {
+                        page.goToEnd(still: reduceMotion)
+                    }
+                    .padding(.bottom, Spacing.xs)
+                    .transition(.pill(reduced: reduceMotion))
                 }
             }
             // Of the arrow alone, and not of the page it stands over.
@@ -237,21 +239,27 @@ private struct TimelineRow: View, Equatable {
         switch row.content {
         case .now(let state):
             WithLiveWords(isGrowing: state.isGrowing) { words in
-                NowRow(state: state.with(words), isOpen: row.run.map { folding.isOpen(.run($0)) }, toggle: toggleRun,
-                       openPart: handlers.openPart, openTask: handlers.openTask)
+                NowRow(
+                    state: state.with(words), isOpen: row.run.map { folding.isOpen(.run($0)) }, toggle: toggleRun,
+                    openPart: handlers.openPart, openTask: handlers.openTask)
             }
         case .entry(let entry):
             switch entry {
-            case .userMessage(let s): UserBubble(state: s, isOpen: isOpen(s.id), open: { toggle(s.id) }, hold: { page.held = $0 })
+            case .userMessage(let s):
+                UserBubble(state: s, isOpen: isOpen(s.id), open: { toggle(s.id) }, hold: { page.held = $0 })
             case .trigger(let s): TriggerRow(state: s, isOpen: isOpen, toggle: toggle, hold: { page.held = $0 })
             case .agentText(let s): WithLiveWords(isGrowing: s.streaming) { AgentTextRow(state: s.with($0)) }
             case .work(let s): WorkSentence(work: s, folding: folding, openTask: handlers.openTask)
             case .approval(let s):
-                ApprovalRow(state: s, page: page, isOpen: isOpen(s.id), toggle: { toggle(s.id) }, replyInstead: handlers.replyInstead)
+                ApprovalRow(
+                    state: s, page: page, isOpen: isOpen(s.id), toggle: { toggle(s.id) },
+                    replyInstead: handlers.replyInstead)
             case .artifact(let s):
-                ArtifactCard(state: s, joins: row.joins, open: {
-                    if let link = s.link { openURL(link) } else { handlers.openArtifact(s.id) }
-                })
+                ArtifactCard(
+                    state: s, joins: row.joins,
+                    open: {
+                        if let link = s.link { openURL(link) } else { handlers.openArtifact(s.id) }
+                    })
             case .notice(let s): NoticeRow(state: s)
             case .landmark(let s): LandmarkRow(state: s, open: handlers.openPart)
             // Its row is the turn's own (`TimelineLayout`).
@@ -263,7 +271,8 @@ private struct TimelineRow: View, Equatable {
                     .onAppear { handlers.loadChanges(turnEndID) }
                     // Nothing in it: no stop for VoiceOver. Hidden, it is one.
                     .accessibilityElement(children: .contain)
-            case .agents(let s): AgentsRow(state: s, isOpen: isOpen(s.id), toggle: { toggle(s.id) }, open: handlers.openAgent)
+            case .agents(let s):
+                AgentsRow(state: s, isOpen: isOpen(s.id), toggle: { toggle(s.id) }, open: handlers.openAgent)
             case .taskMoment(let s): TaskMomentRow(state: s, open: handlers.openTask)
             case .startedThread(let s): StartedThreadCard(state: s, open: handlers.openThread)
             }
@@ -275,6 +284,8 @@ private struct TimelineRow: View, Equatable {
 
     /// Unfolds or folds something inside the row, where it stands.
     private func toggle(_ id: String) {
-        withAnimation(reduceMotion ? nil : Motion.disclose) { folding.toggle(.part(id), at: row.id, still: reduceMotion) }
+        withAnimation(reduceMotion ? nil : Motion.disclose) {
+            folding.toggle(.part(id), at: row.id, still: reduceMotion)
+        }
     }
 }

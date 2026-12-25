@@ -41,7 +41,8 @@ of section 2.1 below. Task output is never stored, like terminal bytes.
 
 ## View state (`ios/App/ViewState`)
 
-Plain values, as everywhere. `BackgroundState.swift` holds the new ones.
+Plain values, as everywhere: `Tasks/TaskState.swift`, `Thread/AgentsState.swift`
+and `Thread/StartedThreadState.swift`.
 
 - `TaskRowState`: one task. `status` is `running`, `finished`,
   `failed(exitCode)`, `stopped(by)`, `timedOut` or `lost`. While it

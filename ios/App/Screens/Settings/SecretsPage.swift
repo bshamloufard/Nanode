@@ -29,7 +29,8 @@ struct SecretsPage: View {
         }
         .asks(
             "Delete \(deleting ?? "")?", about: $deleting, "Delete",
-            message: "Machines that start from now on will not have it. Terminals already open keep it until they close.",
+            message:
+                "Machines that start from now on will not have it. Terminals already open keep it until they close.",
             act: actions.delete)
     }
 
@@ -44,7 +45,8 @@ struct SecretsPage: View {
         } else {
             SettingsSection(
                 title: "\(state.secrets.count) of \(SecretsState.maxCount)",
-                footer: "Values hold up to 64 KB each and 256 KB together. A change reaches terminals opened from now on, and the agent when its machine next starts."
+                footer:
+                    "Values hold up to 64 KB each and 256 KB together. A change reaches terminals opened from now on, and the agent when its machine next starts."
             ) {
                 if state.secrets.isEmpty {
                     Text("No secrets yet")
@@ -103,7 +105,9 @@ private struct SecretEditor: Identifiable {
 /// one is saved.
 struct SecretsNotice: View {
     var body: some View {
-        EntryNote("Secrets are given to the agent in every one of your threads, as environment variables. The agent, and any program it runs, can read them. If the agent prints a secret, it is sent to the model provider with the rest of the conversation. Nanode hides secret values in the thread's history, but not in terminals.")
+        EntryNote(
+            "Secrets are given to the agent in every one of your threads, as environment variables. The agent, and any program it runs, can read them. If the agent prints a secret, it is sent to the model provider with the rest of the conversation. Nanode hides secret values in the thread's history, but not in terminals."
+        )
     }
 }
 
@@ -164,6 +168,10 @@ private struct AddSecretSheet: View {
         // Refused, the value is gone from the field: it is typed again.
         guard !sending.isSending, let value = field.take() else { return }
         let secretName = trimmed
-        sending.send { await save(secretName, value) } taken: { leave() }
+        sending.send {
+            await save(secretName, value)
+        } taken: {
+            leave()
+        }
     }
 }

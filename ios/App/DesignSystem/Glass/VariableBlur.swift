@@ -15,7 +15,11 @@ final class VariableBlur: UIVisualEffectView {
         didSet {
             guard radius != oldValue else { return }
             // The layer holds its own copy of the filter: change that one.
-            if isVariable { backdrop?.setValue(radius, forKeyPath: "filters.variableBlur.inputRadius") } else { alpha = min(1, radius / 14) }
+            if isVariable {
+                backdrop?.setValue(radius, forKeyPath: "filters.variableBlur.inputRadius")
+            } else {
+                alpha = min(1, radius / 14)
+            }
         }
     }
 

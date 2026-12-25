@@ -64,7 +64,8 @@ struct FollowingScroll<Row, ID: Hashable & Sendable, Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(
-        following: Binding<Bool>, stride: Stride, rises: Bool = false, hold: ScrollHold? = nil, rows: [Row], id: KeyPath<Row, ID>,
+        following: Binding<Bool>, stride: Stride, rises: Bool = false, hold: ScrollHold? = nil, rows: [Row],
+        id: KeyPath<Row, ID>,
         @ViewBuilder content: @escaping (_ rows: ArraySlice<Row>, _ waits: Bool) -> Content
     ) {
         _following = following
@@ -98,7 +99,8 @@ struct FollowingScroll<Row, ID: Hashable & Sendable, Content: View>: View {
                     }
                     .environment(\.scrollPage, page)
                     .animation(isOpen ? Motion.rise(reduced: reduceMotion) : nil) {
-                        $0.modifier(Lift(y: rises && !isOpen && !reduceMotion ? Motion.riseDistance : 0).ignoredByLayout())
+                        $0.modifier(
+                            Lift(y: rises && !isOpen && !reduceMotion ? Motion.riseDistance : 0).ignoredByLayout())
                     }
             }
             .scrollPosition($position)
@@ -193,7 +195,8 @@ struct FollowingScroll<Row, ID: Hashable & Sendable, Content: View>: View {
                 page.look()
                 let frame = page.place.rows[row]
                 // Or as near as it gets: the content begins on the page.
-                let isThere = frame.map { abs($0.maxY - edge()) <= 1 || $0.maxY < edge() && page.place.top <= 0 } ?? false
+                let isThere =
+                    frame.map { abs($0.maxY - edge()) <= 1 || $0.maxY < edge() && page.place.top <= 0 } ?? false
                 if isThere, wasThere { break }
                 if !isThere {
                     scroll.scrollTo(row, anchor: page.place.point(for: frame?.height ?? height, at: edge()))

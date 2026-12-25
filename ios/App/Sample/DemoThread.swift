@@ -82,15 +82,18 @@ struct DemoThread {
 
     @discardableResult
     mutating func message(_ text: String, mode: MessageMode = .queue) -> Int64 {
-        let seq = add(.messageUser(MessageUser(clientMsgID: "\(id)-m\(events.count + 1)", text: text, mode: mode)), inTurn: false)
+        let seq = add(
+            .messageUser(MessageUser(clientMsgID: "\(id)-m\(events.count + 1)", text: text, mode: mode)), inTurn: false)
         waiting.append(seq)
         return seq
     }
 
     mutating func trigger(_ source: TriggerSource, _ summary: String, _ text: String, run url: String? = nil) {
-        let seq = add(.triggerReceived(TriggerReceived(
-            triggerID: "\(id)-t\(events.count + 1)", source: source, text: text, summary: summary,
-            ref: url.map { ["run_url": .string($0)] } ?? [:])), inTurn: false)
+        let seq = add(
+            .triggerReceived(
+                TriggerReceived(
+                    triggerID: "\(id)-t\(events.count + 1)", source: source, text: text, summary: summary,
+                    ref: url.map { ["run_url": .string($0)] } ?? [:])), inTurn: false)
         pass(1)
         startTurn(.trigger, on: [seq])
     }
@@ -157,7 +160,13 @@ struct DemoThread {
         case "Read": texts[path] = StepEvidence.withoutNumbers(call.output).text
         case "Write": edits.append((path, TextChange(old: "", new: call.input["content"]?.stringValue ?? "")))
         case "Edit":
-            edits.append((path, TextChange(old: call.input["old_string"]?.stringValue ?? "", new: call.input["new_string"]?.stringValue ?? "")))
+            edits.append(
+                (
+                    path,
+                    TextChange(
+                        old: call.input["old_string"]?.stringValue ?? "",
+                        new: call.input["new_string"]?.stringValue ?? "")
+                ))
         default: break
         }
     }
@@ -168,25 +177,33 @@ struct DemoThread {
         let over = status != .running
         var input = call.input
         if let file = call.file { input["file_path"] = .string("/workspace/\(repoName)/\(file)") }
-        return Item(id: call.id, title: call.title, detail: .toolCall(ToolCall(
-            tool: call.tool, channel: call.channel, input: .object(input), status: status,
-            output: over ? ToolOutput(full: call.output) : nil, exitCode: over ? call.exit : nil,
-            terminalID: call.channel == .shell ? "agent" : nil, durationMs: over ? Int64(call.seconds * 1000) : nil,
-            agentID: call.agent)))
+        return Item(
+            id: call.id, title: call.title,
+            detail: .toolCall(
+                ToolCall(
+                    tool: call.tool, channel: call.channel, input: .object(input), status: status,
+                    output: over ? ToolOutput(full: call.output) : nil, exitCode: over ? call.exit : nil,
+                    terminalID: call.channel == .shell ? "agent" : nil,
+                    durationMs: over ? Int64(call.seconds * 1000) : nil,
+                    agentID: call.agent)))
     }
 
     mutating func compact(from before: Int64, to after: Int64) {
         add(.contextCompacted(ContextCompacted(tokensBefore: before, tokensAfter: after, summaryChars: 6_200)))
     }
 
-    mutating func approval(_ name: String, _ kind: NanodeProto.ApprovalKind = .other, _ summary: String, _ details: [String: JSONValue]) {
+    mutating func approval(
+        _ name: String, _ kind: NanodeProto.ApprovalKind = .other, _ summary: String, _ details: [String: JSONValue]
+    ) {
         let approval = UUIDString(demo: name)
         let call = DemoCall.nanode("request_approval", ["kind": .string(kind.rawValue), "summary": .string(summary)])
         pendingApproval = approval
         asking = call
         begin(call)
-        add(.approvalRequested(ApprovalRequested(
-            approvalID: approval, kind: kind, summary: summary, details: details, itemID: call.id)))
+        add(
+            .approvalRequested(
+                ApprovalRequested(
+                    approvalID: approval, kind: kind, summary: summary, details: details, itemID: call.id)))
     }
 
     mutating func resolve(_ decision: ApprovalDecision, by: ResolvedBy = .user) {
@@ -199,7 +216,9 @@ struct DemoThread {
 
     mutating func pushed(_ branch: String, from old: String? = nil, to new: String) {
         func sha(_ short: String) -> String { short + String(repeating: "0", count: 40 - short.count) }
-        add(.gitPushed(GitPushed(repo: repoName, ref: "refs/heads/\(branch)", oldSHA: sha(old ?? ""), newSHA: sha(new))))
+        add(
+            .gitPushed(GitPushed(repo: repoName, ref: "refs/heads/\(branch)", oldSHA: sha(old ?? ""), newSHA: sha(new)))
+        )
     }
 
     mutating func made(
@@ -208,27 +227,36 @@ struct DemoThread {
     ) {
         let artifact = UUIDString(demo: name)
         thumbnails[artifact.rawValue] = SampleArtifacts.thumbnail(for: name)
-        add(.artifactCreated(ArtifactCreated(
-            artifactID: artifact, kind: kind, title: title, bytes: bytes, durationMs: seconds.map { $0 * 1000 },
-            url: link, stored: link == nil, expiresAt: expired ? Timestamp(Date.now.addingTimeInterval(-60)) : nil)))
+        add(
+            .artifactCreated(
+                ArtifactCreated(
+                    artifactID: artifact, kind: kind, title: title, bytes: bytes, durationMs: seconds.map { $0 * 1000 },
+                    url: link, stored: link == nil,
+                    expiresAt: expired ? Timestamp(Date.now.addingTimeInterval(-60)) : nil)))
     }
 
     /// A background task, from the call that started it or by itself.
-    mutating func startTask(_ task: String, _ title: String, _ command: String, notify: Bool = true, byCall: Bool = true) {
+    mutating func startTask(
+        _ task: String, _ title: String, _ command: String, notify: Bool = true, byCall: Bool = true
+    ) {
         var item: String?
         if byCall {
             let call = DemoCall.task(title, command)
             run(call)
             item = call.id
         }
-        tasks.append(BackgroundTask(
-            info: TaskInfo(taskID: task, title: title, command: command, state: .running, notify: notify,
-                           startedAt: Timestamp(clock), outputBytes: 4_096),
-            itemID: item))
+        tasks.append(
+            BackgroundTask(
+                info: TaskInfo(
+                    taskID: task, title: title, command: command, state: .running, notify: notify,
+                    startedAt: Timestamp(clock), outputBytes: 4_096),
+                itemID: item))
         add(.taskStarted(TaskStarted(taskID: task, title: title, command: command, notify: notify, itemID: item)))
     }
 
-    mutating func endTask(_ task: String, _ status: TaskEndStatus, exit: Int? = nil, by: TaskStoppedBy? = nil, after ms: Int64? = nil) {
+    mutating func endTask(
+        _ task: String, _ status: TaskEndStatus, exit: Int? = nil, by: TaskStoppedBy? = nil, after ms: Int64? = nil
+    ) {
         guard let i = tasks.firstIndex(where: { $0.id == task && $0.isRunning }) else { return }
         let ran = ms ?? Int64(clock.timeIntervalSince(tasks[i].info.startedAt.date) * 1000)
         let end = TaskEnded(taskID: task, status: status, exitCode: exit, stoppedBy: by, durationMs: ran)
@@ -248,18 +276,24 @@ struct DemoThread {
 
     // MARK: How a turn ends
 
-    mutating func endTurn(_ status: TurnStatus = .completed, cents: Int64 = 0, error: ErrorInfo? = nil, by: AbortReason? = nil) {
+    mutating func endTurn(
+        _ status: TurnStatus = .completed, cents: Int64 = 0, error: ErrorInfo? = nil, by: AbortReason? = nil
+    ) {
         guard let turn else { return }
         let dropped = waiting
         waiting = []
         streaming = [:]
-        add(.turnCompleted(TurnCompleted(
-            status: status, error: error, abortedBy: by,
-            usage: cents > 0 ? TurnUsage(modelCostUSDMicros: cents * 10_000) : nil,
-            durationMs: Int64(clock.timeIntervalSince(turn.startedAt) * 1000))))
+        add(
+            .turnCompleted(
+                TurnCompleted(
+                    status: status, error: error, abortedBy: by,
+                    usage: cents > 0 ? TurnUsage(modelCostUSDMicros: cents * 10_000) : nil,
+                    durationMs: Int64(clock.timeIntervalSince(turn.startedAt) * 1000))))
         self.turn = nil
         if !dropped.isEmpty {
-            add(.inputCancelled(InputCancelled(inputSeqs: dropped, reason: by == .user ? .user : .turnClosed)), inTurn: false)
+            add(
+                .inputCancelled(InputCancelled(inputSeqs: dropped, reason: by == .user ? .user : .turnClosed)),
+                inTurn: false)
         }
     }
 
@@ -282,8 +316,10 @@ struct DemoThread {
     @discardableResult
     private mutating func add(_ body: EventBody, inTurn: Bool = true) -> Int64 {
         let seq = Int64(events.count) + 1
-        guard let event = try? Event(
-            threadID: serverID, seq: seq, ts: Timestamp(clock), turnID: inTurn ? turn?.id : nil, body: body) else { return seq }
+        guard
+            let event = try? Event(
+                threadID: serverID, seq: seq, ts: Timestamp(clock), turnID: inTurn ? turn?.id : nil, body: body)
+        else { return seq }
         events.append(event)
         return seq
     }
@@ -320,19 +356,25 @@ struct DemoThread {
     var listed: NanodeThread {
         NanodeThread(
             id: serverID, title: title, repo: repo, model: model, effort: effort, state: state, harness: .claudeCode,
-            rev: 1, lastSeq: unread ? 1 : 0, lastReadSeq: 0, lastActivityAt: Timestamp(clock), createdAt: Timestamp(createdAt),
+            rev: 1, lastSeq: unread ? 1 : 0, lastReadSeq: 0, lastActivityAt: Timestamp(clock),
+            createdAt: Timestamp(createdAt),
             archived: archived, waitingForSlot: waitingForSlot, pausesAt: pausesAt.map(Timestamp.init),
             shutsDownAt: shutsDownAt.map(Timestamp.init), usage: Usage(sandboxCostUSDMicros: cents * 10_000),
             parentThreadID: parent.map(UUIDString.init(demo:)))
     }
 
-    func screen(among threads: [NanodeThread], needsDecision: Set<String>, shutsDownAfterSecs: Int64?) -> ThreadScreenState {
-        var screen = ThreadMapper.screen(ThreadInputs(
-            threadID: id, thread: listed, timeline: ThreadTimeline(events: Array(events.dropFirst(unloaded))),
-            streaming: streaming, pending: [], connection: connection, isLoadingOlder: isLoadingOlder,
-            hasOlder: unloaded > 0, thumbnails: thumbnails, shutsDownAfterSecs: shutsDownAfterSecs, models: SampleData.models,
-            tasks: tasks, taskSamples: samples, threads: threads, needsDecision: needsDecision))
-        screen.entries = ThreadMapper.withChanges(screen.entries, read: changes, mayAsk: state == .active && !screen.turnOpen)
+    func screen(among threads: [NanodeThread], needsDecision: Set<String>, shutsDownAfterSecs: Int64?)
+        -> ThreadScreenState
+    {
+        var screen = ThreadMapper.screen(
+            ThreadInputs(
+                threadID: id, thread: listed, timeline: ThreadTimeline(events: Array(events.dropFirst(unloaded))),
+                streaming: streaming, pending: [], connection: connection, isLoadingOlder: isLoadingOlder,
+                hasOlder: unloaded > 0, thumbnails: thumbnails, shutsDownAfterSecs: shutsDownAfterSecs,
+                models: SampleData.models,
+                tasks: tasks, taskSamples: samples, threads: threads, needsDecision: needsDecision))
+        screen.entries = ThreadMapper.withChanges(
+            screen.entries, read: changes, mayAsk: state == .active && !screen.turnOpen)
         return screen
     }
 }
@@ -361,16 +403,20 @@ struct DemoCall {
         return call
     }
 
-    static func bash(_ command: String, _ note: String, _ output: String = "", exit: Int = 0, took seconds: TimeInterval = 1) -> DemoCall {
-        DemoCall(tool: "Bash", channel: .shell, input: ["command": .string(command), "description": .string(note)],
-                 title: note, output: output, exit: exit, seconds: seconds)
+    static func bash(
+        _ command: String, _ note: String, _ output: String = "", exit: Int = 0, took seconds: TimeInterval = 1
+    ) -> DemoCall {
+        DemoCall(
+            tool: "Bash", channel: .shell, input: ["command": .string(command), "description": .string(note)],
+            title: note, output: output, exit: exit, seconds: seconds)
     }
 
     static func read(_ path: String, _ text: String = "") -> DemoCall {
         // Numbered, as the tool gives it.
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
-        return DemoCall(tool: "Read", channel: .files, file: path, title: path,
-                        output: lines.map { "\(String($0 + 1).leftPadded(to: 6))→\($1)" }.joined(separator: "\n"), seconds: 0.2)
+        return DemoCall(
+            tool: "Read", channel: .files, file: path, title: path,
+            output: lines.map { "\(String($0 + 1).leftPadded(to: 6))→\($1)" }.joined(separator: "\n"), seconds: 0.2)
     }
 
     static func grep(_ pattern: String, in path: String? = nil, _ output: String = "") -> DemoCall {
@@ -380,25 +426,33 @@ struct DemoCall {
     }
 
     static func edit(_ path: String, _ old: String, _ new: String) -> DemoCall {
-        DemoCall(tool: "Edit", channel: .files, input: ["old_string": .string(old), "new_string": .string(new)],
-                 file: path, title: path, output: "The file has been updated.")
+        DemoCall(
+            tool: "Edit", channel: .files, input: ["old_string": .string(old), "new_string": .string(new)],
+            file: path, title: path, output: "The file has been updated.")
     }
 
     static func write(_ path: String, _ text: String) -> DemoCall {
-        DemoCall(tool: "Write", channel: .files, input: ["content": .string(text)], file: path, title: path, output: "File created.")
+        DemoCall(
+            tool: "Write", channel: .files, input: ["content": .string(text)], file: path, title: path,
+            output: "File created.")
     }
 
-    static func browser(_ tool: String, _ input: [String: JSONValue] = [:], took seconds: TimeInterval = 0.8) -> DemoCall {
+    static func browser(_ tool: String, _ input: [String: JSONValue] = [:], took seconds: TimeInterval = 0.8)
+        -> DemoCall
+    {
         DemoCall(tool: "browser_\(tool)", channel: .browser, input: input, title: tool, seconds: seconds)
     }
 
-    static func nanode(_ tool: String, _ input: [String: JSONValue], _ output: String = "", took seconds: TimeInterval = 0.6) -> DemoCall {
+    static func nanode(
+        _ tool: String, _ input: [String: JSONValue], _ output: String = "", took seconds: TimeInterval = 0.6
+    ) -> DemoCall {
         DemoCall(tool: tool, channel: .nanode, input: input, title: tool, output: output, seconds: seconds)
     }
 
     static func fetch(_ url: String, _ output: String) -> DemoCall {
-        DemoCall(tool: "WebFetch", channel: .other, input: ["url": .string(url), "prompt": "What changed?"], title: url,
-                 output: output, seconds: 2.4)
+        DemoCall(
+            tool: "WebFetch", channel: .other, input: ["url": .string(url), "prompt": "What changed?"], title: url,
+            output: output, seconds: 2.4)
     }
 
     static func task(_ title: String, _ command: String) -> DemoCall {

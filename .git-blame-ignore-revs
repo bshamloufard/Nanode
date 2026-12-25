@@ -1,0 +1,6 @@
+# Commits that only lay code out, for `git blame` to look past. GitHub reads
+# this file by itself; for git, once in a clone:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# iOS: every Swift file laid out by swift-format
+2e734602b879e570ec0f966b01168939e86e78fa

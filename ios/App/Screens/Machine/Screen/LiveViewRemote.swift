@@ -114,7 +114,8 @@ final class LiveViewRemote {
 
     private func connectionState() async -> String? {
         guard ready, let webView, let page, LiveViewScreen.isThePage(webView.url, page) else { return nil }
-        let answer = try? await webView.callAsyncJavaScript("""
+        let answer = try? await webView.callAsyncJavaScript(
+            """
             const c = document.documentElement.classList;
             if (c.contains('noVNC_connected')) return 'connected';
             if (c.contains('noVNC_connecting') || c.contains('noVNC_reconnecting')) return 'connecting';
@@ -196,7 +197,8 @@ final class LiveViewRemote {
     /// Sends each mask in turn at the pointer's position. Never dropped:
     /// it seals any waiting move (see ``run``), so it keeps its place.
     private func sendPointer(_ masks: [Int]) {
-        run("return await pointer(x, y, masks);",
+        run(
+            "return await pointer(x, y, masks);",
             ["x": Double(pointer.x), "y": Double(pointer.y), "masks": masks])
     }
 
@@ -204,7 +206,8 @@ final class LiveViewRemote {
     /// Paced and stoppable like typed text (``cancelTyping()``).
     func press(_ key: Key, modifiers: [Key] = []) {
         guard !viewOnly else { return }
-        run("""
+        run(
+            """
             const k = await keys();
             if (!k) return false;
             for (const m of modifiers) k.rfb.sendKey(k.map[m][0], k.map[m][1], true);
@@ -224,7 +227,8 @@ final class LiveViewRemote {
         for ch in text {
             let held = first ? modifiers.map(\.rawValue) : []
             first = false
-            run("""
+            run(
+                """
                 const k = await keys();
                 if (!k) return false;
                 for (const m of held) k.rfb.sendKey(k.map[m][0], k.map[m][1], true);
@@ -247,7 +251,8 @@ final class LiveViewRemote {
     private var typingGeneration = 0
 
     private func apply() {
-        run("""
+        run(
+            """
             const k = await keys();
             if (!k) return false;
             k.rfb.viewOnly = viewOnly;
@@ -265,8 +270,10 @@ final class LiveViewRemote {
     /// waiting move: later moves queue behind it, so the page sees the
     /// move as it stood, this call, then newer moves.
     @discardableResult
-    private func run(_ body: String, _ arguments: [String: Any], typing generation: Int? = nil,
-                     move: PendingMove? = nil) -> Bool {
+    private func run(
+        _ body: String, _ arguments: [String: Any], typing generation: Int? = nil,
+        move: PendingMove? = nil
+    ) -> Bool {
         guard ready, let webView, let page, LiveViewScreen.isThePage(webView.url, page) else { return false }
         if move == nil { waitingMove = nil }
         let prelude = """

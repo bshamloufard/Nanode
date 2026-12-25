@@ -57,7 +57,8 @@ final class ThreadFoldingTests: XCTestCase {
         // The fingers go down inside the recording's picture: at the edges
         // of the page they would be on the header and the composer.
         let picture = app.descendants(matching: .any).matching(
-            NSPredicate(format: "label BEGINSWITH %@", "Recording: WebKit")).firstMatch
+            NSPredicate(format: "label BEGINSWITH %@", "Recording: WebKit")
+        ).firstMatch
         let sentence = app.button(startsWith: "Edited useCart.ts and CartSummary.tsx, ran the tests")
         picture.pinch(withScale: 0.4, velocity: -1.5)
         XCTAssertTrue(sentence.waitForExistence(timeout: 3))
@@ -119,8 +120,10 @@ final class ThreadFoldingTests: XCTestCase {
         changed.tap()
         XCTAssertTrue(gone(changed))
         XCTAssertTrue(app.button(startsWith: "Edited useCart.ts, ").waitForExistence(timeout: 3))
-        XCTAssertTrue(app.descendants(matching: .any).matching(
-            NSPredicate(format: "label CONTAINS %@", "Showing what it changed")).firstMatch.exists)
+        XCTAssertTrue(
+            app.descendants(matching: .any).matching(
+                NSPredicate(format: "label CONTAINS %@", "Showing what it changed")
+            ).firstMatch.exists)
         header.tap()
         app.buttons["Summary"].tap()
         XCTAssertTrue(app.buttons["Summary"].isSelected)

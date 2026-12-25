@@ -110,7 +110,9 @@ private struct BeatRows: View {
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
                         // Typed, as a view cannot hold more of itself.
-                        ForEach(beat.members) { AnyView(BeatRows(beat: $0, folding: folding, isBrief: isBrief, open: open)) }
+                        ForEach(beat.members) {
+                            AnyView(BeatRows(beat: $0, folding: folding, isBrief: isBrief, open: open))
+                        }
                     }
                     .padding(.leading, Spacing.m)
                 }
@@ -135,7 +137,9 @@ private struct BeatRow: View {
     let action: (() -> Void)?
 
     var body: some View {
-        Button { action?() } label: {
+        Button {
+            action?()
+        } label: {
             HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
                 words
                 Spacer(minLength: 0)
@@ -193,8 +197,7 @@ private struct BeatRow: View {
     private var spoken: String {
         var parts = [beat.kind == .thought ? "Thought: \(beat.text)" : beat.text]
         if let outcome = beat.outcome { parts.append(outcome) }
-        if beat.added > 0 { parts.append("\(beat.added) lines added") }
-        if beat.removed > 0 { parts.append("\(beat.removed) removed") }
+        parts += Formats.spokenLines(added: beat.added, removed: beat.removed)
         if let time = beat.time { parts.append("took \(time)") }
         return parts.joined(separator: ", ")
     }

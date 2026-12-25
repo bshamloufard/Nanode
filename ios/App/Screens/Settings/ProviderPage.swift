@@ -25,8 +25,9 @@ struct ProviderPage: View {
                     let status = ProviderCopy.status(provider)
                     SettingsHeading(title: status.title, detail: status.detail, flag: status.flag, provider: id)
                     if provider.planKind != nil {
-                        PlanSection(provider: provider, chatgpt: accounts.chatgpt, actions: actions.modelAccounts,
-                                    addClaudePlan: { addingClaudePlan = true }, remove: { removingPlan = true })
+                        PlanSection(
+                            provider: provider, chatgpt: accounts.chatgpt, actions: actions.modelAccounts,
+                            addClaudePlan: { addingClaudePlan = true }, remove: { removingPlan = true })
                     }
                     if provider.offersAPIKey || provider.key != nil {
                         KeySection(provider: provider, add: { addingKey = true }, remove: { removingKey = true })
@@ -52,10 +53,15 @@ struct ProviderPage: View {
         .glassSheet(isPresented: $addingClaudePlan) {
             ClaudePlanSheet(save: actions.modelAccounts.saveClaudePlan)
         }
-        .asks("Remove your API key?", isPresented: $removingKey, "Remove",
-              message: provider.map(ProviderCopy.removeKeyMessage)) { actions.modelAccounts.removeKey(id) }
-        .asks("Disconnect your \(provider.map(ProviderCopy.planName) ?? "plan")?", isPresented: $removingPlan, "Disconnect",
-              message: provider.map(ProviderCopy.removePlanMessage)) { actions.modelAccounts.removePlan(id) }
+        .asks(
+            "Remove your API key?", isPresented: $removingKey, "Remove",
+            message: provider.map(ProviderCopy.removeKeyMessage)
+        ) { actions.modelAccounts.removeKey(id) }
+        .asks(
+            "Disconnect your \(provider.map(ProviderCopy.planName) ?? "plan")?", isPresented: $removingPlan,
+            "Disconnect",
+            message: provider.map(ProviderCopy.removePlanMessage)
+        ) { actions.modelAccounts.removePlan(id) }
     }
 }
 
@@ -116,11 +122,13 @@ private struct PlanSection: View {
                             }
                         }
                     } else {
-                        SettingsButtonRow(label: plan.status == .needsSignIn ? "Paste a new token" : "Replace token",
-                                          busy: provider.busy, action: addClaudePlan)
+                        SettingsButtonRow(
+                            label: plan.status == .needsSignIn ? "Paste a new token" : "Replace token",
+                            busy: provider.busy, action: addClaudePlan)
                     }
-                    SettingsButtonRow(label: "Disconnect plan", destructive: true, busy: provider.busy,
-                                      action: remove)
+                    SettingsButtonRow(
+                        label: "Disconnect plan", destructive: true, busy: provider.busy,
+                        action: remove)
                 } else if isChatGPT {
                     chatgptRow
                 } else {
@@ -157,9 +165,11 @@ private struct PlanSection: View {
         switch chatgpt.phase {
         case .idle:
             let waiting = chatgpt.waitUntil.map { $0 > Date() } ?? false
-            SettingsButtonRow(label: provider.plan == nil ? "Sign in with ChatGPT" : "Sign in again",
-                              action: actions.signInWithChatGPT)
-                .disabled(waiting || provider.busy)
+            SettingsButtonRow(
+                label: provider.plan == nil ? "Sign in with ChatGPT" : "Sign in again",
+                action: actions.signInWithChatGPT
+            )
+            .disabled(waiting || provider.busy)
         case .starting:
             progress("Opening ChatGPT…")
         case .browser:
@@ -197,8 +207,9 @@ private struct KeySection: View {
         SettingsSection(title: "API key", footer: ProviderCopy.keyCaption(provider)) {
             if let key = provider.key {
                 if key.needsSignIn {
-                    FactsRow(title: key.label, mono: true,
-                             lines: ["\(ProviderCopy.company(provider.id)) stopped accepting it."], flag: .user)
+                    FactsRow(
+                        title: key.label, mono: true,
+                        lines: ["\(ProviderCopy.company(provider.id)) stopped accepting it."], flag: .user)
                 } else {
                     FactsRow(title: key.label, mono: true, lines: [key.connected])
                 }

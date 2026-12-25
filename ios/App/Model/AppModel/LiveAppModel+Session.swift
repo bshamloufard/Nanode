@@ -165,7 +165,8 @@ extension LiveAppModel {
         threads = []
         open = nil
         needsDecision = []
-        account.attach(api: nil, email: email, server: Self.storedServer(defaults).controlPlaneURL, version: Self.version)
+        account.attach(
+            api: nil, email: email, server: Self.storedServer(defaults).controlPlaneURL, version: Self.version)
         putAwayThread()
         defaults.set(false, forKey: Keys.signedIn)
         defaults.removeObject(forKey: Keys.lastThread)
@@ -178,8 +179,9 @@ extension LiveAppModel {
 
     private func fallToSignIn() {
         defaults.set(false, forKey: Keys.signedIn)
-        session = .signedOut(SignInState(
-            server: Self.storedServer(defaults), lastEmail: defaults.string(forKey: Keys.email)))
+        session = .signedOut(
+            SignInState(
+                server: Self.storedServer(defaults), lastEmail: defaults.string(forKey: Keys.email)))
     }
 
     // MARK: The account
@@ -194,7 +196,9 @@ extension LiveAppModel {
             try await nano.auth.changePassword(from: old, to: new)
             show("Your password is changed")
             return nil
-        } catch AuthError.rejected(let status, let message) where status == 400 && message.lowercased().contains("invalid") {
+        } catch AuthError.rejected(let status, let message)
+            where status == 400 && message.lowercased().contains("invalid")
+        {
             return "The current password is wrong."
         } catch {
             return Self.message(error)
@@ -235,7 +239,8 @@ extension LiveAppModel {
     /// token. A refusal is not shown.
     func registerDevice() {
         guard let token = push.token, token != registeredToken, signedIn != nil,
-              let nano else { return }
+            let nano
+        else { return }
         registeredToken = token
         let body = RegisterDeviceRequest(
             apnsToken: Secret(token), environment: Self.apnsEnvironment,
@@ -289,8 +294,9 @@ extension LiveAppModel {
 
     private static func clientConfig(_ server: ServerAddresses) -> NanodeClient.ServerConfig? {
         guard server.isComplete,
-              let nanode = URL(string: server.controlPlaneURL.trimmingCharacters(in: .whitespaces)),
-              let supabase = URL(string: server.supabaseURL.trimmingCharacters(in: .whitespaces)) else { return nil }
+            let nanode = URL(string: server.controlPlaneURL.trimmingCharacters(in: .whitespaces)),
+            let supabase = URL(string: server.supabaseURL.trimmingCharacters(in: .whitespaces))
+        else { return nil }
         return NanodeClient.ServerConfig(
             nanodeURL: nanode, supabaseURL: supabase,
             publishableKey: server.publishableKey.trimmingCharacters(in: .whitespaces))
@@ -309,8 +315,14 @@ extension LiveAppModel {
     static func wait(for task: Task<Void, Never>, atMost limit: Duration) async {
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
             let once = Once()
-            Task { await task.value; once.run { done.resume() } }
-            Task { try? await Task.sleep(for: limit); once.run { done.resume() } }
+            Task {
+                await task.value
+                once.run { done.resume() }
+            }
+            Task {
+                try? await Task.sleep(for: limit)
+                once.run { done.resume() }
+            }
         }
     }
 

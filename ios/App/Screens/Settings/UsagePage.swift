@@ -15,9 +15,11 @@ struct UsagePage: View {
             } else if usage.isLoading {
                 EmptyState(mark: .progress, title: "").frame(minHeight: SettingsLayout.waitingUsage)
             } else if usage.failed {
-                EmptyState(mark: .symbol("exclamationmark.triangle"), title: "Usage could not be read",
-                           detail: "Pull to try again.")
-                    .frame(minHeight: SettingsLayout.waitingUsage)
+                EmptyState(
+                    mark: .symbol("exclamationmark.triangle"), title: "Usage could not be read",
+                    detail: "Pull to try again."
+                )
+                .frame(minHeight: SettingsLayout.waitingUsage)
             } else {
                 EmptyState(mark: .symbol("chart.bar"), title: "No usage this month")
                     .frame(minHeight: SettingsLayout.waitingUsage)
@@ -25,14 +27,19 @@ struct UsagePage: View {
             if let values = state.values {
                 SettingsSection(
                     title: "Budgets",
-                    footer: "Checked before each model call: past a budget, the turn stops. Calls on your API keys and machine time count; calls on a plan cost nothing here. Storage counts toward the monthly budget only."
+                    footer:
+                        "Checked before each model call: past a budget, the turn stops. Calls on your API keys and machine time count; calls on a plan cost nothing here. Storage counts toward the monthly budget only."
                 ) {
-                    MoneyRow(label: "Per thread", field: .threadBudget, micros: values.threadBudgetMicros,
-                             state: state, isEditing: editing.editing(.threadBudget)) {
+                    MoneyRow(
+                        label: "Per thread", field: .threadBudget, micros: values.threadBudgetMicros,
+                        state: state, isEditing: editing.editing(.threadBudget)
+                    ) {
                         actions.change(.threadBudget(micros: $0))
                     }
-                    MoneyRow(label: "Per month", field: .monthlyBudget, micros: values.monthlyBudgetMicros,
-                             state: state, isEditing: editing.editing(.monthlyBudget)) {
+                    MoneyRow(
+                        label: "Per month", field: .monthlyBudget, micros: values.monthlyBudgetMicros,
+                        state: state, isEditing: editing.editing(.monthlyBudget)
+                    ) {
                         actions.change(.monthlyBudget(micros: $0))
                     }
                 }

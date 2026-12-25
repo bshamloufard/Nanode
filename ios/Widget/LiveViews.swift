@@ -244,7 +244,8 @@ struct IslandBottom: View {
                     LiveButtons(card: card).frame(height: Layout.control)
                 }
             } else if let story {
-                ThreadList(rows: story.rows, rowHeight: story.rows.count > 2 ? 34 : 44).padding(.horizontal, Spacing.xxs)
+                ThreadList(rows: story.rows, rowHeight: story.rows.count > 2 ? 34 : 44)
+                    .padding(.horizontal, Spacing.xxs)
             } else {
                 Text("Open Nanode to see your agents").type(.glance).foregroundStyle(Palette.text)
             }
@@ -323,9 +324,9 @@ struct CompactTrailing: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             }
-        .type(.callout, weight: .semibold)
-        .foregroundStyle(Palette.text)
-        .dynamicTypeSize(...DynamicTypeSize.large)
+            .type(.callout, weight: .semibold)
+            .foregroundStyle(Palette.text)
+            .dynamicTypeSize(...DynamicTypeSize.large)
     }
 }
 

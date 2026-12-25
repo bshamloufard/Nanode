@@ -28,6 +28,12 @@ public struct ThreadState: OpenEnum {
 
     public static let known: [Self] = [.cold, .waking, .active, .pausing, .warm, .archiving, .failed, .deleting]
 
+    /// Its machine is paused or gone, and stays so until it is asked for.
+    public var isAsleep: Bool { [.warm, .archiving, .cold].contains(self) }
+
+    /// The same, or it is about to be paused.
+    public var isAsleepOrPausing: Bool { isAsleep || self == .pausing }
+
     /// The plan's three states; `nil` for `deleting` (hidden) and for a
     /// state this build does not know (shown as the last one the client
     /// understood).

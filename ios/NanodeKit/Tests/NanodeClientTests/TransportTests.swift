@@ -37,7 +37,9 @@ final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         if url.path.hasSuffix("/chunks") {
-            for i in 0..<4 { client?.urlProtocol(self, didLoad: Self.chunked.subdata(in: (i * 50_000)..<((i + 1) * 50_000))) }
+            for i in 0..<4 {
+                client?.urlProtocol(self, didLoad: Self.chunked.subdata(in: (i * 50_000)..<((i + 1) * 50_000)))
+            }
             client?.urlProtocolDidFinishLoading(self)
             return
         }
@@ -61,7 +63,8 @@ final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
         RedirectingProtocol.seen.withLock { $0.removeAll() }
         let http = transport()
         let config = ServerConfig(
-            nanodeURL: URL(string: "http://nanode.test/redirect")!, supabaseURL: URL(string: "http://supabase.test/redirect")!,
+            nanodeURL: URL(string: "http://nanode.test/redirect")!,
+            supabaseURL: URL(string: "http://supabase.test/redirect")!,
             publishableKey: "k")
         let auth = AuthSession(config: config, keychain: InMemoryKeychain(), http: http, clock: InstantClock())
         await #expect(throws: AuthError.self) { try await auth.signIn(email: "e@x.test", password: "secret-pw") }
@@ -102,7 +105,9 @@ final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
         let api = api(transport())
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("nanode-real-\(UUID())")
         let download = Task { try await api.download(Secret("http://storage.test/stall"), to: file) }
-        try await eventually("started") { RedirectingProtocol.seen.withLock { $0 }.contains("http://storage.test/stall") }
+        try await eventually("started") {
+            RedirectingProtocol.seen.withLock { $0 }.contains("http://storage.test/stall")
+        }
         await settle(100)
         download.cancel()
         let result = await download.result

@@ -45,12 +45,15 @@ struct VerticalPan: UIGestureRecognizerRepresentable {
         init(leaves: Bool) { self.leaves = leaves }
 
         func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            scrolls = leaves ? sequence(first: touch.view, next: { $0?.superview }).compactMap { $0 as? UIScrollView } : []
+            scrolls =
+                leaves ? sequence(first: touch.view, next: { $0?.superview }).compactMap { $0 as? UIScrollView } : []
             return true
         }
 
         /// It goes first: a page at its top is not scrolled further.
-        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer)
+            -> Bool
+        {
             leaves && scrolls.contains { $0.panGestureRecognizer === other }
         }
 
@@ -60,7 +63,10 @@ struct VerticalPan: UIGestureRecognizerRepresentable {
             guard abs(speed.y) > abs(speed.x) else { return false }
             guard leaves else { return true }
             // Where a pull asks for news, it is not the way out.
-            return speed.y > 0 && scrolls.allSatisfy { $0.refreshControl == nil && $0.contentOffset.y <= 1 - $0.adjustedContentInset.top }
+            return speed.y > 0
+                && scrolls.allSatisfy {
+                    $0.refreshControl == nil && $0.contentOffset.y <= 1 - $0.adjustedContentInset.top
+                }
         }
     }
 }

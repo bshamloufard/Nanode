@@ -42,7 +42,9 @@ nonisolated struct Damped: Sendable, Equatable {
 @MainActor
 final class Frames {
     private var link: CADisplayLink?
-    private var last: CFTimeInterval = 0
+    /// When the frame being made is shown; 0 before the first, or with
+    /// `fromNow` when they began.
+    private(set) var last: CFTimeInterval = 0
     private let step: (_ seconds: CGFloat) -> Void
 
     /// - Parameter fromNow: the first step says how long it has been since

@@ -10,7 +10,9 @@ struct StepThing: View, Equatable {
     nonisolated static func == (a: StepThing, b: StepThing) -> Bool { a.beat == b.beat }
 
     var body: some View {
-        Button { open(beat) } label: {
+        Button {
+            open(beat)
+        } label: {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(StepGlance.lines(of: beat).enumerated()), id: \.offset) { _, line in
                     StepGlanceLine(line: line)
@@ -62,13 +64,22 @@ private enum StepGlance {
         case .prose(let text):
             return [Line(text: String(ThoughtWords.plain(text).prefix(2_000)), isCode: false)]
         case .diff(_, let changes):
-            return start(of: LineDiff.lines(changes).map { Line(text: DisplayText.line(String($0.text.dropFirst($0.kind == .hunk ? 0 : 1))), tone: CodeTone($0.kind)) })
+            return start(
+                of: LineDiff.lines(changes).map {
+                    Line(
+                        text: DisplayText.line(String($0.text.dropFirst($0.kind == .hunk ? 0 : 1))),
+                        tone: CodeTone($0.kind))
+                })
         case .file(_, let text, _):
-            return start(of: text.split(separator: "\n", omittingEmptySubsequences: false).map { Line(text: DisplayText.line($0)) })
+            return start(
+                of: text.split(separator: "\n", omittingEmptySubsequences: false).map {
+                    Line(text: DisplayText.line($0))
+                })
         case .run(let command, _, let output):
             return [Line(text: "$ " + DisplayText.line(command), isQuiet: true)] + end(of: output)
         case .answer(let facts, let output):
-            return facts.map { Line(text: "\($0.label): \(DisplayText.line($0.value))", isCode: false, isQuiet: true) } + end(of: output)
+            return facts.map { Line(text: "\($0.label): \(DisplayText.line($0.value))", isCode: false, isQuiet: true) }
+                + end(of: output)
         }
     }
 

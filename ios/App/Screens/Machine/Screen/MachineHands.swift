@@ -36,7 +36,9 @@ final class MachineHands {
 
     func slide(_ slide: CGSize) {
         hasMoved = true
-        place(pointerAt: CGPoint(x: pointer.x + slide.width * camera.pointerGain, y: pointer.y + slide.height * camera.pointerGain))
+        place(
+            pointerAt: CGPoint(
+                x: pointer.x + slide.width * camera.pointerGain, y: pointer.y + slide.height * camera.pointerGain))
     }
 
     /// The page follows the fingers, as on a laptop.
@@ -68,7 +70,8 @@ final class MachineHands {
         let modifiers = takeLatched()
         // The machine types the character it is sent, whatever is held: a
         // latched shift asks for the capital.
-        remote.type(modifiers.contains(.shift) ? text.prefix(1).uppercased() + text.dropFirst() : text, modifiers: modifiers)
+        remote.type(
+            modifiers.contains(.shift) ? text.prefix(1).uppercased() + text.dropFirst() : text, modifiers: modifiers)
     }
 
     /// The latched modifiers, in the order they are pressed.
@@ -114,10 +117,11 @@ struct HandsView: View {
                 click: { hands.remote.click() },
                 rightClick: { hands.remote.click(.right) },
                 scroll: hands.scroll,
-                hold: hands.hold)
-                .modifier(PadPlace(motion: motion))
-                .allowsHitTesting(isDriving && !hands.keyboardUp)
-                .accessibilityHidden(!isDriving || hands.keyboardUp)
+                hold: hands.hold
+            )
+            .modifier(PadPlace(motion: motion))
+            .allowsHitTesting(isDriving && !hands.keyboardUp)
+            .accessibilityHidden(!isDriving || hands.keyboardUp)
             keys
                 .modifier(KeysPlace(motion: motion))
                 .allowsHitTesting(isDriving)
@@ -131,7 +135,9 @@ struct HandsView: View {
     private var keys: some View {
         KeyRow {
             ForEach(Self.row, id: \.key) { item in
-                KeyCap(item.label, spoken: item.spoken, latched: hands.latched.contains(item.key)) { hands.tap(item.key) }
+                KeyCap(item.label, spoken: item.spoken, latched: hands.latched.contains(item.key)) {
+                    hands.tap(item.key)
+                }
             }
             KeyCap(systemImage: "return", spoken: "Return") { hands.tap(.enter) }
             ArrowKey(press: hands.press, lifted: hands.lifted)
@@ -140,8 +146,11 @@ struct HandsView: View {
         // no field to see it in twice.
         .background {
             @Bindable var hands = hands
-            KeyInput(isActive: $hands.keyboardUp, insert: hands.type, backspace: { hands.tap(.backspace) }, enter: { hands.tap(.enter) })
-                .frame(width: 1, height: 1)
+            KeyInput(
+                isActive: $hands.keyboardUp, insert: hands.type, backspace: { hands.tap(.backspace) },
+                enter: { hands.tap(.enter) }
+            )
+            .frame(width: 1, height: 1)
         }
     }
 

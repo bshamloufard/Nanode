@@ -24,13 +24,15 @@ struct DeleteAccountPage: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
 
-            list("Deleted", items: [
-                "Every thread, its machine and its saved work",
-                "Your secrets",
-                "The link to your GitHub account",
-                "Your devices and their notifications",
-                "Your settings",
-            ])
+            list(
+                "Deleted",
+                items: [
+                    "Every thread, its machine and its saved work",
+                    "Your secrets",
+                    "The link to your GitHub account",
+                    "Your devices and their notifications",
+                    "Your settings",
+                ])
             list("Not deleted", items: notDeleted)
 
             LabeledField("Type your email to confirm") {
@@ -46,13 +48,19 @@ struct DeleteAccountPage: View {
 
             if let error = sending.problem { SettingsMessage(text: error) }
 
-            Button { confirming = true } label: { BusyLabel("Delete account", busy: sending.isSending) }
-                .buttonStyle(.action(.destructive, size: .large))
-                .disabled(!matches || sending.isSending || deletesSignIn == nil)
+            Button {
+                confirming = true
+            } label: {
+                BusyLabel("Delete account", busy: sending.isSending)
+            }
+            .buttonStyle(.action(.destructive, size: .large))
+            .disabled(!matches || sending.isSending || deletesSignIn == nil)
         }
         .staysUp(sending.isSending)
-        .asks("Delete your account now?", isPresented: $confirming, "Delete account",
-              message: "Everything listed as deleted goes, on every device. This cannot be undone.") {
+        .asks(
+            "Delete your account now?", isPresented: $confirming, "Delete account",
+            message: "Everything listed as deleted goes, on every device. This cannot be undone."
+        ) {
             // On success the app signs out and this sheet goes with it.
             sending.send(ends: true) { await delete() }
         }

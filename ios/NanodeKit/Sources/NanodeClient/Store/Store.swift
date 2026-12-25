@@ -46,9 +46,11 @@ public final class Store: @unchecked Sendable {
 
     /// The default root: `Application Support/Nanode/stores`.
     public static func defaultRoot() throws -> URL {
-        try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .appendingPathComponent("Nanode", isDirectory: true)
-            .appendingPathComponent("stores", isDirectory: true)
+        try FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+        )
+        .appendingPathComponent("Nanode", isDirectory: true)
+        .appendingPathComponent("stores", isDirectory: true)
     }
 
     /// The store of `userID` on the server of `config`, under `root`
@@ -99,7 +101,7 @@ public final class Store: @unchecked Sendable {
     private static func makeDirectory(_ dir: URL) throws {
         var attributes: [FileAttributeKey: Any] = [:]
         #if os(iOS)
-            attributes[.protectionKey] = FileProtectionType.completeUntilFirstUserAuthentication
+        attributes[.protectionKey] = FileProtectionType.completeUntilFirstUserAuthentication
         #endif
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: attributes)
         var values = URLResourceValues()
@@ -127,7 +129,7 @@ public final class Store: @unchecked Sendable {
     }
 
     /// The schema version this build writes (`PRAGMA user_version`).
-    public static let schemaVersion: Int64 = 1
+    private static let schemaVersion: Int64 = 1
 
     private func migrate() throws {
         try locked { db in
@@ -174,7 +176,7 @@ public final class Store: @unchecked Sendable {
                     key TEXT PRIMARY KEY,
                     json TEXT NOT NULL
                 );
-                PRAGMA user_version = 1;
+                PRAGMA user_version = \(Self.schemaVersion);
                 """)
         }
     }
@@ -409,8 +411,10 @@ public final class Store: @unchecked Sendable {
                 INSERT INTO outbox (client_msg_id, thread_id, kind, body, created_at, state, error_code, error_message)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                [.text(row.clientMsgID), .text(row.threadID.rawValue), .text(kind), .text(body),
-                 .int(row.createdAt.millisecondsSince1970)] + Self.stateValues(row.state))
+                [
+                    .text(row.clientMsgID), .text(row.threadID.rawValue), .text(kind), .text(body),
+                    .int(row.createdAt.millisecondsSince1970),
+                ] + Self.stateValues(row.state))
         }
     }
 

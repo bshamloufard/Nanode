@@ -11,8 +11,7 @@ struct ToastView: View {
             .foregroundStyle(Palette.text)
             .lineLimit(1)
             .padding(.horizontal, Spacing.l)
-            .frame(height: Layout.tapTarget)
-            .navGlass(in: .capsule)
+            .glassCapsule(height: Layout.tapTarget)
             .elevation()
             .accessibilityAddTraits(.isStaticText)
     }

@@ -30,10 +30,16 @@ struct FullScreenStage<Content: View>: View {
             // keeps to the safe area, so with those insets its height
             // is the whole screen's.
             Color.clear
-                .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { insets = $0 }
+                .onGeometryChange(for: EdgeInsets.self) {
+                    $0.safeAreaInsets
+                } action: {
+                    insets = $0
+                }
                 .onGeometryChange(for: CGFloat.self) {
                     $0.size.height + $0.safeAreaInsets.top + $0.safeAreaInsets.bottom
-                } action: { fullHeight = $0 }
+                } action: {
+                    fullHeight = $0
+                }
                 .ignoresSafeArea(.keyboard)
         }
     }

@@ -24,7 +24,8 @@ struct AgentSheet: View {
                 if let presentedPartID {
                     StepPage(
                         work: work, partID: Binding(get: { presentedPartID }, set: { self.presentedPartID = $0 }),
-                        openTerminal: openTerminal, openTask: openTask)
+                        openTerminal: openTerminal, openTask: openTask
+                    )
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
                             Button("Back to the helper", systemImage: "chevron.left") { self.presentedPartID = nil }
@@ -76,16 +77,18 @@ struct AgentSheet: View {
     /// One label for every state, so its mark is one mark: when the helper
     /// ends, the line goes on into the end.
     private var status: some View {
-        let (words, tone, mark): (String, Tone, StatusMarkState) = switch agent.status {
-        case .running: ("Working", .agent, .work)
-        case .ok: ("Done", .done, .done)
-        case .error: ("Failed", .failed, .fail)
-        case .interrupted: ("Interrupted", .idle, .stop)
-        }
+        let (words, tone, mark): (String, Tone, StatusMarkState) =
+            switch agent.status {
+            case .running: ("Working", .agent, .work)
+            case .ok: ("Done", .done, .done)
+            case .error: ("Failed", .failed, .fail)
+            case .interrupted: ("Interrupted", .idle, .stop)
+            }
         let running = agent.status == .running
-        return StatusLabel(words, tone: tone, mark: mark,
-                           detail: running ? nil : agent.durationText,
-                           since: running ? agent.startedAt : nil)
+        return StatusLabel(
+            words, tone: tone, mark: mark,
+            detail: running ? nil : agent.durationText,
+            since: running ? agent.startedAt : nil)
     }
 
     /// What it knew when it started, which is the difference between a

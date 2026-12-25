@@ -1,78 +1,80 @@
-import XCTest
+import Foundation
+import Testing
 
-final class PanelSpringTests: XCTestCase {
+@Suite("The sidebar's spring")
+struct PanelSpringTests {
     private let width: CGFloat = 402
 
-    func testDefocusPrecedesListAndFadesAreTimed() {
+    @Test func defocusPrecedesListAndFadesAreTimed() {
         var m = PanelSpring()
         let travel = PanelSpring.travel(width: width)
         m.begin()
         m.drag(translation: travel * 0.30, width: width)
         m.advance(by: 1)
-        XCTAssertEqual(m.progress, 0.30, accuracy: 0.001)
-        XCTAssertEqual(m.listOpacity, 0)
+        #expect(abs(m.progress - 0.30) <= 0.001)
+        #expect(m.listOpacity == 0)
         m.drag(translation: travel * 0.36, width: width)
-        XCTAssertEqual(m.horizontalOffset(width: 664), -159.36, accuracy: 0.01)
+        #expect(abs(m.horizontalOffset(width: 664) + 159.36) <= 0.01)
         m.advance(by: 0.125)
-        XCTAssertEqual(m.listOpacity, 0.5, accuracy: 0.01)
-        XCTAssertEqual(m.toolsOpacity, m.listOpacity)
+        #expect(abs(m.listOpacity - 0.5) <= 0.01)
+        #expect(m.toolsOpacity == m.listOpacity)
         m.advance(by: 0.125)
-        XCTAssertEqual(m.listOpacity, 1)
+        #expect(m.listOpacity == 1)
     }
 
-    func testClosingHidesToolsBeforeList() {
+    @Test func closingHidesToolsBeforeList() {
         var m = PanelSpring()
         m.settle(open: true, animated: false)
         m.begin()
         m.drag(translation: -20, width: width)
         m.advance(by: 0.15)
-        XCTAssertEqual(m.toolsOpacity, 0)
-        XCTAssertEqual(m.listOpacity, 1)
+        #expect(m.toolsOpacity == 0)
+        #expect(m.listOpacity == 1)
         m.drag(translation: -210, width: width)
         m.advance(by: 0.21)
-        XCTAssertEqual(m.listOpacity, 0)
+        #expect(m.listOpacity == 0)
         m.end(velocityX: 0, width: width, cancelled: true)
         finish(&m)
-        XCTAssertTrue(m.isOpen)
-        XCTAssertEqual(m.toolsOpacity, 1)
+        #expect(m.isOpen)
+        #expect(m.toolsOpacity == 1)
     }
 
-    func testFlickAndInterruptedSettle() {
+    @Test func flickAndInterruptedSettle() {
         var m = PanelSpring()
         m.begin()
         m.drag(translation: 40, width: width)
         m.end(velocityX: 1050, width: width, cancelled: false)
-        XCTAssertEqual(m.target, 1)
+        #expect(m.target == 1)
         m.advance(by: 0.08)
         let current = m.position
         m.begin()
         m.drag(translation: 0, width: width)
-        XCTAssertEqual(current, m.position)
+        #expect(current == m.position)
         m.end(velocityX: -1050, width: width, cancelled: false)
         finish(&m)
-        XCTAssertEqual(m.progress, 0)
-        XCTAssertEqual(m.listOpacity, 0)
+        #expect(m.progress == 0)
+        #expect(m.listOpacity == 0)
     }
 
-    func testStretchOnlyAffectsListAndSpringIsFrameRateIndependent() {
+    @Test func stretchOnlyAffectsListAndSpringIsFrameRateIndependent() {
         var m = PanelSpring()
         m.begin()
         m.drag(translation: 350, width: width)
-        XCTAssertGreaterThan(m.horizontalOffset(width: width), 0)
-        XCTAssertEqual(m.progress, 1)
+        #expect(m.horizontalOffset(width: width) > 0)
+        #expect(m.progress == 1)
         m.end(velocityX: 0, width: width, cancelled: false)
         var faster = m
         for _ in 0..<12 { m.advance(by: 1.0 / 60) }
         for _ in 0..<24 { faster.advance(by: 1.0 / 120) }
-        XCTAssertEqual(m.position, faster.position, accuracy: 0.00001)
-        XCTAssertLessThan(m.horizontalOffset(width: width), 2)
+        #expect(abs(m.position - faster.position) <= 0.00001)
+        #expect(m.horizontalOffset(width: width) < 2)
         finish(&m)
-        XCTAssertTrue(m.isOpen)
-        XCTAssertEqual(m.horizontalOffset(width: width), 0)
+        #expect(m.isOpen)
+        #expect(m.horizontalOffset(width: width) == 0)
     }
 
     private func finish(_ m: inout PanelSpring) {
         for _ in 0..<60 { m.advance(by: 1.0 / 60) }
-        XCTAssertFalse(m.needsFrames)
+        #expect(!m.needsFrames)
     }
 }

@@ -32,7 +32,8 @@ extension LiveAppModel {
 
         case .threadOpened(let snapshot):
             guard take(update) else { return }
-            terminals.update(threadID: snapshot.threadID, terminals: snapshot.terminals, thread: listed(snapshot.threadID))
+            terminals.update(
+                threadID: snapshot.threadID, terminals: snapshot.terminals, thread: listed(snapshot.threadID))
             noteDecisions()
             redrawThread()
             markRead()
@@ -150,13 +151,13 @@ extension LiveAppModel {
     }
 
     /// The panels of the open thread's machine, as the list has the thread.
-    private func tellMachine(of current: OpenThread) {
+    private func tellMachine(of current: ThreadOnScreen) {
         let listed = self.listed(current.id)
         terminals.update(threadID: current.id, terminals: nil, thread: listed)
         machine.update(threadID: current.id, thread: listed, desktop: current.desktop, connection: connection)
     }
 
-    private func nearby(_ current: OpenThread) -> ThreadsNearby {
+    private func nearby(_ current: ThreadOnScreen) -> ThreadsNearby {
         ThreadsNearby(
             current.id, timeline: current.timeline, in: threads, answersPick: current.modelChange != nil, now: Date())
     }
@@ -233,7 +234,8 @@ extension LiveAppModel {
 
     var budgetFraction: Double? {
         guard let budget = account.me?.settings.monthlyBudgetUSDMicros, budget > 0,
-              let spent = account.monthSpendMicros else {
+            let spent = account.monthSpendMicros
+        else {
             return nil
         }
         return min(1, Double(spent) / Double(budget))

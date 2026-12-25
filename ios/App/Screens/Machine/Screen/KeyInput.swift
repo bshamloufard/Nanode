@@ -98,7 +98,9 @@ struct KeyInput: UIViewRepresentable {
             }
         }
 
-        func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange, replacementString string: String) -> Bool {
+        func textField(
+            _ textField: UITextField, shouldChangeCharactersIn range: NSRange, replacementString string: String
+        ) -> Bool {
             if !string.isEmpty { parent.insert(string) }
             return false
         }

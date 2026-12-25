@@ -29,7 +29,9 @@ enum SamplePage {
 
     private func drawCart(_ total: String) {
         text("Your cart", 120, 150, 46, .bold, 0.1)
-        for (i, line) in [("Field notebook, dot grid", "$48.00"), ("Brass pen clip", "$23.00"), ("Pocket ruler", "$13.00")].enumerated() {
+        for (i, line) in [
+            ("Field notebook, dot grid", "$48.00"), ("Brass pen clip", "$23.00"), ("Pocket ruler", "$13.00"),
+        ].enumerated() {
             let y = 246 + CGFloat(i) * 124
             box(120, y, 660, 108, 14, 1)
             box(140, y + 20, 68, 68, 10, 0.88)
@@ -60,20 +62,30 @@ enum SamplePage {
         text("Sign in", 600, 546, 24, .semibold, isLocked ? 0.6 : 1)
         guard tries > 0 else { return }
         let left = 5 - tries
-        text(isLocked ? "Too many attempts. Try again in a minute."
+        text(
+            isLocked
+                ? "Too many attempts. Try again in a minute."
                 : "Wrong password. \(left) \(left == 1 ? "try" : "tries") left.",
-             438, 626, 20, .medium, 0.2)
+            438, 626, 20, .medium, 0.2)
     }
 
     // MARK: Pieces
 
-    private func box(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat, _ radius: CGFloat, _ grey: CGFloat) {
+    private func box(
+        _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat, _ radius: CGFloat, _ grey: CGFloat
+    ) {
         UIColor(white: grey, alpha: 1).setFill()
         UIBezierPath(roundedRect: CGRect(x: x, y: y, width: width, height: height), cornerRadius: radius).fill()
     }
 
-    private func text(_ words: String, _ x: CGFloat, _ y: CGFloat, _ points: CGFloat, _ weight: UIFont.Weight, _ grey: CGFloat) {
-        (words as NSString).draw(at: CGPoint(x: x, y: y), withAttributes: [
-            .font: UIFont.systemFont(ofSize: points, weight: weight), .foregroundColor: UIColor(white: grey, alpha: 1)])
+    private func text(
+        _ words: String, _ x: CGFloat, _ y: CGFloat, _ points: CGFloat, _ weight: UIFont.Weight, _ grey: CGFloat
+    ) {
+        (words as NSString).draw(
+            at: CGPoint(x: x, y: y),
+            withAttributes: [
+                .font: UIFont.systemFont(ofSize: points, weight: weight),
+                .foregroundColor: UIColor(white: grey, alpha: 1),
+            ])
     }
 }

@@ -10,9 +10,13 @@ struct LandmarkRow: View {
 
     var body: some View {
         if let step = state.step {
-            Button { open(step.id) } label: { words.contentShape(.rect) }
-                .buttonStyle(.press(.row))
-                .accessibilityHint("Opens it")
+            Button {
+                open(step.id)
+            } label: {
+                words.contentShape(.rect)
+            }
+            .buttonStyle(.press(.row))
+            .accessibilityHint("Opens it")
         } else {
             words
         }

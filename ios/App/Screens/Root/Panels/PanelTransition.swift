@@ -102,10 +102,13 @@ final class PanelTransition: NSObject, UIGestureRecognizerDelegate {
 
     // SwiftUI creates the scrollers dynamically and replaces them when a
     // new thread opens: whatever scrolls up and down waits for this pan.
-    func gestureRecognizer(_ recognizer: UIGestureRecognizer,
-                           shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+    func gestureRecognizer(
+        _ recognizer: UIGestureRecognizer,
+        shouldBeRequiredToFailBy other: UIGestureRecognizer
+    ) -> Bool {
         guard let scroll = other.view as? UIScrollView, other === scroll.panGestureRecognizer,
-              scroll.contentSize.width <= scroll.bounds.width + 1 else { return false }
+            scroll.contentSize.width <= scroll.bounds.width + 1
+        else { return false }
         return scroll.isDescendant(of: thread) || places.contains { scroll.isDescendant(of: $0.scrolls) }
     }
 
@@ -128,7 +131,8 @@ final class PanelTransition: NSObject, UIGestureRecognizerDelegate {
         case .changed:
             place.motion.drag(translation: place.way * pan.translation(in: host).x, width: width)
         case .ended, .cancelled, .failed:
-            place.motion.end(velocityX: place.way * pan.velocity(in: host).x, width: width, cancelled: pan.state != .ended)
+            place.motion.end(
+                velocityX: place.way * pan.velocity(in: host).x, width: width, cancelled: pan.state != .ended)
             if UIAccessibility.isReduceMotionEnabled {
                 place.motion.settle(open: place.motion.target == 1, animated: false)
             }
@@ -144,10 +148,11 @@ final class PanelTransition: NSObject, UIGestureRecognizerDelegate {
         let reduced = UIAccessibility.isReduceMotionEnabled
         for place in places {
             let motion = place.motion, isAway = place.isAway
-            place.apply(SidePlace.Pose(
-                progress: reduced && motion.progress > 0 ? 1 : motion.progress,
-                offset: reduced ? 0 : place.way * motion.horizontalOffset(width: host.bounds.width),
-                words: motion.listOpacity, tools: motion.toolsOpacity))
+            place.apply(
+                SidePlace.Pose(
+                    progress: reduced && motion.progress > 0 ? 1 : motion.progress,
+                    offset: reduced ? 0 : place.way * motion.horizontalOffset(width: host.bounds.width),
+                    words: motion.listOpacity, tools: motion.toolsOpacity))
             let hadArrived = place.view.isUserInteractionEnabled && !place.view.isHidden
             place.view.isUserInteractionEnabled = motion.isOpen
             if place.view.isHidden != isAway {

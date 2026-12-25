@@ -54,24 +54,25 @@ struct TerminalScreen: View {
             pipe: pipe, actions: actions,
             openLink: { link in hands.pendingLink = link },
             paste: { text in hands.paste(text, into: pipe) },
-            controlReleased: { hands.ctrlLatched = false })
-            .opacity(state.phase == .live ? 1 : 0.35)
-            .overlay {
-                if let said {
-                    HStack(spacing: Spacing.s) {
-                        if said.busy { Spinner() }
-                        Text(said.text)
-                            .type(.subtitle)
-                            .foregroundStyle(Palette.textStrong)
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.horizontal, Layout.cardPadding)
-                    .padding(.vertical, Spacing.m)
-                    // Opaque, to read over whatever the terminal last drew.
-                    .background(Palette.card, in: .rounded(Radius.row))
+            controlReleased: { hands.ctrlLatched = false }
+        )
+        .opacity(state.phase == .live ? 1 : 0.35)
+        .overlay {
+            if let said {
+                HStack(spacing: Spacing.s) {
+                    if said.busy { Spinner() }
+                    Text(said.text)
+                        .type(.subtitle)
+                        .foregroundStyle(Palette.textStrong)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .padding(.horizontal, Layout.cardPadding)
+                .padding(.vertical, Spacing.m)
+                // Opaque, to read over whatever the terminal last drew.
+                .background(Palette.card, in: .rounded(Radius.row))
             }
+        }
     }
 
     private var said: (text: String, busy: Bool)? {
@@ -213,7 +214,9 @@ private struct TerminalQuestions: ViewModifier {
                 Button("Paste \(TerminalHands.lineCount(text)) lines") { pipe.paste(text) }
                 Button("Cancel", role: .cancel) {}
             } message: { text in
-                Text("A shell runs each line as it arrives. \(TerminalHands.lineCount(text)) lines, \(text.utf8.count) bytes.")
+                Text(
+                    "A shell runs each line as it arrives. \(TerminalHands.lineCount(text)) lines, \(text.utf8.count) bytes."
+                )
             }
     }
 }

@@ -30,7 +30,8 @@ struct PanelContent: View {
             .padding(.bottom, Spacing.ml)
             ForEach(WorkSort.allCases, id: \.self) { sort in
                 TallyRow(
-                    sort: sort, count: tally.counts[sort], none: run.isCut ? "not loaded" : run.end == nil ? "not yet" : "nothing",
+                    sort: sort, count: tally.counts[sort],
+                    none: run.isCut ? "not loaded" : run.end == nil ? "not yet" : "nothing",
                     isOn: page.only?.sort == sort
                 ) { choose(sort) }
             }
@@ -52,9 +53,13 @@ struct PanelContent: View {
                 Paced(value: NowRow.Words(.doing(status.with(live), joined: false)), pace: NowRow.Words.pace) { words in
                     let title = title(words.text.isEmpty ? status.kind : words.text)
                     if let task = status.taskID {
-                        Button { openTask(task) } label: { title }
-                            .buttonStyle(.press(.row))
-                            .accessibilityHint("Shows the task's output")
+                        Button {
+                            openTask(task)
+                        } label: {
+                            title
+                        }
+                        .buttonStyle(.press(.row))
+                        .accessibilityHint("Shows the task's output")
                     } else {
                         title
                     }
@@ -100,7 +105,11 @@ struct PanelContent: View {
     }
 
     private func choose(_ sort: WorkSort) {
-        if page.only?.sort == sort { page.showAll(still: reduceMotion) } else { page.keepOnly(sort, still: reduceMotion) }
+        if page.only?.sort == sort {
+            page.showAll(still: reduceMotion)
+        } else {
+            page.keepOnly(sort, still: reduceMotion)
+        }
         // The tap is seen first.
         Task {
             try? await Task.sleep(for: Self.seen)
@@ -126,8 +135,13 @@ private struct TallyRow: View {
                 Spacer(minLength: 0)
                 HStack(spacing: Spacing.snug) {
                     Text(count?.text ?? none)
-                        .foregroundStyle(count == nil ? Palette.textFaint : count?.isTrouble == true ? Tone.failed.color : Palette.textSecondary)
-                    if let count, count.added > 0 || count.removed > 0 { LineCounts(added: count.added, removed: count.removed) }
+                        .foregroundStyle(
+                            count == nil
+                                ? Palette.textFaint
+                                : count?.isTrouble == true ? Tone.failed.color : Palette.textSecondary)
+                    if let count, count.added > 0 || count.removed > 0 {
+                        LineCounts(added: count.added, removed: count.removed)
+                    }
                 }
                 .type(.rowTitle, weight: .regular)
                 .monospacedDigit()
@@ -162,7 +176,9 @@ private struct LengthPicker: View {
         HStack(spacing: 0) {
             ForEach(Self.names.indices, id: \.self) { length in
                 let isOn = page.folding.length == length
-                Button { page.show(length, still: reduceMotion) } label: {
+                Button {
+                    page.show(length, still: reduceMotion)
+                } label: {
                     Text(Self.names[length])
                         .type(.rowTitle)
                         .foregroundStyle(isOn ? Palette.text : Palette.textSecondary)

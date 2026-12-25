@@ -92,11 +92,13 @@ struct TaskOutputView: View {
         case .loaded:
             if log.isEmpty {
                 if status.isRunning {
-                    EmptyState(mark: .symbol("text.alignleft"), title: "No output yet",
-                               detail: "What it prints shows here as it runs.")
+                    EmptyState(
+                        mark: .symbol("text.alignleft"), title: "No output yet",
+                        detail: "What it prints shows here as it runs.")
                 } else {
-                    EmptyState(mark: .symbol("text.alignleft"), title: "It printed nothing",
-                               detail: task?.statusText)
+                    EmptyState(
+                        mark: .symbol("text.alignleft"), title: "It printed nothing",
+                        detail: task?.statusText)
                 }
             } else {
                 lines
@@ -122,7 +124,9 @@ struct TaskOutputView: View {
             // a way to it. It floats, so a long tail need not be scrolled
             // to its top to find it.
             if !following, log.startOffset > 0 {
-                FloatingPill("\(Formats.fileSize(log.startOffset)) earlier", systemImage: "arrow.up", busy: loadingEarlier) {
+                FloatingPill(
+                    "\(Formats.fileSize(log.startOffset)) earlier", systemImage: "arrow.up", busy: loadingEarlier
+                ) {
                     Task { await loadEarlier() }
                 }
                 .accessibilityHint("Loads the output before what is shown")
@@ -152,8 +156,9 @@ struct TaskOutputView: View {
         case .asleep:
             EmptyState(mark: .symbol("moon.zzz"), title: "Paused", detail: problem.text)
         case .gone where status == .lost:
-            EmptyState(mark: .symbol("questionmark.folder"), title: "Output lost",
-                       detail: "The machine was replaced and this task's output went with it.")
+            EmptyState(
+                mark: .symbol("questionmark.folder"), title: "Output lost",
+                detail: "The machine was replaced and this task's output went with it.")
         case .gone:
             EmptyState(mark: .symbol("questionmark.folder"), title: "No output", detail: problem.text)
         case .unavailable, .offline, .other:

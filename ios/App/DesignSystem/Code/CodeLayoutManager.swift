@@ -26,7 +26,10 @@ nonisolated final class CodeLayoutManager: NSLayoutManager, NSLayoutManagerDeleg
             let character = self.characterIndexForGlyph(at: range.location), line = document.line(at: character)
             guard document.lineStarts[line] == character, let counts = self.counts[line] else { return }
             let size = counts.size()
-            counts.draw(at: CGPoint(x: self.pageWidth - self.right - size.width, y: origin.y + rect.maxY - CodeMetrics.headingLift - size.height))
+            counts.draw(
+                at: CGPoint(
+                    x: self.pageWidth - self.right - size.width,
+                    y: origin.y + rect.maxY - CodeMetrics.headingLift - size.height))
         }
     }
 
@@ -45,7 +48,8 @@ nonisolated final class CodeLayoutManager: NSLayoutManager, NSLayoutManagerDeleg
     /// A wrapped line never breaks inside its indentation, which would
     /// leave its number on a row of spaces: a long first word breaks
     /// within itself instead.
-    func layoutManager(_ layoutManager: NSLayoutManager, shouldBreakLineByWordBeforeCharacterAt charIndex: Int) -> Bool {
+    func layoutManager(_ layoutManager: NSLayoutManager, shouldBreakLineByWordBeforeCharacterAt charIndex: Int) -> Bool
+    {
         guard let document else { return true }
         let line = document.line(at: charIndex)
         return charIndex > document.lineStarts[line] + document.indentLengths[line]
