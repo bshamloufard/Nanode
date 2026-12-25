@@ -30,7 +30,7 @@ use sqlx::PgPool;
 use crate::auth::Verifier;
 use crate::backend::StoreBackend;
 use crate::config::{Config, SandboxProviderConfig};
-use crate::core::{Core, CoreParts, ProviderHandle, Tunables};
+use crate::core::{Core, CoreParts, ProviderHandle};
 use crate::error::ApiError;
 use crate::git_proxy::GitProxyState;
 use crate::github::GitHubClient;
@@ -38,6 +38,7 @@ use crate::model_proxy::ModelProxyState;
 use crate::pricing::PriceTable;
 use crate::seams::{GitHubApi, InFlight, ProxyBackend};
 use crate::store::Store;
+use crate::tunables::Tunables;
 
 /// How long an HTTP API request may take. Not applied to the sockets or to
 /// the model proxy, whose streams run for minutes.

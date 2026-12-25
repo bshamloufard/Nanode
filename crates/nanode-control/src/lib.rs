@@ -36,6 +36,7 @@ pub mod store;
 pub mod terminals;
 pub mod text;
 pub mod tokens;
+pub mod tunables;
 
 // Security-boundary modules (docs/specs/p1-proxies.md).
 pub mod git_proxy;
@@ -50,4 +51,5 @@ pub mod triggers;
 pub mod webhooks;
 
 pub use app::{Deps, Service, build};
-pub use core::{Core, ProviderHandle, Tunables};
+pub use core::{Core, ProviderHandle};
+pub use tunables::Tunables;

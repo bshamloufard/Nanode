@@ -13,8 +13,8 @@
 //!    was linked, so a login now held by someone else does not pass.
 //!
 //! GitHub's answer to 2 and 3 is kept per user and repository: a yes for
-//! [`crate::core::Tunables::github_access_ttl`], a no for the shorter
-//! [`crate::core::Tunables::github_refusal_ttl`]. A failure to ask is never
+//! [`crate::tunables::Tunables::github_access_ttl`], a no for the shorter
+//! [`crate::tunables::Tunables::github_refusal_ttl`]. A failure to ask is never
 //! kept and never a pass.
 
 use std::collections::HashMap;
