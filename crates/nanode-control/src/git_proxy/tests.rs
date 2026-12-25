@@ -18,6 +18,7 @@ use chrono::Utc;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http::{HeaderMap, StatusCode};
+use nanode_proto::daemon::GIT_USERNAME;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt as _;
 use uuid::Uuid;
@@ -397,7 +398,7 @@ impl Harness {
     fn remote(&self, path: &str) -> String {
         format!(
             "http://{}:{}@{}/v1/git/github/{path}",
-            super::USERNAME,
+            GIT_USERNAME,
             self.git_token(),
             self.proxy
         )
@@ -410,7 +411,7 @@ impl Harness {
     fn basic(&self) -> String {
         format!(
             "Basic {}",
-            STANDARD.encode(format!("{}:{}", super::USERNAME, self.git_token()))
+            STANDARD.encode(format!("{}:{}", GIT_USERNAME, self.git_token()))
         )
     }
 
@@ -1007,13 +1008,13 @@ async fn credentials_are_checked_on_every_route() {
         None,
         Some(basic("x-access-token", &token)),
         Some(basic("", &token)),
-        Some(basic(super::USERNAME, "")),
-        Some(basic(super::USERNAME, "nanode-dummy-token")),
-        Some(basic(super::USERNAME, &proxy_kind)),
-        Some(basic(super::USERNAME, &session_kind)),
-        Some(basic(super::USERNAME, &expired)),
-        Some(basic(super::USERNAME, &other_thread)),
-        Some(basic(super::USERNAME, &forged)),
+        Some(basic(GIT_USERNAME, "")),
+        Some(basic(GIT_USERNAME, "nanode-dummy-token")),
+        Some(basic(GIT_USERNAME, &proxy_kind)),
+        Some(basic(GIT_USERNAME, &session_kind)),
+        Some(basic(GIT_USERNAME, &expired)),
+        Some(basic(GIT_USERNAME, &other_thread)),
+        Some(basic(GIT_USERNAME, &forged)),
         Some(format!("Bearer {token}")),
         Some("Basic !!!not-base64".to_owned()),
     ];
