@@ -59,15 +59,15 @@ pub struct GitHubLink {
     pub github_login: String,
 }
 
-/// A repository in a user's set.
+/// A repository in a user's set, and the account whose access counts.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct LinkedRepo {
     /// The installation it is linked through.
     pub installation_id: i64,
-    /// GitHub's repository id.
-    pub repo_id: i64,
-    /// `owner/name` as GitHub gave it when linked.
-    pub full_name: String,
+    /// GitHub's id of the account the user linked.
+    pub github_user_id: i64,
+    /// Its login when linked.
+    pub github_login: String,
 }
 
 /// An installation a user reaches, with the repositories linked in it.
@@ -343,12 +343,14 @@ impl Store {
         )
     }
 
-    /// The user's row for `owner/name`, compared without regard to case.
+    /// The user's row for `owner/name`, compared without regard to case;
+    /// `None` too for a user with no account linked.
     pub async fn linked_repo(&self, user_id: Uuid, full_name: &str) -> StoreResult<Option<LinkedRepo>> {
         Ok(sqlx::query_as(
-            "SELECT installation_id, repo_id, full_name FROM github_installation_repos
-             WHERE user_id = $1 AND lower(full_name) = lower($2)
-             ORDER BY installation_id LIMIT 1",
+            "SELECT r.installation_id, l.github_user_id, l.github_login
+             FROM github_links l JOIN github_installation_repos r ON r.user_id = l.user_id
+             WHERE l.user_id = $1 AND lower(r.full_name) = lower($2)
+             ORDER BY r.installation_id LIMIT 1",
         )
         .bind(user_id)
         .bind(full_name)
