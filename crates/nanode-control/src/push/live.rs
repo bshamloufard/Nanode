@@ -31,7 +31,7 @@ use axum::http::StatusCode;
 use axum::routing::put;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, SubsecRound as _, TimeDelta, Utc};
 use futures_util::future::join_all;
 use nanode_proto::Secret;
 use nanode_proto::client::{LivePhase, LiveThread, Notify, RegisterLiveActivity};
@@ -198,6 +198,8 @@ fn key_aad(user_id: Uuid, device_id: Uuid) -> Vec<u8> {
 struct Alert {
     thread_id: Uuid,
     seq: i64,
+    /// When it happened, as the database keeps it.
+    at: DateTime<Utc>,
     kind: PushKind,
     /// Devices that had the thread on screen when it happened.
     on_screen: Vec<Uuid>,
@@ -232,6 +234,17 @@ impl Inbox {
         pending.alerts.extend(alerts);
         drop(pending);
         self.wake.notify_one();
+    }
+
+    /// Take the alerts left for what `threads` show already: the question
+    /// one waits with, or the turn's end it came to.
+    fn take_shown(&self, threads: &[LiveThread]) -> Vec<Alert> {
+        let is_shown = |alert: &mut Alert| {
+            threads
+                .iter()
+                .any(|t| t.thread_id == alert.thread_id && t.until == Some(alert.at))
+        };
+        lock(&self.pending).alerts.extract_if(.., is_shown).collect()
     }
 
     /// Wait until something is due: what was left here, no sooner after
@@ -293,6 +306,7 @@ impl Followers {
             .map(|(e, kind)| Alert {
                 thread_id: e.thread_id,
                 seq: e.seq,
+                at: e.ts.trunc_subsecs(6),
                 kind,
                 on_screen: core.hub.devices_on_screen(user_id, e.thread_id),
             })
@@ -404,12 +418,12 @@ impl Follower {
         loop {
             let told = self.told.values().map(|t| t.at);
             let told_at = told.chain(self.untold.values().map(|u| u.at)).max();
-            let Some(pending) = self.inbox.due(&self.core, &timings, told_at, look_at).await else {
+            let Some(mut pending) = self.inbox.due(&self.core, &timings, told_at, look_at).await else {
                 return;
             };
             // Read before the wait for the next: what comes meanwhile is
             // left in the inbox.
-            look_at = match self.tell_all(&pending.alerts, &timings).await {
+            look_at = match self.tell_all(&mut pending.alerts, &timings).await {
                 Ok(Some(at)) => Some(at),
                 Ok(None) if self.inner.live.leave_off(self.user_id, &self.inbox) => return,
                 Ok(None) => None,
@@ -425,8 +439,12 @@ impl Follower {
 
     /// Tell every activity of the user what has changed for it. Returns
     /// when to look again though nothing happens; `None` when no activity
-    /// is left.
-    async fn tell_all(&mut self, alerts: &[Alert], timings: &LiveTimings) -> StoreResult<Option<Instant>> {
+    /// is left. What is alerted to with this news is added to `alerts`.
+    async fn tell_all(
+        &mut self,
+        alerts: &mut Vec<Alert>,
+        timings: &LiveTimings,
+    ) -> StoreResult<Option<Instant>> {
         let now = Utc::now();
         let mut activities = self.core.store.live_activities(self.user_id).await?;
         for old in activities.extract_if(.., |a| now - a.started_at >= MAX_AGE) {
@@ -444,6 +462,7 @@ impl Follower {
             .store
             .live_threads(self.user_id, now - keep_ended)
             .await?;
+        self.catch_up(&threads, alerts).await;
         let notify = match self.core.store.settings(self.user_id).await? {
             Some(s) => serde_json::from_value::<Notify>(s.notify).unwrap_or_default(),
             None => return Ok(None),
@@ -496,6 +515,18 @@ impl Follower {
         // look a moment too soon, again and again.
         let wait = waits.into_iter().min().unwrap_or(timings.heartbeat) + Duration::from_millis(50);
         Ok(Some(Instant::now() + wait))
+    }
+
+    /// Add to `alerts` what happened while `threads` were read and shows in
+    /// them. Its alert goes with the first news of it: without this the
+    /// activity would say it silently, and once more to alert.
+    async fn catch_up(&self, threads: &[LiveThread], alerts: &mut Vec<Alert>) {
+        for thread in threads.iter().filter(|t| t.until.is_some()) {
+            // An event can be read a moment before the word of it is left in
+            // the inbox. Both happen under the thread's lock.
+            drop(self.core.thread_lock(thread.thread_id).lock_owned().await);
+        }
+        alerts.extend(self.inbox.take_shown(threads));
     }
 
     /// Tell one activity where the threads are, if that is news to it.

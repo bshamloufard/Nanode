@@ -1116,6 +1116,19 @@ impl World {
         }
     }
 
+    /// Wait for the first news with a thread in `phase`, and return its push.
+    async fn first_news(&self, phase: LivePhase) -> ApnsPush {
+        self.news(|t| t.phase == phase).await;
+        self.apns
+            .pushes()
+            .into_iter()
+            .find(|p| {
+                p.push_type.as_deref() == Some("liveactivity")
+                    && opened(p).threads.first().is_some_and(|t| t.phase == phase)
+            })
+            .expect("it was there")
+    }
+
     async fn activities(&self, user: Uuid) -> usize {
         self.app.core.store.live_activities(user).await.unwrap().len()
     }
@@ -1282,6 +1295,75 @@ async fn a_live_activity_is_told_what_the_agent_is_at() {
         !ordinary.is_empty() && ordinary.iter().all(|t| *t == tok(2)),
         "{ordinary:?}"
     );
+}
+
+/// What the user waits for may be saved while the news is being read, before
+/// the word of it has been left. The activity must not say it silently
+/// first and alert for it later.
+#[tokio::test]
+async fn what_happens_while_the_news_is_read_alerts_when_it_is_first_told() {
+    let db = need_db!();
+    let w = World::start_tuned(db, live_timings).await;
+    let (_, token) = w.app.user().await;
+    let thread = w.app.thread_with_repo(&token).await;
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    w.activity(&token, Uuid::new_v4(), &tok(9)).await;
+    w.news(|t| t.phase == LivePhase::Working).await;
+
+    // A step makes it look, and the look is held up at its first read.
+    let mut held = hold_activities(&w.app).await;
+    d.event(call(2, "item.started", turn, "c1", "git push", None))
+        .await;
+    a_look_is_held_up(&w.app).await;
+    approval(&mut d, 1).await;
+    sqlx::query("COMMIT").execute(&mut *held).await.unwrap();
+    let push = w.first_news(LivePhase::Asking).await;
+    assert_eq!(
+        push.payload.unwrap()["aps"]["alert"]["body"],
+        "An approval is waiting for you."
+    );
+
+    let mut held = hold_activities(&w.app).await;
+    d.event(call(3, "item.completed", turn, "c1", "git push", Some("ok")))
+        .await;
+    a_look_is_held_up(&w.app).await;
+    d.event(turn_completed(4, turn)).await.unwrap();
+    sqlx::query("COMMIT").execute(&mut *held).await.unwrap();
+    let push = w.first_news(LivePhase::Ended).await;
+    assert_eq!(push.payload.unwrap()["aps"]["alert"]["body"], "A turn has ended.");
+}
+
+/// Let nobody read the activities until the transaction of the connection
+/// returned is over.
+async fn hold_activities(app: &TestApp) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
+    let mut held = app.db.pool.acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *held).await.unwrap();
+    sqlx::query("LOCK TABLE live_activities IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    held
+}
+
+/// Wait until somebody waits for the activities.
+async fn a_look_is_held_up(app: &TestApp) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks
+             WHERE relation = 'live_activities'::regclass AND NOT granted
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+        )
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap();
+        if waits {
+            return;
+        }
+        assert!(Instant::now() < deadline, "nobody looked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
