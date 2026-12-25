@@ -97,8 +97,7 @@ struct FloatingPill: View {
             }
             .foregroundStyle(Palette.text)
             .padding(.horizontal, Spacing.m)
-            .frame(height: Layout.control)
-            .navGlass(in: .capsule, interactive: true)
+            .glassCapsule(height: Layout.control, interactive: true)
             .frame(minHeight: Layout.tapTarget)
         }
         .buttonStyle(.press())

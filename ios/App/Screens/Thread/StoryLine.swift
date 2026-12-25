@@ -123,10 +123,10 @@ struct StoryLine: View {
             text = Text("\(text)\(Text("\u{A0}· ").foregroundStyle(Palette.textFaint))\(words)")
         }
         if story.added > 0 {
-            text = Text("\(text)\u{A0}\(Text("+\(story.added)").foregroundStyle(Tone.done.color).monospacedDigit())")
+            text = Text("\(text)\u{A0}\(Text.added(story.added).monospacedDigit())")
         }
         if story.removed > 0 {
-            text = Text("\(text)\u{A0}\(Text("−\(story.removed)").foregroundStyle(Tone.failed.color).monospacedDigit())")
+            text = Text("\(text)\u{A0}\(Text.removed(story.removed).monospacedDigit())")
         }
         return action == nil ? text : text.withChevron
     }
@@ -134,8 +134,7 @@ struct StoryLine: View {
     private var spoken: String {
         var parts = [story.sentence]
         if let outcome = story.outcome { parts.append(outcome) }
-        if story.added > 0 { parts.append("\(story.added) lines added") }
-        if story.removed > 0 { parts.append("\(story.removed) removed") }
+        parts += Formats.spokenLines(added: story.added, removed: story.removed)
         return parts.joined(separator: ", ")
     }
 }

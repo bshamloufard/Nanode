@@ -148,9 +148,7 @@ private struct BeatPage: View {
         let terminal = beat.steps.compactMap(\.terminalID).first
         let task = beat.steps.compactMap(\.taskID).first
         Menu {
-            if evidence.contains(where: \.isCode) {
-                Toggle(isOn: $wraps) { Label("Wrap lines", systemImage: "arrow.turn.down.left") }
-            }
+            CodeActions(wraps: evidence.contains(where: \.isCode) ? $wraps : nil)
             ForEach(Array(evidence.flatMap(\.copyable).enumerated()), id: \.offset) { _, piece in
                 Button {
                     UIPasteboard.general.string = piece.text

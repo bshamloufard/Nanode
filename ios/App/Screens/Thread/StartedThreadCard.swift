@@ -12,7 +12,7 @@ struct StartedThreadCard: View {
         if let row = state.row {
             Button { open(state.threadID) } label: {
                 HStack(spacing: Spacing.s) {
-                    ThreadRowLabel(row: row, kind: "New thread")
+                    words(of: row)
                     TrailingChevron()
                 }
                 .card(padding: Layout.cardPadding)
@@ -25,6 +25,24 @@ struct StartedThreadCard: View {
         } else {
             // Gone from the list since: the moment stays, and leads nowhere.
             MomentRow(text: "Started the thread “\(state.title)”, \(state.archived ? "archived" : "deleted") since")
+        }
+    }
+
+    /// Its title, and one line of what is happening.
+    private func words(of row: ThreadRowState) -> some View {
+        HStack(alignment: .top, spacing: Spacing.m) {
+            VStack(alignment: .leading, spacing: Spacing.xxs) {
+                Text(row.title)
+                    .type(.rowTitle)
+                    .foregroundStyle(Palette.text)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2)
+                Text("New thread · " + row.subtitle)
+                    .type(.subtitle)
+                    .foregroundStyle(Palette.textSecondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
         }
     }
 }
@@ -52,8 +70,7 @@ struct OriginChip: View {
                     .truncationMode(.tail)
             }
             .padding(.horizontal, Spacing.m)
-            .frame(height: Self.height)
-            .navGlass(in: .capsule, interactive: true)
+            .glassCapsule(height: Self.height, interactive: true)
             .frame(minHeight: Layout.tapTarget)
             .contentShape(.rect)
         }

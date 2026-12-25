@@ -180,6 +180,11 @@ nonisolated enum Formats {
         return said.isEmpty ? nil : said.joined(separator: " ")
     }
 
+    /// The same read out: "38 lines added", "4 removed".
+    static func spokenLines(added: Int, removed: Int) -> [String] {
+        [added > 0 ? "\(added) lines added" : nil, removed > 0 ? "\(removed) removed" : nil].compactMap { $0 }
+    }
+
     // MARK: Sizes and counts
 
     /// "1.4 GB", "12 KB".

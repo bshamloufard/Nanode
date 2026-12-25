@@ -25,6 +25,17 @@ nonisolated struct ThreadRowState: Identifiable, Sendable, Hashable {
     var origin: String? = nil
 }
 
+nonisolated extension ThreadRowState {
+    /// The row, read out: where it came from, its title, what is happening.
+    var accessibilityText: String {
+        var parts: [String] = []
+        if let origin { parts.append("Started by \(origin)") }
+        parts += [title, subtitle]
+        if unread { parts.append("unread") }
+        return parts.joined(separator: ", ")
+    }
+}
+
 /// The sidebar: the thread list and the account footer.
 nonisolated struct SidebarState: Sendable, Equatable {
     /// Every visible thread, newest activity first. The UI groups them.

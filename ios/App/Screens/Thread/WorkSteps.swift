@@ -193,8 +193,7 @@ private struct BeatRow: View {
     private var spoken: String {
         var parts = [beat.kind == .thought ? "Thought: \(beat.text)" : beat.text]
         if let outcome = beat.outcome { parts.append(outcome) }
-        if beat.added > 0 { parts.append("\(beat.added) lines added") }
-        if beat.removed > 0 { parts.append("\(beat.removed) removed") }
+        parts += Formats.spokenLines(added: beat.added, removed: beat.removed)
         if let time = beat.time { parts.append("took \(time)") }
         return parts.joined(separator: ", ")
     }

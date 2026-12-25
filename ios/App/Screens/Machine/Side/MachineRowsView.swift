@@ -115,8 +115,7 @@ private struct MachineRowLabel: View {
         guard value.added + value.removed > 0 else {
             return Text(value.text).foregroundStyle(value.isBright ? Palette.text : value.isAgents ? Tone.agent.color : Palette.textTertiary)
         }
-        let added = Text("+\(value.added)").foregroundStyle(Tone.done.color)
-        return Text("\(added) \(Text("−\(value.removed)").foregroundStyle(Tone.failed.color))")
+        return Text("\(Text.added(value.added)) \(Text.removed(value.removed))")
     }
 }
 
