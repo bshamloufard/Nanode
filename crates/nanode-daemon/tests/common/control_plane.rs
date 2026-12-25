@@ -105,6 +105,8 @@ pub struct Cp {
     /// While false, the control plane reads nothing from the daemon (a
     /// slow reader).
     reading: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Whether blob uploads are answered.
+    answering_puts: Arc<tokio::sync::watch::Sender<bool>>,
     /// Whether blob downloads are answered.
     answering_gets: Arc<tokio::sync::watch::Sender<bool>>,
 }
@@ -168,6 +170,7 @@ impl Cp {
                 },
             })),
             reading: Arc::new(tokio::sync::watch::channel(true).0),
+            answering_puts: Arc::new(tokio::sync::watch::channel(true).0),
             answering_gets: Arc::new(tokio::sync::watch::channel(true).0),
         };
         let app = Router::new()

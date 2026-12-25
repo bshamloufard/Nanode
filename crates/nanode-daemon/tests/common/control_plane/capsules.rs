@@ -1,8 +1,6 @@
 //! The capsule store: signed-looking URLs that take and give blobs, and the
 //! control plane's requests to write and restore capsules.
 
-use std::time::Duration;
-
 use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
@@ -24,8 +22,6 @@ pub(super) struct Store {
     pub(super) puts: usize,
     /// Every PUT fails with 500.
     pub(super) fail_puts: bool,
-    /// Each PUT is answered this late.
-    pub(super) put_delay: Duration,
     /// GETs served.
     pub(super) gets: usize,
     /// GETs that have arrived, answered or not.
@@ -38,9 +34,10 @@ impl Cp {
         lock(&self.inner).store.fail_puts = on;
     }
 
-    /// Each blob upload is answered this late.
-    pub fn set_put_delay(&self, delay: Duration) {
-        lock(&self.inner).store.put_delay = delay;
+    /// While on, blob uploads arrive but are not answered: a capsule write
+    /// that uploads stays in progress.
+    pub fn hold_puts(&self, on: bool) {
+        self.answering_puts.send_replace(!on);
     }
 
     /// While on, blob downloads arrive but are not answered.
@@ -127,12 +124,9 @@ impl Cp {
 /// A signed PUT URL: stores the body under its digest when the body hashes
 /// to it.
 pub(super) async fn blob_put(State(cp): State<Cp>, UrlPath(key): UrlPath<String>, body: Bytes) -> Response {
-    let (fail, delay) = {
-        let inner = lock(&cp.inner);
-        (inner.store.fail_puts, inner.store.put_delay)
-    };
-    tokio::time::sleep(delay).await;
-    if fail {
+    // The sender lives as long as `cp`, so this waits for the answer only.
+    let _ = cp.answering_puts.subscribe().wait_for(|on| *on).await;
+    if lock(&cp.inner).store.fail_puts {
         return (StatusCode::INTERNAL_SERVER_ERROR, "the store is failing").into_response();
     }
     let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body));

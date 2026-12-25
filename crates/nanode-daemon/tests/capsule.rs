@@ -363,12 +363,13 @@ async fn a_write_in_progress_survives_a_new_turn() {
     let pi = pi_or_skip!("a_write_in_progress_survives_a_new_turn");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     std::fs::write(s.sb.workspace.join("a.txt"), "one\n").expect("write");
-    s.cp.set_put_delay(Duration::from_millis(1500));
+    s.cp.hold_puts(true);
     let id = s.cp.capsule_write();
     s.cp.wait_request("capsule.begin", 0).await;
 
     // A turn starts and ends while the write is uploading.
     s.cp.run_input(1, "say hello").await;
+    s.cp.hold_puts(false);
     let first = written(&s.cp, id).await;
     assert_eq!(first.capsule_n, 1);
     // The turn's own write follows, and has the turn.
@@ -386,12 +387,14 @@ async fn asks_during_a_write_become_one_more_write() {
     let pi = pi_or_skip!("asks_during_a_write_become_one_more_write");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     std::fs::write(s.sb.workspace.join("a.txt"), "one\n").expect("write");
-    s.cp.set_put_delay(Duration::from_millis(1500));
+    s.cp.hold_puts(true);
     let a = s.cp.capsule_write();
     s.cp.wait_request("capsule.begin", 0).await;
     std::fs::write(s.sb.workspace.join("b.txt"), "two\n").expect("write");
     let b = s.cp.capsule_write();
     let c = s.cp.capsule_write();
+    s.sb.wait_log("capsule.write", 3).await;
+    s.cp.hold_puts(false);
 
     assert_eq!(written(&s.cp, a).await.capsule_n, 1);
     let rb = written(&s.cp, b).await;
@@ -459,12 +462,14 @@ async fn shutdown_waits_for_the_write_in_progress() {
     let pi = pi_or_skip!("shutdown_waits_for_the_write_in_progress");
     let mut s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     std::fs::write(s.sb.workspace.join("a.txt"), "one\n").expect("write");
-    s.cp.set_put_delay(Duration::from_millis(1500));
+    s.cp.hold_puts(true);
     let id = s.cp.capsule_write();
     s.cp.wait_request("capsule.begin", 0).await;
     s.cp.request(ControlCall::Shutdown(Shutdown {
         reason: "pause".into(),
     }));
+    s.sb.wait_log("shutdown requested by the control plane", 1).await;
+    s.cp.hold_puts(false);
     let exit = tokio::time::timeout(common::DEADLINE, s.daemon.child.wait())
         .await
         .expect("the daemon exits")
