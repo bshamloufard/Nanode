@@ -99,7 +99,7 @@ struct ApprovalRow: View {
     }
 }
 
-private extension ApprovalResolution {
+private extension ApprovalAnswer {
     var words: String {
         switch self {
         case .pending: "Needs your decision"

@@ -160,8 +160,8 @@ struct NowRow: View {
             switch state {
             case .doing(let status, _):
                 if let since = status.since {
-                    TimelineView(.periodic(from: since, by: 1)) { context in
-                        Text(Formats.clock(context.date.timeIntervalSince(since)))
+                    EverySecond(from: since) { now in
+                        Text(Formats.clock(now.timeIntervalSince(since)))
                     }
                 }
             case .ended(let end):

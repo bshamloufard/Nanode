@@ -4,11 +4,11 @@ import SwiftUI
 /// "Server" disclosure for which Nanode to talk to.
 struct SignInView: View {
     let state: SignInState
-    let signIn: @MainActor (String, String, ServerConfig) async throws -> Void
+    let signIn: @MainActor (String, String, ServerAddresses) async throws -> Void
 
     @State private var email = ""
     @State private var password = ""
-    @State private var server: ServerConfig = .empty
+    @State private var server: ServerAddresses = .empty
     @State private var showServer = false
     @State private var busy = false
     @State private var error: String?

@@ -24,7 +24,7 @@ struct DemoThread {
     var archived = false
     /// The name of the thread whose agent started it.
     var parent: String?
-    var connection = ConnectionState.live
+    var connection = ConnectionStatus.live
 
     private(set) var events: [Event] = []
     /// How many of its first events the phone has not loaded.
@@ -62,6 +62,9 @@ struct DemoThread {
     }
 
     var turnOpen: Bool { turn != nil }
+
+    /// The whole text so far of each thing that is still going on.
+    var words: [String: String] { streaming.compactMapValues { $0.values.first } }
 
     // MARK: Time
 

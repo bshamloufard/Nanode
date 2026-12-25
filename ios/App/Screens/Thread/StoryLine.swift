@@ -94,16 +94,14 @@ struct StoryLine: View {
 
     var body: some View {
         Button { action?() } label: {
-            ZStack(alignment: .topLeading) {
+            // It is told again each time a beat joins it.
+            ChangingWords(told: spoken, alignment: .topLeading) {
                 words
                     .type(.rowTitle, weight: .regular, leading: .prose)
                     .textRenderer(TurningChevron(isOpen: isOpen))
                     .animation(Motion.disclose, value: isOpen)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
-                    // It is told again each time a beat joins it.
-                    .id(spoken)
-                    .transition(.words)
             }
             .padding(.vertical, TimelineLayout.hold)
             .frame(maxWidth: .infinity, alignment: .leading)

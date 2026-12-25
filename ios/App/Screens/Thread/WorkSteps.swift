@@ -162,15 +162,16 @@ private struct BeatRow: View {
         } else {
             // Looking around is one beat that grows. "3 files" ticks over
             // to "4 files"; other words take the place of these.
-            ZStack(alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline)) {
+            ChangingWords(
+                told: beat.text.filter { !$0.isNumber },
+                alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline)
+            ) {
                 Text(beat.text)
                     .type(.callout, weight: .regular)
                     .foregroundStyle(beat.isTrouble && beat.outcome == nil ? Tone.failed.color : Palette.textSecondary)
                     .lineLimit(isBrief ? 1 : 2)
                     .multilineTextAlignment(.leading)
                     .contentTransition(.numericText())
-                    .id(beat.text.filter { !$0.isNumber })
-                    .transition(.words)
             }
         }
     }
@@ -178,9 +179,7 @@ private struct BeatRow: View {
     private var ending: some View {
         HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
             BeatResult(beat: beat)
-            Image(systemName: "chevron.right")
-                .icon(.micro)
-                .foregroundStyle(Palette.textFaint)
+            TrailingChevron()
                 .rotationEffect(.degrees(isOpen ? 90 : 0))
                 .animation(Motion.disclose, value: isOpen)
                 // The results stand in one column, with or without it.

@@ -50,6 +50,11 @@ final class DemoPlayer {
         }
     }
 
+    /// What is being written or run says `text` by now.
+    private func grow(_ item: String, _ kind: DeltaKind, to text: String) {
+        model?.grow(threadID, item: item, kind, to: text)
+    }
+
     /// From here on it is played, not told at once.
     func slowDown() { isHurried = false }
 
@@ -79,7 +84,7 @@ final class DemoPlayer {
             } else {
                 for n in lines.indices {
                     try await wait(call.seconds / Double(lines.count + 1))
-                    change { $0.streaming[call.id] = [.toolOutput: lines[...n].joined(separator: "\n") + "\n"] }
+                    grow(call.id, .toolOutput, to: lines[...n].joined(separator: "\n") + "\n")
                 }
                 try await wait(call.seconds / Double(lines.count + 1))
             }
@@ -99,7 +104,7 @@ final class DemoPlayer {
             var shown = text.startIndex
             while shown < text.endIndex {
                 shown = text.index(shown, offsetBy: 7, limitedBy: text.endIndex) ?? text.endIndex
-                change { $0.streaming[item] = [kind: String(text[..<shown])] }
+                grow(item, kind, to: String(text[..<shown]))
                 try await wait(0.05)
             }
         }

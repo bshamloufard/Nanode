@@ -10,14 +10,20 @@ import UIKit
 /// the thread routes to a confirmation that shows the URL first.
 ///
 /// A message grows twenty times a second while it streams, always at its
-/// end. Each block is a view of its own that reads its Markdown only when
-/// its text changes, so a word that arrives costs the paragraph it lands
-/// in and not the message.
+/// end. It is read on from there, and each block is a view of its own that
+/// reads its Markdown only when its text changes, so a word that arrives
+/// costs the paragraph it lands in and not the message.
 struct MarkdownText: View {
     let source: String
+    @State private var reading = Reading()
+
+    /// Where the reader is in the message, which goes with its view.
+    private final class Reading {
+        var reader = MarkdownReader()
+    }
 
     var body: some View {
-        let blocks = MarkdownBlocks.split(source)
+        let blocks = reading.reader.blocks(of: source)
         VStack(alignment: .leading, spacing: 0) {
             ForEach(blocks.indices, id: \.self) { i in
                 MarkdownBlock(block: blocks[i], gap: i == 0 ? 0 : Self.gap(between: blocks[i - 1], and: blocks[i]))
@@ -161,7 +167,6 @@ private struct ListItem: View {
 private struct CodeBlock: View {
     let code: String
     let language: String?
-    @State private var copies = 0
 
     var body: some View {
         ScrollView(.horizontal) {
@@ -184,39 +189,14 @@ private struct CodeBlock: View {
     }
 
     private var copy: some View {
-        Button {
-            UIPasteboard.general.string = code
-            copies += 1
-        } label: {
+        CopyButton(text: code) { copies in
             CopyGlyph(copies: copies)
                 .frame(width: Layout.tapTarget, height: Layout.tapTarget)
                 // The code scrolls under it.
                 .background(Palette.card, in: .rounded(Radius.row))
         }
         .buttonStyle(.press(.icon))
-        .sensoryFeedback(.success, trigger: copies)
         .accessibilityLabel("Copy the code")
-    }
-}
-
-/// The copy glyph, a check for a moment after each copy.
-struct CopyGlyph: View {
-    let copies: Int
-    /// How long the check stays.
-    private static let stays: Duration = .seconds(1.6)
-    @State private var copied = false
-
-    var body: some View {
-        Image(systemName: copied ? "checkmark" : "square.on.square")
-            .icon(.small, weight: .medium)
-            .foregroundStyle(copied ? Palette.text : Palette.textTertiary)
-            .contentTransition(.symbolEffect(.replace))
-            .task(id: copies) {
-                guard copies > 0 else { return }
-                copied = true
-                try? await Task.sleep(for: Self.stays)
-                if !Task.isCancelled { copied = false }
-            }
     }
 }
 

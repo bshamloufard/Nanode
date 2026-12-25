@@ -181,7 +181,7 @@ struct TriggerRow: View {
     }
 }
 
-private extension InputFate {
+private extension MessageFate {
     var isDropped: Bool {
         if case .cancelled = self { return true }
         return false
@@ -190,7 +190,7 @@ private extension InputFate {
 
 /// What happened to an input, when it is not simply "taken".
 private struct FateLine: View {
-    let fate: InputFate
+    let fate: MessageFate
 
     var body: some View {
         switch fate {

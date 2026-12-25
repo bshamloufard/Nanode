@@ -135,6 +135,7 @@ targets:
       - path: App/Model/Formats.swift
       - path: App/Model/LineDiff.swift
       - path: App/Model/MarkdownBlocks.swift
+      - path: App/Model/MarkdownReader.swift
       - path: App/Model/ShellReader.swift
       - path: App/Model/ShellWords.swift
       - path: App/Model/StepOutcome.swift
@@ -213,13 +214,14 @@ targets:
       - path: App/ViewState/MachineStory.swift
       - path: App/ViewState/MachineViewState.swift
       # The thread mapper and the view state it draws (background work).
-      - path: App/Model/ThreadMapper.swift
+      - path: App/Model/Thread
       - path: App/Model/TaskSampler.swift
       - path: App/Model/TaskLog.swift
       - path: App/Model/TaskProblems.swift
       - path: App/ViewState/BackgroundState.swift
       - path: App/ViewState/SidebarState.swift
       - path: App/ViewState/ThreadState.swift
+      - path: App/ViewState/LiveWords.swift
       - path: App/ViewState/TimelineState.swift
       - path: App/ViewState/TimelineLayout.swift
       - path: App/ViewState/Folding.swift
@@ -242,6 +244,7 @@ targets:
       - path: App/Model/StepEvidence.swift
       - path: App/Model/TurnReading.swift
       - path: App/Model/MarkdownBlocks.swift
+      - path: App/Model/MarkdownReader.swift
       # What the Live Activity shows, from what the control plane sends it.
       - path: App/Live/LiveCard.swift
       - path: App/Live/LiveSeal.swift

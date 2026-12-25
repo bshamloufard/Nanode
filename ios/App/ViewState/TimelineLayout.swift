@@ -8,7 +8,7 @@ import Foundation
 /// One row of the page.
 nonisolated struct TimelineRowState: Identifiable, Sendable, Equatable {
     enum Content: Sendable, Equatable {
-        case entry(TimelineEntry)
+        case entry(ThreadEntry)
         /// What the turn is doing, and once it is over how it ended: one
         /// row from the turn's first moment to its last.
         case now(NowState)
@@ -48,7 +48,7 @@ nonisolated enum TimelineLayout {
 
     /// `isCut`: there is more of the thread before the first entry.
     static func rows(
-        _ entries: [TimelineEntry], status: ThreadStatusState?, isCut: Bool = false
+        _ entries: [ThreadEntry], status: ThreadStatusState?, isCut: Bool = false
     ) -> [TimelineRowState] {
         let live = status.flatMap { $0.isUnderWay ? $0 : nil }
         let place = live == nil ? nil : self.place(ofNowIn: entries)
@@ -184,7 +184,7 @@ nonisolated enum TimelineLayout {
 
     /// After everything the agent has heard: what still waits for it stands
     /// below. With nothing before it, the message is what the turn is about.
-    private static func place(ofNowIn entries: [TimelineEntry]) -> Int {
+    private static func place(ofNowIn entries: [ThreadEntry]) -> Int {
         var place = entries.count
         while place > 0, entries[place - 1].waits { place -= 1 }
         return place == 0 ? entries.count : place
@@ -205,7 +205,7 @@ nonisolated enum TimelineLayout {
         case landmark
 
         /// Nil for a row that takes no room.
-        init?(_ entry: TimelineEntry) {
+        init?(_ entry: ThreadEntry) {
             switch entry {
             case .userMessage, .trigger: self = .input
             case .agentText: self = .words
@@ -297,7 +297,7 @@ private nonisolated extension TaskMomentState {
     }
 }
 
-private nonisolated extension TimelineEntry {
+private nonisolated extension ThreadEntry {
     /// Something made that has only a name to show. Several in a row are a
     /// list on one card.
     var isListed: Bool {
@@ -307,7 +307,7 @@ private nonisolated extension TimelineEntry {
     /// A message behind the open turn: what the turn is doing is not yet
     /// about it.
     var waits: Bool {
-        let fate: InputFate
+        let fate: MessageFate
         switch self {
         case .userMessage(let message): fate = message.fate
         case .trigger(let trigger): fate = trigger.fate

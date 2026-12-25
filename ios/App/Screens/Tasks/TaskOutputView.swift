@@ -127,7 +127,7 @@ struct TaskOutputView: View {
             // a way to it. It floats, so a long tail need not be scrolled
             // to its top to find it.
             if !following, log.startOffset > 0 {
-                FloatingPill("\(ThreadMapper.size(log.startOffset)) earlier", systemImage: "arrow.up", busy: loadingEarlier) {
+                FloatingPill("\(Formats.fileSize(log.startOffset)) earlier", systemImage: "arrow.up", busy: loadingEarlier) {
                     Task { await loadEarlier() }
                 }
                 .accessibilityHint("Loads the output before what is shown")

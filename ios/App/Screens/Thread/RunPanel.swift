@@ -42,20 +42,22 @@ struct PanelContent: View {
         .contentShape(.rect)
         .onTapGesture(perform: close)
         // The counts want the whole run.
-        .task(id: run.isCut && !state.isLoadingOlder) { if run.isCut, !state.isLoadingOlder { loadOlder() } }
+        .task(id: run.isCut && state.mayAskForOlder) { if run.isCut, state.mayAskForOlder { loadOlder() } }
     }
 
     /// What the thread's last row says: the panel stands over it.
     @ViewBuilder private var headline: some View {
         if state.connection == .live, let status = state.status, status.isUnderWay {
-            Paced(value: NowRow.Words(.doing(status, joined: false)), pace: NowRow.Words.pace) { words in
-                let title = title(words.text.isEmpty ? status.kind : words.text)
-                if let task = status.taskID {
-                    Button { openTask(task) } label: { title }
-                        .buttonStyle(.press(.row))
-                        .accessibilityHint("Shows the task's output")
-                } else {
-                    title
+            WithLiveWords { live in
+                Paced(value: NowRow.Words(.doing(status.with(live), joined: false)), pace: NowRow.Words.pace) { words in
+                    let title = title(words.text.isEmpty ? status.kind : words.text)
+                    if let task = status.taskID {
+                        Button { openTask(task) } label: { title }
+                            .buttonStyle(.press(.row))
+                            .accessibilityHint("Shows the task's output")
+                    } else {
+                        title
+                    }
                 }
             }
         } else {
@@ -64,13 +66,11 @@ struct PanelContent: View {
     }
 
     private func title(_ words: String) -> some View {
-        ZStack {
+        ChangingWords(told: words) {
             Text(words)
                 .type(.sheetTitle, weight: .semibold)
                 .foregroundStyle(Palette.text)
                 .lineLimit(2)
-                .id(words)
-                .transition(.words)
         }
         .animation(Motion.refit, value: words)
         .accessibilityAddTraits(.isHeader)
@@ -83,16 +83,16 @@ struct PanelContent: View {
             Text(" ")
         } else if let status = state.status {
             if status.isUnderWay, let since = status.since {
-                TimelineView(.periodic(from: since, by: 1)) { context in
-                    let time = Int64(context.date.timeIntervalSince(since) * 1_000)
+                EverySecond(from: since) { now in
+                    let time = Int64(now.timeIntervalSince(since) * 1_000)
                     Text(Formats.elapsed(time).map { "\($0) so far" } ?? " ")
                 }
             } else {
                 Text(status.isUnderWay ? " " : run.end?.cost ?? " ")
             }
         } else if state.power.counts {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                Text(state.power.pausesValue(now: context.date).map { "Pauses \($0.sentenceMiddle)" } ?? " ")
+            EverySecond { now in
+                Text(state.power.pausesValue(now: now).map { "Pauses \($0.sentenceMiddle)" } ?? " ")
             }
         } else {
             Text(" ")

@@ -20,7 +20,7 @@ nonisolated enum Tone: Sendable, Hashable {
 }
 
 /// The app's connection to the control plane.
-nonisolated enum ConnectionState: Sendable, Hashable {
+nonisolated enum ConnectionStatus: Sendable, Hashable {
     case live
     case connecting
     case offline

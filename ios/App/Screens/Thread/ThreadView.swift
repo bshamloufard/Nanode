@@ -103,13 +103,17 @@ struct ThreadView: View {
         case .task(let id): TaskSheet(threadID: state.id, taskID: id, tasks: state.tasks, actions: tasks)
         case .agent(let id):
             if let agent = state.agent(id) {
-                AgentSheet(agent: agent, openTerminal: openTerminal, openTask: { self.sheet = .task($0) })
+                WithLiveWords { words in
+                    AgentSheet(agent: agent.with(words), openTerminal: openTerminal, openTask: { self.sheet = .task($0) })
+                }
             }
         case .step(let part):
             if let work = state.work(telling: part) {
-                StepSheet(
-                    work: work, partID: Binding(get: { part }, set: { self.sheet = .step($0) }),
-                    openTerminal: openTerminal, openTask: { self.sheet = .task($0) })
+                WithLiveWords { words in
+                    StepSheet(
+                        work: work.with(words), partID: Binding(get: { part }, set: { self.sheet = .step($0) }),
+                        openTerminal: openTerminal, openTask: { self.sheet = .task($0) })
+                }
             }
         }
     }

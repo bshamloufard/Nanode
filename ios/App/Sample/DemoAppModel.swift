@@ -22,7 +22,11 @@ final class DemoAppModel: AppModel {
     var session: SessionState
     var sidebar: SidebarState
     var newThread: NewThreadState
-    var thread: ThreadScreenState?
+    /// Drawn with every word there is, so no words are left to add to it.
+    var thread: ThreadScreenState? {
+        didSet { liveWords?.show([:]) }
+    }
+    let liveWords: LiveWords? = LiveWords()
     var settings: SettingsState
     var toast: ToastState?
     var machineView: MachineViewState = .idle
@@ -40,7 +44,7 @@ final class DemoAppModel: AppModel {
     @ObservationIgnored let background = DemoBackgroundStore()
 
     init(launchArguments: [String] = []) {
-        let demoServer = ServerConfig(
+        let demoServer = ServerAddresses(
             controlPlaneURL: SampleData.server,
             supabaseURL: "https://northwind.supabase.co",
             publishableKey: "sb_publishable_demo"
@@ -110,7 +114,7 @@ final class DemoAppModel: AppModel {
     }
 
     private static let request = "Retry the Safari checkout flake"
-    @ObservationIgnored private var demoServer: ServerConfig = .empty
+    @ObservationIgnored private var demoServer: ServerAddresses = .empty
     /// Who holds control when the panel first opens, and whether it was taken on this device.
     @ObservationIgnored private var demoControl: (holder: ControlState, here: Bool) = (.agent, false)
     private var demoPhase: LiveViewPhase {
@@ -274,6 +278,16 @@ final class DemoAppModel: AppModel {
             if machineView.phase != demoPhase { machineView.phase = demoPhase }
         }
         showRows()
+    }
+
+    /// Something the agent is writing or running has grown to `text`. As in
+    /// the live app, its first words draw the thread and the rest do not.
+    func grow(_ id: String, item: String, _ kind: DeltaKind, to text: String) {
+        guard let held = threads[id]?.streaming[item]?[kind], !held.isEmpty, !text.isEmpty else {
+            return change(id) { $0.streaming[item] = [kind: text] }
+        }
+        threads[id]?.streaming[item] = [kind: text]
+        if thread?.id == id { liveWords?.show(threads[id]?.words ?? [:]) }
     }
 
     func tasks(of id: String) -> TasksState? {
