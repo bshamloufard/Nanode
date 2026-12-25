@@ -41,13 +41,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::{Body, Bytes};
+use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Request, State};
 use axum::response::{IntoResponse, Response};
+use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use http::{HeaderValue, Method, StatusCode, header};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// The variable that carries the VNC password, to x11vnc and the bridge.
 pub const PASSWORD_VAR: &str = "NANODE_VNC_PASSWORD";
@@ -70,6 +71,9 @@ const MAX_FILE: u64 = 4 * 1024 * 1024;
 /// The largest WebSocket message taken from a viewer. RFB client messages
 /// are small; a clipboard paste is the largest.
 const MAX_MESSAGE: usize = 1024 * 1024;
+
+/// The most of the screen sent to a viewer in one message.
+const MAX_PART: usize = 64 * 1024;
 
 /// The body of every 404, whatever was asked.
 const NOT_FOUND_BODY: &str = "not found\n";
@@ -214,8 +218,11 @@ fn websockify(bridge: Arc<Bridge>, ws: WebSocketUpgrade) -> Response {
         })
 }
 
-/// One viewer: the WebSocket's binary messages become a byte stream, which
-/// [`super::rfb::relay`] joins to a fresh connection to the VNC server.
+/// One viewer, on a fresh connection to the VNC server: both sides are
+/// opened ([`super::rfb::open`]), then the bytes pass unchanged until either
+/// side ends. What a viewer sends (its opening, then input) goes through a
+/// pipe, which makes its messages a byte stream; what it is sent goes from
+/// the VNC server's socket straight into messages.
 async fn relay(socket: WebSocket, bridge: &Bridge) -> Result<(), String> {
     let mut server = tokio::net::TcpStream::connect(bridge.vnc)
         .await
@@ -223,57 +230,64 @@ async fn relay(socket: WebSocket, bridge: &Bridge) -> Result<(), String> {
     // A viewer's pointer moves are small writes, and must not wait for one
     // another.
     let _ = server.set_nodelay(true);
-    let (mut viewer, stream) = tokio::io::duplex(256 * 1024);
-    let pump = pump(socket, stream);
-    let rfb = super::rfb::relay(&mut viewer, &mut server, &bridge.password);
+    let (mut sink, source) = socket.split();
+    let (mut viewer, pipe) = tokio::io::duplex(64 * 1024);
+    let (mut answers, input) = tokio::io::split(pipe);
+    let served = async {
+        let opening = async {
+            let opened = super::rfb::open(&mut viewer, &mut server, &bridge.password).await;
+            // Nothing more is written to the pipe on this side, so that
+            // the answers end.
+            let _ = viewer.shutdown().await;
+            opened
+        };
+        let (opened, _) = tokio::join!(opening, to_viewer(&mut answers, &mut sink));
+        opened.map_err(|e| e.to_string())?;
+        let (mut screen, mut keys) = server.split();
+        let result = tokio::select! {
+            read = to_viewer(&mut screen, &mut sink) => read,
+            sent = tokio::io::copy(&mut viewer, &mut keys) => sent.map(drop),
+        };
+        let _ = sink.close().await;
+        result.map_err(|e| e.to_string())
+    };
     tokio::select! {
-        () = pump => Ok(()),
-        result = rfb => result.map_err(|e| e.to_string()),
+        () = from_viewer(source, input) => Ok(()),
+        result = served => result,
     }
 }
 
-/// Carries bytes between a WebSocket and one end of a duplex stream until
-/// either side ends.
-async fn pump(socket: WebSocket, stream: tokio::io::DuplexStream) {
-    let (mut sink, mut source) = socket.split();
-    let (mut from_rfb, mut to_rfb) = tokio::io::split(stream);
-    let inbound = async {
-        while let Some(Ok(message)) = source.next().await {
-            match message {
-                Message::Binary(bytes) => {
-                    if to_rfb.write_all(&bytes).await.is_err() {
-                        break;
-                    }
-                }
-                Message::Close(_) => break,
-                // Text frames belong to the old base64 subprotocol, which
-                // is not offered.
-                Message::Text(_) => break,
-                Message::Ping(_) | Message::Pong(_) => {}
-            }
-        }
-    };
-    let outbound = async {
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match from_rfb.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if sink
-                        .send(Message::Binary(Bytes::copy_from_slice(&buf[..n])))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+/// Writes a viewer's binary messages into `pipe` until the viewer ends.
+async fn from_viewer(mut source: SplitStream<WebSocket>, mut pipe: impl AsyncWrite + Unpin) {
+    while let Some(Ok(message)) = source.next().await {
+        match message {
+            Message::Binary(bytes) => {
+                if pipe.write_all(&bytes).await.is_err() {
+                    return;
                 }
             }
+            // Text frames belong to the old base64 subprotocol, which is
+            // not offered.
+            Message::Close(_) | Message::Text(_) => return,
+            Message::Ping(_) | Message::Pong(_) => {}
         }
-        let _ = sink.close().await;
-    };
-    tokio::select! {
-        () = inbound => {}
-        () = outbound => {}
+    }
+}
+
+/// Sends what `from` gives as binary messages until it ends or the viewer
+/// is gone.
+async fn to_viewer(
+    from: &mut (impl AsyncRead + Unpin),
+    sink: &mut SplitSink<WebSocket, Message>,
+) -> std::io::Result<()> {
+    loop {
+        let mut bytes = Vec::with_capacity(MAX_PART);
+        if from.read_buf(&mut bytes).await? == 0 {
+            return Ok(());
+        }
+        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+            return Ok(());
+        }
     }
 }
 
@@ -539,5 +553,67 @@ mod tests {
             .await,
             "101"
         );
+    }
+
+    /// A VNC server that takes any password, then says `init` and sends
+    /// back what it is sent.
+    async fn echo_server(listener: tokio::net::TcpListener) {
+        let (mut s, _) = listener.accept().await.expect("accept");
+        s.write_all(b"RFB 003.008\n").await.expect("version");
+        let mut version = [0u8; 12];
+        s.read_exact(&mut version).await.expect("version");
+        s.write_all(&[1, 2]).await.expect("types");
+        s.read_u8().await.expect("type");
+        s.write_all(&[7; 16]).await.expect("challenge");
+        let mut answer = [0u8; 16];
+        s.read_exact(&mut answer).await.expect("answer");
+        s.write_all(&0u32.to_be_bytes()).await.expect("result");
+        s.write_all(b"init").await.expect("init");
+        let (mut from, mut to) = s.split();
+        let _ = tokio::io::copy(&mut from, &mut to).await;
+    }
+
+    /// After both openings the bytes pass through unchanged, both ways,
+    /// also those a viewer sends with its opening's last message.
+    #[tokio::test]
+    async fn after_the_openings_bytes_pass_unchanged() {
+        use tokio_tungstenite::tungstenite::Message as Sent;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let vnc = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let mut bridge = bridge(PathBuf::from("/nonexistent"));
+        Arc::get_mut(&mut bridge).expect("alone").vnc = vnc.local_addr().expect("addr");
+        tokio::spawn(echo_server(vnc));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, router(bridge)).await });
+        let mut request = format!("ws://{addr}/{SEGMENT}/websockify")
+            .into_client_request()
+            .expect("request");
+        request
+            .headers_mut()
+            .insert("sec-websocket-protocol", HeaderValue::from_static("binary"));
+        let (mut ws, _) = tokio_tungstenite::connect_async(request).await.expect("connect");
+        let input: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        ws.send(Sent::Binary(b"RFB 003.008\n".to_vec().into()))
+            .await
+            .expect("version");
+        // The choice of security type, and at once what follows it.
+        let mut rest = vec![1u8];
+        rest.extend(&input);
+        ws.send(Sent::Binary(rest.into())).await.expect("input");
+        let mut expected = b"RFB 003.008\n\x01\x01\0\0\0\0init".to_vec();
+        expected.extend(&input);
+        let mut got = Vec::new();
+        while got.len() < expected.len() {
+            let message = tokio::time::timeout(std::time::Duration::from_secs(10), ws.next()).await;
+            got.extend_from_slice(
+                &message
+                    .expect("in time")
+                    .expect("open")
+                    .expect("message")
+                    .into_data(),
+            );
+        }
+        assert!(got == expected, "the bytes changed on the way");
     }
 }
