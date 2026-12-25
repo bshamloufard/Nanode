@@ -20,7 +20,7 @@ use nanode_e2e::procs::{self, Proc};
 use nanode_e2e::turns::{
     AWAKE, REPO, STATE_LIMIT, TURN_LIMIT, nanode_ok, run_turn, run_turn_on, send_turn, start_run,
 };
-use nanode_e2e::{StoredEvent, System, system_or_skip};
+use nanode_e2e::{Running, StoredEvent, System, system_or_skip};
 use nanode_fakes::anthropic::{RecordedCall, script};
 use nanode_fakes::wait::{eventually, eventually_ok};
 use serde_json::{Value, json};
@@ -66,6 +66,44 @@ async fn tasks_list(sys: &System, thread: Uuid) -> Vec<Value> {
         .as_array()
         .cloned()
         .unwrap_or_else(|| panic!("a task list: {list}"))
+}
+
+/// Abort the thread's turn while `nanode run` follows it: the run ends soon
+/// after, with the code of an aborted turn.
+async fn abort_run(sys: &System, thread: Uuid, run: Running) {
+    let asked = Instant::now();
+    let abort = sys
+        .run_nanode(&sys.device, &["abort", &thread.to_string()], STEP_LIMIT)
+        .await;
+    abort.assert_success("nanode abort");
+    let out = run.finish(STEP_LIMIT).await;
+    let took = asked.elapsed();
+    eprintln!("abort to the end of the run: {took:?}");
+    assert_eq!(out.code(), 3, "run exits 3 for an aborted turn: {}", out.stderr);
+    assert!(took < Duration::from_secs(15), "the abort took {took:?}");
+}
+
+/// A thread an agent started cannot be named as a parent.
+async fn refused_as_parent(sys: &System, child: Uuid) {
+    let refused = sys
+        .run_nanode(
+            &sys.device,
+            &["new", "--parent", &child.to_string(), "--json", "Hello."],
+            STEP_LIMIT,
+        )
+        .await;
+    assert_ne!(refused.code(), 0, "{}", refused.stdout());
+    assert!(refused.stderr.contains("invalid_request"), "{}", refused.stderr);
+}
+
+/// The thread's list of tasks says that `task_id` runs.
+async fn assert_task_runs(sys: &System, thread: Uuid, task_id: &str) {
+    let list = tasks_list(sys, thread).await;
+    assert_eq!(
+        task_in(&list, task_id).map(|t| t["state"].clone()),
+        Some(json!("running")),
+        "{list:?}"
+    );
 }
 
 /// The task `task_id` in `list`.
@@ -601,16 +639,7 @@ async fn an_abort_ends_a_held_turn_and_the_task_holds_no_later_turn() {
     }
     assert_eq!(sys.anthropic.message_calls().len(), 2);
 
-    let asked = Instant::now();
-    let abort = sys
-        .run_nanode(&sys.device, &["abort", &thread.to_string()], STEP_LIMIT)
-        .await;
-    abort.assert_success("nanode abort");
-    let out = run.finish(STEP_LIMIT).await;
-    let took = asked.elapsed();
-    eprintln!("abort to the end of the run: {took:?}");
-    assert_eq!(out.code(), 3, "run exits 3 for an aborted turn: {}", out.stderr);
-    assert!(took < Duration::from_secs(15), "the abort took {took:?}");
+    abort_run(&sys, thread, run).await;
     let events = sys.stored_events(thread).await;
     let done = only(&events, "turn.completed");
     assert_eq!(done.data["status"], "aborted", "{}", done.data);
@@ -625,12 +654,7 @@ async fn an_abort_ends_a_held_turn_and_the_task_holds_no_later_turn() {
         all_of(&events, "task.ended").is_empty(),
         "the abort stopped no task"
     );
-    let list = tasks_list(&sys, thread).await;
-    assert_eq!(
-        task_in(&list, &task_id).map(|t| t["state"].clone()),
-        Some(json!("running")),
-        "{list:?}"
-    );
+    assert_task_runs(&sys, thread, &task_id).await;
     assert!(!procs::running(&long).is_empty(), "the task's process runs");
 
     // The next turn ends at its own end, the task still running.
@@ -820,12 +844,7 @@ async fn a_task_does_not_keep_the_machine_awake_and_is_gone_after_sleep() {
         all_of(&sys.stored_events(thread).await, "task.ended").is_empty(),
         "a warm sleep ends no task"
     );
-    let list = tasks_list(&sys, thread).await;
-    assert_eq!(
-        task_in(&list, &task_id).map(|t| t["state"].clone()),
-        Some(json!("running")),
-        "{list:?}"
-    );
+    assert_task_runs(&sys, thread, &task_id).await;
     let before = output_bytes(&sys, thread, &task_id).await;
     eventually("the task prints again after the wake", STEP_LIMIT, async || {
         output_bytes(&sys, thread, &task_id).await > before
@@ -1228,16 +1247,7 @@ async fn an_abort_while_a_subagent_runs_ends_it() {
     procs::wait_running(&sleep, "the child's command").await;
     let pi_agents = pi_agents_dir(&sys, thread).await;
 
-    let asked = Instant::now();
-    let abort = sys
-        .run_nanode(&sys.device, &["abort", &thread.to_string()], STEP_LIMIT)
-        .await;
-    abort.assert_success("nanode abort");
-    let out = run.finish(STEP_LIMIT).await;
-    let took = asked.elapsed();
-    eprintln!("abort to the end of the run: {took:?}");
-    assert_eq!(out.code(), 3, "run exits 3 for an aborted turn: {}", out.stderr);
-    assert!(took < Duration::from_secs(15), "the abort took {took:?}");
+    abort_run(&sys, thread, run).await;
 
     let events = sys.stored_events(thread).await;
     let done = only(&events, "turn.completed");
@@ -1394,15 +1404,7 @@ async fn the_agent_starts_a_thread() {
         "the parent's log after its turn: {later:#?}"
     );
     // A thread an agent started cannot be named as a parent either.
-    let refused = sys
-        .run_nanode(
-            &sys.device,
-            &["new", "--parent", &child.to_string(), "--json", "Hello."],
-            STEP_LIMIT,
-        )
-        .await;
-    assert_ne!(refused.code(), 0, "{}", refused.stdout());
-    assert!(refused.stderr.contains("invalid_request"), "{}", refused.stderr);
+    refused_as_parent(&sys, child).await;
     sys.stop().await;
 }
 
@@ -1538,15 +1540,7 @@ async fn a_client_starts_a_linked_thread() {
     assert_eq!(agent_texts(&log), ["Linked."]);
     assert!(all_of(&sys.stored_events(parent).await, "thread.spawned").is_empty());
 
-    let refused = sys
-        .run_nanode(
-            &sys.device,
-            &["new", "--parent", &child.to_string(), "--json", "Hello."],
-            STEP_LIMIT,
-        )
-        .await;
-    assert_ne!(refused.code(), 0, "{}", refused.stdout());
-    assert!(refused.stderr.contains("invalid_request"), "{}", refused.stderr);
+    refused_as_parent(&sys, child).await;
     let unknown = sys
         .run_nanode(
             &sys.device,
