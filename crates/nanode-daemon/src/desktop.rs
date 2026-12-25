@@ -594,3 +594,5 @@ pub fn check_size(width: Option<u32>, height: Option<u32>) -> Result<Option<(u32
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timing;
