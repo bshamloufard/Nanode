@@ -5,6 +5,7 @@
 //! executed tools become `tool_call` items. Each open item keeps what it has
 //! streamed, so the daemon can send the repair deltas after every `welcome`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -17,6 +18,7 @@ use nanode_proto::text::{
     STREAM_WINDOW_BYTES, TOOL_OUTPUT_HEAD_BYTES, TOOL_OUTPUT_TAIL_BYTES, char_len, cut_strings, cut_to_bytes,
     keep_tail, tail_bytes,
 };
+use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -125,6 +127,52 @@ impl OpenTool {
     }
 }
 
+/// One step of the assistant message being streamed: the
+/// `assistantMessageEvent` of a `message_update`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Streamed {
+    #[serde(rename = "type")]
+    step: Step,
+    #[serde(default)]
+    content_index: u64,
+    /// What a `*_delta` adds.
+    delta: Option<String>,
+    /// The whole block, at its `*_end`.
+    content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Step {
+    TextStart,
+    TextDelta,
+    TextEnd,
+    ThinkingStart,
+    ThinkingDelta,
+    ThinkingEnd,
+    /// Tool calls become items when they execute.
+    #[serde(other)]
+    Other,
+}
+
+impl Streamed {
+    /// Reads what there is of an event: a field that is missing, or not
+    /// what it should be, counts as empty.
+    pub fn from_value(event: &Value) -> Self {
+        let text = |field: &str| event.get(field).and_then(Value::as_str).map(str::to_owned);
+        Self {
+            step: event
+                .get("type")
+                .and_then(|step| Step::deserialize(step).ok())
+                .unwrap_or(Step::Other),
+            content_index: event.get("contentIndex").and_then(Value::as_u64).unwrap_or(0),
+            delta: text("delta"),
+            content: text("content"),
+        }
+    }
+}
+
 /// The items of the open turn.
 #[derive(Debug, Default)]
 pub struct Items {
@@ -185,13 +233,12 @@ impl Items {
     }
 
     /// `message_update` of an assistant message.
-    pub fn message_update(&mut self, event: &Value, redactor: &Redactor) -> Vec<Out> {
-        let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
-        let index = event.get("contentIndex").and_then(Value::as_u64).unwrap_or(0);
+    pub fn message_update(&mut self, event: Streamed, redactor: &Redactor) -> Vec<Out> {
+        let index = event.content_index;
         let mut out = Vec::new();
-        match kind {
-            "text_start" | "thinking_start" => {
-                let kind = if kind == "text_start" {
+        match event.step {
+            Step::TextStart | Step::ThinkingStart => {
+                let kind = if matches!(event.step, Step::TextStart) {
                     TextKind::Message
                 } else {
                     TextKind::Reasoning
@@ -209,8 +256,8 @@ impl Items {
                     },
                 );
             }
-            "text_delta" | "thinking_delta" => {
-                let delta = event.get("delta").and_then(Value::as_str).unwrap_or("");
+            Step::TextDelta | Step::ThinkingDelta => {
+                let delta = event.delta.unwrap_or_default();
                 if let Some(open) = self.texts.get_mut(&index)
                     && !delta.is_empty()
                 {
@@ -220,24 +267,22 @@ impl Items {
                             item: open.kind.item(&open.id, String::new()),
                         })));
                     }
-                    let text = release(redactor, &mut open.held, delta);
+                    let text = release(redactor, &mut open.held, &delta);
                     open.send(text, &mut out);
                 }
             }
-            "text_end" | "thinking_end" => {
+            Step::TextEnd | Step::ThinkingEnd => {
                 if let Some(mut open) = self.texts.remove(&index) {
                     let rest = redactor.text(&std::mem::take(&mut open.held));
                     open.send(rest, &mut out);
-                    let full = event
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .map(|c| redactor.text(c))
-                        .unwrap_or_else(|| open.text.clone());
+                    let full = match &event.content {
+                        Some(content) => redactor.text(content),
+                        None => open.text.clone(),
+                    };
                     close_text(open, full, &mut out);
                 }
             }
-            // Tool calls become items when they execute.
-            _ => {}
+            Step::Other => {}
         }
         out
     }
@@ -329,7 +374,7 @@ impl Items {
             return Vec::new();
         }
         let text = release(redactor, &mut open.held, suffix);
-        open.raw = partial;
+        open.raw.push_str(suffix);
         open.send(&id, text)
     }
 
@@ -343,14 +388,14 @@ impl Items {
             return Vec::new();
         };
         let mut out = open.release(&id, redactor);
-        let result = event.get("result").cloned().unwrap_or(Value::Null);
+        let result = &event["result"];
         let is_error = event.get("isError").and_then(Value::as_bool).unwrap_or(false);
         open.call.status = if is_error {
             ToolStatus::Error
         } else {
             ToolStatus::Ok
         };
-        open.call.output = Some(ToolOutput::from_full(&redactor.text(&result_text(&result))));
+        open.call.output = Some(ToolOutput::from_full(&redactor.text(&result_text(result))));
         open.call.exit_code = result
             .pointer("/structuredContent/exit_code")
             .and_then(Value::as_i64)
@@ -537,16 +582,25 @@ fn close_text(open: OpenText, full: String, out: &mut Vec<Out>) {
 }
 
 /// The text content of a tool result (`{content: [{type: "text", text}]}`).
-fn result_text(result: &Value) -> String {
-    let Some(content) = result.get("content").and_then(Value::as_array) else {
-        return String::new();
-    };
-    content
-        .iter()
-        .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|c| c.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n")
+fn result_text(result: &Value) -> Cow<'_, str> {
+    let mut texts = result["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["type"] == "text")
+        .filter_map(|c| c["text"].as_str());
+    let first = texts.next().unwrap_or_default();
+    match texts.next() {
+        // The usual result: one text, read where it is.
+        None => Cow::Borrowed(first),
+        Some(second) => Cow::Owned(
+            [first, second]
+                .into_iter()
+                .chain(texts)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    }
 }
 
 /// Whether a call of `tool` runs a subagent whose tool calls are its

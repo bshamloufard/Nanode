@@ -77,6 +77,8 @@ mod turn;
 #[cfg(test)]
 mod delta_timing;
 #[cfg(test)]
+mod record_timing;
+#[cfg(test)]
 mod tests;
 
 pub use start::{Servers, start};

@@ -100,10 +100,8 @@ struct Daemon {
 impl Daemon {
     async fn stream(&mut self, event: serde_json::Value) {
         let record = json!({"type": "message_update", "assistantMessageEvent": event});
-        self.harness
-            .send((0, Output::Record(record)))
-            .await
-            .expect("the core runs");
+        let output = Output::read(record.to_string().as_bytes()).expect("a record");
+        self.harness.send((0, output)).await.expect("the core runs");
     }
 
     /// Sends one delta; returns when, and up to which character it goes.

@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::Core;
 use super::children::Children;
 use crate::harness::Output;
-use crate::items::Items;
+use crate::items::{Items, Streamed};
 use crate::state::Outcome;
 use crate::usage;
 
@@ -85,8 +85,20 @@ impl Core {
                     self.on_heard(heard);
                 }
             }
+            Output::Text(streamed) => {
+                self.last_activity = Utc::now();
+                // Pi's alone.
+                if !self.is_claude() {
+                    self.on_streamed(streamed);
+                }
+            }
             Output::Exited(how) => self.on_harness_exit(&how),
         }
+    }
+
+    fn on_streamed(&mut self, streamed: Streamed) {
+        let outs = self.items.message_update(streamed, &self.redactor);
+        self.emit_outs(outs);
     }
 
     pub(super) fn on_record(&mut self, r: &Value) {
@@ -104,10 +116,7 @@ impl Core {
                 }
             }
             "message_update" => {
-                let outs = self
-                    .items
-                    .message_update(&r["assistantMessageEvent"], &self.redactor);
-                self.emit_outs(outs);
+                self.on_streamed(Streamed::from_value(&r["assistantMessageEvent"]));
             }
             "message_end" => match role(r) {
                 "assistant" => self.on_assistant_end(&r["message"]),

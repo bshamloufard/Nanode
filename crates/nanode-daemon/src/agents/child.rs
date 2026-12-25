@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use nanode_proto::{ErrorInfo, codes};
 use nix::sys::signal::Signal;
-use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -15,7 +14,7 @@ use uuid::Uuid;
 
 use super::answer::{Reading, Seen};
 use super::{Agents, Report, Why, raised};
-use crate::harness::Launch;
+use crate::harness::{Launch, Output};
 use crate::sync::sleep_until;
 use crate::term::procs::{self, Target};
 use crate::users::Runner;
@@ -206,22 +205,25 @@ impl Records<'_> {
         if line.is_empty() {
             return;
         }
-        let record: Value = match serde_json::from_slice(line) {
-            Ok(record) => record,
+        let output = match Output::read(line) {
+            Ok(output) => output,
             // serde_json's message names a position, never content.
             Err(e) => {
                 tracing::warn!(agent_id = self.agent_id, error = %e, "a line from a subagent is not JSON");
                 return;
             }
         };
-        match self.reading.record(&record) {
-            Seen::Tool => self.agents.report(Report::Tool {
-                turn: self.turn,
-                agent_id: self.agent_id.to_owned(),
-                record,
-            }),
-            Seen::Usage(used) => self.agents.add_usage(self.turn, &used),
-            Seen::Other => {}
+        // Its streamed text is shown to nobody.
+        if let Output::Record(record) = output {
+            match self.reading.record(&record) {
+                Seen::Tool => self.agents.report(Report::Tool {
+                    turn: self.turn,
+                    agent_id: self.agent_id.to_owned(),
+                    record,
+                }),
+                Seen::Usage(used) => self.agents.add_usage(self.turn, &used),
+                Seen::Other => {}
+            }
         }
         if self.active_at.is_none_or(|at| at.elapsed() >= ACTIVITY_EVERY) {
             self.active_at = Some(Instant::now());

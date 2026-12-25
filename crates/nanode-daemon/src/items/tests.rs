@@ -26,9 +26,12 @@ fn types(out: &[Out]) -> Vec<String> {
 fn first_fallback_id(items: &mut Items) -> String {
     let r = Redactor::default();
     items.message_start(&json!({"role": "assistant"}));
-    items.message_update(&json!({"type": "text_start", "contentIndex": 0}), &r);
+    items.message_update(
+        Streamed::from_value(&json!({"type": "text_start", "contentIndex": 0})),
+        &r,
+    );
     let out = items.message_update(
-        &json!({"type": "text_delta", "contentIndex": 0, "delta": "hello"}),
+        Streamed::from_value(&json!({"type": "text_delta", "contentIndex": 0, "delta": "hello"})),
         &r,
     );
     out.iter()
@@ -54,15 +57,27 @@ fn text_blocks_become_items_with_adding_offsets_and_empty_ones_none() {
     let mut items = Items::default();
     items.message_start(&json!({"role": "assistant", "responseId": "msg_1"}));
     let mut out = Vec::new();
-    out.extend(items.message_update(&json!({"type": "text_start", "contentIndex": 0}), &r));
-    out.extend(items.message_update(&json!({"type": "text_end", "contentIndex": 0, "content": ""}), &r));
+    out.extend(items.message_update(
+        Streamed::from_value(&json!({"type": "text_start", "contentIndex": 0})),
+        &r,
+    ));
+    out.extend(items.message_update(
+        Streamed::from_value(&json!({"type": "text_end", "contentIndex": 0, "content": ""})),
+        &r,
+    ));
     assert!(out.is_empty(), "an empty block makes no item");
-    out.extend(items.message_update(&json!({"type": "text_start", "contentIndex": 1}), &r));
+    out.extend(items.message_update(
+        Streamed::from_value(&json!({"type": "text_start", "contentIndex": 1})),
+        &r,
+    ));
     for d in ["Hé", "llo ", "日本"] {
-        out.extend(items.message_update(&json!({"type": "text_delta", "contentIndex": 1, "delta": d}), &r));
+        out.extend(items.message_update(
+            Streamed::from_value(&json!({"type": "text_delta", "contentIndex": 1, "delta": d})),
+            &r,
+        ));
     }
     out.extend(items.message_update(
-        &json!({"type": "text_end", "contentIndex": 1, "content": "Héllo 日本"}),
+        Streamed::from_value(&json!({"type": "text_end", "contentIndex": 1, "content": "Héllo 日本"})),
         &r,
     ));
     assert_eq!(types(&out), vec!["item.started", "item.completed"]);
@@ -85,9 +100,12 @@ fn an_aborted_stream_is_closed_by_message_end_and_repaired_until_then() {
     let r = Redactor::default();
     let mut items = Items::default();
     items.message_start(&json!({"responseId": "msg_2"}));
-    items.message_update(&json!({"type": "thinking_start", "contentIndex": 0}), &r);
     items.message_update(
-        &json!({"type": "thinking_delta", "contentIndex": 0, "delta": "hmm"}),
+        Streamed::from_value(&json!({"type": "thinking_start", "contentIndex": 0})),
+        &r,
+    );
+    items.message_update(
+        Streamed::from_value(&json!({"type": "thinking_delta", "contentIndex": 0, "delta": "hmm"})),
         &r,
     );
     let repair = items.repair();
@@ -198,14 +216,18 @@ fn a_value_split_across_deltas_is_never_sent_and_other_text_is_not_held() {
         // Message text.
         let mut items = Items::default();
         items.message_start(&json!({"responseId": "m"}));
-        let mut out = items.message_update(&json!({"type": "text_start", "contentIndex": 0}), &r);
+        let mut out = items.message_update(
+            Streamed::from_value(&json!({"type": "text_start", "contentIndex": 0})),
+            &r,
+        );
         for d in [a, b] {
-            out.extend(
-                items.message_update(&json!({"type": "text_delta", "contentIndex": 0, "delta": d}), &r),
-            );
+            out.extend(items.message_update(
+                Streamed::from_value(&json!({"type": "text_delta", "contentIndex": 0, "delta": d})),
+                &r,
+            ));
         }
         out.extend(items.message_update(
-            &json!({"type": "text_end", "contentIndex": 0, "content": text}),
+            Streamed::from_value(&json!({"type": "text_end", "contentIndex": 0, "content": text})),
             &r,
         ));
         let (all, joined) = sent(&out);
@@ -214,11 +236,15 @@ fn a_value_split_across_deltas_is_never_sent_and_other_text_is_not_held() {
         // An aborted message, closed by its end.
         let mut items = Items::default();
         items.message_start(&json!({"responseId": "m"}));
-        let mut out = items.message_update(&json!({"type": "text_start", "contentIndex": 0}), &r);
+        let mut out = items.message_update(
+            Streamed::from_value(&json!({"type": "text_start", "contentIndex": 0})),
+            &r,
+        );
         for d in [a, b] {
-            out.extend(
-                items.message_update(&json!({"type": "text_delta", "contentIndex": 0, "delta": d}), &r),
-            );
+            out.extend(items.message_update(
+                Streamed::from_value(&json!({"type": "text_delta", "contentIndex": 0, "delta": d})),
+                &r,
+            ));
         }
         out.extend(items.message_end(&r));
         let (all, joined) = sent(&out);
@@ -247,20 +273,23 @@ fn a_value_split_across_deltas_is_never_sent_and_other_text_is_not_held() {
     // Text whose end could not start a value is sent at once.
     let mut items = Items::default();
     items.message_start(&json!({"responseId": "m"}));
-    items.message_update(&json!({"type": "text_start", "contentIndex": 0}), &r);
+    items.message_update(
+        Streamed::from_value(&json!({"type": "text_start", "contentIndex": 0})),
+        &r,
+    );
     let out = items.message_update(
-        &json!({"type": "text_delta", "contentIndex": 0, "delta": "all good"}),
+        Streamed::from_value(&json!({"type": "text_delta", "contentIndex": 0, "delta": "all good"})),
         &r,
     );
     assert_eq!(deltas(&out), vec![(0, "all good".into())]);
     // Its end held only while it could, and released with what follows.
     let out = items.message_update(
-        &json!({"type": "text_delta", "contentIndex": 0, "delta": " tok-1"}),
+        Streamed::from_value(&json!({"type": "text_delta", "contentIndex": 0, "delta": " tok-1"})),
         &r,
     );
     assert_eq!(deltas(&out), vec![(8, " ".into())]);
     let out = items.message_update(
-        &json!({"type": "text_delta", "contentIndex": 0, "delta": " ok"}),
+        Streamed::from_value(&json!({"type": "text_delta", "contentIndex": 0, "delta": " ok"})),
         &r,
     );
     assert_eq!(deltas(&out), vec![(9, "tok-1 ok".into())]);
