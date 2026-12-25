@@ -8,9 +8,8 @@ use std::time::Duration;
 use nanode_proto::capsule::{Omitted, OmittedReason, RepoWarning};
 
 use super::agentop::Op;
-use super::git::{
-    Git, REF_HEAD, REF_WIP_INDEX, REF_WIP_WORKTREE, delete_refs, first_line, same_remote, valid_branch,
-};
+use super::git::{Git, REF_HEAD, REF_WIP_INDEX, REF_WIP_WORKTREE, delete_refs, same_remote, valid_branch};
+use super::omitted;
 
 /// The author and committer of the work-in-progress commits.
 const WIP_NAME: &str = "nanode";
@@ -215,17 +214,14 @@ async fn local_state(git: &Git, dir: &Path, c: &mut Captured) -> Result<(), Stri
     let copy = c.git_dir.join("nanode-capsule-index");
     let copy_str = copy.to_string_lossy().into_owned();
     let trees = async {
-        let copied = git
-            .ask(Op::Copy {
-                from: index.clone(),
-                to: copy.clone(),
-            })
-            .await
-            .map_err(|e| format!("copying the index: {e:#}"))?;
-        if copied.answer["copied"] != true {
-            // No index yet: an empty one is used.
-            let _ = git.ask(Op::Remove { path: copy.clone() }).await;
-        }
+        // With no index yet there is no copy either, and git starts an empty
+        // one.
+        git.ask(Op::Copy {
+            from: index.clone(),
+            to: copy.clone(),
+        })
+        .await
+        .map_err(|e| format!("copying the index: {e:#}"))?;
         let with_copy = [("GIT_INDEX_FILE", copy_str.as_str())];
         let index_tree = git.text_env(dir, &["write-tree"], &with_copy).await;
         // Files marked assume-unchanged are looked at too. Its exit status
@@ -246,7 +242,7 @@ async fn local_state(git: &Git, dir: &Path, c: &mut Captured) -> Result<(), Stri
         Ok::<_, String>((index_tree, worktree_tree))
     }
     .await;
-    let _ = git.ask(Op::Remove { path: copy.clone() }).await;
+    let _ = git.ask(Op::Remove { paths: vec![copy] }).await;
     let (index_tree, worktree_tree) = trees?;
     let index_tree = match index_tree {
         Ok(tree) => tree,
@@ -301,6 +297,7 @@ async fn local_state(git: &Git, dir: &Path, c: &mut Captured) -> Result<(), Stri
                     prefix(p.trim_end_matches('/')),
                     OmittedReason::Ignored,
                     None,
+                    None,
                 ));
             }
         }
@@ -310,6 +307,7 @@ async fn local_state(git: &Git, dir: &Path, c: &mut Captured) -> Result<(), Stri
             c.omitted.push(omitted(
                 path.to_owned(),
                 OmittedReason::Stash,
+                None,
                 Some(stash.to_owned()),
             ));
         }
@@ -326,6 +324,7 @@ async fn local_state(git: &Git, dir: &Path, c: &mut Captured) -> Result<(), Stri
                 c.omitted.push(omitted(
                     path.to_owned(),
                     OmittedReason::Branch,
+                    None,
                     Some(branch.to_owned()),
                 ));
             }
@@ -338,7 +337,8 @@ async fn local_state(git: &Git, dir: &Path, c: &mut Captured) -> Result<(), Stri
             if let Some((meta, p)) = entry.split_once('\t')
                 && meta.starts_with("160000 ")
             {
-                c.omitted.push(omitted(prefix(p), OmittedReason::Submodule, None));
+                c.omitted
+                    .push(omitted(prefix(p), OmittedReason::Submodule, None, None));
             }
         }
     }
@@ -351,6 +351,7 @@ async fn local_state(git: &Git, dir: &Path, c: &mut Captured) -> Result<(), Stri
             c.omitted.push(omitted(
                 path.to_owned(),
                 OmittedReason::Lfs,
+                None,
                 Some(format!("{count} LFS objects")),
             ));
         }
@@ -364,7 +365,7 @@ async fn local_state(git: &Git, dir: &Path, c: &mut Captured) -> Result<(), Stri
         )
         .await;
     if !ran.ok {
-        return Err(format!("listing untracked files: {}", first_line(&ran.stderr)));
+        return Err(format!("listing untracked files: {}", ran.error()));
     }
     // Git lists a directory holding a repository of its own as `dir/`.
     for entry in ran.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
@@ -375,6 +376,7 @@ async fn local_state(git: &Git, dir: &Path, c: &mut Captured) -> Result<(), Stri
                 Err(_) => c.omitted.push(omitted(
                     prefix(&String::from_utf8_lossy(entry)),
                     OmittedReason::NotCaptured,
+                    None,
                     Some("its name is not UTF-8".to_owned()),
                 )),
             },
@@ -406,15 +408,6 @@ async fn commit_tree(
     }
     args.push(tree);
     git.text_env(dir, &args, &env).await
-}
-
-fn omitted(path: String, reason: OmittedReason, detail: Option<String>) -> Omitted {
-    Omitted {
-        path,
-        reason,
-        bytes: None,
-        detail,
-    }
 }
 
 /// Points the three refs at their commits, writes the bundle to `out` (a

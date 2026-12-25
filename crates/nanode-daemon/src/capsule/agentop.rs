@@ -19,8 +19,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use super::archive::{self, PackRequest, UnpackRequest};
@@ -45,16 +45,9 @@ pub enum Op {
     /// Unpacks the archive on the input; answers an
     /// [`archive::UnpackReport`].
     Unpack(UnpackRequest),
-    /// Outputs a file's bytes; an error when it is longer than `max_bytes`,
-    /// unless `cut`, which outputs its first `max_bytes` and answers
-    /// `{"cut": true, "len": <its length>}`. Answers `{"exists": false}`
-    /// (and outputs nothing) when it is absent.
-    Read {
-        path: PathBuf,
-        max_bytes: u64,
-        #[serde(default)]
-        cut: bool,
-    },
+    /// Outputs a file's bytes, none when it is absent; an error when it is
+    /// longer than `max_bytes`.
+    Read { path: PathBuf, max_bytes: u64 },
     /// Writes the input to `path`. `in_place` truncates the existing file
     /// (never following a symbolic link) for a file in a directory the
     /// agent cannot write; otherwise a new file is renamed over the entry.
@@ -63,32 +56,66 @@ pub enum Op {
         mode: u32,
         in_place: bool,
     },
-    /// Copies a regular file and its modification time; answers
-    /// `{"copied": false}` when there is none. (A copy of git's index
-    /// needs the time: git compares it with its files' to tell an edit
-    /// made in the same instant as the index.)
+    /// Copies a regular file and its modification time; answers a
+    /// [`Copied`]. With nothing to copy, there is nothing at `to` either.
+    /// (A copy of git's index needs the time: git compares it with its
+    /// files' to tell an edit made in the same instant as the index.)
     Copy { from: PathBuf, to: PathBuf },
-    /// Removes a file; nothing when it is absent.
-    Remove { path: PathBuf },
+    /// Removes files; those that are absent are passed over.
+    Remove { paths: Vec<PathBuf> },
+    /// Removes the files in `dir` whose names start with `prefix`; answers a
+    /// [`Removed`].
+    RemoveStarting { dir: PathBuf, prefix: String },
     /// Removes everything in the directory `dir` (not `dir` itself) except
     /// the paths in `keep` and the directories on their way. Symbolic
     /// links are removed, never followed. Nothing when `dir` is absent.
     Clear { dir: PathBuf, keep: Vec<PathBuf> },
-    /// Answers `{"repos": [...]}`: the directories under `root` (relative)
+    /// Answers a [`FoundRepos`]: the directories under `root` (relative)
     /// that hold a `.git`, repositories inside repositories included, not
     /// looking in `.git` directories, cache directories or `skip_abs`.
     FindRepos { root: PathBuf, skip_abs: Vec<PathBuf> },
-    /// Answers `{"name": ...}`: the session file of `id` in `dir`, as a
-    /// path relative to `dir`, or `null`. Claude Code's transcript is
+    /// Answers a [`SessionFile`] and outputs the first `max_bytes` of the
+    /// session file of `id` in `dir`. Claude Code's transcript is
     /// `<id>.jsonl` in `dir` or in one of its directories (its project
     /// directories); Pi's is the file in `dir` whose header names `id`.
-    FindSession { dir: PathBuf, id: String },
+    ReadSession {
+        dir: PathBuf,
+        id: String,
+        max_bytes: u64,
+    },
     /// Creates a directory and those on its way, private to the agent
     /// user; nothing when it is there.
     MakeDir { path: PathBuf },
     /// `fs.read` (`workspace.rs`): answers a listing or a file's contents,
     /// or `{"not_found": true}`.
     ReadWorkspace(crate::workspace::ReadRequest),
+}
+
+/// The answer to [`Op::Copy`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Copied {
+    pub copied: bool,
+}
+
+/// The answer to [`Op::RemoveStarting`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Removed {
+    pub paths: Vec<PathBuf>,
+}
+
+/// The answer to [`Op::FindRepos`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FoundRepos {
+    pub repos: Vec<String>,
+}
+
+/// The answer to [`Op::ReadSession`].
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct SessionFile {
+    /// The file, as a path relative to `dir`; absent when there is none.
+    pub name: Option<String>,
+    /// Its whole length.
+    pub len: Option<u64>,
 }
 
 /// What a child gets on its standard input after the op.
@@ -108,13 +135,21 @@ pub enum Output {
 }
 
 /// An op's answer and its output.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Done {
-    pub answer: Value,
+    /// The answer's JSON line.
+    answer: Vec<u8>,
     /// The output, with [`Output::Bytes`].
     pub bytes: Vec<u8>,
     /// What the file holds, with [`Output::File`].
     pub written: Option<Digested>,
+}
+
+impl Done {
+    /// The answer, as the op's documentation names it.
+    pub fn answer<T: DeserializeOwned>(&self) -> anyhow::Result<T> {
+        serde_json::from_slice(&self.answer).map_err(|e| anyhow::anyhow!("agent-op answer: {e}"))
+    }
 }
 
 /// Runs `op` as the agent user (in this process when the daemon does not
@@ -206,8 +241,7 @@ async fn run_as_agent(
     }
     // A child that stopped reading early has said why on stderr.
     fed.map_err(|e| anyhow::anyhow!("agent-op input: {e} {errors}"))?;
-    let (first, bytes, written) = read.map_err(|e| anyhow::anyhow!("agent-op output: {e}"))?;
-    let answer = serde_json::from_slice(&first).map_err(|e| anyhow::anyhow!("agent-op answer: {e}"))?;
+    let (answer, bytes, written) = read.map_err(|e| anyhow::anyhow!("agent-op output: {e}"))?;
     Ok(Done {
         answer,
         bytes,
@@ -237,9 +271,8 @@ fn run_in_process(op: &Op, input: Input, output: Output) -> anyhow::Result<Done>
     {
         anyhow::bail!("the output is too long");
     }
-    let answer = serde_json::from_slice(&split.line).map_err(|e| anyhow::anyhow!("agent op answer: {e}"))?;
     Ok(Done {
-        answer,
+        answer: split.line,
         bytes: split.kept,
         written: split.file.map(HashedFile::finish),
     })

@@ -1,6 +1,4 @@
-//! A repository's part of the capsule: capturing its state into two
-//! work-in-progress commits and a bundle, and rebuilding it from them
-//! (capsule.md, Writing step 1 and Restoring step 2).
+//! Running git in the agent's repositories, for the capsule and `git.diff`.
 //!
 //! Every git command runs as the agent user, with the agent's
 //! configuration, without a shell, with hooks and the file-system monitor
@@ -14,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::agentop::{self, Input, Op, Output};
+use super::agentop::{self, FoundRepos, Input, Op, Output};
 use crate::process::{self, Capture, Failure, Stdout};
 use crate::users::Runner;
 
@@ -63,6 +61,25 @@ pub struct Ran {
 impl Ran {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).trim().to_owned()
+    }
+
+    /// The entries of a listing made with `-z`; none when git failed.
+    pub fn entries(&self) -> impl Iterator<Item = &[u8]> {
+        let listed: &[u8] = if self.ok { &self.stdout } else { &[] };
+        listed.split(|b| *b == 0).filter(|entry| !entry.is_empty())
+    }
+
+    /// What git said went wrong, on one line.
+    pub fn error(&self) -> &str {
+        nanode_proto::text::first_line(&self.stderr, 500)
+    }
+
+    /// Itself, or an error that names the command when it failed.
+    fn or_error(self, args: &[&str]) -> Result<Self, String> {
+        match self.ok {
+            true => Ok(self),
+            false => Err(format!("git {}: {}", args.join(" "), self.error())),
+        }
     }
 }
 
@@ -138,12 +155,7 @@ impl Git {
 
     /// Git's trimmed output, or its error.
     pub async fn text(&self, cwd: &Path, args: &[&str]) -> Result<String, String> {
-        let ran = self.run(cwd, args, &[], None).await;
-        if ran.ok {
-            Ok(ran.text())
-        } else {
-            Err(format!("git {}: {}", args.join(" "), first_line(&ran.stderr)))
-        }
+        self.text_env(cwd, args, &[]).await
     }
 
     pub(super) async fn text_env(
@@ -153,11 +165,7 @@ impl Git {
         env: &[(&str, &str)],
     ) -> Result<String, String> {
         let ran = self.run(cwd, args, env, None).await;
-        if ran.ok {
-            Ok(ran.text())
-        } else {
-            Err(format!("git {}: {}", args.join(" "), first_line(&ran.stderr)))
-        }
+        ran.or_error(args).map(|ran| ran.text())
     }
 
     /// Runs git with its standard output going to a file of root's.
@@ -169,11 +177,31 @@ impl Git {
             stdout: Stdout::File(file),
         };
         let ran = self.capture(cwd, args, &[], how).await;
-        if ran.ok {
-            Ok(())
-        } else {
-            Err(format!("git {}: {}", args.join(" "), first_line(&ran.stderr)))
-        }
+        ran.or_error(args).map(drop)
+    }
+
+    /// Makes the ref changes in `lines` (the input of `git update-ref
+    /// --stdin`), all or none.
+    pub(super) async fn update_refs(&self, cwd: &Path, lines: &str) -> Result<(), String> {
+        let how = Capture {
+            limit: self.limit,
+            input: Some(lines.as_bytes()),
+            stdout: Stdout::Discard,
+        };
+        let args = ["update-ref", "--stdin"];
+        let ran = self.capture(cwd, &args, &[], how).await;
+        ran.or_error(&args).map(drop)
+    }
+
+    /// The repositories under `workspace`, relative to it and sorted, those
+    /// inside others included. Nothing is looked for in `home` (the
+    /// daemon's own directory, should it lie inside).
+    pub async fn find_repos(&self, workspace: &Path, home: &Path) -> anyhow::Result<Vec<String>> {
+        let find = Op::FindRepos {
+            root: workspace.to_owned(),
+            skip_abs: vec![home.to_owned()],
+        };
+        Ok(self.ask(find).await?.answer::<FoundRepos>()?.repos)
     }
 
     /// Runs a file operation as the agent user, within the limit.
@@ -185,10 +213,6 @@ impl Git {
     pub async fn ask(&self, op: Op) -> anyhow::Result<agentop::Done> {
         self.op(op, Input::None, Output::Bytes(0)).await
     }
-}
-
-pub(super) fn first_line(s: &str) -> String {
-    nanode_proto::text::cut_to_chars(s.lines().find(|l| !l.trim().is_empty()).unwrap_or(""), 500).to_owned()
 }
 
 /// Whether two remote URLs name the same repository: the same after the
@@ -207,50 +231,13 @@ pub fn same_remote(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-/// What a repository tracks at or under `rel`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tracked {
-    Nothing,
-    /// A submodule at `rel` itself.
-    Submodule,
-    /// Files.
-    Files,
-}
-
-/// What the repository at `workspace/path` tracks at or under `rel` (a
-/// path inside it), for a repository found at `rel`: a submodule's
-/// checkout is not captured, nor one whose files the outer one tracks.
-pub async fn tracked_under(git: &Git, workspace: &Path, path: &str, rel: &str) -> Result<Tracked, String> {
-    let spec = format!(":(literal){rel}");
-    let ran = git
-        .run(
-            &workspace.join(path),
-            &["ls-files", "--stage", "-z", "--", &spec],
-            &[],
-            None,
-        )
-        .await;
-    if !ran.ok {
-        return Err(format!("listing {rel} in {path}: {}", first_line(&ran.stderr)));
-    }
-    let mut tracked = Tracked::Nothing;
-    for entry in ran.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        let entry = String::from_utf8_lossy(entry);
-        if let Some((meta, p)) = entry.split_once('\t')
-            && meta.starts_with("160000 ")
-            && p == rel
-        {
-            return Ok(Tracked::Submodule);
-        }
-        tracked = Tracked::Files;
-    }
-    Ok(tracked)
-}
-
+/// Deletes the refs a bundle carries, those that are there.
 pub(super) async fn delete_refs(git: &Git, dir: &Path) {
-    for name in [REF_HEAD, REF_WIP_INDEX, REF_WIP_WORKTREE] {
-        let _ = git.run(dir, &["update-ref", "-d", name], &[], None).await;
-    }
+    let lines: String = [REF_HEAD, REF_WIP_INDEX, REF_WIP_WORKTREE]
+        .iter()
+        .map(|name| format!("delete {name}\n"))
+        .collect();
+    let _ = git.update_refs(dir, &lines).await;
 }
 
 /// Whether `s` is a full commit id.

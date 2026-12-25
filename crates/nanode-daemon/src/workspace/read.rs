@@ -62,14 +62,15 @@ pub(super) async fn fs_read(ctx: &Ctx, path: &str, max_bytes: Option<u64>) -> Re
         path,
         max_bytes,
     };
-    let done = ctx.git.ask(Op::ReadWorkspace(request)).await.map_err(|e| {
+    let done = ctx.git.ask(Op::ReadWorkspace(request)).await;
+    let answer: Value = done.and_then(|done| done.answer()).map_err(|e| {
         tracing::warn!(error = format!("{e:#}"), "fs.read failed");
         ErrorInfo::new(codes::INTERNAL, "the read failed")
     })?;
-    if done.answer["not_found"] == true {
+    if answer["not_found"] == true {
         return Err(not_found());
     }
-    Ok(done.answer)
+    Ok(answer)
 }
 
 /// Does `fs.read` as this process's user (the agent user in `agent-op`):

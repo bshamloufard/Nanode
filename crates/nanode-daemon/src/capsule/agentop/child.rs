@@ -2,13 +2,14 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{MAX_LINE, Op, archive};
+use super::{Copied, FoundRepos, MAX_LINE, Op, Removed, SessionFile, archive};
 use crate::files;
 
 /// `nanoded agent-op`: one op, as this process's user.
@@ -59,20 +60,33 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
             let report = archive::unpack(request, input)?;
             answer(out, &report)
         }
-        Op::Read { path, max_bytes, cut } => {
-            let Some(file) = archive::open_regular(path)? else {
-                return answer(out, &json!({"exists": false}));
-            };
-            let len = file.metadata()?.len();
-            let over = len > *max_bytes;
-            if over && !*cut {
+        Op::Read { path, max_bytes } => {
+            let file = archive::open_regular(path)?;
+            if let Some(file) = &file
+                && file.metadata()?.len() > *max_bytes
+            {
                 return Err(io::Error::other(format!(
                     "{} is larger than {max_bytes} bytes",
                     path.display()
                 )));
             }
-            answer(out, &json!({"exists": true, "cut": over, "len": len}))?;
-            io::copy(&mut Read::take(file, *max_bytes), out)?;
+            answer(out, &json!({}))?;
+            if let Some(file) = file {
+                io::copy(&mut Read::take(file, *max_bytes), out)?;
+            }
+            Ok(())
+        }
+        Op::ReadSession { dir, id, max_bytes } => {
+            let name = find_transcript(dir, id).or_else(|| find_session(dir, id));
+            let file = match &name {
+                Some(name) => archive::open_regular(&dir.join(name))?,
+                None => None,
+            };
+            let len = file.as_ref().map(File::metadata).transpose()?.map(|m| m.len());
+            answer(out, &SessionFile { name, len })?;
+            if let Some(file) = file {
+                io::copy(&mut Read::take(file, *max_bytes), out)?;
+            }
             Ok(())
         }
         Op::Write { path, mode, in_place } => {
@@ -95,7 +109,8 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
         }
         Op::Copy { from, to } => {
             let Some(mut source) = archive::open_regular(from)? else {
-                return answer(out, &json!({"copied": false}));
+                remove(to)?;
+                return answer(out, &Copied { copied: false });
             };
             let mut target = OpenOptions::new()
                 .write(true)
@@ -106,15 +121,22 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
                 .open(to)?;
             io::copy(&mut source, &mut target)?;
             target.set_modified(source.metadata()?.modified()?)?;
-            answer(out, &json!({"copied": true}))
+            answer(out, &Copied { copied: true })
         }
-        Op::Remove { path } => {
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
+        Op::Remove { paths } => {
+            paths.iter().try_for_each(|path| remove(path))?;
             answer(out, &json!({}))
+        }
+        Op::RemoveStarting { dir, prefix } => {
+            let mut paths = Vec::new();
+            for entry in std::fs::read_dir(dir)?.flatten() {
+                if entry.file_name().as_bytes().starts_with(prefix.as_bytes())
+                    && remove(&entry.path()).is_ok()
+                {
+                    paths.push(entry.path());
+                }
+            }
+            answer(out, &Removed { paths })
         }
         Op::Clear { dir, keep } => {
             clear(dir, keep)?;
@@ -124,12 +146,8 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
             let mut repos = Vec::new();
             find_repos(root, "", skip_abs, &mut repos);
             repos.sort();
-            answer(out, &json!({ "repos": repos }))
+            answer(out, &FoundRepos { repos })
         }
-        Op::FindSession { dir, id } => answer(
-            out,
-            &json!({ "name": find_transcript(dir, id).or_else(|| find_session(dir, id)) }),
-        ),
         Op::MakeDir { path } => {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new()
@@ -139,6 +157,14 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
             answer(out, &json!({}))
         }
         Op::ReadWorkspace(request) => answer(out, &crate::workspace::read(request)),
+    }
+}
+
+/// Removes the file at `path`, when there is one.
+fn remove(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 

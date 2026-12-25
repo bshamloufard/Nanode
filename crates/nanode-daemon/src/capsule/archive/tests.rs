@@ -4,7 +4,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use nanode_proto::capsule::OmittedReason;
 
-use super::pack::{omitted, pack};
+use super::super::omitted;
+use super::pack::pack;
 use super::*;
 
 fn caps(root: &Path, select: Select) -> PackRequest {
@@ -161,7 +162,7 @@ fn a_walk_skips_repositories_caches_and_the_daemons_directory() {
     assert_eq!(report.files, 2);
     assert_eq!(
         report.omitted,
-        vec![omitted("node_modules".into(), OmittedReason::Cache, None)]
+        vec![omitted("node_modules".into(), OmittedReason::Cache, None, None)]
     );
     let dst = tempfile::tempdir().expect("tmp");
     unpack(

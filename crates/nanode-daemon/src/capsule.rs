@@ -12,6 +12,7 @@ mod blob;
 mod build;
 mod capture;
 pub mod git;
+pub mod nesting;
 mod rebuild;
 pub mod recipe;
 pub mod restore;
@@ -26,7 +27,7 @@ pub mod transfer;
 use std::path::{Path, PathBuf};
 
 use nanode_proto::ErrorInfo;
-use nanode_proto::capsule::BlobRef;
+use nanode_proto::capsule::{BlobRef, Omitted, OmittedReason};
 use nanode_proto::daemon::{
     BlobSize, CapsuleBegin, CapsuleBeginResult, CapsuleCommit, CapsuleCommitResult, DaemonCall,
 };
@@ -44,9 +45,9 @@ pub const DEFAULT_FILE_CAP: u64 = 5 * 1024 * 1024;
 pub const DEFAULT_TOTAL_CAP: u64 = 50 * 1024 * 1024;
 /// The per-blob cap (daemon-protocol.md, Quotas) unless `config.limits`
 /// gives `capsule_blob_cap`.
-pub const DEFAULT_BLOB_CAP: u64 = 512 * 1024 * 1024;
+pub use nanode_proto::capsule::DEFAULT_BLOB_CAP_BYTES as DEFAULT_BLOB_CAP;
 /// The per-capsule cap unless `config.limits` gives `capsule_total_cap`.
-pub const DEFAULT_CAPSULE_CAP: u64 = 2048 * 1024 * 1024;
+pub use nanode_proto::capsule::DEFAULT_TOTAL_CAP_BYTES as DEFAULT_CAPSULE_CAP;
 
 /// What the writer and restorer work with.
 #[derive(Clone)]
@@ -95,6 +96,11 @@ impl Ctx {
 
     fn keep_dir(&self) -> PathBuf {
         self.dir().join("keep")
+    }
+
+    /// Where a bundle kept for the next capsule lies.
+    fn kept(&self, bundle: &BlobRef) -> PathBuf {
+        self.keep_dir().join(bundle.digest().as_str())
     }
 
     fn work_dir(&self) -> PathBuf {
@@ -212,9 +218,14 @@ impl Caller {
     }
 }
 
-/// Whether the relative path `path` lies inside the directory `dir`.
-pub(crate) fn is_under(path: &str, dir: &str) -> bool {
-    path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+/// An `omitted` entry of the manifest.
+fn omitted(path: String, reason: OmittedReason, bytes: Option<u64>, detail: Option<String>) -> Omitted {
+    Omitted {
+        path,
+        reason,
+        bytes,
+        detail,
+    }
 }
 
 /// Writes a capsule (Writing steps 1 to 5). Returns how it ended, and what

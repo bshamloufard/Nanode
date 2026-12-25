@@ -1,18 +1,20 @@
 //! `git.diff`: each repository's changes since the base branch, untracked files
 //! included.
 
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nanode_proto::ErrorInfo;
 use nanode_proto::client::{DiffResult, RepoDiff};
 use nanode_proto::codes;
+use nanode_proto::json::encoded_len;
+use nanode_proto::text::cut_to_bytes;
 
 use super::AT_ONCE;
-use crate::capsule::agentop::Op;
+use crate::capsule::Ctx;
+use crate::capsule::agentop::{Op, Removed};
 use crate::capsule::git::{self, Git};
-use crate::capsule::{self, Ctx};
+use crate::capsule::nesting::{Nesting, Place};
 use crate::process::{Capture, Stdout};
 
 /// The most bytes of one repository's diff.
@@ -29,51 +31,28 @@ const MAX_REPOS: usize = 64;
 const MAX_UNTRACKED: usize = 10_000;
 
 pub(super) async fn git_diff(ctx: &Ctx) -> Result<DiffResult, ErrorInfo> {
-    let found = ctx
-        .git
-        .ask(Op::FindRepos {
-            root: ctx.workspace.clone(),
-            skip_abs: vec![ctx.home.clone()],
-        })
-        .await
-        .map_err(|e| {
-            tracing::warn!(
-                error = format!("{e:#}"),
-                "git.diff: finding the repositories failed"
-            );
-            ErrorInfo::new(codes::INTERNAL, "finding the repositories failed")
-        })?;
-    let paths: Vec<String> = serde_json::from_value(found.answer["repos"].clone()).unwrap_or_default();
+    let found = ctx.git.find_repos(&ctx.workspace, &ctx.home).await;
+    let paths = found.map_err(|e| {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            "git.diff: finding the repositories failed"
+        );
+        ErrorInfo::new(codes::INTERNAL, "finding the repositories failed")
+    })?;
     let mut repos = Vec::new();
     // As the capsule decides: a submodule's checkout is its outer
     // repository's business, and so is a repository whose files the outer
     // one tracks.
-    let mut taken: Vec<&str> = Vec::new();
-    let mut submodules: Vec<&str> = Vec::new();
+    let mut nesting = Nesting::default();
     let mut left = MAX_ANSWER_BYTES;
     for path in &paths {
-        if submodules.iter().any(|s| capsule::is_under(path, s)) {
+        if nesting.place(&ctx.git, &ctx.workspace, path).await != Place::Own {
             continue;
-        }
-        if let Some(outer) = taken
-            .iter()
-            .filter(|t| capsule::is_under(path, t))
-            .max_by_key(|t| t.len())
-        {
-            let rel = &path[outer.len() + 1..];
-            match git::tracked_under(&ctx.git, &ctx.workspace, outer, rel).await {
-                Ok(git::Tracked::Nothing) => {}
-                Ok(git::Tracked::Submodule) => {
-                    submodules.push(path);
-                    continue;
-                }
-                Ok(git::Tracked::Files) | Err(_) => continue,
-            }
         }
         if repos.len() >= MAX_REPOS {
             break;
         }
-        taken.push(path);
+        nesting.took(path);
         let own = ctx
             .thread_repo
             .as_ref()
@@ -93,30 +72,19 @@ pub(super) async fn git_diff(ctx: &Ctx) -> Result<DiffResult, ErrorInfo> {
         };
         // The answer as a whole stays under the frame size: what does not
         // fit is cut further.
-        let written = serde_json::to_string(&repo.diff).map_or(0, |s| s.len());
+        let length = |diff: &str| encoded_len(diff).unwrap_or(0);
+        let mut written = length(&repo.diff);
         if written > left {
             // An escaped byte takes at most six.
-            let keep = cut_at_char(&repo.diff, left / 6).len();
+            let keep = cut_to_bytes(&repo.diff, left / 6).len();
             repo.diff.truncate(keep);
             repo.truncated = true;
+            written = length(&repo.diff);
         }
-        left = left.saturating_sub(serde_json::to_string(&repo.diff).map_or(0, |s| s.len()) + 512);
+        left = left.saturating_sub(written + 512);
         repos.push(repo);
     }
     Ok(DiffResult { repos })
-}
-
-/// The longest start of `s` of at most `max` bytes that ends at a
-/// character.
-pub(super) fn cut_at_char(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 /// What makes the diff's git start no other program. `GIT_CONFIG_*` is
@@ -148,7 +116,7 @@ async fn safe_env(git: &Git, dir: &Path) -> Vec<(String, String)> {
         )
         .await;
     let mut drivers: Vec<String> = Vec::new();
-    for item in ran.stdout.split(|b| *b == 0) {
+    for item in ran.entries() {
         let key =
             String::from_utf8_lossy(item.split(|b| *b == b'\n').next().unwrap_or_default()).into_owned();
         if let Some(rest) = key.strip_prefix("filter.")
@@ -195,22 +163,17 @@ struct IndexCopy {
 }
 
 impl IndexCopy {
-    fn paths(path: &Path) -> [PathBuf; 2] {
-        let mut lock = path.as_os_str().to_owned();
+    async fn remove_now(git: &Git, path: PathBuf) {
+        let mut lock = path.clone().into_os_string();
         lock.push(".lock");
-        [path.to_path_buf(), PathBuf::from(lock)]
-    }
-
-    async fn remove_now(git: &Git, path: &Path) {
-        for path in Self::paths(path) {
-            let _ = git.ask(Op::Remove { path }).await;
-        }
+        let paths = vec![path, PathBuf::from(lock)];
+        let _ = git.ask(Op::Remove { paths }).await;
     }
 
     /// Removes it and waits.
     async fn remove(mut self) {
         if let Some(path) = self.path.take() {
-            Self::remove_now(&self.git, &path).await;
+            Self::remove_now(&self.git, path).await;
         }
     }
 }
@@ -222,7 +185,7 @@ impl Drop for IndexCopy {
         };
         let git = self.git.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move { Self::remove_now(&git, &path).await });
+            rt.spawn(async move { Self::remove_now(&git, path).await });
         }
     }
 }
@@ -234,16 +197,9 @@ pub async fn remove_index_copies(git: Git, workspace: PathBuf, home: PathBuf) {
     let Ok(_all) = AT_ONCE.acquire_many(4).await else {
         return;
     };
-    let found = git
-        .ask(Op::FindRepos {
-            root: workspace.clone(),
-            skip_abs: vec![home],
-        })
-        .await;
-    let Ok(found) = found else {
+    let Ok(paths) = git.find_repos(&workspace, &home).await else {
         return;
     };
-    let paths: Vec<String> = serde_json::from_value(found.answer["repos"].clone()).unwrap_or_default();
     for path in paths {
         let dir = workspace.join(&path);
         let owned = safe_env(&git, &dir).await;
@@ -259,20 +215,15 @@ pub async fn remove_index_copies(git: Git, workspace: PathBuf, home: PathBuf) {
         if !ran.ok {
             continue;
         }
-        let git_dir = PathBuf::from(ran.text());
-        let Ok(entries) = std::fs::read_dir(&git_dir) else {
-            continue;
+        // Looked for by the agent user as well: the agent says where its git
+        // directory is.
+        let left_over = Op::RemoveStarting {
+            dir: PathBuf::from(ran.text()),
+            prefix: INDEX_COPY_PREFIX.to_owned(),
         };
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .as_bytes()
-                .starts_with(INDEX_COPY_PREFIX.as_bytes())
-            {
-                let path = entry.path();
-                tracing::info!(path = %path.display(), "removing a diff's left-over index copy");
-                let _ = git.ask(Op::Remove { path }).await;
-            }
+        let removed = git.ask(left_over).await.and_then(|done| done.answer::<Removed>());
+        for path in removed.map(|r| r.paths).unwrap_or_default() {
+            tracing::info!(path = %path.display(), "removing a diff's left-over index copy");
         }
     }
 }
@@ -290,7 +241,7 @@ pub(super) async fn diff_repo(
         .run(dir, &["rev-parse", "--absolute-git-dir"], &env, None)
         .await;
     if !git_dir.ok {
-        return Err(format!("not a repository: {}", first_line(&git_dir.stderr)));
+        return Err(format!("not a repository: {}", git_dir.error()));
     }
     let git_dir = PathBuf::from(git_dir.text());
     let base = base_commit(git, dir, &env, own).await?;
@@ -303,18 +254,10 @@ pub(super) async fn diff_repo(
         git: git.clone(),
         path: Some(copy.clone()),
     };
-    let index = git
-        .run(
-            dir,
-            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-            &env,
-            None,
-        )
-        .await;
     let result = async {
         // With no index yet, the copy is absent: git starts an empty one.
         git.ask(Op::Copy {
-            from: PathBuf::from(index.text()),
+            from: git_dir.join("index"),
             to: copy.clone(),
         })
         .await
@@ -330,20 +273,16 @@ pub(super) async fn diff_repo(
             )
             .await;
         if !listed.ok {
-            return Err(format!("listing untracked files: {}", first_line(&listed.stderr)));
+            return Err(format!("listing untracked files: {}", listed.error()));
         }
         // A directory listed as `dir/` holds a repository of its own.
+        let files = listed.entries().filter(|name| !name.ends_with(b"/"));
         let mut untracked: Vec<u8> = Vec::new();
-        let mut count = 0;
-        for name in listed.stdout.split(|b| *b == 0) {
-            if name.is_empty() || name.ends_with(b"/") || count >= MAX_UNTRACKED {
-                continue;
-            }
+        for name in files.take(MAX_UNTRACKED) {
             untracked.extend_from_slice(name);
             untracked.push(0);
-            count += 1;
         }
-        if count > 0 {
+        if !untracked.is_empty() {
             add_intent(git, dir, &env, untracked).await?;
         }
         diff_limited(git, dir, &env, &base).await
@@ -428,7 +367,7 @@ async fn add_intent(git: &Git, dir: &Path, env: &[(&str, &str)], paths: Vec<u8>)
     if ran.ok {
         Ok(())
     } else {
-        Err(format!("adding untracked files: {}", first_line(&ran.stderr)))
+        Err(format!("adding untracked files: {}", ran.error()))
     }
 }
 
@@ -456,13 +395,9 @@ async fn diff_limited(
     let ran = git.capture(dir, &args, env, how).await;
     let truncated = ran.cut || ran.stdout.len() > MAX_DIFF_BYTES;
     if !ran.ok && !truncated {
-        return Err(format!("git diff: {}", first_line(&ran.stderr)));
+        return Err(format!("git diff: {}", ran.error()));
     }
     let text = String::from_utf8_lossy(&ran.stdout);
-    let text = cut_at_char(&text, MAX_DIFF_BYTES).to_owned();
+    let text = cut_to_bytes(&text, MAX_DIFF_BYTES).to_owned();
     Ok((text, truncated))
-}
-
-fn first_line(s: &str) -> String {
-    nanode_proto::text::cut_to_chars(s.lines().find(|l| !l.trim().is_empty()).unwrap_or(""), 300).to_owned()
 }

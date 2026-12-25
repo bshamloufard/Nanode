@@ -22,6 +22,9 @@ pub use self::unpack::{UnpackReport, UnpackRequest, unpack};
 /// repository (`omitted.reason` `cache`).
 pub const CACHE_DIRS: &[&str] = &["node_modules", "target", ".venv", "__pycache__", ".cache"];
 
+/// The zstd level a capsule's archives are written with.
+pub const ZSTD_LEVEL: i32 = 3;
+
 /// Whether a file's name is on the deny list (capsule.md): `.env*`,
 /// `*.pem`, `*.key`, `id_*`, `.netrc`, `.git-credentials`.
 pub fn is_secret_name(name: &str) -> bool {

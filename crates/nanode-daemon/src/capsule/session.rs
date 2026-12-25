@@ -4,6 +4,7 @@
 use std::io::{Read, Write};
 use std::path::Path;
 
+use super::archive::ZSTD_LEVEL;
 use super::blob::{Digested, HashedFile};
 use crate::redact::Redactor;
 
@@ -54,7 +55,7 @@ fn to_last_line(bytes: &[u8]) -> &[u8] {
 
 /// Writes a zstd-compressed tar archive holding one file to `out`.
 fn single_file_archive(name: &str, data: &[u8], out: &Path) -> std::io::Result<Digested> {
-    let encoder = zstd::stream::Encoder::new(HashedFile::create(out)?, 3)?;
+    let encoder = zstd::stream::Encoder::new(HashedFile::create(out)?, ZSTD_LEVEL)?;
     let mut builder = tar::Builder::new(encoder);
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(tar::EntryType::Regular);

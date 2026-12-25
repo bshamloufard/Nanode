@@ -2,8 +2,6 @@
 
 use std::time::Duration;
 
-use serde_json::json;
-
 use super::child::{find_repos, find_session, find_transcript};
 use super::*;
 
@@ -34,15 +32,12 @@ async fn ops_run_in_process_and_split_answer_from_output() {
         Op::Read {
             path: file.clone(),
             max_bytes: 100,
-            cut: false,
         },
         Input::None,
         Output::Bytes(100),
     )
     .await
     .expect("read");
-    assert_eq!(done.answer["exists"], true);
-    assert_eq!(done.answer["cut"], false);
     assert_eq!(done.bytes, b"hello\nworld");
     assert!(
         run(
@@ -50,7 +45,6 @@ async fn ops_run_in_process_and_split_answer_from_output() {
             Op::Read {
                 path: file.clone(),
                 max_bytes: 3,
-                cut: false,
             },
             Input::None,
             Output::Bytes(100)
@@ -58,36 +52,35 @@ async fn ops_run_in_process_and_split_answer_from_output() {
         .await
         .is_err()
     );
+    // A session's is cut, and says how long it is.
+    std::fs::write(dir.path().join("t-1.jsonl"), "hello\nworld").expect("write");
     let cut = run(
         &git,
-        Op::Read {
-            path: file.clone(),
+        Op::ReadSession {
+            dir: dir.path().to_owned(),
+            id: "t-1".to_owned(),
             max_bytes: 3,
-            cut: true,
         },
         Input::None,
         Output::Bytes(100),
     )
     .await
     .expect("read");
-    assert_eq!(
-        (&cut.answer["cut"], &cut.answer["len"]),
-        (&json!(true), &json!(11))
-    );
+    let found: SessionFile = cut.answer().expect("an answer");
+    assert_eq!((found.name.as_deref(), found.len), (Some("t-1.jsonl"), Some(11)));
     assert_eq!(cut.bytes, b"hel");
     let missing = run(
         &git,
         Op::Read {
             path: dir.path().join("none"),
             max_bytes: 3,
-            cut: false,
         },
         Input::None,
         Output::Bytes(100),
     )
     .await
     .expect("read");
-    assert_eq!(missing.answer["exists"], false);
+    assert_eq!(missing.bytes, b"");
     // In place, through no symbolic link.
     std::os::unix::fs::symlink(&file, dir.path().join("link")).expect("symlink");
     assert!(

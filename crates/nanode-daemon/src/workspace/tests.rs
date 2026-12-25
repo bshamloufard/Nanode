@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use super::diff::{INDEX_COPY_PREFIX, cut_at_char, diff_repo};
+use super::diff::{INDEX_COPY_PREFIX, diff_repo};
 use super::read::clean_path;
 use super::*;
 use crate::capsule::git::{self, Git};
@@ -18,12 +18,6 @@ fn paths_that_leave_the_workspace_are_refused() {
     for bad in ["..", "a/../b", "/etc", "a\0b", "../x"] {
         assert_eq!(clean_path(bad), None, "{bad:?}");
     }
-}
-
-#[test]
-fn a_cut_ends_at_a_character() {
-    assert_eq!(cut_at_char("aé", 2), "a");
-    assert_eq!(cut_at_char("aé", 3), "aé");
 }
 
 fn request(root: &Path, path: &str, max_bytes: u64) -> Value {

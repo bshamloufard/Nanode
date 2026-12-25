@@ -8,10 +8,8 @@ use std::path::{Path, PathBuf};
 use nanode_proto::capsule::{Omitted, OmittedReason};
 use serde::{Deserialize, Serialize};
 
-use super::{CACHE_DIRS, is_plain_relative, is_secret_name, open_regular};
-
-/// The zstd level archives are written with.
-const ZSTD_LEVEL: i32 = 3;
+use super::super::omitted;
+use super::{CACHE_DIRS, ZSTD_LEVEL, is_plain_relative, is_secret_name, open_regular};
 
 /// Which files a pack takes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,7 +111,7 @@ pub fn choose_for(request: &PackRequest, listed: impl Read) -> io::Result<(Vec<C
         if is_secret_name(name) {
             report
                 .omitted
-                .push(omitted(shown, OmittedReason::SecretFile, None));
+                .push(omitted(shown, OmittedReason::SecretFile, None, None));
             continue;
         }
         let kind = if meta.file_type().is_symlink() {
@@ -134,13 +132,13 @@ pub fn choose_for(request: &PackRequest, listed: impl Read) -> io::Result<(Vec<C
         if size > request.file_cap {
             report
                 .omitted
-                .push(omitted(shown, OmittedReason::OverFileCap, Some(size)));
+                .push(omitted(shown, OmittedReason::OverFileCap, Some(size), None));
             continue;
         }
         if report.bytes + size > request.total_cap {
             report
                 .omitted
-                .push(omitted(shown, OmittedReason::OverTotalCap, Some(size)));
+                .push(omitted(shown, OmittedReason::OverTotalCap, Some(size), None));
             continue;
         }
         report.bytes += size;
@@ -166,15 +164,6 @@ fn read_list(mut listed: impl Read) -> io::Result<Vec<String>> {
     listed.read_to_string(&mut text)?;
     let paths: BTreeSet<&str> = text.split_terminator('\0').collect();
     Ok(paths.into_iter().map(str::to_owned).collect())
-}
-
-pub(super) fn omitted(path: String, reason: OmittedReason, bytes: Option<u64>) -> Omitted {
-    Omitted {
-        path,
-        reason,
-        bytes,
-        detail: None,
-    }
 }
 
 /// Collects the files under `root/rel`, never following a symbolic link.
@@ -208,12 +197,12 @@ fn walk(
                 } else {
                     format!("{rel}/{name}")
                 };
-                report.omitted.push(Omitted {
-                    path: format!("{prefix}{path}"),
-                    reason: OmittedReason::NotCaptured,
-                    bytes: None,
-                    detail: Some("its name is not UTF-8".to_owned()),
-                });
+                report.omitted.push(omitted(
+                    format!("{prefix}{path}"),
+                    OmittedReason::NotCaptured,
+                    None,
+                    Some("its name is not UTF-8".to_owned()),
+                ));
             }
         }
     }
@@ -233,9 +222,12 @@ fn walk(
         };
         if meta.is_dir() {
             if CACHE_DIRS.contains(&name.as_str()) {
-                report
-                    .omitted
-                    .push(omitted(format!("{prefix}{path}"), OmittedReason::Cache, None));
+                report.omitted.push(omitted(
+                    format!("{prefix}{path}"),
+                    OmittedReason::Cache,
+                    None,
+                    None,
+                ));
                 continue;
             }
             walk(root, &path, skip, skip_abs, found, report, prefix)?;
