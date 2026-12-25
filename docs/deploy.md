@@ -253,6 +253,13 @@ offering Anthropic's models:
   then deploy the control plane, with `DAYTONA_SNAPSHOTS` naming it. A
   thread made on one of Anthropic's models in between would start in a
   machine that cannot run Claude Code.
+- **Going back.** Do not put back a control plane from before decision
+  [0038](decisions/0038-session-log-in-segments.md) once this one has run.
+  It does not know a session log stored in segments. A sleeping thread with a
+  long log (over 4 MiB) then fails to wake, because its restore is refused;
+  and once such a thread writes another capsule, the sealed segments of the
+  ones before are deleted after 24 hours. An older sandbox image refuses a
+  capsule in segments too.
 
 **The migrations.** The control plane applies `supabase/migrations/` to
 `DATABASE_URL` itself when it starts (recorded in `_sqlx_migrations`);

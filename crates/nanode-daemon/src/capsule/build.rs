@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use nanode_proto::capsule::{
-    BlobFormat, BlobPart, BlobRef, EnvPart, FilesPart, HarnessPart, MANIFEST_SCHEMA, Manifest, Omitted,
-    OmittedReason, RepoPart,
+    BlobFormat, BlobPart, BlobRef, EnvPart, FilesPart, HarnessPart, Manifest, Omitted, OmittedReason,
+    RepoPart,
 };
 
 use super::agentop::{Done, Input, Op, Output, SessionFile};
@@ -17,8 +17,8 @@ use super::blob::{self, Digested};
 use super::capture::{self, Captured};
 use super::git::Git;
 use super::nesting::{Nesting, Place};
-use super::session::{MAX_SESSION_BYTES, pack_session};
-use super::{Ctx, KeptBundle, Last, Marks, ensure_dirs, omitted, recipe};
+use super::session::{MAX_SESSION_BYTES, Sealed, SessionLog, single_file_archive};
+use super::{Ctx, KeptBlob, Last, Marks, ensure_dirs, omitted, recipe};
 
 /// The largest notes file captured.
 const MAX_NOTES_BYTES: u64 = 16 * 1024 * 1024;
@@ -43,10 +43,11 @@ pub struct Built {
     /// Each blob's file and size.
     pub files: BTreeMap<BlobRef, (PathBuf, u64)>,
     pub fingerprint: String,
-    pub bundles: Vec<KeptBundle>,
+    pub bundles: Vec<KeptBlob>,
+    pub segments: Vec<KeptBlob>,
 }
 
-/// Builds a capsule (Writing steps 1 and 2). With `repair`, a bundle kept
+/// Builds a capsule (Writing steps 1 and 2). With `repair`, a blob kept
 /// from the last capsule is reused only when its bytes still hash to its
 /// name.
 pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Result<Built, String> {
@@ -59,6 +60,7 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
         files: BTreeMap::new(),
         omitted: Vec::new(),
         bundles: Vec::new(),
+        segments: Vec::new(),
     };
     // The package managers take long to answer and look at nothing the parts
     // are made of, so they are asked meanwhile.
@@ -68,11 +70,19 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
         files,
         omitted,
         bundles,
+        segments,
         ..
     } = parts;
 
+    let harness = HarnessPart {
+        name: ctx.harness.as_str().to_owned(),
+        version: ctx.harness_version.clone(),
+        session_sealed: named.session_sealed,
+        session: named.session,
+        session_id: ctx.thread_id.to_string(),
+    };
     let mut manifest = Manifest {
-        schema: MANIFEST_SCHEMA,
+        schema: harness.schema(),
         thread_id: ctx.thread_id,
         n: None,
         created_at: chrono::DateTime::UNIX_EPOCH,
@@ -80,12 +90,7 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
         last_input_seq: marks.last_input_seq,
         consumed_input_seqs: marks.consumed_input_seqs.clone(),
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
-        harness: HarnessPart {
-            name: ctx.harness.as_str().to_owned(),
-            version: ctx.harness_version.clone(),
-            session: named.session,
-            session_id: ctx.thread_id.to_string(),
-        },
+        harness,
         repos: named.repos,
         loose_files: named.loose_files,
         env: EnvPart {
@@ -110,6 +115,7 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
         files,
         fingerprint,
         bundles,
+        segments,
     })
 }
 
@@ -117,6 +123,7 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
 struct Named {
     repos: Vec<RepoPart>,
     loose_files: Option<FilesPart>,
+    session_sealed: Vec<BlobPart>,
     session: BlobPart,
     notes: Option<BlobPart>,
 }
@@ -125,6 +132,7 @@ impl Named {
     /// Every blob named.
     fn blobs(&self) -> Vec<&BlobRef> {
         let mut blobs = vec![&self.session.blob];
+        blobs.extend(self.session_sealed.iter().map(|s| &s.blob));
         blobs.extend(self.notes.as_ref().map(|n| &n.blob));
         blobs.extend(self.loose_files.as_ref().map(|l| &l.blob));
         for repo in &self.repos {
@@ -140,7 +148,7 @@ impl Named {
 struct Builder<'a> {
     ctx: &'a Ctx,
     last: &'a Last,
-    /// Kept bundles are checked before they are used again.
+    /// Kept blobs are checked before they are used again.
     repair: bool,
     /// Where the blobs are built.
     work: PathBuf,
@@ -149,7 +157,8 @@ struct Builder<'a> {
     /// Each blob's file and size.
     files: BTreeMap<BlobRef, (PathBuf, u64)>,
     omitted: Vec<Omitted>,
-    bundles: Vec<KeptBundle>,
+    bundles: Vec<KeptBlob>,
+    segments: Vec<KeptBlob>,
 }
 
 impl Builder<'_> {
@@ -165,10 +174,12 @@ impl Builder<'_> {
         let repos = self.repositories(&paths).await?;
         let loose_files = self.loose_files(paths).await?;
         // After the files, so that the session is never older than they are.
+        let (session_sealed, session) = self.session().await?;
         let mut named = Named {
             repos,
             loose_files,
-            session: self.session().await?,
+            session_sealed,
+            session,
             notes: self.notes().await?,
         };
         self.fit(&mut named)?;
@@ -263,7 +274,7 @@ impl Builder<'_> {
     async fn bundle(&mut self, git: &Git, c: &Captured) -> Result<Option<BlobPart>, String> {
         let ctx = self.ctx;
         let key = c.bundle_key();
-        let bundle = match self.kept_bundle(&key).await {
+        let bundle = match self.kept(&self.last.bundles, &key).await {
             Some(kept) => kept,
             None => {
                 let out = self.tmp("bundle");
@@ -278,7 +289,7 @@ impl Builder<'_> {
                     .map_err(|e| format!("hashing {}: {e}", out.display()))?;
                 let bytes = built.bytes;
                 let (blob, _) = keep(&out, built, &ctx.keep_dir()).await?;
-                KeptBundle { key, blob, bytes }
+                KeptBlob { key, blob, bytes }
             }
         };
         if bundle.bytes > ctx.blob_cap {
@@ -298,14 +309,14 @@ impl Builder<'_> {
         Ok(Some(part))
     }
 
-    /// The bundle of these commits kept from the last capsule.
-    async fn kept_bundle(&self, key: &str) -> Option<KeptBundle> {
-        let kept = self.last.bundles.iter().find(|b| b.key == key)?;
+    /// The blob made of `key` that was kept from the last capsule.
+    async fn kept(&self, last: &[KeptBlob], key: &str) -> Option<KeptBlob> {
+        let kept = last.iter().find(|b| b.key == key)?;
         let file = self.ctx.kept(&kept.blob);
         if self.repair {
             let found = blob::digest_of(&file).await;
             if !found.is_ok_and(|found| found.sha256 == *kept.blob.digest() && found.bytes == kept.bytes) {
-                tracing::warn!(blob = %kept.blob, "a kept bundle does not match its name; it is built again");
+                tracing::warn!(blob = %kept.blob, "a kept blob does not match its name; it is built again");
                 return None;
             }
         }
@@ -378,10 +389,11 @@ impl Builder<'_> {
         }))
     }
 
-    /// The session log, to its last complete line, redacted. One that would
-    /// pass the blob cap keeps its beginning, to a line, and the rest is
-    /// listed: Pi resumes from an earlier point rather than no capsule.
-    async fn session(&mut self) -> Result<BlobPart, String> {
+    /// The session log's sealed segments and its open one: to its last
+    /// complete line, redacted. One that would pass the blob cap keeps its
+    /// beginning, to a line, and the rest is listed: Pi resumes from an earlier
+    /// point rather than no capsule.
+    async fn session(&mut self) -> Result<(Vec<BlobPart>, BlobPart), String> {
         let ctx = self.ctx;
         // The margin covers the archive's headers and zstd's worst case.
         let cap = MAX_SESSION_BYTES.min(ctx.blob_cap.saturating_sub(ctx.blob_cap / 64 + 4096));
@@ -404,19 +416,48 @@ impl Builder<'_> {
             Some(name) => name.rsplit('/').next().unwrap_or(name).to_owned(),
             None => format!("{thread}.jsonl"),
         };
-        let out = self.tmp("session");
-        let packed = {
-            let (name, redactor, out) = (name.clone(), ctx.redactor.clone(), out.clone());
-            tokio::task::spawn_blocking(move || pack_session(&name, &read.bytes, cap, &redactor, &out))
+        let log = {
+            let (name, redactor, segment) = (name.clone(), ctx.redactor.clone(), ctx.session_segment);
+            tokio::task::spawn_blocking(move || SessionLog::read(&name, &read.bytes, cap, segment, &redactor))
                 .await
-                .map_err(|e| format!("packing the session: {e}"))?
-                .map_err(|e| format!("packing the session: {e}"))?
+                .map_err(|e| format!("reading the session: {e}"))?
         };
-        if packed.cut || found.len.is_some_and(|len| len > cap) {
-            let why = format!("the session log past its first {} bytes", packed.len);
+        if log.cut || found.len.is_some_and(|len| len > cap) {
+            let why = format!("the session log past its first {} bytes", log.len());
             self.not_captured(&name, found.len, why);
         }
-        self.add(&out, packed.archive, BlobFormat::TarZstd).await
+        let mut sealed = Vec::with_capacity(log.sealed.len());
+        for segment in log.sealed {
+            sealed.push(self.sealed_segment(&name, segment).await?);
+        }
+        let out = self.tmp("session");
+        let open = pack_session(&name, log.open, &out).await?;
+        Ok((sealed, self.add(&out, open, BlobFormat::TarZstd).await?))
+    }
+
+    /// A sealed segment of the session log: the last capsule's when it held
+    /// the same text.
+    async fn sealed_segment(&mut self, name: &str, segment: Sealed) -> Result<BlobPart, String> {
+        let Sealed { key, text } = segment;
+        let kept = match self.kept(&self.last.segments, &key).await {
+            Some(kept) => kept,
+            None => {
+                let out = self.tmp("segment");
+                let built = pack_session(name, text, &out).await?;
+                let bytes = built.bytes;
+                let (blob, _) = keep(&out, built, &self.ctx.keep_dir()).await?;
+                KeptBlob { key, blob, bytes }
+            }
+        };
+        let part = BlobPart {
+            blob: kept.blob.clone(),
+            bytes: kept.bytes,
+            format: BlobFormat::TarZstd,
+        };
+        let file = self.ctx.kept(&kept.blob);
+        self.files.insert(kept.blob.clone(), (file, kept.bytes));
+        self.segments.push(kept);
+        Ok(part)
     }
 
     /// The notes, when there are any.
@@ -494,6 +535,15 @@ impl Builder<'_> {
     fn not_captured(&mut self, path: &str, bytes: Option<u64>, why: String) {
         self.omit(path.to_owned(), OmittedReason::NotCaptured, bytes, Some(why));
     }
+}
+
+/// Packs `text`, a segment of the session file `name`, into `out`.
+async fn pack_session(name: &str, text: String, out: &Path) -> Result<Digested, String> {
+    let (name, out) = (name.to_owned(), out.to_owned());
+    tokio::task::spawn_blocking(move || single_file_archive(&name, text.as_bytes(), &out))
+        .await
+        .map_err(|e| format!("packing the session: {e}"))?
+        .map_err(|e| format!("packing the session: {e}"))
 }
 
 /// Moves a built file to `dir/<digest>`; its reference and new path.

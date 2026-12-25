@@ -3,6 +3,7 @@
 
 mod left_out;
 mod roundtrip;
+mod segments;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -155,6 +156,17 @@ impl Cloud {
             .expect("a manifest")
     }
 
+    /// The size of all that is stored.
+    pub(super) fn stored_bytes(&self) -> usize {
+        self.store
+            .lock()
+            .expect("lock")
+            .blobs
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
     fn puts(&self) -> usize {
         self.store.lock().expect("lock").puts.len()
     }
@@ -215,6 +227,7 @@ impl World {
             total_cap: 3000,
             blob_cap: super::DEFAULT_BLOB_CAP,
             capsule_cap: super::DEFAULT_CAPSULE_CAP,
+            session_segment: None,
             // `web`, cloned from `remote.git` (an absolute path), stands
             // for the thread's own repository.
             thread_repo: Some(ThreadRepo {

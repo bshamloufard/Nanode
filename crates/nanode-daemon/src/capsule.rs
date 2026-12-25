@@ -24,6 +24,8 @@ mod tests;
 pub mod timing;
 pub mod transfer;
 
+use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use nanode_proto::ErrorInfo;
@@ -71,6 +73,9 @@ pub struct Ctx {
     /// listed, so an agent cannot make every write fail.
     pub blob_cap: u64,
     pub capsule_cap: u64,
+    /// How long a segment of the session log is; `None` keeps the log in one
+    /// blob ([`session_segment`]).
+    pub session_segment: Option<NonZeroUsize>,
     /// The thread's own repository.
     pub thread_repo: Option<ThreadRepo>,
     /// The image's base lists ([`recipe::BASE_DIR`] except in tests).
@@ -98,9 +103,9 @@ impl Ctx {
         self.dir().join("keep")
     }
 
-    /// Where a bundle kept for the next capsule lies.
-    fn kept(&self, bundle: &BlobRef) -> PathBuf {
-        self.keep_dir().join(bundle.digest().as_str())
+    /// Where a blob kept for the next capsule lies.
+    fn kept(&self, blob: &BlobRef) -> PathBuf {
+        self.keep_dir().join(blob.digest().as_str())
     }
 
     fn work_dir(&self) -> PathBuf {
@@ -125,6 +130,14 @@ pub fn quota_caps(limits: &serde_json::Map<String, Value>) -> (u64, u64) {
         get("capsule_blob_cap", DEFAULT_BLOB_CAP),
         get("capsule_total_cap", DEFAULT_CAPSULE_CAP),
     )
+}
+
+/// How long `config.limits` says a segment of the session log is. Only a
+/// control plane that knows segments sends it: another would sweep the sealed
+/// ones as blobs no manifest names (decision 0038).
+pub fn session_segment(limits: &serde_json::Map<String, Value>) -> Option<NonZeroUsize> {
+    let bytes = limits.get("capsule_session_segment")?.as_u64()?;
+    NonZeroUsize::new(usize::try_from(bytes).ok()?)
 }
 
 /// Makes root's capsule directories, mode 0700. `$NANODE_HOME` is root's,
@@ -153,18 +166,22 @@ pub struct Marks {
 }
 
 /// What is remembered of the last capsule: its number, what it held (to
-/// skip a write when nothing changed), and its bundles (to reuse them).
+/// skip a write when nothing changed), and its bundles and sealed segments
+/// of the session log (to reuse them).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Last {
     pub n: Option<i64>,
     pub fingerprint: Option<String>,
     #[serde(default)]
-    pub bundles: Vec<KeptBundle>,
+    pub bundles: Vec<KeptBlob>,
+    #[serde(default)]
+    pub segments: Vec<KeptBlob>,
 }
 
-/// A bundle of the last capsule, kept at `keep/<digest>`.
+/// A blob of the last capsule, kept at `keep/<digest>`. The `key` says what
+/// it was made of: made of the same again, it need not be made.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeptBundle {
+pub struct KeptBlob {
     pub key: String,
     pub blob: BlobRef,
     pub bytes: u64,
@@ -255,6 +272,7 @@ pub async fn write(
                 n: Some(n),
                 fingerprint: Some(built.fingerprint),
                 bundles: built.bundles,
+                segments: built.segments,
             };
             if let Err(e) = now.save(&ctx.dir()) {
                 tracing::warn!(error = %e, "cannot save capsule/last.json");
@@ -264,18 +282,24 @@ pub async fn write(
         Ok(None) => (Ok(Written::Skipped { n: last.n }), last),
         Err(e) => (Err(e), last),
     };
-    drop_other_bundles(ctx, &now.bundles).await;
+    drop_other_blobs(ctx, &now).await;
     (written, now)
 }
 
-/// Removes every kept bundle but `named`, those of the last capsule: no
-/// later one would look for them.
-async fn drop_other_bundles(ctx: &Ctx, named: &[KeptBundle]) {
+/// Removes every kept blob but those of the `last` capsule: no later one
+/// would look for them.
+async fn drop_other_blobs(ctx: &Ctx, last: &Last) {
+    let named: BTreeSet<&str> = last
+        .bundles
+        .iter()
+        .chain(&last.segments)
+        .map(|kept| kept.blob.digest().as_str())
+        .collect();
     let Ok(mut kept) = tokio::fs::read_dir(ctx.keep_dir()).await else {
         return;
     };
     while let Ok(Some(file)) = kept.next_entry().await {
-        if !named.iter().any(|b| file.file_name() == b.blob.digest().as_str()) {
+        if !file.file_name().to_str().is_some_and(|name| named.contains(name)) {
             let _ = tokio::fs::remove_file(file.path()).await;
         }
     }

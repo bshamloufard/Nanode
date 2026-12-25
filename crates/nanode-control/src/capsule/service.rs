@@ -38,7 +38,8 @@ pub(super) struct CapsuleService {
 
 /// Every blob part of a manifest with the size it claims, in manifest order.
 fn parts(manifest: &Manifest) -> Vec<(&BlobRef, u64)> {
-    let mut parts = vec![(&manifest.harness.session.blob, manifest.harness.session.bytes)];
+    let session = manifest.harness.segments();
+    let mut parts: Vec<_> = session.map(|segment| (&segment.blob, segment.bytes)).collect();
     for repo in &manifest.repos {
         parts.push((&repo.bundle.blob, repo.bundle.bytes));
         if let Some(untracked) = &repo.untracked {
@@ -295,6 +296,13 @@ impl Capsules for CapsuleService {
             return Err(CapsuleError::ManifestInvalid(format!(
                 "schema {} is not known",
                 manifest.schema
+            )));
+        }
+        if !manifest.schema_agrees() {
+            return Err(CapsuleError::ManifestInvalid(format!(
+                "schema {} does not go with {} sealed segments",
+                manifest.schema,
+                manifest.harness.session_sealed.len()
             )));
         }
 

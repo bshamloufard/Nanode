@@ -154,13 +154,18 @@ impl Session {
         })
     }
 
-    /// `welcome.config.limits`: the caps the control plane enforces
+    /// `welcome.config.limits`: the caps the control plane enforces, and the
+    /// segment length that says it knows a session log in segments
     /// (daemon-protocol.md, `welcome`).
     fn limits(&self) -> Map<String, Value> {
         let caps = &self.core.tunables.capsule;
         let mut limits = Map::new();
         limits.insert("capsule_blob_cap".to_owned(), caps.blob_max_bytes.into());
         limits.insert("capsule_total_cap".to_owned(), caps.capsule_max_bytes.into());
+        limits.insert(
+            "capsule_session_segment".to_owned(),
+            caps.session_segment_bytes.into(),
+        );
         limits
     }
 

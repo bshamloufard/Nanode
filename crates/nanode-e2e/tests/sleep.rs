@@ -56,6 +56,18 @@ async fn capsule_after(sys: &System, thread: Uuid, seq: i64) -> i64 {
     written.data["capsule_n"].as_i64().expect("capsule_n")
 }
 
+/// How many sealed segments the thread's latest capsule has.
+async fn sealed_segments(sys: &System, thread: Uuid) -> i32 {
+    sqlx::query_scalar(
+        "SELECT coalesce(jsonb_array_length(manifest #> '{harness,session_sealed}'), 0)
+         FROM capsules WHERE thread_id = $1 ORDER BY n DESC LIMIT 1",
+    )
+    .bind(thread)
+    .fetch_one(&sys.db.pool)
+    .await
+    .expect("the latest capsule")
+}
+
 fn notes_of(machine_dir: &Path) -> Option<String> {
     std::fs::read_to_string(machine_dir.join("var/lib/nanode/notes.md")).ok()
 }
@@ -66,7 +78,10 @@ fn repo_dir(workspace: &Path) -> PathBuf {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restore_into_a_fresh_machine() {
-    let sys = system_or_skip!("restore_into_a_fresh_machine", Options::sleepy());
+    // Segments short enough for this thread's session log to have some.
+    let mut options = Options::sleepy();
+    options.tunables.capsule.session_segment_bytes = 1024;
+    let sys = system_or_skip!("restore_into_a_fresh_machine", options);
     sys.github
         .commit(
             "acme",
@@ -130,6 +145,10 @@ async fn restore_into_a_fresh_machine() {
         "no machine for a cold thread"
     );
     assert!(!old_dir.exists(), "the old machine's directory is gone");
+    assert!(
+        sealed_segments(&sys, thread).await >= 1,
+        "the session log is in segments"
+    );
     let cold_seq = last_seq(&sys.stored_events(thread).await);
 
     // 3. A message asking what the agent was doing.

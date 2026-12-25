@@ -7,13 +7,23 @@ use uuid::Uuid;
 
 use crate::macros::null_default;
 
-/// The manifest schema this build writes and the highest it reads.
-pub const MANIFEST_SCHEMA: u32 = 1;
+/// The highest manifest schema this build reads. A manifest is written at the
+/// lowest that can say what it holds ([`HarnessPart::schema`]).
+pub const MANIFEST_SCHEMA: u32 = 2;
+/// The first schema, in which the session log is one blob.
+const SCHEMA_ONE_SESSION_BLOB: u32 = 1;
+/// The schema that added `harness.session_sealed`.
+const SCHEMA_SESSION_SEGMENTS: u32 = 2;
 /// The largest blob of a capsule, unless `welcome.config.limits` says
 /// otherwise with `capsule_blob_cap` (daemon-protocol.md, Handshake).
 pub const DEFAULT_BLOB_CAP_BYTES: u64 = 512 * 1024 * 1024;
 /// The largest capsule, unless `capsule_total_cap` says otherwise.
 pub const DEFAULT_TOTAL_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// How long a segment of the session log is, before the end of its last line
+/// (`capsule_session_segment`; decision 0038). A turn uploads the open segment
+/// again, so a longer one costs bytes; each segment is one more storage
+/// request in a commit, so a shorter one costs time.
+pub const DEFAULT_SESSION_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A malformed digest or blob reference.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -260,9 +270,16 @@ impl Manifest {
         self.schema <= MANIFEST_SCHEMA
     }
 
+    /// Whether the schema is the one what the manifest holds needs. One of
+    /// schema 2 with no sealed segments went through a program that does not
+    /// know them and dropped them: its `session` is the end of a log, not a log.
+    pub fn schema_agrees(&self) -> bool {
+        self.schema == self.harness.schema()
+    }
+
     /// Every blob the manifest refers to, in manifest order (with repeats).
     pub fn blob_refs(&self) -> Vec<&BlobRef> {
-        let mut refs = vec![&self.harness.session.blob];
+        let mut refs: Vec<&BlobRef> = self.harness.segments().map(|segment| &segment.blob).collect();
         for repo in &self.repos {
             refs.push(&repo.bundle.blob);
             if let Some(untracked) = &repo.untracked {
@@ -313,10 +330,37 @@ pub struct HarnessPart {
     pub name: String,
     /// Its version.
     pub version: String,
-    /// The session log, secrets redacted.
+    /// The sealed segments of the session log, in order: all of it but the
+    /// end, which is in `session`. Omitted when there are none.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub session_sealed: Vec<BlobPart>,
+    /// The session log, secrets redacted, from the end of the sealed segments
+    /// on.
     pub session: BlobPart,
     /// The harness's session id.
     pub session_id: String,
+}
+
+impl HarnessPart {
+    /// The blobs of the session log, in the order of the log.
+    pub fn segments(&self) -> impl Iterator<Item = &BlobPart> {
+        self.session_sealed.iter().chain(std::iter::once(&self.session))
+    }
+
+    /// The lowest manifest schema that can say this. A reader that knows only
+    /// an older one refuses the manifest: it would take the end of the log for
+    /// the whole.
+    pub fn schema(&self) -> u32 {
+        if self.session_sealed.is_empty() {
+            SCHEMA_ONE_SESSION_BLOB
+        } else {
+            SCHEMA_SESSION_SEGMENTS
+        }
+    }
 }
 
 /// One repository of the workspace.
@@ -443,5 +487,27 @@ mod tests {
         assert!(m.blob_refs().len() >= 5);
         assert_eq!(m.running_tasks.len(), 1);
         assert_eq!(m.running_tasks[0].task_id, "t-k3x9qa");
+    }
+
+    #[test]
+    fn a_log_in_segments_needs_schema_2_and_a_short_one_does_not() {
+        let raw = include_str!("../fixtures/capsule/manifest__session_in_segments.json");
+        let mut m: Manifest = serde_json::from_str(raw).unwrap();
+        assert_eq!(m.schema, 2);
+        assert!(m.schema_is_known() && m.schema_agrees());
+        assert_eq!(m.harness.session_sealed.len(), 2);
+        let segments: Vec<&BlobRef> = m.harness.segments().map(|s| &s.blob).collect();
+        assert_eq!(
+            segments[2], &m.harness.session.blob,
+            "the open segment is the last"
+        );
+        assert_eq!(m.blob_refs()[..3], segments[..]);
+
+        m.harness.session_sealed.clear();
+        assert!(!m.schema_agrees(), "its segments were dropped on the way");
+        m.schema = m.harness.schema();
+        assert_eq!(m.schema, 1);
+        let written = serde_json::to_value(&m).unwrap();
+        assert!(written["harness"].get("session_sealed").is_none(), "{written}");
     }
 }

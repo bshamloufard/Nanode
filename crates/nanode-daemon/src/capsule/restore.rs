@@ -12,7 +12,7 @@ use nanode_proto::capsule::{BlobRef, Manifest, OmittedReason, RepoPart};
 use super::agentop::{Input, Op, Output};
 use super::archive::{UnpackReport, UnpackRequest};
 use super::nesting::is_under;
-use super::session::{rewrite_cwd, session_from};
+use super::session::{joined_session, rewrite_cwd};
 use super::{Ctx, git, rebuild, transfer};
 
 /// What a restore brought back, and what it could not.
@@ -51,6 +51,10 @@ pub async fn restore(
             "the manifest's schema {} is newer than this daemon's",
             manifest.schema
         ));
+    }
+    if !manifest.schema_agrees() {
+        // Never the end of a conversation as if it were all of it.
+        return Err("the manifest's session segments were lost on the way".to_owned());
     }
     if manifest.thread_id != ctx.thread_id {
         return Err("the manifest is of another thread".to_owned());
@@ -138,7 +142,9 @@ async fn restore_in(
             .await
             .map_err(|e| format!("restoring the notes: {e}"))?;
     }
-    restore_session(ctx, blobs.file(&manifest.harness.session.blob), pi_cwd()).await?;
+    let segments = manifest.harness.segments();
+    let session = segments.map(|segment| blobs.file(&segment.blob)).collect();
+    restore_session(ctx, session, pi_cwd()).await?;
 
     // What the writer had to leave out whole is said, not only listed.
     for o in &manifest.omitted {
@@ -183,13 +189,10 @@ impl Downloads<'_> {
     ) -> Result<(), String> {
         let mut sizes: BTreeMap<&BlobRef, u64> = BTreeMap::new();
         let env = &manifest.env;
-        let single = [
-            Some(&manifest.harness.session),
-            manifest.notes.as_ref(),
-            env.setup_script.as_ref(),
-        ];
+        let session = manifest.harness.segments();
+        let single = manifest.notes.iter().chain(&env.setup_script);
         let bundles = manifest.repos.iter().map(|repo| &repo.bundle);
-        for part in single.into_iter().flatten().chain(bundles) {
+        for part in session.chain(single).chain(bundles) {
             sizes.insert(&part.blob, part.bytes);
         }
         let untracked = manifest.repos.iter().filter_map(|repo| repo.untracked.as_ref());
@@ -242,11 +245,12 @@ async fn fill(
     Ok(())
 }
 
-/// The session log, where the harness that starts in `cwd` finds it.
-async fn restore_session(ctx: &Ctx, blob: PathBuf, cwd: PathBuf) -> Result<(), String> {
+/// The session log whose segments are in `blobs`, where the harness that
+/// starts in `cwd` finds it.
+async fn restore_session(ctx: &Ctx, blobs: Vec<PathBuf>, cwd: PathBuf) -> Result<(), String> {
     let (read, cwd) = tokio::task::spawn_blocking(move || {
         let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
-        (session_from(&blob), cwd)
+        (joined_session(&blobs), cwd)
     })
     .await
     .map_err(|e| format!("the session blob: {e}"))?;

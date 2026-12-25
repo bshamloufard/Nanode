@@ -113,6 +113,12 @@ reads again if a sweep step ran in the meantime.
 
 Field notes:
 
+- `schema` is 2 with `harness.session_sealed`, and 1 without. A manifest in
+  which the two disagree is refused, by a commit and by a restore: something
+  that does not know the field dropped it, and `session` is then the end of a
+  log and not a log.
+- `harness.session` is the session log, or its end when the manifest has
+  `harness.session_sealed` ("The session log", below).
 - `n` is assigned by the control plane. The daemon sends the manifest
   without it, and the stored manifest has it.
 - `at_seq` is the `seq` of the last event the control plane had acknowledged
@@ -174,6 +180,35 @@ Field notes:
 Unknown fields are ignored by readers. A reader refuses a manifest whose
 `schema` is higher than it knows.
 
+### The session log
+
+A log that grows by a turn is not stored whole again (decision 0038). It is
+cut into segments, and all but the last are **sealed**: the lines added
+later do not change them. The manifest then has schema 2 and
+
+```json
+"harness": {
+  "session_sealed": [ { "blob": "sha256:…", "bytes": 981220, "format": "tar+zstd" } ],
+  "session": { "blob": "sha256:…", "bytes": 48211, "format": "tar+zstd" }
+}
+```
+
+- Each blob is an archive of one file, under the log's name, holding a part
+  of the log. The log is the contents of `session_sealed`, in order, and then
+  of `session`. All have the same file name.
+- A segment is sealed at the first line end `capsule_session_segment` bytes
+  or more from its start (daemon-protocol.md, `welcome`), once there are
+  lines after it. Lengths are those of the log on the machine, before
+  redaction. A reader does not depend on where the cuts are.
+- There are at most 1,024 sealed segments; the rest of a longer log is in
+  `session`.
+- A log of one segment has no `session_sealed`, and its manifest has
+  schema 1.
+- The daemon writes segments only when `welcome` gave
+  `capsule_session_segment`. A control plane that does not know
+  `session_sealed` would sign no URL for the sealed blobs, and sweep them as
+  unreferenced.
+
 ## Writing
 
 The daemon writes a capsule:
@@ -221,8 +256,12 @@ Steps:
       one. If the three commits are the same as in the last capsule, reuse
       its bundle blob.
    6. Archive the untracked files and record `omitted`.
-2. Copy the harness session log up to its last complete line, redacting
-   secret values.
+2. Copy the harness session log up to its last complete line, in segments
+   when the control plane knows them, redacting secret values. Every write
+   redacts every segment with the values known then, and reuses the last
+   capsule's blob of a sealed segment only when the redacted text is the
+   same. So a value learnt after a segment was sealed is taken out of it at
+   the next write.
    The package lists of `env.installed` are read while steps 1 and 2 run.
 3. Ask the control plane which blobs it lacks (`capsule.begin`); receive a
    short-lived upload URL for each missing one, valid for that one key.
@@ -250,13 +289,14 @@ reason in `detail`, and the rest is captured.
 **Validation on commit.** The control plane checks that the daemon's
 generation is still the thread's and that the thread is `active`,
 `pausing`, or `waking` with its restore done (else `thread_not_running`,
-which `capsule.begin` checks too); that `thread_id` is the thread of the daemon's token; that
-`schema` is known; that every blob reference has the form above; and that
-every referenced blob exists in storage under this thread's prefix, taking
-its size from storage, not from the manifest, which must agree (read before
-it takes the thread's advisory lock, and checked against the sweep under
-it). It enforces the per-blob and per-capsule caps on those sizes. It never fetches a URL
-found in a manifest. A failed check is `thread_not_running`,
+which `capsule.begin` checks too); that `thread_id` is the thread of the
+daemon's token; that `schema` is known and agrees with `session_sealed`
+(Manifest, field notes); that every blob reference has the form above; and
+that every referenced blob exists in storage under this thread's prefix,
+taking its size from storage, not from the manifest, which must agree (read
+before it takes the thread's advisory lock, and checked against the sweep
+under it). It enforces the per-blob and per-capsule caps on those sizes. It
+never fetches a URL found in a manifest. A failed check is `thread_not_running`,
 `manifest_invalid`, `blob_missing`, `blob_too_large` or `quota_exceeded`.
 A commit recorded just as the thread starts deleting takes back the
 manifest copy it stored, so no object outlives the thread.
@@ -299,8 +339,8 @@ that has just connected (`welcome.restore`):
    7. Unpack `untracked` into the repository.
 3. Unpack `loose_files` into the workspace.
 4. Put back `notes.md` (when the manifest has `notes`) and the harness
-   session, set the input mark from `last_input_seq` and
-   `consumed_input_seqs`, report each of `running_tasks` lost, and start
+   session (its segments joined), set the input mark from `last_input_seq`
+   and `consumed_input_seqs`, report each of `running_tasks` lost, and start
    the harness resuming that session.
 5. Send `restore.done` with the manifest's `n` and the input mark; its
    `warnings` name every `not_captured` and `nested_repo` entry. If

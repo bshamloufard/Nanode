@@ -135,6 +135,7 @@ impl Core {
             total_cap,
             blob_cap,
             capsule_cap,
+            session_segment: capsule::session_segment(&config.limits),
             thread_repo: config.repo.as_ref().map(|r| capsule::ThreadRepo {
                 path: gitsetup::repo_dir(Path::new(""), r)
                     .to_string_lossy()
