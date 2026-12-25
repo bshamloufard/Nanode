@@ -53,11 +53,12 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use nanode_proto::ErrorInfo;
+use nanode_proto::{ErrorInfo, codes};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
@@ -93,6 +94,15 @@ pub struct Incoming {
     pub reply: oneshot::Sender<LocalReply>,
 }
 
+/// Who answers what the socket is asked.
+pub struct Services {
+    pub core: mpsc::UnboundedSender<Incoming>,
+    pub terms: Terminals,
+    pub tasks: Tasks,
+    pub agents: Agents,
+    pub calls: Calls,
+}
+
 /// Path of the socket.
 pub fn path(home: &Path) -> PathBuf {
     crate::files::run_dir(home).join("daemon.sock")
@@ -100,15 +110,7 @@ pub fn path(home: &Path) -> PathBuf {
 
 /// Starts serving the socket: mode 0600, owned by the user the agent's
 /// processes run as.
-pub fn serve(
-    home: &Path,
-    runner: &Runner,
-    to_core: mpsc::UnboundedSender<Incoming>,
-    terms: Terminals,
-    tasks: Tasks,
-    agents: Agents,
-    calls: Calls,
-) -> anyhow::Result<()> {
+pub fn serve(home: &Path, runner: &Runner, services: Services) -> anyhow::Result<()> {
     let path = path(home);
     match std::fs::remove_file(&path) {
         Ok(()) => {}
@@ -122,19 +124,14 @@ pub fn serve(
     if agent_uid.is_none() {
         tracing::warn!("the agent runs as the daemon's own user: the socket cannot tell its callers apart");
     }
+    let services = Arc::new(services);
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
-                    let to_core = to_core.clone();
-                    let terms = terms.clone();
-                    let tasks = tasks.clone();
-                    let agents = agents.clone();
-                    let calls = calls.clone();
+                    let services = Arc::clone(&services);
                     tokio::spawn(async move {
-                        if let Err(e) =
-                            serve_one(stream, agent_uid, to_core, terms, tasks, agents, calls).await
-                        {
+                        if let Err(e) = serve_one(stream, agent_uid, &services).await {
                             tracing::debug!(error = %e, "a local socket connection failed");
                         }
                     });
@@ -149,90 +146,98 @@ pub fn serve(
     Ok(())
 }
 
-async fn serve_one(
-    stream: UnixStream,
-    agent_uid: Option<u32>,
-    to_core: mpsc::UnboundedSender<Incoming>,
-    terms: Terminals,
-    tasks: Tasks,
-    agents: Agents,
-    calls: Calls,
-) -> std::io::Result<()> {
+async fn serve_one(stream: UnixStream, agent_uid: Option<u32>, services: &Services) -> std::io::Result<()> {
+    let Services {
+        terms,
+        tasks,
+        agents,
+        calls,
+        ..
+    } = services;
     let peer = stream.peer_cred().ok().map(|c| (c.uid(), c.pid()));
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
     let mut read = BufReader::new(read.take(MAX_REQUEST));
     read.read_line(&mut line).await?;
-    let request = serde_json::from_str::<LocalRequest>(line.trim())
-        .map_err(|e| ErrorInfo::new("invalid_request", format!("not a request: {e}")))
-        .and_then(|request| {
-            if may_ask(&request.method, peer, agent_uid, &calls) {
-                Ok(request)
-            } else {
-                tracing::warn!(
-                    method = %request.method,
-                    uid = ?peer.map(|p| p.0),
-                    pid = ?peer.and_then(|p| p.1),
-                    "refused a socket request that is not from the main agent's harness"
-                );
-                Err(ErrorInfo::new(
-                    "invalid_request",
-                    format!(
-                        "`{}` is the main agent's alone: this connection is not from its harness (a subagent or \
-                         another program cannot ask it)",
-                        request.method
-                    ),
-                ))
-            }
-        });
-    let reply = match request {
-        Ok(request) if request.method == term::BASH_RUN => {
-            return term::serve_bash_run(&terms, request.params, read, write).await;
-        }
-        Ok(request) if request.method == tasks::SETTLE => {
-            return tasks::serve_settle(&tasks, request.params, read, write).await;
-        }
+    let request = match read_request(&line, peer, agent_uid, calls) {
+        Ok(request) => request,
+        Err(e) => return write_reply(&mut write, Err(e)).await,
+    };
+    // These write their answers themselves, and watch for a client that
+    // closes its side.
+    match request.method.as_str() {
+        term::BASH_RUN => return term::serve_bash_run(terms, request.params, read, write).await,
+        tasks::SETTLE => return tasks::serve_settle(tasks, request.params, read, write).await,
         // Started from this worker thread: a child dies with the thread
         // that started it (`setpriv --pdeathsig`), and runtime workers live
         // as long as the daemon.
-        Ok(request) if request.method == agents::RUN => {
-            return agents::serve_run(&agents, &calls, request.params, read, write).await;
-        }
-        Ok(request) if tasks::serves(&request.method) => match main_agents_only(&calls, &request).await {
-            Ok(()) => tasks.call(&request.method, &request.params).await,
-            Err(e) => Err(e),
-        },
-        Ok(request) => match main_agents_only(&calls, &request).await {
-            Ok(()) => {
-                let held = request.method == "thread.start";
-                let (tx, rx) = oneshot::channel();
-                if to_core.send(Incoming { request, reply: tx }).is_err() {
-                    Err(ErrorInfo::new("internal", "the daemon is stopping"))
-                } else {
-                    let answer = async {
-                        rx.await.unwrap_or_else(|_| {
-                            Err(ErrorInfo::new("internal", "the daemon dropped the request"))
-                        })
-                    };
-                    if held {
-                        // Closed first: the tool call was aborted. The
-                        // waiter goes; the request goes on.
-                        tokio::select! {
-                            answer = answer => answer,
-                            () = closed(&mut read) => return Ok(()),
-                        }
-                    } else {
-                        answer.await
-                    }
-                }
-            }
-            Err(e) => Err(e),
-        },
+        agents::RUN => return agents::serve_run(agents, calls, request.params, read, write).await,
+        _ => {}
+    }
+    let reply = match main_agents_only(calls, &request).await {
         Err(e) => Err(e),
+        Ok(()) if tasks::serves(&request.method) => tasks.call(&request.method, &request.params).await,
+        Ok(()) if request.method == "thread.start" => {
+            let answer = ask_core(services, request);
+            // Closed first: the tool call was aborted. The waiter goes; the
+            // request goes on.
+            tokio::select! {
+                reply = answer => reply,
+                () = closed(&mut read) => return Ok(()),
+            }
+        }
+        Ok(()) => ask_core(services, request).await,
     };
+    write_reply(&mut write, reply).await
+}
+
+/// The request in `line`, when this peer may ask it.
+fn read_request(
+    line: &str,
+    peer: Option<(u32, Option<i32>)>,
+    agent_uid: Option<u32>,
+    calls: &Calls,
+) -> Result<LocalRequest, ErrorInfo> {
+    let request: LocalRequest = serde_json::from_str(line.trim())
+        .map_err(|e| ErrorInfo::new(codes::INVALID_REQUEST, format!("not a request: {e}")))?;
+    if may_ask(&request.method, peer, agent_uid, calls) {
+        return Ok(request);
+    }
+    tracing::warn!(
+        method = %request.method,
+        uid = ?peer.map(|p| p.0),
+        pid = ?peer.and_then(|p| p.1),
+        "refused a socket request that is not from the main agent's harness"
+    );
+    Err(ErrorInfo::new(
+        codes::INVALID_REQUEST,
+        format!(
+            "`{}` is the main agent's alone: this connection is not from its harness (a subagent or another \
+             program cannot ask it)",
+            request.method
+        ),
+    ))
+}
+
+/// Sends `request` to the core at once; the future is its answer.
+fn ask_core(services: &Services, request: LocalRequest) -> impl Future<Output = LocalReply> + use<> {
+    let (reply, answer) = oneshot::channel();
+    let sent = services.core.send(Incoming { request, reply }).is_ok();
+    async move {
+        if !sent {
+            return Err(ErrorInfo::new(codes::INTERNAL, "the daemon is stopping"));
+        }
+        answer
+            .await
+            .unwrap_or_else(|_| Err(ErrorInfo::new(codes::INTERNAL, "the daemon dropped the request")))
+    }
+}
+
+/// Writes a request's one answer, and closes this side.
+pub async fn write_reply<W: AsyncWrite + Unpin>(write: &mut W, reply: LocalReply) -> std::io::Result<()> {
     let body = match reply {
-        Ok(result) => serde_json::json!({"ok": true, "result": result}),
-        Err(error) => serde_json::json!({"ok": false, "error": error}),
+        Ok(result) => json!({"ok": true, "result": result}),
+        Err(error) => json!({"ok": false, "error": error}),
     };
     write.write_all(format!("{body}\n").as_bytes()).await?;
     write.shutdown().await
@@ -259,7 +264,7 @@ fn may_ask(method: &str, peer: Option<(u32, Option<i32>)>, agent_uid: Option<u32
 
 /// Resolves when the other side closes its end (or the connection fails);
 /// what it sends meanwhile is dropped.
-async fn closed<R: tokio::io::AsyncRead + Unpin>(read: &mut R) {
+pub async fn closed<R: AsyncRead + Unpin>(read: &mut R) {
     let mut buf = [0u8; 256];
     while let Ok(n) = read.read(&mut buf).await {
         if n == 0 {
@@ -293,14 +298,15 @@ async fn main_agents_only(calls: &Calls, request: &LocalRequest) -> Result<(), E
     calls.claim(id, tool, SEEN_WAIT).await
 }
 
-/// Asks the daemon over its socket.
+/// Asks the daemon over its socket; its answer line, whatever it says. An
+/// error of the kind `InvalidData`: the answer is not JSON.
 pub async fn call(socket: &Path, method: &str, params: Value) -> std::io::Result<Value> {
     let mut stream = UnixStream::connect(socket).await?;
-    let request = serde_json::json!({"method": method, "params": params});
+    let request = json!({"method": method, "params": params});
     stream.write_all(format!("{request}\n").as_bytes()).await?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).await?;
-    serde_json::from_str(line.trim()).map_err(std::io::Error::other)
+    serde_json::from_str(line.trim()).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// `nanoded git-credential --socket <path> <get|store|erase>`: git's

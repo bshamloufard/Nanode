@@ -17,7 +17,9 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
-use super::{Items, Msg, Output, Servers, Turn, assemble};
+use super::start::{Servers, assemble};
+use super::turn::Turn;
+use super::{Items, Msg, Output};
 use crate::conn;
 use crate::forwarder::Target;
 use crate::settings::Settings;
@@ -98,10 +100,8 @@ struct Daemon {
 impl Daemon {
     async fn stream(&mut self, event: serde_json::Value) {
         let record = json!({"type": "message_update", "assistantMessageEvent": event});
-        self.harness
-            .send((0, Output::Record(record)))
-            .await
-            .expect("the core runs");
+        let output = Output::read(record.to_string().as_bytes()).expect("a record");
+        self.harness.send((0, output)).await.expect("the core runs");
     }
 
     /// Sends one delta; returns when, and up to which character it goes.
@@ -171,7 +171,7 @@ async fn with_daemon<T>(measure: impl AsyncFnOnce(&mut Daemon) -> T) -> T {
         started_dropped: false,
     });
     core.items = Items::for_turn(turn);
-    let harness = core.pi_tx.clone();
+    let harness = core.harness.output();
     let terms = core.terms.clone();
     let core = tokio::spawn(core.run(inbox));
     let (_stop, shutdown) = watch::channel(false);

@@ -15,10 +15,12 @@ use std::time::Duration;
 use command_fds::{CommandFdExt, FdMapping};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+use crate::items::Streamed;
 use crate::process::table;
 use crate::users::Runner;
 
@@ -56,16 +58,40 @@ impl std::fmt::Debug for Launch {
 pub enum Output {
     /// One JSON record from stdout.
     Record(Value),
+    /// Pi's `message_update`, which most of its records are.
+    Text(Streamed),
     /// The process exited; how.
     Exited(String),
 }
 
+/// How a `message_update` of Pi's begins. Its few bytes of text come with some
+/// 300 of usage and cost that nobody looks at, so it is read without them.
+const UPDATE_START: &[u8] = br#"{"type":"message_update""#;
+
+#[derive(Deserialize)]
+struct Update {
+    #[serde(rename = "assistantMessageEvent")]
+    event: Streamed,
+}
+
 impl Output {
+    /// Reads one line of a harness's stdout.
+    pub fn read(line: &[u8]) -> serde_json::Result<Self> {
+        if line.starts_with(UPDATE_START)
+            && let Ok(update) = serde_json::from_slice::<Update>(line)
+        {
+            return Ok(Self::Text(update.event));
+        }
+        serde_json::from_slice(line).map(Self::Record)
+    }
+
     /// Whether this only adds streamed text to items: nothing but the items
     /// changes with it. Most records are of this kind.
     pub fn only_adds_text(&self) -> bool {
-        let Self::Record(record) = self else {
-            return false;
+        let record = match self {
+            Self::Text(_) => return true,
+            Self::Exited(_) => return false,
+            Self::Record(record) => record,
         };
         match record["type"].as_str() {
             Some("message_update" | "tool_execution_update") => true,
@@ -166,9 +192,9 @@ impl Process {
                 if line.is_empty() || discard {
                     continue;
                 }
-                match serde_json::from_slice::<Value>(line) {
-                    Ok(record) => {
-                        if out.send((generation, Output::Record(record))).await.is_err() {
+                match Output::read(line) {
+                    Ok(output) => {
+                        if out.send((generation, output)).await.is_err() {
                             discard = true;
                         }
                     }
@@ -447,6 +473,49 @@ mod tests {
         };
         assert_eq!(how, "exit status: 0");
         assert_eq!(records, vec![json!({"fd": 3}), json!({"fd": 4})]);
+    }
+
+    #[test]
+    fn a_line_is_read_as_text_only_when_it_fits() {
+        let read = |line: &str| Output::read(line.as_bytes());
+        let usage = r#""usage":{"input":1250,"cost":{"total":0.0068850000000000005}}"#;
+        for event in [
+            r#"{"type":"text_delta","contentIndex":0,"delta":"h\u00e9 \"there\""}"#,
+            r#"{"type":"text_end","contentIndex":0,"content":"all"}"#,
+            r#"{"type":"toolcall_delta","contentIndex":1,"delta":"{","partial":{"a":[1]}}"#,
+            r#"{"type":"an event of a later Pi"}"#,
+        ] {
+            let line = format!(r#"{{"type":"message_update",{usage},"assistantMessageEvent":{event}}}"#);
+            let Ok(Output::Text(streamed)) = read(&line) else {
+                panic!("{line}");
+            };
+            // Both ways to read it say the same.
+            let event: Value = serde_json::from_str(event).expect("json");
+            assert_eq!(
+                format!("{streamed:?}"),
+                format!("{:?}", Streamed::from_value(&event))
+            );
+        }
+        // What does not fit is a record as any other.
+        for line in [
+            r#"{"type":"message_update"}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":"0"}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"delta":"a"}}"#,
+            r#"{"assistantMessageEvent":{"type":"text_start"},"type":"message_update"}"#,
+            r#"{"type":"message_updated","assistantMessageEvent":{"type":"text_start"}}"#,
+            r#"{"type":"agent_start"}"#,
+        ] {
+            let Ok(Output::Record(record)) = read(line) else {
+                panic!("{line}");
+            };
+            assert_eq!(record, serde_json::from_str::<Value>(line).expect("json"));
+        }
+        for line in [
+            r#"{"type":"message_update","assistantMessageEvent":{"#,
+            "not JSON",
+        ] {
+            assert!(read(line).is_err(), "{line}");
+        }
     }
 
     #[test]

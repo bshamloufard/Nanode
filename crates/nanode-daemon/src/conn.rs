@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 use url::Url;
 use uuid::Uuid;
 
-use nanode_proto::daemon::{ControlToDaemon, StartKind, close};
+use nanode_proto::daemon::{ControlToDaemon, SOCKET_PATH, StartKind, close};
 
 use crate::core::Msg;
 use crate::files;
@@ -90,7 +90,7 @@ pub struct Daemon {
     shutdown: watch::Receiver<bool>,
     /// The daemon's core, which owns everything but the socket.
     core: mpsc::UnboundedSender<Msg>,
-    /// The terminals (phase 6): `term.*` requests and binary frames go to
+    /// The terminals: `term.*` requests and binary frames go to
     /// them directly, and their output comes back on its own channel.
     terms: Terminals,
 }
@@ -498,7 +498,7 @@ pub fn ws_url(control_url: &Url) -> Result<Url, String> {
     };
     url.set_scheme(scheme)
         .map_err(|()| "cannot change the control URL's scheme".to_owned())?;
-    let path = format!("{}/v1/daemon/ws", url.path().trim_end_matches('/'));
+    let path = format!("{}{SOCKET_PATH}", url.path().trim_end_matches('/'));
     url.set_path(&path);
     url.set_query(None);
     url.set_fragment(None);

@@ -6,19 +6,28 @@
 //! means (the run waits for background tasks, goes on on the user's key,
 //! or ends), and the background tasks' notices within a run.
 
-use chrono::Utc;
-use nanode_proto::Harness;
-use nanode_proto::daemon::{ClaudePlanGetResult, ClaudePlanReportParams};
+use std::path::PathBuf;
+use std::time::Duration;
 
-use super::*;
+use chrono::Utc;
+use nanode_proto::daemon::{ClaudePlanGetResult, ClaudePlanReportParams, DaemonCall};
+use nanode_proto::events::NoticeLevel;
+use nanode_proto::{ErrorInfo, Harness, Secret, codes};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use super::launch::agent_home;
+use super::requests::{Purpose, read_result};
+use super::{Core, Internal};
 use crate::claude::{self, BeforeRun, Heard, Permission, RunEnd, Translator, Why};
-use crate::harness::{Process, Running};
+use crate::harness::Running;
+use crate::usage;
 
 /// What a subagent gets from the tools that are the main agent's alone.
 const NOT_FOR_CHILD: &str = "Not available to a subagent: report back to the main agent.";
 
 /// The tools a Claude Code subagent may not use: the main agent's alone,
-/// as under Pi (`extensions/nanode/index.ts`, `refusedToChild`).
+/// as under Pi (`extensions/nanode/child.ts`, `refusedToChild`).
 fn refused_to_child(tool: &str) -> bool {
     matches!(
         tool,
@@ -83,9 +92,8 @@ impl Core {
             return;
         }
         self.claude.asking = true;
-        let key = self.new_key("claude-plan");
-        self.add_request(
-            key,
+        self.ask(
+            "claude-plan",
             DaemonCall::ClaudePlanGet(nanode_proto::Empty {}),
             Purpose::ClaudePlanGet,
         );
@@ -95,14 +103,7 @@ impl Core {
     /// into the redactor and into the environment of `claude` alone.
     pub(super) fn on_plan_answer(&mut self, outcome: Result<Value, ErrorInfo>) {
         self.claude.asking = false;
-        let answer = outcome.and_then(|v| {
-            serde_json::from_value::<ClaudePlanGetResult>(v).map_err(|e| {
-                ErrorInfo::new(
-                    codes::INTERNAL,
-                    format!("a malformed claude_plan.get result: {e}"),
-                )
-            })
-        });
+        let answer = outcome.and_then(|v| read_result::<ClaudePlanGetResult>("claude_plan.get", v));
         let answer = match answer {
             Ok(answer) => {
                 // Kept like a secret, for good: not one of the daemon's
@@ -126,17 +127,16 @@ impl Core {
         };
         self.claude.plan.on_answer(answer);
         self.claude.fresh = true;
-        if std::mem::take(&mut self.claude.start_waits) && self.pi.is_none() {
-            self.start_pi();
+        if std::mem::take(&mut self.claude.start_waits) && self.harness.running.is_none() {
+            self.start_harness();
         }
         // A run that waited for the answer is started by `pump`.
     }
 
     fn report_plan(&mut self, report: ClaudePlanReportParams) {
         tracing::info!(status = report.status.as_str(), resets_at = ?report.resets_at, "claude_plan.report");
-        let key = self.new_key("claude-plan-report");
-        self.add_request(
-            key,
+        self.ask(
+            "claude-plan-report",
             DaemonCall::ClaudePlanReport(report),
             Purpose::ClaudePlanReport,
         );
@@ -157,13 +157,10 @@ impl Core {
             return;
         };
         let credential = self.claude.plan.wanted(Utc::now(), self.forwarder);
-        // A harness started again goes on with the model it ran.
-        if self.pi_model.is_none() {
-            self.pi_model = self.config.as_ref().map(|c| c.model.clone());
-        }
+        self.choose_model();
         let config_dir = self.claude_config_dir();
         let resume = claude::find_transcript(&config_dir, thread);
-        let model = self.pi_model.clone().unwrap_or_default();
+        let model = self.harness.model.clone().unwrap_or_default();
         // A new token for this process alone (`mcp.rs`): the last one's
         // process is gone.
         let mcp_token = self.mcp.new_token();
@@ -195,8 +192,7 @@ impl Core {
             Translator::default()
         };
         tracing::info!(credential = ?credential, resume = resume.is_some(), %model, "starting Claude Code");
-        self.pi_generation += 1;
-        match Process::spawn(&self.runner, &launch, self.pi_generation, self.pi_tx.clone()) {
+        match self.harness.spawn(&self.runner, &launch) {
             Ok(process) => {
                 self.claude.plan.started(credential);
                 self.spawned(Running::claude(process, translator));
@@ -208,7 +204,7 @@ impl Core {
     /// Stops the running `claude` on purpose; its exit starts the next one
     /// (with `--resume`). With `switching`, the open turn goes on in it.
     fn restart_claude(&mut self, switching: Option<Why>) {
-        let Some(running) = self.pi.take() else {
+        let Some(running) = self.harness.running.take() else {
             return;
         };
         tracing::info!(?switching, "restarting Claude Code");
@@ -216,12 +212,10 @@ impl Core {
         self.claude.switching = switching;
         self.calls.set_main_pid(None);
         self.mcp.revoke();
-        self.pi_ready = false;
-        if let Some((_, Cmd::Prompt(input))) = self.in_flight.take() {
-            self.waiting.insert(input.seq, input);
+        self.harness.ready = false;
+        if let Some(input) = self.commands.harness_gone() {
+            self.inputs.wait(input);
         }
-        self.cmd_queue.clear();
-        self.direct.clear();
         tokio::spawn(running.stop(Duration::from_secs(5)));
     }
 
@@ -232,12 +226,12 @@ impl Core {
             return false;
         }
         tracing::info!("Claude Code stopped for a restart");
-        if self.stopping || self.harness_blocked {
+        if self.stopping || self.harness.is_blocked() {
             // The turn it was to carry on ends as a crash would end it.
             self.claude.switching = None;
             return false;
         }
-        self.start_pi();
+        self.start_harness();
         true
     }
 
@@ -245,7 +239,7 @@ impl Core {
     /// wait, for `claude_plan.get` or for a restart on another credential
     /// or model.
     pub(super) fn claude_holds_run(&mut self) -> bool {
-        if self.turn.is_some() || !self.pending_starts.is_empty() || !self.handed.is_empty() {
+        if self.turn.is_some() || self.inputs.run_due() || self.inputs.any_handed() {
             return self.claude.settling;
         }
         if self.claude.asking || self.claude.restarting {
@@ -267,8 +261,8 @@ impl Core {
                     // A new start asks first.
                     self.ask_plan();
                 } else if let Some(model) = self.model_due() {
-                    tracing::info!(from = ?self.pi_model, to = %model, "Claude Code restarts on the thread's new model");
-                    self.pi_model = Some(model);
+                    tracing::info!(from = ?self.harness.model, to = %model, "Claude Code restarts on the thread's new model");
+                    self.harness.model = Some(model);
                     self.restart_claude(None);
                 }
                 true
@@ -292,7 +286,7 @@ impl Core {
         if self.turn.is_none() || self.aborting {
             return;
         }
-        if let Some(running) = self.pi.as_mut() {
+        if let Some(running) = self.harness.running.as_mut() {
             let message = match why {
                 Why::Limited => claude::CONTINUE_ON_KEY,
                 Why::Refused => claude::CONTINUE_ON_KEY_REFUSED,
@@ -313,16 +307,12 @@ impl Core {
             }
             Heard::ChildUsage(used) => {
                 if let Some(turn) = self.turn.as_mut() {
-                    turn.usage.input_tokens += used.input_tokens;
-                    turn.usage.output_tokens += used.output_tokens;
-                    turn.usage.cache_read_tokens += used.cache_read_tokens;
-                    turn.usage.cache_write_tokens += used.cache_write_tokens;
-                    turn.usage.model_calls += used.model_calls;
+                    usage::add(&mut turn.usage, &used);
                 }
             }
             Heard::Permission(p) => self.on_permission(p),
             Heard::Reply(line) => {
-                if let Some(running) = &self.pi {
+                if let Some(running) = &self.harness.running {
                     running.write(&line);
                 }
             }
@@ -351,7 +341,7 @@ impl Core {
     /// branch without an approval is refused with the reason the agent
     /// acts on (`bash.check`). Everything else is allowed as it is.
     fn on_permission(&mut self, p: Permission) {
-        let Some(running) = &self.pi else {
+        let Some(running) = &self.harness.running else {
             return;
         };
         if p.child && refused_to_child(&p.tool) {
@@ -369,7 +359,7 @@ impl Core {
         let (tx, rx) = oneshot::channel();
         self.check_bash(json!({"command": command}), tx);
         let internal = self.internal_tx.clone();
-        let generation = self.pi_generation;
+        let generation = self.harness.generation();
         tokio::spawn(async move {
             let block = match rx.await {
                 Ok(Ok(answer)) if answer["block"] == true => Some(
@@ -396,10 +386,10 @@ impl Core {
         input: &Value,
         block: Option<String>,
     ) {
-        if generation != self.pi_generation {
+        if generation != self.harness.generation() {
             return;
         }
-        if let Some(running) = &self.pi {
+        if let Some(running) = &self.harness.running {
             let line = match &block {
                 Some(reason) => claude::deny(request_id, reason),
                 None => claude::allow(request_id, input),
@@ -418,7 +408,7 @@ impl Core {
         let (tx, rx) = oneshot::channel();
         self.take_notes(&json!({"at": "tool", "record": record}), tx);
         let internal = self.internal_tx.clone();
-        let generation = self.pi_generation;
+        let generation = self.harness.generation();
         tokio::spawn(async move {
             if let Ok(Ok(answer)) = rx.await
                 && let Some(text) = answer["text"].as_str().filter(|t| !t.is_empty())
@@ -432,10 +422,11 @@ impl Core {
     }
 
     pub(super) fn on_claude_notes(&mut self, generation: u64, text: String) {
-        let running = self.pi.as_mut().filter(|r| r.claude_busy());
+        let current = generation == self.harness.generation();
+        let running = self.harness.running.as_mut().filter(|r| r.claude_busy());
         match running {
             // Not while the run is being aborted: no work starts after one.
-            Some(running) if generation == self.pi_generation && !self.aborting => {
+            Some(running) if current && !self.aborting => {
                 let records = running.send(&json!({"type": "continue", "message": text}));
                 self.on_records(records);
             }
@@ -497,8 +488,7 @@ impl Core {
                 // What ran in the run so far is over; the turn stays open.
                 self.cancel_approvals();
                 self.end_children("the harness switched credentials");
-                let outs = self.items.close_all(&self.redactor);
-                self.emit_outs(outs);
+                self.close_items();
                 self.restart_claude(Some(why));
             }
             RunEnd::Finish(failure) => {
@@ -534,7 +524,7 @@ impl Core {
         self.claude.settling = true;
         let tasks = self.tasks.clone();
         let internal = self.internal_tx.clone();
-        let generation = self.pi_generation;
+        let generation = self.harness.generation();
         tokio::spawn(async move {
             let (text, taken) = tasks.settle_taking(true).await;
             let _ = internal.send(Internal::ClaudeSettled {
@@ -547,9 +537,9 @@ impl Core {
 
     pub(super) fn on_claude_settled(&mut self, generation: u64, text: String, taken: crate::tasks::Taken) {
         self.claude.settling = false;
-        let open = generation == self.pi_generation
+        let open = generation == self.harness.generation()
             && self.turn.is_some()
-            && self.pi.as_ref().is_some_and(|r| !r.claude_busy());
+            && self.harness.running.as_ref().is_some_and(|r| !r.claude_busy());
         if !open {
             self.tasks.give_back(taken);
             return;
@@ -560,7 +550,7 @@ impl Core {
             self.on_settled(aborted);
             return;
         }
-        if let Some(running) = self.pi.as_mut() {
+        if let Some(running) = self.harness.running.as_mut() {
             let records = running.send(&json!({"type": "continue", "message": text}));
             self.on_records(records);
         }
@@ -569,15 +559,10 @@ impl Core {
     /// An abort while the run is between processes (a switch to the key)
     /// or waits for its tasks: nothing runs that could end it, so it ends
     /// here.
-    pub(super) fn abort_claude_between(&mut self) -> bool {
-        if self.turn.is_none() {
-            return false;
-        }
-        if self.claude.switching.is_some() && self.pi.is_none() {
+    pub(super) fn abort_claude_between(&mut self) {
+        if self.turn.is_some() && self.claude.switching.is_some() && self.harness.running.is_none() {
             self.claude.switching = None;
             self.on_settled(true);
-            return true;
         }
-        false
     }
 }

@@ -1,5 +1,5 @@
-//! The daemon's settings, read from the environment before it scrubs it
-//! (`docs/specs/p1-daemon.md`, Layout and configuration).
+//! The daemon's settings, read from the environment before it scrubs it, and
+//! where it keeps its files.
 
 use std::path::{Path, PathBuf};
 

@@ -4,6 +4,7 @@
 //! `nobody` when the tests run as root, as the test's user otherwise. Real
 //! Pi children are in `tests/agents.rs`.
 
+use super::answer::{Reading, Seen};
 use super::*;
 
 use std::os::unix::fs::PermissionsExt;

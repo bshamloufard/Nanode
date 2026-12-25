@@ -1,13 +1,12 @@
-//! `hello` and `status`, built from `nanode-proto`'s types so the control
-//! plane parses exactly what it gets (daemon-protocol.md, Handshake and
-//! `status`), and the reading of incoming frames.
+//! `hello` and the answers to requests, built from `nanode-proto`'s types so
+//! the control plane parses exactly what it gets (daemon-protocol.md), and the
+//! reading of incoming frames.
 
-use chrono::{DateTime, Utc};
 use nanode_proto::daemon::{
-    Capability, ControlToDaemon, DaemonToControl, HarnessInfo, HarnessStatus, Hello, StartKind, Status,
-    Welcome,
+    Capability, ControlToDaemon, DaemonToControl, HarnessInfo, Hello, Response, StartKind, Welcome,
 };
-use nanode_proto::{DesktopInfo, TerminalInfo};
+use nanode_proto::{ErrorInfo, codes};
+use serde::Serialize;
 use uuid::Uuid;
 
 /// Protocol version spoken here.
@@ -47,28 +46,13 @@ pub fn hello(boot_id: Uuid, start: StartKind, state: HelloState) -> DaemonToCont
     })
 }
 
-/// The daemon's state report.
-#[allow(clippy::too_many_arguments)]
-pub fn status(
-    turn_id: Option<Uuid>,
-    last_input_seq: i64,
-    last_activity_at: DateTime<Utc>,
-    harness: HarnessStatus,
-    dirty: bool,
-    desktop: DesktopInfo,
-    terminals: Vec<TerminalInfo>,
-    tasks: Vec<nanode_proto::TaskInfo>,
-) -> DaemonToControl {
-    DaemonToControl::Status(Status {
-        turn_id,
-        last_input_seq,
-        last_activity_at,
-        terminals,
-        tasks,
-        desktop,
-        dirty,
-        harness,
-    })
+/// The answer to the control plane's request `id`.
+pub fn answer<T: Serialize>(id: u64, result: Result<T, ErrorInfo>) -> Response {
+    match result.map(|value| Response::success(id, &value)) {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Response::failure(id, ErrorInfo::new(codes::INTERNAL, e.to_string())),
+        Err(e) => Response::failure(id, e),
+    }
 }
 
 /// What an incoming text frame is.
@@ -103,8 +87,11 @@ pub fn read(text: &str) -> Incoming {
 
 #[cfg(test)]
 mod tests {
+    use chrono::{DateTime, Utc};
+    use nanode_proto::daemon::{HarnessStatus, Status};
+    use nanode_proto::{ControlHolder, DesktopInfo, TerminalInfo};
+
     use super::*;
-    use nanode_proto::ControlHolder;
 
     #[test]
     fn hello_and_status_read_back_as_nanode_proto_and_hold_no_null() {
@@ -122,21 +109,21 @@ mod tests {
         let desktop = |running, control| DesktopInfo { running, control };
         for msg in [
             hello(Uuid::new_v4(), StartKind::Restarted, state.clone()),
-            status(
-                None,
-                7,
-                at,
-                HarnessStatus::Running,
-                true,
-                desktop(true, ControlHolder::User),
-                vec![TerminalInfo {
+            DaemonToControl::Status(Status {
+                turn_id: None,
+                last_input_seq: 7,
+                last_activity_at: at,
+                harness: HarnessStatus::Running,
+                dirty: true,
+                desktop: desktop(true, ControlHolder::User),
+                terminals: vec![TerminalInfo {
                     terminal_id: "u1".into(),
                     title: "Terminal 1".into(),
                     owner: nanode_proto::TerminalOwner::User,
                     cols: 80,
                     rows: 24,
                 }],
-                vec![nanode_proto::TaskInfo {
+                tasks: vec![nanode_proto::TaskInfo {
                     task_id: "t-abcdef".into(),
                     title: "cargo test".into(),
                     command: "cargo test".into(),
@@ -147,7 +134,7 @@ mod tests {
                     ended_at: Some(at),
                     output_bytes: 12,
                 }],
-            ),
+            }),
         ] {
             let text = serde_json::to_string(&msg).expect("json");
             assert!(!text.contains("null"), "{text}");
@@ -163,16 +150,16 @@ mod tests {
             v["harness"],
             serde_json::json!({"name": "pi", "version": "1.7.0"})
         );
-        let v = serde_json::to_value(status(
-            None,
-            0,
-            Utc::now(),
-            HarnessStatus::Unavailable,
-            false,
-            desktop(false, ControlHolder::Agent),
-            Vec::new(),
-            Vec::new(),
-        ))
+        let v = serde_json::to_value(DaemonToControl::Status(Status {
+            turn_id: None,
+            last_input_seq: 0,
+            last_activity_at: Utc::now(),
+            harness: HarnessStatus::Unavailable,
+            dirty: false,
+            desktop: desktop(false, ControlHolder::Agent),
+            terminals: Vec::new(),
+            tasks: Vec::new(),
+        }))
         .expect("json");
         assert_eq!(v["dirty"], false);
         assert_eq!(v["terminals"], serde_json::json!([]));
