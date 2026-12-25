@@ -4,11 +4,12 @@
 use chrono::{DateTime, Utc};
 use nanode_proto::TaskState;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 
 use super::wording::{human, shown};
 use super::{Inner, State, Tasks, duration_ms};
+use crate::socket;
 use crate::sync::lock;
 
 /// The socket method that waits at the end of a run.
@@ -200,30 +201,16 @@ where
     W: AsyncWrite + Unpin,
 {
     let hold = params.get("hold").and_then(Value::as_bool).unwrap_or(true);
-    let settle = tasks.settle_taking(hold);
-    tokio::pin!(settle);
-    let mut buf = [0u8; 256];
-    loop {
-        tokio::select! {
-            (text, taken) = &mut settle => {
-                let body = json!({"ok": true, "result": {"text": text}});
-                let sent = match write.write_all(format!("{body}\n").as_bytes()).await {
-                    Ok(()) => write.shutdown().await,
-                    Err(e) => Err(e),
-                };
-                if sent.is_err() {
-                    // The run did not get them: the next delivery does.
-                    tasks.give_back(taken);
-                }
-                return sent;
-            }
-            n = read.read(&mut buf) => {
-                if matches!(n, Ok(0) | Err(_)) {
-                    return Ok(());
-                }
-            }
-        }
+    let (text, taken) = tokio::select! {
+        settled = tasks.settle_taking(hold) => settled,
+        () = socket::closed(&mut read) => return Ok(()),
+    };
+    let sent = socket::write_reply(&mut write, Ok(json!({"text": text}))).await;
+    if sent.is_err() {
+        // The run did not get them: the next delivery does.
+        tasks.give_back(taken);
     }
+    sent
 }
 
 /// Notices taken from the tasks, for one delivery.

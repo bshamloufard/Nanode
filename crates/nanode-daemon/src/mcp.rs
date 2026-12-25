@@ -32,10 +32,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use nanode_proto::Secret;
+use nanode_proto::daemon::MAX_THREAD_START_PROMPT_BYTES;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
+use crate::socket;
 use crate::sync::lock;
 use tools::tools;
 
@@ -43,9 +43,6 @@ mod tools;
 
 /// The path Claude Code posts to.
 pub const PATH: &str = "/mcp";
-
-/// The longest job a new thread takes, in bytes (as in Pi's extension).
-const MAX_PROMPT: usize = 32 * 1024;
 
 /// What a refused tool says when the daemon cannot be asked.
 const UNREACHABLE: &str = "the Nanode daemon cannot be reached";
@@ -82,23 +79,17 @@ impl ToolResult {
 
 /// One request to the daemon's socket: its result, or its error as text.
 async fn ask(socket: &Path, method: &str, params: Value) -> Result<Value, String> {
-    let mut stream = UnixStream::connect(socket)
+    let mut reply = socket::call(socket, method, params)
         .await
-        .map_err(|e| format!("{UNREACHABLE}: {e}"))?;
-    let request = json!({"method": method, "params": params});
-    stream
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .map_err(|e| format!("{UNREACHABLE}: {e}"))?;
-    let mut line = String::new();
-    BufReader::new(stream)
-        .read_line(&mut line)
-        .await
-        .map_err(|e| format!("{UNREACHABLE}: {e}"))?;
-    let reply: Value =
-        serde_json::from_str(line.trim()).map_err(|_| "the Nanode daemon gave no answer".to_owned())?;
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidData => "the Nanode daemon gave no answer".to_owned(),
+            _ => format!("{UNREACHABLE}: {e}"),
+        })?;
     if reply["ok"] == true {
-        Ok(reply.get("result").cloned().unwrap_or_else(|| json!({})))
+        Ok(match reply["result"].take() {
+            Value::Null => json!({}),
+            result => result,
+        })
     } else {
         Err(format!(
             "{}: {}",
@@ -113,23 +104,27 @@ fn invalid_prompt(prompt: &str) -> Option<String> {
     if prompt.trim().is_empty() {
         return Some("prompt is empty: say what the thread is to do".to_owned());
     }
-    (prompt.len() > MAX_PROMPT).then(|| {
+    (prompt.len() > MAX_THREAD_START_PROMPT_BYTES).then(|| {
         format!(
             "prompt is {} bytes, more than the {} KiB a thread takes: shorten it, and point to files instead of \
              pasting them",
             prompt.len(),
-            MAX_PROMPT / 1024
+            MAX_THREAD_START_PROMPT_BYTES / 1024
         )
     })
 }
 
 /// A screen tool's answer: its text and, for a screenshot, its image.
-fn screen_result(result: &Value) -> ToolResult {
+fn screen_result(mut result: Value) -> ToolResult {
     let mut out = ToolResult::text(result["text"].as_str().unwrap_or(""));
-    let image = &result["image"];
-    if let (Some(data), Some(mime)) = (image["data"].as_str(), image["mime_type"].as_str()) {
-        out.content
-            .push(json!({"type": "image", "data": data, "mimeType": mime}));
+    // Moved: a screenshot is megabytes of base64.
+    let mut image = result.get_mut("image").map(Value::take).unwrap_or_default();
+    if image["data"].is_string() && image["mime_type"].is_string() {
+        out.content.push(json!({
+            "type": "image",
+            "data": image["data"].take(),
+            "mimeType": image["mime_type"].take(),
+        }));
     }
     out
 }
@@ -226,11 +221,11 @@ async fn call_tool(socket: &Path, name: &str, args: Value, item_id: Option<&str>
                 Some(title) => json!({"title": title}),
                 None => json!({}),
             };
-            ask(socket, method, params).await.map(|r| screen_result(&r))
+            ask(socket, method, params).await.map(screen_result)
         }
         tool if tool.starts_with("browser_") || tool.starts_with("screen_") => {
             let method = tool.replacen('_', ".", 1);
-            ask(socket, &method, args).await.map(|r| screen_result(&r))
+            ask(socket, &method, args).await.map(screen_result)
         }
         other => return ToolResult::error(format!("no tool {other}")),
     };
@@ -368,8 +363,10 @@ async fn not_found() -> StatusCode {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
+
+    use super::*;
 
     /// A daemon socket that answers each request with `reply(method,
     /// params)` and records what it was asked.

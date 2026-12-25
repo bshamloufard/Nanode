@@ -47,13 +47,14 @@ use std::time::Duration;
 use nanode_proto::{ErrorInfo, HarnessUsage, codes};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::calls::{Calls, SEEN_WAIT};
 use crate::harness::Launch;
+use crate::socket;
 use crate::sync::lock;
 use crate::term::procs::{self, Target};
 use crate::users::Runner;
@@ -85,7 +86,7 @@ pub const GRACE: Duration = Duration::from_secs(2);
 pub const RESULT_CAP: usize = 24 * 1024;
 
 /// The longest job taken.
-pub const MAX_PROMPT: usize = 32 * 1024;
+const MAX_PROMPT: usize = 32 * 1024;
 
 /// The limits; tests shorten them.
 #[derive(Clone, Debug)]
@@ -564,28 +565,22 @@ where
     };
     tokio::pin!(work);
     let mut open = true;
-    let mut buf = [0u8; 256];
+    let gone = socket::closed(&mut read);
+    tokio::pin!(gone);
     // Always polled to its end: a child is never left without its pump.
     let reply = loop {
         tokio::select! {
             reply = &mut work => break reply,
-            n = read.read(&mut buf), if open => {
-                if matches!(n, Ok(0) | Err(_)) {
-                    open = false;
-                    gone_tx.send_replace(true);
-                }
+            () = &mut gone, if open => {
+                open = false;
+                gone_tx.send_replace(true);
             }
         }
     };
     if !open {
         return Ok(());
     }
-    let body = match reply {
-        Ok(answer) => json!({"ok": true, "result": answer.json()}),
-        Err(error) => json!({"ok": false, "error": error}),
-    };
-    write.write_all(format!("{body}\n").as_bytes()).await?;
-    write.shutdown().await
+    socket::write_reply(&mut write, reply.map(|answer| answer.json())).await
 }
 
 /// The answer to a call given up before its child started.

@@ -299,15 +299,14 @@ pub(super) fn assemble(
     // Terminals start with the harness's directory and environment.
     core.terms.set_base(core.launch().cwd, core.terminal_env());
     core.tasks.set_base(core.launch().cwd, core.terminal_env());
-    if let Err(e) = socket::serve(
-        &core.settings.home,
-        &core.runner,
-        core.local_tx.clone(),
-        core.terms.clone(),
-        core.tasks.clone(),
-        core.agents.clone(),
-        core.calls.clone(),
-    ) {
+    let services = socket::Services {
+        core: core.local_tx.clone(),
+        terms: core.terms.clone(),
+        tasks: core.tasks.clone(),
+        agents: core.agents.clone(),
+        calls: core.calls.clone(),
+    };
+    if let Err(e) = socket::serve(&core.settings.home, &core.runner, services) {
         tracing::error!(error = format!("{e:#}"), "cannot serve the local socket");
     }
     // What a diff that timed out under an earlier daemon left in `.git`.
