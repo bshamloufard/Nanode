@@ -138,7 +138,8 @@ struct TimelineTests {
         // Items: completed, interrupted, open, unknown kind.
         #expect(t.itemEntry(id: "r1")?.item?.state == .completed)
         guard case .reasoning(let thought) = t.itemEntry(id: "r1")?.item?.item.detail else {
-            Issue.record("r1"); return
+            Issue.record("r1")
+            return
         }
         #expect(thought == "A race.")
         let tool = try #require(t.itemEntry(id: "toolu_01FzK8w2")?.item)
@@ -433,7 +434,8 @@ struct TimelineTests {
         let split = s.events.firstIndex { $0.seq == failed }!
         var history = ThreadTimeline(events: Array(s.events[split...]))
         guard case .taskEnded(_, nil) = history.entries.first?.kind else {
-            Issue.record("joined without a start"); return
+            Issue.record("joined without a start")
+            return
         }
         #expect(history.entries.filter { if case .taskEnded = $0.kind { true } else { false } }.count == 3)
         history.prepend(Array(s.events[..<split]))

@@ -230,7 +230,9 @@ struct CommonTests {
         for printed in [
             "\(op)", String(reflecting: op),
             {
-                var s = ""; dump(op, to: &s); return s
+                var s = ""
+                dump(op, to: &s)
+                return s
             }(),
         ] {
             #expect(!printed.contains("nanode-dummy-access-token"), "\(printed)")

@@ -218,7 +218,8 @@ final class SidebarGestureTests: XCTestCase {
         XCTAssertTrue(app.buttons["Not now"].waitForExistence(timeout: 2))
         XCTAssertTrue(
             wait(until: {
-                take.tap(); return app.buttons["Hand back"].waitForExistence(timeout: 2)
+                take.tap()
+                return app.buttons["Hand back"].waitForExistence(timeout: 2)
             }))
         app.swipeRight()
         XCTAssertTrue(app.buttons["Hand back"].isHittable)

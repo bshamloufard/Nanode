@@ -115,7 +115,9 @@ enum LiveActivityDemo {
         }
         func done(_ thread: LiveThread, _ end: TurnCompleted) -> LiveThread {
             with(thread) {
-                $0.phase = .ended; $0.end = end; $0.until = Timestamp(began.date + 305)
+                $0.phase = .ended
+                $0.end = end
+                $0.until = Timestamp(began.date + 305)
             }
         }
         switch scene {
@@ -123,7 +125,8 @@ enum LiveActivityDemo {
             return Array(
                 repeating: [
                     with(thread()) {
-                        $0.last = edited; $0.now = tests
+                        $0.last = edited
+                        $0.now = tests
                     }
                 ], count: 30)
         case "ends":
@@ -132,7 +135,9 @@ enum LiveActivityDemo {
                 [last],
                 [
                     with(done(last, over(.completed))) {
-                        $0.said = "Total is fixed."; $0.pullRequest = ids[1]; $0.video = ids[2]
+                        $0.said = "Total is fixed."
+                        $0.pullRequest = ids[1]
+                        $0.video = ids[2]
                     }
                 ],
                 [last],
@@ -145,7 +150,8 @@ enum LiveActivityDemo {
                 [done(last, over(.aborted, by: .user))],
                 [
                     with(last) {
-                        $0.phase = .waiting; $0.task = "GitHub checks"
+                        $0.phase = .waiting
+                        $0.task = "GitHub checks"
                     }
                 ],
                 [with(thread(1, lost)) { $0.last = passed }],
@@ -191,7 +197,8 @@ enum LiveActivityDemo {
             return [
                 [
                     with(thread(0, title)) {
-                        $0.last = passed; $0.now = call("edit", ["path": long], .files)
+                        $0.last = passed
+                        $0.now = call("edit", ["path": long], .files)
                     }
                 ],
                 [asks],
@@ -229,29 +236,36 @@ enum LiveActivityDemo {
                 [with(thread()) { $0.last = readIt }],
                 [
                     with(thread()) {
-                        $0.last = readIt; $0.now = edit
+                        $0.last = readIt
+                        $0.now = edit
                     }
                 ],
                 [
                     with(thread()) {
-                        $0.last = edited; $0.now = tests
+                        $0.last = edited
+                        $0.now = tests
                     }
                 ],
                 [with(thread()) { $0.last = passed }],
                 [ask],
                 [
                     with(thread()) {
-                        $0.last = passed; $0.now = call("bash", ["command": "pnpm run deploy --env=staging"])
+                        $0.last = passed
+                        $0.now = call("bash", ["command": "pnpm run deploy --env=staging"])
                     }
                 ],
                 [
                     with(thread()) {
-                        $0.phase = .waiting; $0.task = "GitHub checks"; $0.last = passed
+                        $0.phase = .waiting
+                        $0.task = "GitHub checks"
+                        $0.last = passed
                     }
                 ],
                 [
                     with(done(with(thread()) { $0.last = passed }, over(.completed))) {
-                        $0.said = "Total is fixed."; $0.pullRequest = ids[1]; $0.video = ids[2]
+                        $0.said = "Total is fixed."
+                        $0.pullRequest = ids[1]
+                        $0.video = ids[2]
                     }
                 ],
             ]

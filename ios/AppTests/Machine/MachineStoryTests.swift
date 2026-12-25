@@ -43,7 +43,8 @@ struct MachineStoryTests {
     @Test func controlHeldHereCanAlwaysBeHandedBack() {
         for shown in [LiveViewPhase.sample, .loading, .unavailable, .error("The screen stopped answering")] {
             let mine = story(shown) {
-                $0.control = .user; $0.takenHere = true
+                $0.control = .user
+                $0.takenHere = true
             }
             #expect(mine.next == .handBack, "\(shown)")
         }
@@ -51,7 +52,8 @@ struct MachineStoryTests {
 
     @Test func controlHeldElsewhereIsTakenOverHere() {
         let other = story(.sample) {
-            $0.control = .user; $0.takenHere = false
+            $0.control = .user
+            $0.takenHere = false
         }
         #expect(other.title == "Driven from elsewhere" && other.next == .continueHere)
     }

@@ -219,7 +219,8 @@ nonisolated struct CodeDocument: Sendable {
                 let width = isSign ? 2 : scalar == "\t" ? 4 - columns % 4 : (scalar.value < 0x1100 ? 1 : 2)
                 if leading {
                     if isSign || scalar == " " || scalar == "\t" {
-                        indent += width; indentLength += 1
+                        indent += width
+                        indentLength += 1
                     } else {
                         leading = false
                     }

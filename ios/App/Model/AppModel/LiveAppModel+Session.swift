@@ -316,10 +316,12 @@ extension LiveAppModel {
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
             let once = Once()
             Task {
-                await task.value; once.run { done.resume() }
+                await task.value
+                once.run { done.resume() }
             }
             Task {
-                try? await Task.sleep(for: limit); once.run { done.resume() }
+                try? await Task.sleep(for: limit)
+                once.run { done.resume() }
             }
         }
     }

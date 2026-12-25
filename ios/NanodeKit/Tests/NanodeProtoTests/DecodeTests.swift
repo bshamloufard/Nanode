@@ -282,83 +282,100 @@ struct DecodeTests {
         #expect(push.kind == .pushDefaultBranch && push.itemID == "toolu_01Rw9g2" && push.expiresAt != nil)
         #expect(push.pushDetails?.ref == "refs/heads/main" && push.pushDetails?.oldSHA.count == 40)
         guard case .approvalRequested(let spend) = try body("approval.requested__spend") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(spend.details["amount_usd_micros"] == .int(12_000_000) && spend.pushDetails == nil)
 
         guard case .approvalResolved(let resolved) = try body("approval.resolved__cancelled_turn_closed") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(resolved.decision == .cancelled && resolved.by == .turnClosed)
         guard case .approvalResolved(let byUser) = try body("approval.resolved__denied_user") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(byUser.decision == .denied && byUser.by == .user)
 
         guard case .artifactCreated(let video) = try body("artifact.created__video") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(video.kind == .video && video.stored && video.durationMs == 18400 && video.mime == "video/mp4")
         #expect(video.expiresAt?.rfc3339 == "2027-01-02T22:11:58.000Z")
         guard case .artifactCreated(let pr) = try body("artifact.created__pull_request") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(pr.kind == .pullRequest && !pr.stored && pr.url == "https://github.com/acme/web/pull/42")
 
         guard case .turnCompleted(let done) = try body("turn.completed__completed") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(
             done.status == .completed && done.usage?.modelCostUSDMicros == 412_350 && done.harnessUsage?.modelCalls == 7
         )
         guard case .turnCompleted(let aborted) = try body("turn.completed__aborted_user") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(aborted.status == .aborted && aborted.abortedBy == .user && aborted.error == nil)
         guard case .turnCompleted(let lost) = try body("turn.completed__failed_daemon_lost") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(lost.error?.code == .daemonLost && lost.harnessUsage == nil)
 
         guard case .inputCancelled(let cancelled) = try body("input.cancelled__refused") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(cancelled.reason == .refused)
         guard case .inputConsumed(let consumed) = try body("input.consumed__no_turn") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(consumed.inputSeq == 51)
         guard case .notice(let notice) = try body("notice__model_retry") else { Issue.record("wrong body"); return }
         #expect(notice.level == .warning && notice.code == .modelRetry)
         guard case .triggerReceived(let ci) = try body("trigger.received__github_ci") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(ci.source == .githubCI && !ci.ref.isEmpty)
         #expect(try Fixtures.decode(Event.self, "events/trigger.received__github_ci.json").isInput)
         guard case .gitPushed(let pushed) = try body("git.pushed__approved") else { Issue.record("wrong body"); return }
         #expect(pushed.approvalID == "0193a6c5-0f00-7a1b-9c2d-4e5f6a7b8c01")
         guard case .desktopState(let desktop) = try body("desktop.state__user_control") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(desktop.control == .user)
         guard case .terminalOpened(let term) = try body("terminal.opened__user") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(term == TerminalInfo(terminalID: "t_2", title: "bash", owner: .user, cols: 80, rows: 24))
         guard case .terminalClosed(let closed) = try body("terminal.closed__no_exit") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(closed.exitCode == nil)
         guard case .threadState(let waking) = try body("thread.state__waking_capacity") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(waking.state == .waking && waking.reason == .capacity)
         guard case .capsuleWritten(let capsule) = try body("capsule.written") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(capsule.atSeq > 0)
         guard case .contextCompacted(let compacted) = try body("context.compacted") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(compacted.tokensAfter < compacted.tokensBefore)
         guard case .messageUser(let steer) = try body("message.user__steer") else { Issue.record("wrong body"); return }
@@ -384,11 +401,13 @@ struct DecodeTests {
         #expect(exited == TaskEnded(taskID: "task_1", status: .exited, exitCode: 1, durationMs: 223_706))
         #expect(exited.status.taskState == .exited)
         guard case .taskEnded(let byAgent) = try body("task.ended__stopped_agent") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(byAgent.status == .stopped && byAgent.stoppedBy == .agent && byAgent.exitCode == nil)
         guard case .taskEnded(let byUser) = try body("task.ended__stopped_user") else {
-            Issue.record("wrong body"); return
+            Issue.record("wrong body")
+            return
         }
         #expect(byUser.stoppedBy == .user && byUser.durationMs == 60_000)
         guard case .taskEnded(let late) = try body("task.ended__timed_out") else { Issue.record("wrong body"); return }

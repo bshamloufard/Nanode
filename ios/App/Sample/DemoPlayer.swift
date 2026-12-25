@@ -78,7 +78,8 @@ final class DemoPlayer {
     func run(_ calls: DemoCall..., printing: [String] = []) async throws {
         for (i, call) in calls.enumerated() {
             change {
-                $0.hear(); $0.begin(call)
+                $0.hear()
+                $0.begin(call)
             }
             let lines = i == calls.count - 1 ? printing : []
             if lines.isEmpty || isHurried {
@@ -218,7 +219,8 @@ enum DemoStories {
         try await p.wait(2.2)
         // The server sees GitHub take it before the command is back.
         p.change {
-            $0.pushed("main", from: "4e1c9a2", to: "9b07d3f"); $0.finish(push)
+            $0.pushed("main", from: "4e1c9a2", to: "9b07d3f")
+            $0.finish(push)
         }
         try await p.wait(1.2)
         p.change { $0.made("art-run", .video, "WebKit, 20 of 20 runs", bytes: 3_240_000, seconds: 42) }

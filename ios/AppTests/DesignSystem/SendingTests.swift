@@ -40,10 +40,12 @@ struct SendingTests {
     @Test func oneAtATime() async throws {
         var calls = 0
         sending.send {
-            calls += 1; return await answer.ask()
+            calls += 1
+            return await answer.ask()
         }
         sending.send {
-            calls += 1; return nil
+            calls += 1
+            return nil
         }
         try await waitFor("the call") { answer.isAsked }
         answer.give(nil)
