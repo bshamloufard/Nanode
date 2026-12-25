@@ -174,13 +174,12 @@ async fn admit(core: &Core, token: Option<Secret>) -> Result<(Claims, ThreadRow)
                 let bumped = core.store.bump_generation(thread.id, claims.generation).await?;
                 core.hub.close_daemon(thread.id, close::STALE_GENERATION);
                 if bumped {
-                    let c = core.clone();
                     let (id, generation) = (thread.id, claims.generation + 1);
-                    tokio::spawn(async move {
-                        if let Err(e) = c.daemon_lost(id, generation).await {
-                            tracing::warn!(thread_id = %id, error = %e, "re-drive after a revoked token failed");
-                        }
-                    });
+                    core.in_background(
+                        id,
+                        "re-drive after a revoked token failed",
+                        move |core| async move { core.daemon_lost(id, generation).await },
+                    );
                 }
                 return Err(Close(close::STALE_GENERATION, "token revoked"));
             }

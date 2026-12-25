@@ -272,11 +272,11 @@ impl Session {
         if !done.ok {
             tracing::warn!(%thread_id, n = done.capsule_n, code = ?done.error.as_ref().map(|e| e.code.as_str()), "restore failed");
             self.restoring = false;
-            tokio::spawn(async move {
-                if let Err(e) = core.restore_failed(thread_id, generation).await {
-                    tracing::warn!(%thread_id, error = %e, "handling a failed restore failed");
-                }
-            });
+            core.in_background(
+                thread_id,
+                "handling a failed restore failed",
+                move |core| async move { core.restore_failed(thread_id, generation).await },
+            );
             return Ok(());
         }
         let mark = done.last_input_seq;

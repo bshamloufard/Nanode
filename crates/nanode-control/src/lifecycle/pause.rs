@@ -15,11 +15,8 @@ pub(super) const GOING_AWAY: u16 = 1001;
 impl Core {
     /// Pause a thread in the background if it is due.
     pub fn pause_soon(&self, thread_id: Uuid) {
-        let core = self.clone();
-        tokio::spawn(async move {
-            if let Err(e) = core.pause(thread_id).await {
-                tracing::warn!(%thread_id, error = %e, "pause failed");
-            }
+        self.in_background(thread_id, "pause failed", move |core| async move {
+            core.pause(thread_id).await
         });
     }
 
@@ -38,11 +35,8 @@ impl Core {
         let Some(reason) = self.begin_pause(thread_id, PauseAsk::User).await? else {
             return Ok(false);
         };
-        let core = self.clone();
-        tokio::spawn(async move {
-            if let Err(e) = core.drive_pause(thread_id, reason).await {
-                tracing::warn!(%thread_id, error = %e, "pause failed");
-            }
+        self.in_background(thread_id, "pause failed", move |core| async move {
+            core.drive_pause(thread_id, reason).await
         });
         Ok(true)
     }

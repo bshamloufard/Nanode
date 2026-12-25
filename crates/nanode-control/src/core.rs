@@ -254,6 +254,17 @@ impl Core {
         Ok(())
     }
 
+    /// [`Core::touch_used`] in the background, for a terminal's traffic: the
+    /// relay says when it is due, and whose thread it is.
+    pub(crate) fn touch_used_soon(&self, user_id: Uuid, thread_id: Uuid) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = core.touch_used(user_id, thread_id).await {
+                tracing::debug!(%thread_id, error = %e, "recording terminal use failed");
+            }
+        });
+    }
+
     /// Make sure the user has a settings row (first sight of the user).
     /// `false` when the sign-in user no longer exists (deleted with the
     /// account): the caller refuses the token.

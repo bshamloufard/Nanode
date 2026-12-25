@@ -43,6 +43,21 @@ pub use self::queue::Promotions;
 pub use self::sweep::SweepReport;
 
 impl Core {
+    /// Do `work` for the thread in the background. When it fails the log says
+    /// `failed`; the reaper's tick finds what is left to do.
+    pub(crate) fn in_background<F, Fut>(&self, thread_id: Uuid, failed: &'static str, work: F)
+    where
+        F: FnOnce(Core) -> Fut,
+        Fut: Future<Output = StoreResult<()>> + Send + 'static,
+    {
+        let work = work(self.clone());
+        tokio::spawn(async move {
+            if let Err(e) = work.await {
+                tracing::warn!(%thread_id, error = %e, "{failed}");
+            }
+        });
+    }
+
     /// Close the open turn `turn_id` with `code` on the daemon's behalf.
     pub async fn close_turn(
         &self,

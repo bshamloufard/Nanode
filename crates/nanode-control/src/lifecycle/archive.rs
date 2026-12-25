@@ -11,11 +11,8 @@ use crate::store::{Move, StoreResult};
 impl Core {
     /// Archive a thread in the background if it is due.
     pub fn archive_soon(&self, thread_id: Uuid) {
-        let core = self.clone();
-        tokio::spawn(async move {
-            if let Err(e) = core.archive(thread_id).await {
-                tracing::warn!(%thread_id, error = %e, "archive failed");
-            }
+        self.in_background(thread_id, "archive failed", move |core| async move {
+            core.archive(thread_id).await
         });
     }
 

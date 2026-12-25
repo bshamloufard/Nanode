@@ -185,11 +185,8 @@ impl Core {
                         .await?;
                     return Ok(());
                 }
-                let core = self.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = core.drive_pause(thread_id, ThreadStateReason::Idle).await {
-                        tracing::warn!(%thread_id, error = %e, "pause re-drive failed");
-                    }
+                self.in_background(thread_id, "pause re-drive failed", move |core| async move {
+                    core.drive_pause(thread_id, ThreadStateReason::Idle).await
                 });
             }
             ThreadState::Archiving => {
@@ -200,11 +197,8 @@ impl Core {
                     .await?
                     .is_some()
                 {
-                    let core = self.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = core.drive_archive(thread_id, ThreadStateReason::Aged).await {
-                            tracing::warn!(%thread_id, error = %e, "archive re-drive failed");
-                        }
+                    self.in_background(thread_id, "archive re-drive failed", move |core| async move {
+                        core.drive_archive(thread_id, ThreadStateReason::Aged).await
                     });
                 }
             }

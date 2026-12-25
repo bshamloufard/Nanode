@@ -32,11 +32,8 @@ enum Attempt {
 impl Core {
     /// Wake a thread in the background.
     pub fn wake_soon(&self, thread_id: Uuid, reason: ThreadStateReason) {
-        let core = self.clone();
-        tokio::spawn(async move {
-            if let Err(e) = core.wake(thread_id, reason).await {
-                tracing::warn!(%thread_id, error = %e, "wake failed");
-            }
+        self.in_background(thread_id, "wake failed", move |core| async move {
+            core.wake(thread_id, reason).await
         });
     }
 
@@ -104,11 +101,8 @@ impl Core {
     }
 
     pub(super) fn drive_soon(&self, thread_id: Uuid, step: WakeStep) {
-        let core = self.clone();
-        tokio::spawn(async move {
-            if let Err(e) = core.drive(thread_id, step).await {
-                tracing::warn!(%thread_id, error = %e, "re-drive failed");
-            }
+        self.in_background(thread_id, "re-drive failed", move |core| async move {
+            core.drive(thread_id, step).await
         });
     }
 

@@ -428,12 +428,7 @@ impl Conn {
             return Ok(());
         };
         if let Some(user_id) = target.touch {
-            let (core, thread_id) = (self.core.clone(), target.thread_id);
-            tokio::spawn(async move {
-                if let Err(e) = core.touch_used(user_id, thread_id).await {
-                    tracing::debug!(%thread_id, error = %e, "recording terminal use failed");
-                }
-            });
+            self.core.touch_used_soon(user_id, target.thread_id);
         }
         let out = crate::terminals::daemon_input_frame(target.number, data);
         tokio::select! {

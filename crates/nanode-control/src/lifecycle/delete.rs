@@ -27,12 +27,11 @@ impl Core {
     }
 
     pub(crate) fn delete_soon(&self, thread_id: Uuid) {
-        let core = self.clone();
-        tokio::spawn(async move {
-            if let Err(e) = core.carry_delete(thread_id).await {
-                tracing::warn!(%thread_id, error = %e, "deletion failed; the reaper carries it on");
-            }
-        });
+        self.in_background(
+            thread_id,
+            "deletion failed; the reaper carries it on",
+            move |core| async move { core.carry_delete(thread_id).await },
+        );
     }
 
     /// The steps of "Deleting", each safe to repeat: destroy every machine,

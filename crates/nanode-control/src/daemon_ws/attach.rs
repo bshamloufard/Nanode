@@ -32,12 +32,7 @@ impl Session {
         match relay.output(self.thread_id, self.conn, number, &data) {
             crate::terminals::Output::Sent { touch } => {
                 if let Some(user_id) = touch {
-                    let (core, thread_id) = (self.core.clone(), self.thread_id);
-                    tokio::spawn(async move {
-                        if let Err(e) = core.touch_used(user_id, thread_id).await {
-                            tracing::debug!(%thread_id, error = %e, "recording terminal use failed");
-                        }
-                    });
+                    self.core.touch_used_soon(user_id, self.thread_id);
                 }
             }
             crate::terminals::Output::NoRoute
