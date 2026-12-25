@@ -40,6 +40,7 @@ use nanode_proto::{ErrorCode, ModelProvider, Secret};
 use uuid::Uuid;
 
 use crate::api::{Body, P, User};
+use crate::config::trimmed;
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::seams::{ModelCredential, PaidBy, UserCredential};
@@ -356,14 +357,14 @@ async fn check_key(core: &Core, provider: &ModelProvider, key: &str) -> ApiResul
     let http = &core.model_accounts.http;
     let request = match provider {
         ModelProvider::Anthropic => {
-            let base = core.config.anthropic.base_url.as_str().trim_end_matches('/');
+            let base = trimmed(&core.config.anthropic.base_url);
             http.get(format!("{base}/v1/models"))
                 .query(&[("limit", "1")])
                 .header("x-api-key", key)
                 .header("anthropic-version", &core.config.anthropic.version_default)
         }
         ModelProvider::Openai => {
-            let base = core.config.openai.base_url.as_str().trim_end_matches('/');
+            let base = trimmed(&core.config.openai.base_url);
             http.get(format!("{base}/models")).bearer_auth(key)
         }
         ModelProvider::Unknown(_) => return Err(ApiError::route_not_found()),

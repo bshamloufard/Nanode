@@ -1,8 +1,9 @@
-//! What every caller of a vendor shares: the HTTP client, and giving up on
-//! a body that stopped coming.
+//! What every caller of a vendor shares: the HTTP client, reading a body
+//! within a limit, and giving up on one that stopped coming.
 
 use std::time::Duration;
 
+pub(crate) mod body;
 pub(crate) mod idle;
 
 /// How long a connection to a vendor may take.

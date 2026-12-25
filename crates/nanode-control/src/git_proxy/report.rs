@@ -18,7 +18,7 @@ use bytes::Bytes;
 use futures_util::StreamExt as _;
 use uuid::Uuid;
 
-use super::pktline::{Command, SideBand};
+use super::pktline::{Command, SideBand, pkt_len};
 use crate::seams::{ProxyBackend, PushedBranch, RepoName};
 use crate::sync::lock;
 
@@ -34,11 +34,6 @@ pub(super) struct ReportReader {
     /// The report's own pkt-lines.
     inner: Vec<u8>,
     failed: bool,
-}
-
-fn pkt_len(prefix: &[u8]) -> Option<usize> {
-    let s = std::str::from_utf8(prefix).ok()?;
-    usize::from_str_radix(s, 16).ok()
 }
 
 impl ReportReader {
@@ -72,7 +67,7 @@ impl ReportReader {
     fn unwrap_bands(&mut self) {
         let mut at = 0;
         while self.outer.len() >= at + 4 {
-            let Some(len) = pkt_len(&self.outer[at..at + 4]) else {
+            let Ok(len) = pkt_len(&self.outer[at..at + 4]) else {
                 self.failed = true;
                 return;
             };
@@ -110,7 +105,7 @@ impl ReportReader {
         let mut at = 0;
         let mut lines = Vec::new();
         loop {
-            let len = pkt_len(self.inner.get(at..at + 4)?)?;
+            let len = pkt_len(self.inner.get(at..at + 4)?).ok()?;
             if len == 0 {
                 break;
             }

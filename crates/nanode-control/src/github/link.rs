@@ -24,19 +24,18 @@ use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use nanode_proto::ErrorCode;
 use nanode_proto::Secret;
 use nanode_proto::client::{GithubInstallation, GithubLink, GithubRepo, GithubRepos, InstallUrl};
-use sha2::{Digest as _, Sha256};
 
 use super::oauth::{OAuthApp, ReadError};
 use super::pages;
 use crate::api::{Body, User};
+use crate::config::trimmed;
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
+use crate::secrets::random;
 
 /// How long the URLs of `install-url`, and then the link code, are good
 /// for.
@@ -61,17 +60,6 @@ pub fn pages() -> Router<Core> {
     Router::new().route("/v1/github/callback", get(callback))
 }
 
-/// 32 random bytes, base64url without padding.
-fn random_value() -> String {
-    let mut bytes = [0u8; 32];
-    rand::fill(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-fn hash(value: &str) -> Vec<u8> {
-    Sha256::digest(value.as_bytes()).to_vec()
-}
-
 /// What linking needs from the settings, or `None` when it is not
 /// configured.
 struct LinkSettings<'a> {
@@ -90,10 +78,7 @@ fn settings(core: &Core) -> Option<LinkSettings<'_>> {
 }
 
 fn callback_url(core: &Core) -> String {
-    format!(
-        "{}/v1/github/callback",
-        core.config.public_base_url.as_str().trim_end_matches('/')
-    )
+    format!("{}/v1/github/callback", trimmed(&core.config.public_base_url))
 }
 
 async fn install_url(State(core): State<Core>, User(user): User) -> ApiResult<Response> {
@@ -114,12 +99,12 @@ async fn install_url(State(core): State<Core>, User(user): User) -> ApiResult<Re
             "Too many install-url requests; retry after the time given.",
         ));
     }
-    let state = random_value();
+    let state = random::value();
     let expires_at = Utc::now() + chrono::Duration::from_std(ATTEMPT_TTL).unwrap_or_default();
     core.store
-        .start_link_attempt(&hash(&state), user, expires_at)
+        .start_link_attempt(&random::hash(&state), user, expires_at)
         .await?;
-    let web = core.config.github_git_url.as_str().trim_end_matches('/');
+    let web = trimmed(&core.config.github_git_url);
     let mut url = url::Url::parse(&format!("{web}/apps/"))
         .map_err(|_| ApiError::internal())?
         .join(&format!("{}/installations/new", urlencode(s.slug)))
@@ -167,7 +152,7 @@ async fn callback(State(core): State<Core>, RawQuery(query): RawQuery) -> Respon
     let Some(s) = settings(&core) else {
         return pages::failed();
     };
-    let state_hash = hash(&state);
+    let state_hash = random::hash(&state);
     match core.store.use_link_state(&state_hash).await {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -194,11 +179,11 @@ async fn callback(State(core): State<Core>, RawQuery(query): RawQuery) -> Respon
         Err(ReadError::TooMany) => return pages::too_many(),
         Err(ReadError::Failed) => return pages::failed(),
     };
-    let code = random_value();
+    let code = random::value();
     let expires_at = Utc::now() + chrono::Duration::from_std(ATTEMPT_TTL).unwrap_or_default();
     match core
         .store
-        .record_link_found(&state_hash, &hash(&code), &found, expires_at)
+        .record_link_found(&state_hash, &random::hash(&code), &found, expires_at)
         .await
     {
         Ok(true) => {}
@@ -228,7 +213,7 @@ async fn link(
     if code.is_empty() || code.len() > MAX_PARAM {
         return Err(ApiError::invalid(CODE_REFUSED));
     }
-    if !core.store.finish_github_link(user, &hash(code)).await? {
+    if !core.store.finish_github_link(user, &random::hash(code)).await? {
         tracing::info!(%user, "github linking: a link code that is unknown, used, expired or another user's");
         return Err(ApiError::invalid(CODE_REFUSED));
     }

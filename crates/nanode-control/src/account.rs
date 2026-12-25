@@ -345,10 +345,7 @@ async fn delete_sign_in(core: &Core, user: Uuid) -> StoreResult<bool> {
     let Some(admin) = &core.config.sign_in_admin else {
         return Ok(true);
     };
-    let url = format!(
-        "{}/admin/users/{user}",
-        admin.auth_url.as_str().trim_end_matches('/')
-    );
+    let url = format!("{}/admin/users/{user}", crate::config::trimmed(&admin.auth_url));
     let key = admin.secret_key.expose();
     // The same client as GitHub linking's: no redirects, a non-browser
     // `User-Agent` (Supabase refuses a secret key from a browser).

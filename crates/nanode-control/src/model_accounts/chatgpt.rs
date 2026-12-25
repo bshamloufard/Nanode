@@ -39,10 +39,11 @@ use uuid::Uuid;
 
 use super::{CredentialError, PROVIDER_TIMEOUT, answer_account, open_credential, seal_credential};
 use crate::api::{Body, User};
+use crate::config::trimmed;
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::seams::{ModelCredential, PaidBy, UserCredential};
-use crate::secrets::KeyRing;
+use crate::secrets::{KeyRing, random};
 use crate::store::{AccountUpdate, ModelAccountRow, NewModelAccount};
 
 /// The client id of a first sign-in; OpenAI answers with the one it issues.
@@ -65,27 +66,6 @@ const REFRESH_AHEAD: Span = Span::minutes(5);
 const VERIFIER_AAD: &[u8] = b"nanode/chatgpt_sign_ins/v1\0";
 /// Longest `state`, `code` or `client_id` read.
 const MAX_PARAM: usize = 2048;
-
-/// 32 random bytes, base64url without padding (43 characters: a valid PKCE
-/// verifier too).
-fn random_value() -> String {
-    let mut bytes = [0u8; 32];
-    rand::fill(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-fn hash(value: &str) -> Vec<u8> {
-    Sha256::digest(value.as_bytes()).to_vec()
-}
-
-fn auth_base(core: &Core) -> String {
-    core.config
-        .openai
-        .auth_url
-        .as_str()
-        .trim_end_matches('/')
-        .to_owned()
-}
 
 /// The tokens of a sign-in, as sealed.
 #[derive(Serialize, Deserialize)]
@@ -213,11 +193,11 @@ pub(super) async fn start(
         .await?
         .and_then(|row| row.client_id)
         .unwrap_or_else(|| DYNAMIC_CLIENT.to_owned());
-    let state = random_value();
-    let nonce = random_value();
-    let verifier = random_value();
+    let state = random::value();
+    let nonce = random::value();
+    let verifier = random::value();
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let state_hash = hash(&state);
+    let state_hash = random::hash(&state);
     let sealed = ring
         .seal_with(
             &crate::secrets::aad_for(VERIFIER_AAD, user_id, &state_hash),
@@ -239,8 +219,11 @@ pub(super) async fn start(
             expires_at,
         )
         .await?;
-    let mut url = url::Url::parse(&format!("{}/api/accounts/authorize", auth_base(&core)))
-        .map_err(|_| ApiError::internal())?;
+    let mut url = url::Url::parse(&format!(
+        "{}/api/accounts/authorize",
+        trimmed(&core.config.openai.auth_url)
+    ))
+    .map_err(|_| ApiError::internal())?;
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("client_id", &client_id);
@@ -276,7 +259,7 @@ pub(super) async fn finish(
     if long(body.state.expose()) || long(body.code.expose()) || body.client_id.as_deref().is_some_and(long) {
         return Err(sign_in_refused());
     }
-    let state_hash = hash(body.state.expose());
+    let state_hash = random::hash(body.state.expose());
     let Some(pending) = core.store.use_chatgpt_sign_in(&state_hash, user_id).await? else {
         tracing::info!(%user_id, "ChatGPT sign-in finished with an unknown state");
         return Err(sign_in_refused());
@@ -315,7 +298,10 @@ pub(super) async fn finish(
     let response = core
         .model_accounts
         .http
-        .post(format!("{}/api/accounts/oauth/token", auth_base(&core)))
+        .post(format!(
+            "{}/api/accounts/oauth/token",
+            trimmed(&core.config.openai.auth_url)
+        ))
         .form(&[
             ("grant_type", "authorization_code"),
             ("client_id", client_id.as_str()),
@@ -352,7 +338,15 @@ pub(super) async fn finish(
     let identity = answer
         .id_token
         .as_deref()
-        .and_then(|t| checked_identity(t, &auth_base(&core), &client_id, &pending.oidc_nonce, Utc::now()))
+        .and_then(|t| {
+            checked_identity(
+                t,
+                trimmed(&core.config.openai.auth_url),
+                &client_id,
+                &pending.oidc_nonce,
+                Utc::now(),
+            )
+        })
         .ok_or_else(|| {
             tracing::warn!(%user_id, "the ChatGPT ID token did not check");
             sign_in_refused()
@@ -485,7 +479,10 @@ async fn refresh(core: &Core, user_id: Uuid, client_id: &str, refresh_token: &st
     let response = core
         .model_accounts
         .http
-        .post(format!("{}/api/accounts/oauth/token", auth_base(core)))
+        .post(format!(
+            "{}/api/accounts/oauth/token",
+            trimmed(&core.config.openai.auth_url)
+        ))
         .form(&[
             ("grant_type", "refresh_token"),
             ("client_id", client_id),
@@ -644,17 +641,20 @@ async fn revoke(core: &Core, client_id: &str, refresh_token: &str) {
     }
     let http = &core.model_accounts.http;
     let discovery = async {
-        http.get(format!("{}/.well-known/openid-configuration", auth_base(core)))
-            .timeout(PROVIDER_TIMEOUT)
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?
-            .json::<Discovery>()
-            .await
-            .ok()?
-            .revocation_endpoint
+        http.get(format!(
+            "{}/.well-known/openid-configuration",
+            trimmed(&core.config.openai.auth_url)
+        ))
+        .timeout(PROVIDER_TIMEOUT)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<Discovery>()
+        .await
+        .ok()?
+        .revocation_endpoint
     };
     let Some(endpoint) = discovery.await else {
         tracing::info!("revoking a ChatGPT sign-in: OpenAI names no revocation endpoint");

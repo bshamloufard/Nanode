@@ -79,7 +79,8 @@ use nanode_proto::daemon::ModelProxyError;
 use nanode_proto::{ModelProvider, codes};
 use uuid::Uuid;
 
-use crate::config::Config;
+use crate::config::{Config, trimmed};
+use crate::http::body::{Unread, read_start, read_whole};
 use crate::http::idle::IdleTimeout;
 use crate::pricing::PriceTable;
 use crate::seams::{GateError, InFlight, ModelCredential, PaidBy, ProxyBackend, ThreadGrant, UserCredential};
@@ -271,29 +272,20 @@ fn presented_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 async fn read_body(body: Body, limit: usize) -> Result<Bytes, Response> {
-    let too_large = || {
-        refuse(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            codes::PAYLOAD_TOO_LARGE,
-            format!("The request body is over {} MiB.", limit >> 20),
-        )
-    };
-    let mut stream = body.into_data_stream();
-    let mut buf = BytesMut::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| {
-            refuse(
+    read_whole(body.into_data_stream(), limit)
+        .await
+        .map_err(|e| match e {
+            Unread::TooLong => refuse(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                codes::PAYLOAD_TOO_LARGE,
+                format!("The request body is over {} MiB.", limit >> 20),
+            ),
+            Unread::BrokeOff => refuse(
                 StatusCode::BAD_REQUEST,
                 codes::INVALID_REQUEST,
                 "The request body could not be read.",
-            )
-        })?;
-        if buf.len() + chunk.len() > limit {
-            return Err(too_large());
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf.freeze())
+            ),
+        })
 }
 
 async fn messages(State(shared): State<Arc<Shared>>, req: Request) -> Response {
@@ -881,19 +873,10 @@ fn token_lapsed() -> Response {
 
 /// An error answer's body, up to [`MAX_ERROR_READ`] bytes.
 async fn error_body(resp: reqwest::Response, idle: Duration) -> Bytes {
-    let mut stream = resp.bytes_stream();
-    let mut buf = BytesMut::new();
-    let read = async {
-        while let Some(Ok(chunk)) = stream.next().await {
-            let room = MAX_ERROR_READ.saturating_sub(buf.len());
-            buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
-            if buf.len() >= MAX_ERROR_READ {
-                break;
-            }
-        }
-    };
-    let _ = tokio::time::timeout(idle, read).await;
-    buf.freeze()
+    let mut read = BytesMut::new();
+    let reading = read_start(resp.bytes_stream(), MAX_ERROR_READ, &mut read);
+    let _ = tokio::time::timeout(idle, reading).await;
+    read.freeze()
 }
 
 /// An answer read whole, passed on as the provider gave it.
@@ -1133,10 +1116,7 @@ fn anthropic_request(
     credential: &ModelCredential,
     body: Bytes,
 ) -> reqwest::RequestBuilder {
-    let url = format!(
-        "{}{path}",
-        s.config.anthropic.base_url.as_str().trim_end_matches('/')
-    );
+    let url = format!("{}{path}", trimmed(&s.config.anthropic.base_url));
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     let version = client
@@ -1157,10 +1137,7 @@ fn anthropic_request(
 }
 
 fn openai_request(s: &ModelProxyState, credential: &ModelCredential, body: Bytes) -> reqwest::RequestBuilder {
-    let url = format!(
-        "{}/responses",
-        s.config.openai.base_url.as_str().trim_end_matches('/')
-    );
+    let url = format!("{}/responses", trimmed(&s.config.openai.base_url));
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     if let Ok(mut auth) = HeaderValue::from_str(&format!("Bearer {}", credential.secret.expose())) {

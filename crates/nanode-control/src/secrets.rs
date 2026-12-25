@@ -27,6 +27,8 @@ use nanode_proto::daemon::{SecretValue, SecretsListResult};
 use nanode_proto::{ErrorCode, Secret};
 use uuid::Uuid;
 
+pub(crate) mod random;
+
 use crate::api::{Body, P, User};
 use crate::config::ConfigError;
 use crate::core::Core;

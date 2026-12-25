@@ -26,6 +26,7 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use url::Url;
 
+use crate::http::body::read_whole;
 use crate::store::{FoundInstallation, FoundLink, FoundRepo};
 
 /// Most installations read.
@@ -178,9 +179,9 @@ async fn get<T: for<'de> Deserialize<'de>>(
 /// An answer's body as JSON, read up to [`MAX_ANSWER`] bytes: a longer
 /// body, or one that is not `T`, fails.
 async fn read_json<T: for<'de> Deserialize<'de>>(resp: reqwest::Response) -> Result<T, ReadError> {
-    let body = super::read_up_to(resp, MAX_ANSWER)
+    let body = read_whole(resp.bytes_stream(), MAX_ANSWER)
         .await
-        .ok_or(ReadError::Failed)?;
+        .map_err(|_| ReadError::Failed)?;
     serde_json::from_slice(&body).map_err(|_| ReadError::Failed)
 }
 

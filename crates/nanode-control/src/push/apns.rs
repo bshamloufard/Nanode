@@ -36,7 +36,7 @@ use uuid::Uuid;
 use super::live::{self, Followers, LiveTimings};
 use super::queue::{Job, Limits, Next, Pushed, Queues};
 use super::{Pusher, kind_of, payload};
-use crate::config::ApnsConfig;
+use crate::config::{ApnsConfig, trimmed};
 use crate::core::Core;
 use crate::store::{PushDevice, StoreResult};
 use crate::sync::lock;
@@ -579,11 +579,7 @@ impl Inner {
         } else {
             (&self.settings.base_url, &self.production)
         };
-        let url = format!(
-            "{}/3/device/{}",
-            base.as_str().trim_end_matches('/'),
-            push.token.expose()
-        );
+        let url = format!("{}/3/device/{}", trimmed(base), push.token.expose());
         let expiration = Utc::now().timestamp() + i64::try_from(push.store_for.as_secs()).unwrap_or(0);
         let mut request = http
             .post(url)

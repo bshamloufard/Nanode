@@ -37,12 +37,14 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use nanode_proto::text::cut_to_bytes;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::config::Config;
+use crate::http::body::{read_tail, read_whole};
 use crate::seams::{
     Collaborator, GitHubApi, GitHubError, InstallationToken, Job, NewPullRequest, PullRequest, RepoMeta,
     RepoName,
@@ -241,11 +243,7 @@ fn rejection_message(json: &Value) -> String {
     } else {
         detail.join("; ")
     };
-    let mut end = text.len().min(MAX_MESSAGE);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
+    cut_to_bytes(&text, MAX_MESSAGE).to_owned()
 }
 
 impl Inner {
@@ -298,9 +296,11 @@ impl Inner {
             GitHubError::Upstream { status: None }
         })?;
         let status = resp.status();
-        let body = read_up_to(resp, MAX_ANSWER).await.ok_or(GitHubError::Upstream {
-            status: Some(status.as_u16()),
-        })?;
+        let body = read_whole(resp.bytes_stream(), MAX_ANSWER)
+            .await
+            .map_err(|_| GitHubError::Upstream {
+                status: Some(status.as_u16()),
+            })?;
         let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if !status.is_success() {
             tracing::info!(status = status.as_u16(), %method, path = %path.join("/"), "github: not successful");
@@ -492,42 +492,6 @@ struct JobJson {
     id: u64,
     name: String,
     conclusion: Option<String>,
-}
-
-/// An answer's body; `None` when it is longer than `limit` bytes or broke off.
-async fn read_up_to(resp: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
-    use futures_util::StreamExt as _;
-    let mut body = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.ok()?;
-        if body.len() + chunk.len() > limit {
-            return None;
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Some(body)
-}
-
-/// Read `resp`'s body to its end, or to `max_read` bytes, keeping only its
-/// last `keep` bytes: the memory held is about `keep` and one chunk.
-async fn read_tail(resp: reqwest::Response, max_read: usize, keep: usize) -> Result<Vec<u8>, reqwest::Error> {
-    use futures_util::StreamExt as _;
-    let mut out = Vec::new();
-    let mut read = 0;
-    let mut stream = resp.bytes_stream();
-    while read < max_read
-        && let Some(chunk) = stream.next().await
-    {
-        let chunk = chunk?;
-        let chunk = &chunk[..chunk.len().min(max_read - read)];
-        read += chunk.len();
-        out.extend_from_slice(chunk);
-        if out.len() > keep {
-            out.drain(..out.len() - keep);
-        }
-    }
-    Ok(out)
 }
 
 /// Whether the address GitHub redirects a log download to may be
@@ -834,10 +798,12 @@ impl GitHubApi for GitHubClient {
                 );
                 return Err(upstream(log.status()));
             }
-            read_tail(log, MAX_LOG_READ, max_bytes).await.map_err(|e| {
-                tracing::info!(error = %e.without_url(), "github: the job log's download failed");
-                GitHubError::Upstream { status: None }
-            })
+            read_tail(log.bytes_stream(), MAX_LOG_READ, max_bytes)
+                .await
+                .map_err(|e| {
+                    tracing::info!(error = %e.without_url(), "github: the job log's download failed");
+                    GitHubError::Upstream { status: None }
+                })
         };
         tokio::time::timeout(LOG_TIMEOUT, fetch)
             .await

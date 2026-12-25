@@ -670,14 +670,14 @@ fn response(chunks: Vec<&'static [u8]>) -> reqwest::Response {
 #[tokio::test]
 async fn the_tail_of_a_log_is_kept() {
     let log = response(vec![b"aaaa", b"bbbb", b"cc", b"dddddd"]);
-    assert_eq!(read_tail(log, 100, 5).await.unwrap(), b"ddddd");
+    assert_eq!(read_tail(log.bytes_stream(), 100, 5).await.unwrap(), b"ddddd");
     let log = response(vec![b"aaaa", b"bbbb", b"cc", b"dddddd"]);
-    assert_eq!(read_tail(log, 100, 7).await.unwrap(), b"cdddddd");
+    assert_eq!(read_tail(log.bytes_stream(), 100, 7).await.unwrap(), b"cdddddd");
     // Past the cap, the end of what was read.
     let log = response(vec![b"aaaa", b"bbbb", b"cc", b"dddddd"]);
-    assert_eq!(read_tail(log, 9, 5).await.unwrap(), b"bbbbc");
+    assert_eq!(read_tail(log.bytes_stream(), 9, 5).await.unwrap(), b"bbbbc");
     let log = response(vec![b"ab"]);
-    assert_eq!(read_tail(log, 100, 5).await.unwrap(), b"ab");
+    assert_eq!(read_tail(log.bytes_stream(), 100, 5).await.unwrap(), b"ab");
 }
 
 /// Review finding S11: GitHub's answers while linking are read up to
