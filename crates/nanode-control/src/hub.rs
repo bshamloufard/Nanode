@@ -32,6 +32,7 @@ use self::held_text::{HeldText, held_cap};
 use self::tasks::apply_task_event;
 use self::thread::{OpenItemState, SubState, Subscriber, ThreadHub, item_of, main_delta_kind};
 use crate::store::ThreadRow;
+use crate::sync::lock;
 
 pub use self::daemons::{DaemonCmd, DaemonLink};
 pub use self::held_text::{HELD_ITEMS_PER_THREAD, HELD_TEXT_BYTES};
@@ -132,9 +133,7 @@ impl Hub {
     fn lock(&self) -> MutexGuard<'_, HubInner> {
         // A panic under this lock leaves maps that are still consistent
         // enough to serve; keep going rather than take the service down.
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.inner)
     }
 
     // ---- Client sockets -------------------------------------------------

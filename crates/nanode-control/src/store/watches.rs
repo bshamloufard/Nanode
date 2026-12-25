@@ -206,7 +206,7 @@ impl Store {
     }
 
     /// Record the pull request `pr.open` opened for the thread's `branch`,
-    /// making the watch if the branch has none yet (pushed before phase 6).
+    /// making the watch if the branch has none yet (pushed before watches were kept).
     pub async fn record_pull_request(
         &self,
         thread_id: Uuid,

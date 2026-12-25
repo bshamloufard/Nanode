@@ -57,8 +57,8 @@ final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
         return URLSessionHTTPTransport(configuration: config)
     }
 
-    /// Finding 4: no request but a signed-URL download follows a redirect,
-    /// the Supabase password and refresh requests included.
+    /// No request but a signed-URL download follows a redirect, the Supabase
+    /// password and refresh requests included.
     @Test func onlyADownloadFollowsARedirect() async throws {
         RedirectingProtocol.seen.withLock { $0.removeAll() }
         let http = transport()

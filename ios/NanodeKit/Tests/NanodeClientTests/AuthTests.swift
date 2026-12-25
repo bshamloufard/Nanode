@@ -172,8 +172,8 @@ func collectAuthEvents(_ auth: AuthSession) -> AuthEventBox {
         #expect(logout?.url?.query == "scope=local")
     }
 
-    /// Finding 12: a superseded refresh's clean-up must not clear the newer
-    /// refresh, or the next caller starts a second one with the same token.
+    /// A superseded refresh's clean-up must not clear the newer refresh, or
+    /// the next caller starts a second one with the same token.
     @Test func aSupersededRefreshDoesNotClearTheNewerOne() async throws {
         try await auth.signIn(email: "dev@example.test", password: "pw-dev")
         server.update { $0.refreshMode = .gated }

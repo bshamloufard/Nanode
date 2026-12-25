@@ -212,7 +212,6 @@ struct World {
     refreshes: usize,
     revoked: Vec<String>,
     plan_limit: Option<PlanLimit>,
-    not_eligible: bool,
 }
 
 struct Shared {
@@ -285,11 +284,6 @@ impl FakeOpenAi {
     /// Make plan calls hit the usage limit (or not).
     pub fn set_plan_limit(&self, limit: PlanLimit) {
         self.shared.world().plan_limit = Some(limit);
-    }
-
-    /// Make plan calls answer 403 `subscription_sharing_user_not_eligible`.
-    pub fn set_not_eligible(&self, on: bool) {
-        self.shared.world().not_eligible = on;
     }
 
     /// Play the user signing in at `authorize_url` as `user`: check the
@@ -500,9 +494,9 @@ fn plan_problem(body: &Value) -> Option<String> {
 async fn responses(State(s): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
     let token = bearer(&headers).unwrap_or_default();
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let (plan, limit, not_eligible) = {
+    let (plan, limit) = {
         let w = s.world();
-        (who(&w, &token), w.plan_limit, w.not_eligible)
+        (who(&w, &token), w.plan_limit)
     };
     let record = |status: u16, plan: bool| {
         s.world().calls.push(ResponsesCall {
@@ -533,15 +527,6 @@ async fn responses(State(s): State<Arc<Shared>>, headers: HeaderMap, body: Bytes
         );
     }
     if plan {
-        if not_eligible {
-            record(403, plan);
-            return error(
-                StatusCode::FORBIDDEN,
-                "invalid_request_error",
-                "subscription_sharing_user_not_eligible",
-                "This ChatGPT account cannot use its plan in other apps.",
-            );
-        }
         if let Some(why) = plan_problem(&parsed) {
             record(400, plan);
             return error(

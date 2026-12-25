@@ -43,6 +43,7 @@ use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::ops::writable_thread;
 use crate::store::ThreadRow;
+use crate::sync::lock;
 
 /// Keepalives a user may send a minute, across their threads. A client
 /// sends one about every minute for a desktop the user drives.
@@ -101,9 +102,7 @@ impl Drop for Watching {
 
 impl LiveViews {
     fn lock(&self) -> std::sync::MutexGuard<'_, Views> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.inner)
     }
 
     /// Count a live-view request of `user` at `now`. `Err` with how long

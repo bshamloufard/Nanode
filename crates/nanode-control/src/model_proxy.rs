@@ -9,7 +9,7 @@
 //! while the plan is usable, else their own key; decisions 0031 and 0033:
 //! the operator holds no model key), forwards to the provider, streams the
 //! answer back as it arrives and writes one usage-ledger row per call,
-//! however the call ends (`docs/specs/p1-proxies.md`,
+//! however the call ends (`docs/history/specs/p1-proxies.md`,
 //! `docs/contracts/daemon-protocol.md`).
 //!
 //! When OpenAI answers a plan call that the plan is used up, before any of

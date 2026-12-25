@@ -44,6 +44,7 @@ use uuid::Uuid;
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::hub::{ClientSink, ConnId, DaemonCmd, SocketId, next_id};
+use crate::sync::lock;
 
 /// Channels one client socket may hold, attaches being opened included.
 pub const MAX_CHANNELS_PER_SOCKET: usize = 8;
@@ -204,9 +205,7 @@ pub struct Relay {
 
 impl Relay {
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.inner)
     }
 
     // ---- Client sockets ---------------------------------------------------

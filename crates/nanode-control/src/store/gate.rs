@@ -2,9 +2,9 @@
 //! now, and the budgets it is held to. One read each, since every model
 //! call and git request makes them.
 
+use nanode_proto::ErrorCode;
 use nanode_proto::common::{RepoRef, ThreadState};
-use nanode_proto::events::{Notice, NoticeLevel};
-use nanode_proto::{ErrorCode, EventData};
+use nanode_proto::events::NoticeLevel;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -115,14 +115,7 @@ impl Store {
             .rows_affected();
         let mut committed = Committed::none();
         if marked == 1 {
-            let notice = NewEvent::control(
-                None,
-                &EventData::Notice(Notice {
-                    level: NoticeLevel::Warning,
-                    code: ErrorCode::BudgetExceeded,
-                    message: message.to_owned(),
-                }),
-            )?;
+            let notice = NewEvent::notice(NoticeLevel::Warning, ErrorCode::BudgetExceeded, message)?;
             append_into(&mut tx, thread_id, notice, &mut committed).await?;
         }
         tx.commit().await?;

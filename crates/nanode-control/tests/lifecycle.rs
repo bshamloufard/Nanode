@@ -331,7 +331,7 @@ async fn a_slow_wake_does_not_hold_up_the_rest_of_the_tick() {
         .await
         .expect("the tick waits for no wake")
         .unwrap();
-    // B's daemon is lost: re-driven into a new generation (phase 3).
+    // B's daemon is lost: re-driven into a new generation.
     app.wait_state(b, "waking").await;
     drop(gate);
 }
@@ -441,7 +441,7 @@ async fn a_daemon_gone_for_too_long_closes_the_turn_and_restores_the_thread() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     app.wait_daemon_gone(thread).await;
     app.core.tick().await.unwrap();
-    // Re-driven, not failed (phase 3): a new generation, the old machine
+    // Re-driven, not failed: a new generation, the old machine
     // destroyed before the new one is made.
     app.wait_state(thread, "waking").await;
     app.provider.boot(2).await;
@@ -505,6 +505,6 @@ async fn turn_limits_abort_then_declare_the_daemon_lost() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     app.core.tick().await.unwrap();
     assert_eq!(d.closed().await, close::STALE_GENERATION);
-    // Re-driven into a new generation (phase 3; phase 1 failed it).
+    // Re-driven into a new generation.
     app.wait_state(thread, "waking").await;
 }

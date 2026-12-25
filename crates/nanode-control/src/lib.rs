@@ -41,7 +41,7 @@ pub mod tokens;
 pub mod tunables;
 mod web_socket;
 
-// Security-boundary modules (docs/specs/p1-proxies.md).
+// Security-boundary modules (docs/history/specs/p1-proxies.md).
 pub mod git_proxy;
 pub mod github;
 pub mod model_accounts;
@@ -49,7 +49,7 @@ pub mod model_proxy;
 pub mod models;
 pub mod pricing;
 
-// Phase 6, GitHub: what GitHub tells the control plane, and CI triggers.
+// What GitHub tells the control plane, and CI triggers.
 pub mod triggers;
 pub mod webhooks;
 

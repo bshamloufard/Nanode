@@ -121,8 +121,8 @@ watches the mark move on a step that does not change.
   stayed open through two. If it does close, a beat every five seconds
   makes Stop hard to reach.
 - What a beat every five seconds costs the phone's battery, and how late iOS
-  delivers them at priority 5. Each is also four small queries for a user
-  with an agent at work.
+  delivers them at priority 5. Each is also a few small queries for a user
+  with an agent at work, more only for a thread that has moved.
 - No push has reached a real phone: that needs this service deployed. With
   it are unseen: Face ID on Approve, 120 Hz, StandBy and its red night
   form, a Watch, a car.

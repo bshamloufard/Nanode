@@ -1848,7 +1848,7 @@ impl ClientConn {
     }
 }
 
-// ---- Binary frames and the captured log (phase 6) ---------------------------
+// ---- Binary frames and the captured log -------------------------------------
 
 /// Any frame a socket gave, pings and pongs left out.
 #[derive(Debug)]

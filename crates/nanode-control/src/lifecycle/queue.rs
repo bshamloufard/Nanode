@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::core::Core;
 use crate::store::{StoreResult, WaitWhy, WakeBegin};
+use crate::sync::lock;
 
 /// Queue starts asked for and not yet run: for each key (a user, or
 /// everyone under the service-wide cap), whether one runs and whether
@@ -26,10 +27,7 @@ impl Promotions {
     /// Ask for a start of `key`'s queue. `true` when the caller must run
     /// it; `false` when one runs already and will run once more.
     fn ask(&self, key: Option<Uuid>) -> bool {
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = lock(&self.pending);
         match pending.get_mut(&key) {
             Some(again) => {
                 *again = true;
@@ -45,10 +43,7 @@ impl Promotions {
     /// The start of `key` ran. `true` when another was asked for meanwhile
     /// and must run now; otherwise `key` is done.
     fn ran(&self, key: Option<Uuid>) -> bool {
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pending = lock(&self.pending);
         match pending.get_mut(&key) {
             Some(again) if *again => {
                 *again = false;

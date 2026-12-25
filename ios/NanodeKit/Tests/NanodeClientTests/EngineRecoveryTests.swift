@@ -6,7 +6,8 @@ import Testing
 
 @testable import NanodeClient
 
-// One test (or more) per finding of docs/history/reports/ios-phase-a-b-review.md.
+// How the engine gets over refusals, lost connections and storage that fails
+// (first found in docs/history/reports/ios-phase-a-b-review.md).
 // "Frozen" windows let real time pass with the test clock stopped: anything
 // that retries without waiting on the clock shows up there as a burst.
 
@@ -42,10 +43,10 @@ extension Harness {
     }
 }
 
-@Suite struct EngineReviewTests {
+@Suite struct EngineRecoveryTests {
     // MARK: 1
 
-    /// Finding 1: a resync whose page fails waits before subscribing again.
+    /// A resync whose page fails waits before subscribing again.
     @Test func aFailingResyncDoesNotLoop() async throws {
         let h = try await Harness()
         let tid = h.server.addThread(events: 10)
@@ -72,10 +73,10 @@ extension Harness {
         await engine.stop()
     }
 
-    /// Finding 1, the other "try again" paths: a broken subscription (gaps,
-    /// `rate_limited`), a message the server keeps refusing for now, a
-    /// thread list that fails. With the clock stopped nothing repeats; with
-    /// it moving, each repeats at most once per backoff.
+    /// A broken subscription (gaps, `rate_limited`), a message the server
+    /// keeps refusing for now, a thread list that fails. With the clock
+    /// stopped nothing repeats; with it moving, each repeats at most once per
+    /// backoff.
     @Test func nothingRetriesWithoutWaiting() async throws {
         let h = try await Harness()
         let limited = h.server.addThread(events: 2)
@@ -112,8 +113,8 @@ extension Harness {
 
     // MARK: 2
 
-    /// Finding 2: one unacknowledged message per thread, so a transient error
-    /// on A cannot let B go first.
+    /// One unacknowledged message per thread, so a transient error on A cannot
+    /// let B go first.
     @Test func aTransientErrorKeepsTheOrder() async throws {
         let h = try await Harness()
         let tid = h.server.addThread(events: 1)
@@ -136,8 +137,8 @@ extension Harness {
 
     // MARK: 3
 
-    /// Finding 3: a refresh during a refresh waits for it, and a thread that
-    /// arrived meanwhile (with an unsent message) is kept.
+    /// A refresh during a refresh waits for it, and a thread that arrived
+    /// meanwhile (with an unsent message) is kept.
     @Test func overlappingRefreshesKeepANewThread() async throws {
         let h = try await Harness()
         _ = h.server.addThread(title: "old", events: 1)
@@ -164,8 +165,8 @@ extension Harness {
         await engine.stop()
     }
 
-    /// Finding 3: a list that leaves a thread out removes the thread but
-    /// not its unsent messages.
+    /// A list that leaves a thread out removes the thread but not its unsent
+    /// messages.
     @Test func aListNeverDeletesOutboxRows() async throws {
         let h = try await Harness()
         let tid = h.server.addThread(events: 1)
@@ -184,8 +185,8 @@ extension Harness {
 
     // MARK: 5
 
-    /// Finding 5: a socket the server (or the network) closed is closed by
-    /// the engine too, releasing its URLSession.
+    /// A socket the server (or the network) closed is closed by the engine
+    /// too, releasing its URLSession.
     @Test func aSocketClosedByTheServerIsReleased() async throws {
         let h = try await Harness()
         let (engine, _) = h.engine()
@@ -200,8 +201,8 @@ extension Harness {
 
     // MARK: 6 and 9
 
-    /// Finding 6: a message refused 401 twice (after a refresh) ends the
-    /// session; the row stays, unsent, and is not retried.
+    /// A message refused 401 twice (after a refresh) ends the session; the row
+    /// stays, unsent, and is not retried.
     @Test func a401AfterARefreshEndsTheSessionAndKeepsTheRow() async throws {
         let h = try await Harness()
         let tid = h.server.addThread(events: 1)
@@ -219,8 +220,8 @@ extension Harness {
         #expect(try h.store.outboxRows().first?.isFailed == false)
     }
 
-    /// Finding 9: a Keychain that refuses the refreshed session does not fail
-    /// the message for good; it goes once the Keychain works.
+    /// A Keychain that refuses the refreshed session does not fail the message
+    /// for good; it goes once the Keychain works.
     @Test func aKeychainFailureDoesNotFailTheMessage() async throws {
         let h = try await Harness()
         let tid = h.server.addThread(events: 1)
@@ -247,8 +248,8 @@ extension Harness {
 
     // MARK: 7
 
-    /// Finding 7: no answer from `GET /v1/me` after a 4403 asks again, then
-    /// ends the session as signed out (which wipes the cache).
+    /// No answer from `GET /v1/me` after a 4403 asks again, then ends the
+    /// session as signed out (which wipes the cache).
     @Test func a4403WithNoAnswerFromMeEndsAsSignedOut() async throws {
         let h = try await Harness()
         h.server.update {
@@ -279,8 +280,8 @@ extension Harness {
         #expect(updates.ended == .accountDeleting)
     }
 
-    /// Finding 7: `/v1/me` answering 200 contradicts the 4403: reconnect once;
-    /// a second 4403 ends the session as not allowed.
+    /// `/v1/me` answering 200 contradicts the 4403: reconnect once; a second
+    /// 4403 ends the session as not allowed.
     @Test func a4403ContradictedByMeReconnectsOnce() async throws {
         let h = try await Harness()
         h.server.update { $0.closeOnConnect = [4403, 4403] }
@@ -296,7 +297,7 @@ extension Harness {
 
     // MARK: 8
 
-    /// Finding 8: a mark-read that fails is sent again.
+    /// A mark-read that fails is sent again.
     @Test func aFailedMarkReadIsSentAgain() async throws {
         let h = try await Harness()
         let tid = h.server.addThread(events: 9)
@@ -322,9 +323,8 @@ extension Harness {
 
     // MARK: 10
 
-    /// Finding 10 (with N5's rule): a connection that reached `ready` and
-    /// stayed up for the silence limit resets the backoff, also when the
-    /// silence watchdog is what ended it.
+    /// A connection that reached `ready` and stayed up for the silence limit
+    /// resets the backoff, also when the silence watchdog is what ended it.
     @Test func theWatchdogStillResetsTheBackoff() async throws {
         let h = try await Harness()
         h.server.update {
@@ -348,8 +348,8 @@ extension Harness {
         await engine.stop()
     }
 
-    /// Finding 10: frames are read while the thread list loads, so a slow
-    /// list cannot make the watchdog drop a healthy socket.
+    /// Frames are read while the thread list loads, so a slow list cannot make
+    /// the watchdog drop a healthy socket.
     @Test func aSlowListDoesNotStarveTheWatchdog() async throws {
         let h = try await Harness()
         h.server.update { $0.holdLists = true }
@@ -372,7 +372,7 @@ extension Harness {
 
     // MARK: 11
 
-    /// Finding 11: a second `thread_id_taken` fails the creation for good.
+    /// A second `thread_id_taken` fails the creation for good.
     @Test func aSecondTakenIDIsPermanent() async throws {
         let h = try await Harness()
         h.server.update { $0.takeAll = true }
@@ -512,8 +512,8 @@ extension Harness {
         #expect(h.requests("/v1/me") == 1)
     }
 
-    /// N5: a server that closes right after every `ready` gets fewer and
-    /// fewer reconnects, doubling to the cap.
+    /// A server that closes right after every `ready` gets fewer and fewer
+    /// reconnects, doubling to the cap.
     @Test func aCloseRightAfterEveryReadyBacksOff() async throws {
         let h = try await Harness()
         h.server.update { $0.closeAfterReady = Array(repeating: 1011, count: 50) }
@@ -540,8 +540,8 @@ extension Harness {
         await engine.stop()
     }
 
-    /// N5: a 4403 after every `ready` with `/v1/me` answering 200 reconnects
-    /// once, then ends as not allowed.
+    /// A 4403 after every `ready` with `/v1/me` answering 200 reconnects once,
+    /// then ends as not allowed.
     @Test func a4403AfterEveryReadyEndsAsNotAllowed() async throws {
         let h = try await Harness()
         h.server.update { $0.closeAfterReady = Array(repeating: 4403, count: 10) }
@@ -554,8 +554,8 @@ extension Harness {
         #expect(h.server.transport.connections.count == 2)
     }
 
-    /// N5: coming to the foreground connects at once, counting from zero,
-    /// even while a reconnect is backing off.
+    /// Coming to the foreground connects at once, counting from zero, even
+    /// while a reconnect is backing off.
     @Test func theForegroundConnectsAtOnce() async throws {
         let h = try await Harness()
         h.server.update { $0.socketsRefused = true }

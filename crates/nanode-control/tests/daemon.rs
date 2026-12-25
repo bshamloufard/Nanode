@@ -641,8 +641,7 @@ async fn the_abort_clock_starts_when_the_abort_reaches_the_daemon() {
     let t = app.core.store.thread(thread).await.unwrap().unwrap();
     assert!(t.abort_requested_at.is_some());
     // A turn still open a grace after delivery means the daemon is lost:
-    // the turn is closed and the thread re-driven into a new generation
-    // (phase 3; phase 1 failed it).
+    // the turn is closed and the thread re-driven into a new generation.
     tokio::time::sleep(grace * 2).await;
     app.core.tick().await.unwrap();
     let after = app.core.store.thread(thread).await.unwrap().unwrap();

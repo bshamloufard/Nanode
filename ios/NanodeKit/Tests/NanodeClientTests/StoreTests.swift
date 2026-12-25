@@ -149,8 +149,7 @@ func th(_ tid: UUIDString, rev: Int64, lastSeq: Int64 = 0, title: String = "t") 
         #expect(try store.outboxRows().map(\.clientMsgID) == ["b"])
     }
 
-    /// Finding 13: one row that does not parse is skipped and reported,
-    /// the rest load.
+    /// One row that does not parse is skipped and reported, the rest load.
     @Test func anUndecodableOutboxRowIsSkipped() throws {
         let store = try Store()
         for id in ["a", "b"] {
@@ -164,8 +163,8 @@ func th(_ tid: UUIDString, rev: Int64, lastSeq: Int64 = 0, title: String = "t") 
         #expect(try store.outboxRowsReporting().skipped == ["a"])
     }
 
-    /// Finding 13: the schema version is read at open; a newer one is a
-    /// clear error, and removing the file lets it open again.
+    /// The schema version is read at open; a newer one is a clear error, and
+    /// removing the file lets it open again.
     @Test func aNewerSchemaIsRefusedAndCanBeWiped() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("nanode-version-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -182,7 +181,7 @@ func th(_ tid: UUIDString, rev: Int64, lastSeq: Int64 = 0, title: String = "t") 
         #expect(try fresh.events(tid).isEmpty)
     }
 
-    /// Finding 11: several outbox rows change in one transaction.
+    /// Several outbox rows change in one transaction.
     @Test func outboxRowsUpdateTogetherOrNotAtAll() throws {
         let store = try Store()
         let rows = ["a", "b"].map {

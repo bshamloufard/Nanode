@@ -14,6 +14,7 @@ use crate::hub::Hub;
 use crate::model_proxy::InFlight;
 use crate::seams::GitHubApi;
 use crate::store::{Commits, Committed, Store, StoreError, StoreResult};
+use crate::sync::lock;
 use crate::tokens::TokenSigner;
 use crate::tunables::Tunables;
 
@@ -183,19 +184,13 @@ impl Core {
     }
 
     pub(crate) fn thread_lock(&self, thread_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self
-            .thread_locks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut locks = lock(&self.thread_locks);
         locks.entry(thread_id).or_default().clone()
     }
 
     /// Drop per-thread locks nobody holds.
     pub fn prune_locks(&self) {
-        let mut locks = self
-            .thread_locks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut locks = lock(&self.thread_locks);
         locks.retain(|_, l| Arc::strong_count(l) > 1);
     }
 
@@ -270,11 +265,7 @@ impl Core {
     /// `false` when the sign-in user no longer exists (deleted with the
     /// account): the caller refuses the token.
     pub async fn ensure_user(&self, user_id: Uuid) -> StoreResult<bool> {
-        let known = self
-            .seen_users
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&user_id);
+        let known = lock(&self.seen_users).contains(&user_id);
         if known {
             return Ok(true);
         }
@@ -285,10 +276,7 @@ impl Core {
         {
             return Ok(false);
         }
-        self.seen_users
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(user_id);
+        lock(&self.seen_users).insert(user_id);
         Ok(true)
     }
 
@@ -296,10 +284,7 @@ impl Core {
     /// settings row exists, their request limit, and cached GitHub answers
     /// (an account being deleted, at its first step and at its last).
     pub(crate) fn forget_user(&self, user_id: Uuid) {
-        self.seen_users
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&user_id);
+        lock(&self.seen_users).remove(&user_id);
         self.requests.users.forget(&user_id);
         self.github_state.forget_user(user_id);
         self.github_state.install_urls.forget(user_id);

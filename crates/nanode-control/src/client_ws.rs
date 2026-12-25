@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::core::Core;
 use crate::error::ApiError;
 use crate::hub::{ClientQueue, ClientSink, Outbound, TooManySockets};
+use crate::sync::lock;
 use crate::web_socket;
 
 /// `GET /v1/ws`. The upgrade always completes; refusals are close codes.
@@ -183,7 +184,7 @@ async fn write_loop(
                 }
             }
             _ = ping.tick() => {
-                let since = last_pong.lock().unwrap_or_else(std::sync::PoisonError::into_inner).elapsed();
+                let since = lock(&last_pong).elapsed();
                 if since > ping_every * 2 + Duration::from_secs(1) {
                     closer.close(close::GOING_AWAY);
                     break;
@@ -261,7 +262,7 @@ impl Conn {
                             }
                         }
                         Message::Pong(_) => {
-                            *last_pong.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+                            *lock(last_pong) = Instant::now();
                         }
                         Message::Binary(frame) => {
                             if let Err(code) = self.on_binary(frame, closer).await {

@@ -140,9 +140,9 @@ impl Core {
         }
     }
 
-    /// After failed attempt number `attempts`, at `generation`: a new one (restoring the
-    /// latest capsule), or `failed` when the attempts are used up. `None`
-    /// when there is nothing more to do.
+    /// After failed attempt number `attempts`, at `generation`: a new one
+    /// (restoring the latest capsule), or `failed` when the attempts are used
+    /// up. `None` when there is nothing more to do.
     pub(super) async fn next_attempt(
         &self,
         thread_id: Uuid,

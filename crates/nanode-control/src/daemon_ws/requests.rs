@@ -10,7 +10,7 @@ mod pull_requests;
 mod spawn;
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nanode_proto::ErrorCode;
@@ -26,13 +26,10 @@ use crate::core::Core;
 use crate::model_accounts::claude_plan;
 use crate::seams::{RepoAccess, RepoName};
 use crate::store::{LinkedArtifact, StoreError, StoreResult, StoredResponse};
+use crate::sync::lock;
 
 /// The requests being served, by thread and key.
 static IN_PROGRESS: Mutex<BTreeSet<(Uuid, String)>> = Mutex::new(BTreeSet::new());
-
-fn in_progress() -> MutexGuard<'static, BTreeSet<(Uuid, String)>> {
-    IN_PROGRESS.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Held while the request with a key is served, so a resend that arrives
 /// meanwhile waits for it instead of acting again.
@@ -44,7 +41,7 @@ impl KeyGuard {
     /// Wait until no request of the thread's with `key` is being served.
     async fn acquire(thread_id: Uuid, key: &str) -> Self {
         let key = (thread_id, key.to_owned());
-        while !in_progress().insert(key.clone()) {
+        while !lock(&IN_PROGRESS).insert(key.clone()) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Self { key }
@@ -53,7 +50,7 @@ impl KeyGuard {
 
 impl Drop for KeyGuard {
     fn drop(&mut self) {
-        in_progress().remove(&self.key);
+        lock(&IN_PROGRESS).remove(&self.key);
     }
 }
 
@@ -128,11 +125,7 @@ struct Request {
 
 impl Session {
     pub(super) fn on_request(&self, req: DaemonRequest, res_tx: mpsc::UnboundedSender<Response>) {
-        let allowed = self
-            .requests
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let allowed = lock(&self.requests).take();
         let DaemonRequest { id, key, call } = req;
         let request = Request {
             core: self.core.clone(),

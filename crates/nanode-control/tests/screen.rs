@@ -1,4 +1,4 @@
-//! Phase 5 in the control plane: stored artifacts (`artifact.begin`,
+//! The screen in the control plane: stored artifacts (`artifact.begin`,
 //! `artifact.commit`, the download URL, expiry and deletion), the live view
 //! and the desktop's control, against real Postgres, the in-memory bucket,
 //! the stub provider and an in-test daemon.

@@ -135,8 +135,6 @@ impl Store {
         self.sandbox_change(id, Change::Destroyed, Some(at)).await
     }
 
-    /// Use a boot token: true exactly once per token, for the current
-    /// generation's sandbox.
     /// Whether the boot token `jti` of `generation` is still unused. The
     /// welcome spends it with [`Store::use_boot_token`] once it has all it
     /// needs, so a failure before that leaves it usable.
@@ -153,6 +151,8 @@ impl Store {
         .await?)
     }
 
+    /// Use a boot token: true exactly once per token, for the current
+    /// generation's sandbox.
     pub async fn use_boot_token(&self, thread_id: Uuid, generation: i64, jti: Uuid) -> StoreResult<bool> {
         let used = sqlx::query(
             "UPDATE sandboxes SET boot_used_at = now(), last_seen_at = now()

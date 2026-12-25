@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use super::{ByteStream, ListPage, ObjectError, ObjectInfo, ObjectStore};
+use crate::sync::lock;
 
 /// Size of the chunks [`MemoryStore::get`] streams.
 const CHUNK: usize = 64 * 1024;
@@ -68,9 +69,7 @@ impl MemoryStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.inner)
     }
 
     async fn delay(&self) {

@@ -101,11 +101,10 @@ impl Store {
             .await?)
     }
 
-    /// Store settings already checked. `default_model` equal to the server's
-    /// default is stored as is, so a later change of the server's default does
-    /// not move a user who chose it.
-    /// `s.default_model` is not stored: `default_model` is, with `None`
-    /// meaning the server's default, whatever it is at the time.
+    /// Store settings already checked. The model stored is `default_model`,
+    /// not `s.default_model`: `None` is the server's default, whatever it is
+    /// at the time, and a user who chose that same model by name keeps it.
+    ///
     /// Under the user's lock, as the slot gate is: a start that read the old
     /// `max_active_threads` is committed before this returns, and every
     /// later one reads the new.

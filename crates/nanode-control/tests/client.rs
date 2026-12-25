@@ -52,7 +52,7 @@ async fn http_api_basics() {
         r.json::<serde_json::Value>().await.unwrap()["error"]["code"],
         "not_found"
     );
-    // Deleting a thread that does not exist (phase 3 serves the route).
+    // Deleting a thread that does not exist.
     let r = app
         .http
         .delete(app.url(&format!("/v1/threads/{id}")))

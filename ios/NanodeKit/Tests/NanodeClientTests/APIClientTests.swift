@@ -47,7 +47,7 @@ import Testing
         #expect(gets.map { $0.value(forHTTPHeaderField: "Authorization") } == ["Bearer at-1", "Bearer at-2"])
     }
 
-    /// Finding 6: refused again right after a refresh ends the session.
+    /// Refused again right after a refresh ends the session.
     @Test func aSecond401EndsTheSession() async throws {
         let (api, stub) = scripted([(401, [:], errorBody("unauthorized")), (401, [:], errorBody("unauthorized"))])
         try await api.auth.signIn(email: "dev@example.test", password: "pw-dev")
@@ -59,7 +59,7 @@ import Testing
         try await eventually("ended") { events.all.last == .ended(.signInAgain) }
     }
 
-    /// Finding 9: a Keychain or ended-session failure is not a refusal.
+    /// A Keychain or ended-session failure is not a refusal.
     @Test func signedOutIsNotPermanent() {
         #expect(!APIError.signedOut.isPermanent)
         #expect(!APIError(status: 0, code: .clientSignedOut, message: "keychain").isPermanent)
