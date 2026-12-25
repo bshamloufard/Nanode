@@ -27,10 +27,7 @@ final class ChatGPTSignIn {
     private var api: APIClient?
     private let makeReceiver: () -> any ReceivesSignIn
     private var receiver: (any ReceivesSignIn)?
-    private let openSheet: OpensSignInSheet
-    /// Closes the sheet, while one is open.
-    private var closeSheet: (@MainActor () -> Void)?
-    private var expiry: Task<Void, Never>?
+    private let sheet: WebSignInSheet
     /// Bumped by every start and end, so a late answer of an old sign-in
     /// changes nothing.
     private var generation = 0
@@ -40,7 +37,7 @@ final class ChatGPTSignIn {
         receiver: @escaping () -> any ReceivesSignIn = { LoopbackReceiver() }
     ) {
         makeReceiver = receiver
-        self.openSheet = openSheet
+        sheet = WebSignInSheet(opens: openSheet)
     }
 
     func attach(api: APIClient?) {
@@ -71,9 +68,7 @@ final class ChatGPTSignIn {
                     self.finish(message: "The server answered an address that cannot be opened.", error: true)
                     return
                 }
-                // Ten minutes, or the server's own expiry if sooner.
-                let deadline = min(Date().addingTimeInterval(600), answer.expiresAt.date)
-                self.open(url, generation: mine, deadline: deadline)
+                self.open(url, until: answer.expiresAt.date)
                 self.waitForCallback(receiver, expected: expected, generation: mine)
             } catch let error as APIError {
                 guard mine == self.generation else { return }
@@ -88,13 +83,12 @@ final class ChatGPTSignIn {
     private func startFailed(_ error: APIError) {
         switch error.code {
         case .rateLimited:
-            let wait = max(1, error.retryAfter.map { Int($0.components.seconds) } ?? 60)
-            let until = Date().addingTimeInterval(TimeInterval(wait))
-            finish(message: "Too many tries. Try again in \(Formats.plural(Int64(wait), "second")).", error: true)
-            state.waitUntil = until
+            let wait = SignInWait(error)
+            finish(message: wait.message, error: true)
+            state.waitUntil = wait.until
             Task {
-                try? await Task.sleep(until: .now + .seconds(wait))
-                if self.state.waitUntil == until {
+                await wait.isOver()
+                if self.state.waitUntil == wait.until {
                     self.state.waitUntil = nil
                     self.state.message = nil
                 }
@@ -111,30 +105,18 @@ final class ChatGPTSignIn {
         }
     }
 
-    private func open(_ url: URL, generation mine: Int, deadline: Date) {
+    private func open(_ url: URL, until expiresAt: Date) {
         state = ChatGPTSignInState(phase: .browser)
-        armExpiry(generation: mine, deadline: deadline)
         // The callback's address is never used: OpenAI returns to the loopback
-        // listener, and the sheet is closed from here when it does.
-        closeSheet = openSheet(url) { [weak self] _ in self?.sheetClosed(generation: mine) }
-        if closeSheet == nil {
-            finish(message: "The sign-in sheet did not open. Try again.", error: true)
+        // listener, and the sheet is closed from here when it does. A sheet
+        // that ends by itself is one the user closed before that.
+        let isOpen = sheet.open(url, until: expiresAt) { [weak self] _ in
+            guard self?.state.phase == .browser else { return }
+            self?.finish(message: nil, error: false)
+        } expired: { [weak self] in
+            self?.finish(message: "Sign-in took longer than ten minutes. Start again.", error: true)
         }
-    }
-
-    /// The user closed the sheet before OpenAI sent it back.
-    private func sheetClosed(generation mine: Int) {
-        guard mine == generation, state.phase == .browser else { return }
-        finish(message: nil, error: false)
-    }
-
-    private func armExpiry(generation mine: Int, deadline: Date) {
-        expiry?.cancel()
-        expiry = Task {
-            try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
-            guard !Task.isCancelled, mine == self.generation, self.state.phase == .browser else { return }
-            self.finish(message: "Sign-in took longer than ten minutes. Start again.", error: true)
-        }
+        if !isOpen { finish(message: "The sign-in sheet did not open. Try again.", error: true) }
     }
 
     // MARK: Finishing
@@ -146,9 +128,7 @@ final class ChatGPTSignIn {
             // read as the user closing it.
             self.state = ChatGPTSignInState(phase: .finishing)
             receiver.stop()
-            self.closeSheet?()
-            self.closeSheet = nil
-            self.expiry?.cancel()
+            self.sheet.close()
             if let error = callback.value("error") {
                 self.finish(message: Self.refusal(error), error: true)
                 return
@@ -227,11 +207,8 @@ final class ChatGPTSignIn {
     }
 
     private func end() {
-        closeSheet?()
-        closeSheet = nil
+        sheet.close()
         receiver?.stop()
         receiver = nil
-        expiry?.cancel()
-        expiry = nil
     }
 }
