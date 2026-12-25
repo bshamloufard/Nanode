@@ -32,9 +32,11 @@ For everyone, human or agent, who changes this repository.
 - Dependencies are declared once in the root `Cargo.toml` under
   `[workspace.dependencies]` and used with `workspace = true`. Prefer few,
   well-known crates. TLS is rustls, never OpenSSL.
-- `unsafe` is forbidden. No `unwrap` or `expect` on anything that can fail
-  at run time outside tests; errors carry context. Library crates use
-  `thiserror`; binaries may use `anyhow` at the top.
+- `unsafe` is forbidden. No `unwrap` or `expect` outside tests and the
+  crates that serve them (the fakes and the end-to-end harness): the first
+  line of each other crate's `lib.rs` and `main.rs` makes clippy refuse
+  them. Errors carry context. Library crates use `thiserror`; binaries may
+  use `anyhow` at the top.
 - Async is tokio. Nothing blocks the runtime: file and process work goes
   through tokio's APIs or `spawn_blocking`.
 - Logging is `tracing` with fields, not formatted strings. Never log a

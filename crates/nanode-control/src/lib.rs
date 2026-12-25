@@ -8,6 +8,8 @@
 //! The seams between its parts are in
 //! [`seams`]; tokens in [`tokens`]; every setting in [`config`].
 
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod account;
 pub mod api;
 pub mod app;

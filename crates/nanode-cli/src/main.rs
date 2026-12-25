@@ -1,5 +1,7 @@
 //! `nanode`: see `nanode --help`.
 
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+
 use std::process::ExitCode;
 
 use clap::Parser as _;

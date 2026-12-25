@@ -3,6 +3,8 @@
 //! its environment, keeps a single instance per `NANODE_HOME`, dials the
 //! control plane and stays connected, and drives Pi for the agent.
 
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+
 mod agentfs;
 mod agents;
 mod browser;

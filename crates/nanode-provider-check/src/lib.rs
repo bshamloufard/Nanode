@@ -13,6 +13,8 @@
 //! is in `crates/nanode-daemon/tests/provider_check_local.rs`, where cargo
 //! can name the daemon binary.
 
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod control_plane;
 mod report;
 mod run;
