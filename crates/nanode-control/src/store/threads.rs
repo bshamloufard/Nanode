@@ -476,21 +476,32 @@ impl Store {
         text: &str,
         mode: &MessageMode,
     ) -> StoreResult<MessageOutcome> {
-        if let Some(seq) = self.message_seq(user_id, client_msg_id).await? {
-            return Ok(MessageOutcome::Repeat { seq });
-        }
         let mut tx = self.pool.begin().await?;
-        let state: Option<(Uuid, String)> =
-            sqlx::query_as("SELECT user_id, state FROM threads WHERE id = $1 FOR UPDATE")
-                .bind(thread_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        match state {
-            Some((owner, _)) if owner != user_id => return Ok(MessageOutcome::NotFound),
-            None => return Ok(MessageOutcome::NotFound),
-            Some((_, state)) if state == "deleting" => return Ok(MessageOutcome::Deleting),
-            Some(_) => {}
-        }
+        // A repeat is answered as before whatever became of the thread, so
+        // its `seq` is looked for first, and again when the thread is gone.
+        let thread: Option<(Option<i64>, Uuid, String, i32)> = sqlx::query_as(
+            "SELECT (SELECT seq FROM client_messages WHERE user_id = $2 AND client_msg_id = $3),
+                    user_id, state, spawn_count
+             FROM threads WHERE id = $1 FOR UPDATE",
+        )
+        .bind(thread_id)
+        .bind(user_id)
+        .bind(client_msg_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let spawn_count = match thread {
+            Some((Some(seq), ..)) => return Ok(MessageOutcome::Repeat { seq }),
+            Some((_, owner, ..)) if owner != user_id => return Ok(MessageOutcome::NotFound),
+            Some((_, _, state, _)) if state == "deleting" => return Ok(MessageOutcome::Deleting),
+            Some((.., spawn_count)) => spawn_count,
+            None => {
+                tx.rollback().await?;
+                return Ok(match self.message_seq(user_id, client_msg_id).await? {
+                    Some(seq) => MessageOutcome::Repeat { seq },
+                    None => MessageOutcome::NotFound,
+                });
+            }
+        };
         let mut committed = Committed::none();
         match insert_message(
             &mut tx,
@@ -506,10 +517,12 @@ impl Store {
                 // and its agent start threads again (daemon-protocol.md,
                 // Quotas).
                 super::watches::reset_ci_failures(&mut tx, thread_id).await?;
-                sqlx::query("UPDATE threads SET spawn_count = 0 WHERE id = $1 AND spawn_count <> 0")
-                    .bind(thread_id)
-                    .execute(&mut *tx)
-                    .await?;
+                if spawn_count != 0 {
+                    sqlx::query("UPDATE threads SET spawn_count = 0 WHERE id = $1")
+                        .bind(thread_id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
                 tx.commit().await?;
                 Ok(MessageOutcome::Appended { seq, committed })
             }
