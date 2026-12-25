@@ -7,6 +7,8 @@ use std::time::Instant;
 use tokio::sync::watch;
 
 use super::super::marks::{Mark, Parser, Piece, Tail, Utf8};
+use super::super::procs;
+use super::OUTPUT_TAIL;
 use super::output::{Deltas, Notices};
 use crate::sync::lock;
 
@@ -97,25 +99,56 @@ impl Capture {
 pub const UNKNOWN_STATUS: &str = "[nanode: the exit status is unknown: the command replaced the shell's \
                                   prompt settings (PROMPT_COMMAND, PS0 or PS1); reported as 0]\n";
 
+impl St {
+    /// A command about to be handed to the shell, which its marks will name
+    /// by the id returned and by `nonce`.
+    pub(super) fn start_capture(&mut self, nonce: &str, deltas: Deltas) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.capture = Some(Capture {
+            id,
+            nonce: nonce.to_owned(),
+            acked: false,
+            again: false,
+            syntax: None,
+            started: false,
+            status: None,
+            utf8: Utf8::default(),
+            // The last process id given out tells the shell's job notices.
+            notices: Notices::new(procs::last_pid()),
+            tail: Tail::new(OUTPUT_TAIL),
+            deltas,
+        });
+        id
+    }
+
+    /// The command is done with: the end of its output, whether some is
+    /// missing before it, and how much there was in all.
+    pub(super) fn take_output(&mut self) -> (String, bool, u64) {
+        let Some(mut c) = self.capture.take() else {
+            return (String::new(), false, 0);
+        };
+        c.flush();
+        let total = c.tail.total;
+        let (text, truncated) = c.tail.take();
+        (text, truncated, total)
+    }
+}
+
 impl Shell {
     pub fn new() -> Self {
+        let token = hex::encode(rand::random::<[u8; 16]>());
         Self {
-            token: hex::encode(rand::random::<[u8; 16]>()),
             st: Mutex::new(St {
-                parser: Parser::new(""),
+                parser: Parser::new(&token),
                 phase: Phase::Starting,
                 next_id: 1,
                 capture: None,
                 exit: None,
             }),
+            token,
             changed: watch::channel(0).0,
         }
-        .with_parser()
-    }
-
-    fn with_parser(self) -> Self {
-        self.lock().parser = Parser::new(&self.token);
-        self
     }
 
     /// The id the next command gets.
@@ -167,7 +200,7 @@ impl Shell {
     /// command is cancelled (`None`, with `cancel` set).
     pub(super) async fn wait<T>(
         &self,
-        until: Option<Instant>,
+        until: Instant,
         cancel: &mut watch::Receiver<bool>,
         mut f: impl FnMut(&mut St) -> Option<T>,
     ) -> Option<T> {
@@ -179,16 +212,10 @@ impl Shell {
             if *cancel.borrow() {
                 return None;
             }
-            let sleep = async {
-                match until {
-                    Some(t) => tokio::time::sleep_until(t.into()).await,
-                    None => std::future::pending().await,
-                }
-            };
             tokio::select! {
                 r = changed.changed() => if r.is_err() { return None },
                 r = cancel.changed() => if r.is_err() { cancel_closed(cancel) },
-                () = sleep => return f(&mut self.lock()),
+                () = tokio::time::sleep_until(until.into()) => return f(&mut self.lock()),
             }
         }
     }

@@ -1,25 +1,17 @@
 //! What the shell's marks say of a command.
 
-use super::output::DeltaReader;
+use super::output::{DeltaReader, Notices};
 use super::shell::UNKNOWN_STATUS;
 use super::*;
 
 fn shell_with_capture() -> (Shell, DeltaReader) {
     let shell = Shell::new();
     let (tx, rx) = deltas();
-    shell.lock().capture = Some(Capture {
-        id: 3,
-        nonce: "n3".to_owned(),
-        acked: false,
-        again: false,
-        syntax: None,
-        started: false,
-        status: None,
-        utf8: Utf8::default(),
-        notices: Notices::new(None),
-        tail: Tail::new(OUTPUT_TAIL),
-        deltas: tx,
-    });
+    {
+        let mut st = shell.lock();
+        st.next_id = 3;
+        assert_eq!(st.start_capture("n3", tx), 3);
+    }
     (shell, rx)
 }
 
