@@ -19,9 +19,8 @@ final class CodeGutterView: UIView {
         guard let metrics else { return }
         let attributes = metrics.numberAttributes
         for (number, top) in lines where top < bounds.height && top > -metrics.lineHeight {
-            let text = "\(number)" as NSString
-            let size = text.size(withAttributes: attributes)
-            text.draw(at: CGPoint(x: metrics.numberX(width: size.width, in: bounds.width), y: top + metrics.baselineLift), withAttributes: attributes)
+            let text = String(number), x = metrics.numberX(width: metrics.numberWidth(text), in: bounds.width)
+            (text as NSString).draw(at: CGPoint(x: x, y: top + metrics.baselineLift), withAttributes: attributes)
         }
     }
 }

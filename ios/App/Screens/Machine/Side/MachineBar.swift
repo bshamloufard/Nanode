@@ -83,8 +83,7 @@ struct MachineFoot: View {
         Button(action: action) {
             label(title, busy: busy)
                 .foregroundStyle(enabled ? Palette.text : Palette.textFaint)
-                .background(Palette.fillQuiet, in: .capsule)
-                .navGlass(in: .capsule, interactive: enabled)
+                .glassCapsule(height: Layout.barButton, fill: Palette.fillQuiet, interactive: enabled)
         }
         .buttonStyle(.press(dimsWhenDisabled: false))
         .disabled(!enabled || busy)
@@ -108,9 +107,7 @@ struct MachineFoot: View {
     private func round(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Glyph(symbol)
-                .frame(width: Layout.barButton, height: Layout.barButton)
-                .background(Palette.fillQuiet, in: .circle)
-                .navGlass(in: .circle, interactive: true)
+                .glassCircle(Layout.barButton, fill: Palette.fillQuiet)
         }
         .buttonStyle(.press(.icon))
         .accessibilityLabel(label)

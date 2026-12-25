@@ -54,7 +54,7 @@ final class ArtifactOpener {
             }
             return .ready(content)
         } catch let error as APIError {
-            if error.code.rawValue == "artifact_not_found" || error.status == 404 { return .expired }
+            if error.code == .artifactNotFound || error.status == 404 { return .expired }
             if error.isNetwork { return .failed("Can't reach the server.") }
             if error.code == .payloadTooLarge { return .failed("This file is too large to open on the phone.") }
             return .failed(error.message.isEmpty ? error.code.rawValue : error.message)

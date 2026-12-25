@@ -34,6 +34,8 @@ final class CodeTextView: UITextView {
 
     var isLive = false { didSet { if isLive != oldValue { placeCaret() } } }
     private let caret = UIView()
+    /// The type its text is set in.
+    private var set: UIFont?
     /// Over the newest lines until they are there.
     private let cover = UIView()
 
@@ -85,11 +87,25 @@ final class CodeTextView: UITextView {
     }
 
     func show(_ document: CodeDocument, metrics: CodeMetrics) {
-        let top = isLive && document.text.hasPrefix(textStorage.string) && textStorage.length > 0 ? lastLine.maxY : nil
+        let old = rows.document
+        let top = isLive && textStorage.length > 0 && document.text.hasPrefix(old?.text ?? "") ? lastLine.maxY : nil
+        // More of what a command prints comes after what is there, which
+        // is neither drawn nor laid out again.
+        let kept = set == metrics.font ? old.map(document.linesKept) ?? 0 : 0
+        set = metrics.font
         rows.document = document
         rows.right = metrics.right
         rows.counts = document.headings.compactMapValues(metrics.counts)
-        attributedText = metrics.attributed(document)
+        if kept > 0 {
+            let start = document.lineStarts[kept]
+            textStorage.replaceCharacters(
+                in: NSRange(location: start, length: textStorage.length - start), with: metrics.attributed(document, from: kept))
+            // An empty last line has the height of what would be typed there,
+            // which setting all of the text takes from its end.
+            typingAttributes = textStorage.attributes(at: textStorage.length - 1, effectiveRange: nil)
+        } else {
+            attributedText = metrics.attributed(document)
+        }
         if let top { uncover(from: top) }
     }
 

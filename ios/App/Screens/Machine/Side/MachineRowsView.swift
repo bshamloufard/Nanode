@@ -62,8 +62,7 @@ private struct HeldMenu: ViewModifier {
     func body(content: Content) -> some View {
         if let menu {
             content.contextMenu {
-                if let wraps = menu.wraps { Toggle("Wrap lines", systemImage: "arrow.turn.down.left", isOn: wraps) }
-                if let copy = menu.copy { Button("Copy all", systemImage: "doc.on.doc", action: copy) }
+                CodeActions(wraps: menu.wraps, copy: menu.copy)
                 if let terminals = menu.terminals { TerminalChoices(terminal: terminals) }
             }
         } else {
@@ -236,10 +235,10 @@ struct RowCode: View {
     @State private var height: CGFloat = 0
 
     var body: some View {
-        CodeBehind(document: document, wraps: wraps, hidden: motion.rows.hidden(row) + (isLive ? 0.18 * motion.rows.room : 0),
+        CodeBehind(document: document, wraps: wraps, hidden: motion.hidden(row) + (isLive ? 0.18 * motion.room : 0),
                    startsAtEnd: startsAtEnd, isLive: isLive, grew: { height = $0 })
             // More than fits: the lines that were there first go soft.
-            .onChange(of: isLive && motion.open == row ? (height / motion.rows.room).ramp(0.45, 0.8) : 0, initial: true) { old, now in
+            .onChange(of: isLive && motion.open == row ? (height / motion.room).ramp(0.45, 0.8) : 0, initial: true) { old, now in
                 if old != now { motion.change { $0.setFlow(now, still: $1) } }
             }
     }

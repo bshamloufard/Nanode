@@ -140,7 +140,7 @@ targets:
       - path: App/Model/ShellWords.swift
       - path: App/Model/StepOutcome.swift
       - path: App/Model/StepWords.swift
-      - path: App/Model/Syntax.swift
+      - path: App/Model/Syntax
       - path: App/Model/ToolReading.swift
       - path: App/Model/TurnReading.swift
       - path: App/Model/Verb.swift
@@ -199,7 +199,7 @@ targets:
       - path: App/Model/TerminalOutputFilter.swift
       - path: App/Model/DisplayText.swift
       - path: App/Model/ImageCheck.swift
-      - path: App/Model/Syntax.swift
+      - path: App/Model/Syntax
       - path: App/ViewState/CommonState.swift
       - path: App/ViewState/MachinePowerState.swift
       - path: App/ViewState/ModelChoice.swift
@@ -210,9 +210,12 @@ targets:
       - path: App/DesignSystem/Motion/Motion.swift
       - path: App/DesignSystem/Tokens/Typography.swift
       - path: App/ViewState/MachineRows.swift
+      - path: App/ViewState/GlassHole.swift
       - path: App/ViewState/MachineWork.swift
       - path: App/ViewState/MachineStory.swift
       - path: App/ViewState/MachineViewState.swift
+      - path: App/Model/MachineController.swift
+      - path: App/Screens/Machine/Pages/Made.swift
       # The thread mapper and the view state it draws (background work).
       - path: App/Model/Thread
       - path: App/Model/TaskSampler.swift
@@ -256,6 +259,13 @@ targets:
       - path: App/DesignSystem/StatusMark/LineRig.swift
       - path: App/DesignSystem/StatusMark/StatusMark.swift
       - path: App/DesignSystem/StatusMark/StatusMarkStill.swift
+      # Reading code, and the glass over it.
+      - path: App/Model/CodeDocument.swift
+      - path: App/DesignSystem/Code/CodePalette.swift
+      - path: App/DesignSystem/Code/CodeMetrics.swift
+      - path: App/DesignSystem/Code/CodeLayoutManager.swift
+      - path: App/DesignSystem/Code/CodeTextView.swift
+      - path: App/DesignSystem/Glass/Strip.swift
       # What moves by hand: the easing, and a frame at a time.
       - path: App/DesignSystem/Motion/Easing.swift
       - path: App/DesignSystem/Motion/Frames.swift

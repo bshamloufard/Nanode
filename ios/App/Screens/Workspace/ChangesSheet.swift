@@ -52,7 +52,7 @@ private struct DiffReader: View {
             }
         }
         .navigationSubtitle(subtitle)
-        .task(id: repos) { document = await .diff(DiffState(files: repos.files)) }
+        .task(id: repos) { document = await .made { [repos] in CodeDocument(DiffState(files: repos.files)) } }
     }
 
     /// "8 files · +10 −8 · since 8f3a2c1"; a cut diff says so.

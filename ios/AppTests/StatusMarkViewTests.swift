@@ -65,6 +65,17 @@ import UIKit
         #expect(films(view)["home"] != nil)
     }
 
+    /// Films made ahead are of the act they are named for.
+    @Test func aFilmMadeAheadIsOfItsAct() async throws {
+        LineFilm.prepare()
+        await LineFilm.preparing?.value
+        for state in [StatusMarkState.think, .read, .write, .work, .test, .done] {
+            let film = LineFilm.act(state, helpers: 0, size: .panel), act = state.act
+            #expect(film.lines.first == LineSize.panel.line(act.drawing(0, helpers: 0)), "\(state)")
+            #expect(film.lines.count == film.times.count - 1 && film.duration == act.length / 12, "\(state)")
+        }
+    }
+
     @Test func outOfSightItStops() throws {
         try #require(!UIAccessibility.isReduceMotionEnabled)
         let view = mark(.think)

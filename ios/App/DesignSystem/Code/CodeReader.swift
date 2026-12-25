@@ -36,15 +36,12 @@ struct CodeBehind: View {
     var grew: (CGFloat) -> Void = { _ in }
 
     /// Where its lines start, under the row's name.
-    static let textX: CGFloat = 66
+    static let textX = CodeMetrics.codeX
 
     var body: some View {
         CodeScroll(document: document, wraps: wraps, path: nil, look: .behind, room: hidden, startsAtEnd: startsAtEnd, isLive: isLive, grew: grew)
     }
 }
-
-/// Where the code stands: on a page of its own, or behind a machine's row.
-enum CodeLook { case page, behind }
 
 private struct CodeScroll: UIViewRepresentable {
     let document: CodeDocument

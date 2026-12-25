@@ -15,6 +15,18 @@ final class MachineMotion {
     private(set) var isWhole = false
     private(set) var isTurned = false
 
+    /// What the pages behind the rows are laid out by, apart from `rows`
+    /// too: of these only what is out of sight ever changes with a frame,
+    /// and that only while a page grows.
+    private(set) var room: CGFloat = 0
+    private(set) var tallRoom: CGFloat = 0
+    /// How far what stands at the bottom is to be raised, for the keyboard.
+    private(set) var lift: CGFloat = 0
+    private var hidden = MachineRow.allCases.map { _ in CGFloat.zero }
+
+    /// How much of a row's page is out of sight.
+    func hidden(_ row: MachineRow) -> CGFloat { hidden[row.rawValue] }
+
     @ObservationIgnored private var frames: Frames?
     @ObservationIgnored private var hold: MachineRows.Hold?
     private var isStill: Bool { UIAccessibility.isReduceMotionEnabled || arrival.progress == 0 }
@@ -28,8 +40,11 @@ final class MachineMotion {
         arrival = pose
     }
 
+    init() { measure() }
+
     func fit(_ size: CGSize, safeTop: CGFloat) {
         rows.fit(size, safeTop: safeTop)
+        measure()
     }
 
     /// Changes where the rows are going.
@@ -74,10 +89,19 @@ final class MachineMotion {
 
     // MARK: Frames
 
+    private func measure() {
+        if room != rows.room { room = rows.room }
+        if tallRoom != rows.tallRoom { tallRoom = rows.tallRoom }
+        if lift != rows.lift.goal { lift = rows.lift.goal }
+        let hidden = MachineRow.allCases.map(rows.hidden)
+        if hidden != self.hidden { self.hidden = hidden }
+    }
+
     private func settle() {
         if open != rows.open { open = rows.open }
         if isWhole != (rows.whole.goal > 0.5) { isWhole.toggle() }
         if isTurned != (rows.turn.goal > 0.5) { isTurned.toggle() }
+        measure()
         if rows.isAtRest {
             frames?.stop()
             frames = nil

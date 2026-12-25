@@ -1,6 +1,9 @@
 import SwiftUI
 import UIKit
 
+/// Where the code stands: on a page of its own, or behind a machine's row.
+enum CodeLook { case page, behind }
+
 /// The reader's type, scaled with Dynamic Type, on a line about one and a
 /// half times its height, as long code reads best. Behind a row the code
 /// starts where the row's name does, and a number or a sign stands in the
@@ -13,6 +16,9 @@ struct CodeMetrics {
     let advance: CGFloat
     /// How far a line's glyphs sit above the bottom of the taller line.
     let baselineLift: CGFloat
+    /// How a line's number is written.
+    let numberAttributes: [NSAttributedString.Key: Any]
+    private let digit: CGFloat
     private let scale: UIFontMetrics
     private let traits: UITraitCollection
     /// The widest an unwrapped page gets; a longer line (a minified file)
@@ -28,13 +34,18 @@ struct CodeMetrics {
         lineHeight = look == .page ? (font.lineHeight * 1.45).rounded() : (21 * font.pointSize / 12).rounded()
         advance = ("0" as NSString).size(withAttributes: [.font: font]).width
         baselineLift = ((lineHeight - font.lineHeight) / 2).rounded()
+        numberAttributes = [
+            .font: look == .page ? font : font.withSize(font.pointSize - 1), .foregroundColor: UIColor(Palette.textFaint),
+        ]
+        digit = ("0" as NSString).size(withAttributes: numberAttributes).width
     }
 
     var right: CGFloat { look == .page ? Layout.pageMargin : Layout.machineTrailing }
     /// Where a sign stands, and how far the code is from there.
     private var signX: CGFloat { look == .page ? Layout.pageMargin : 39 - advance / 2 }
     private var signGap: CGFloat { look == .page ? 2 * advance : Self.codeX - signX }
-    static let codeX = CodeBehind.textX
+    /// Where the code starts behind a row: under the row's name.
+    nonisolated static let codeX: CGFloat = 66
 
     func inset(_ document: CodeDocument) -> UIEdgeInsets {
         let left = document.numbered ? gutterWidth(lastLine: document.lastLine) : signX
@@ -54,9 +65,8 @@ struct CodeMetrics {
         look == .page ? gutter - Spacing.m - width : max(Spacing.xs, 39 - width / 2)
     }
 
-    var numberAttributes: [NSAttributedString.Key: Any] {
-        [.font: look == .page ? font : font.withSize(font.pointSize - 1), .foregroundColor: UIColor(Palette.textFaint)]
-    }
+    /// Every digit is as wide as the next.
+    func numberWidth(_ number: String) -> CGFloat { CGFloat(number.utf16.count) * digit }
 
     // MARK: A file's name
 
@@ -95,13 +105,17 @@ struct CodeMetrics {
                           range: NSRange(location: location, length: heading.name.utf16.count))
     }
 
-    func attributed(_ document: CodeDocument) -> NSAttributedString {
-        let out = NSMutableAttributedString(string: document.text, attributes: [
+    /// A document as it is drawn, from its line `first` on.
+    func attributed(_ document: CodeDocument, from first: Int = 0) -> NSAttributedString {
+        let start = document.lineStarts[first]
+        let out = NSMutableAttributedString(string: start == 0 ? document.text : (document.text as NSString).substring(from: start), attributes: [
             .font: font,
             .foregroundColor: UIColor(CodePalette.plain),
             .baselineOffset: baselineLift,
         ])
-        let length = out.length
+        let length = start + out.length
+        /// The place in `out` of what is between two places in the document.
+        func place(_ from: Int, _ to: Int) -> NSRange { NSRange(location: from - start, length: to - from) }
         // Each run of lines with one indentation shares a paragraph style:
         // a wrapped line continues two columns in from its own code.
         var styles: [Int: NSParagraphStyle] = [:]
@@ -122,40 +136,39 @@ struct CodeMetrics {
             styles[key] = s
             return s
         }
-        var runStart = 0
-        for line in 0..<document.lineCount {
+        var runStart = first
+        for line in first..<document.lineCount {
             let isLast = line == document.lineCount - 1
             let printed = isPrinted && document.tone(ofLine: runStart) == .output
             if !isLast, document.indents[line + 1] == document.indents[runStart],
                !isPrinted || (document.tone(ofLine: line + 1) == .output) == printed { continue }
             let from = document.lineStarts[runStart]
             let to = isLast ? length : document.lineStarts[line + 1]
-            out.addAttribute(.paragraphStyle, value: style(document.indents[runStart], printed: printed), range: NSRange(location: from, length: to - from))
+            out.addAttribute(.paragraphStyle, value: style(document.indents[runStart], printed: printed), range: place(from, to))
             runStart = line + 1
         }
-        for span in document.spans where span.location + span.length <= length {
-            out.addAttribute(.foregroundColor, value: UIColor(CodePalette.color(span.kind)),
-                             range: NSRange(location: span.location, length: span.length))
+        for span in document.spans where span.location >= start && span.location + span.length <= length {
+            out.addAttribute(.foregroundColor, value: CodePalette.ink(span.kind), range: place(span.location, span.location + span.length))
         }
         if !document.tones.isEmpty {
-            for (line, tone) in document.tones.enumerated() where tone != .plain {
+            for line in first..<max(first, document.tones.count) where document.tones[line] != .plain {
+                let tone = document.tones[line]
                 let from = document.lineStarts[line]
                 let to = line + 1 < document.lineCount ? document.lineStarts[line + 1] - 1 : length
                 guard to > from else { continue }
-                out.addAttribute(.foregroundColor, value: UIColor(tone.foreground), range: NSRange(location: from, length: to - from))
-                let first = NSRange(location: from, length: 1)
+                out.addAttribute(.foregroundColor, value: CodePalette.ink(tone), range: place(from, to))
+                let mark = place(from, from + 1)
                 // Its second column is drawn, not written: what is copied
                 // is what git wrote.
-                if tone.isSigned { out.addAttribute(.kern, value: signGap - advance, range: first) }
-                if let sign = tone.sign { out.addAttribute(.foregroundColor, value: UIColor(sign), range: first) }
+                if tone.isSigned { out.addAttribute(.kern, value: signGap - advance, range: mark) }
+                if let sign = CodePalette.sign(tone) { out.addAttribute(.foregroundColor, value: sign, range: mark) }
             }
         }
-        for ink in document.inks where ink.location + ink.length <= length && TerminalPalette.ansi.indices.contains(ink.color) {
-            out.addAttribute(.foregroundColor, value: UIColor(TerminalPalette.ansi[ink.color]),
-                             range: NSRange(location: ink.location, length: ink.length))
+        for ink in document.inks where ink.location >= start && ink.location + ink.length <= length && CodePalette.ansi.indices.contains(ink.color) {
+            out.addAttribute(.foregroundColor, value: CodePalette.ansi[ink.color], range: place(ink.location, ink.location + ink.length))
         }
-        for (line, heading) in document.headings {
-            addHeading(heading, at: document.lineStarts[line], numbered: document.numbered, to: out)
+        for (line, heading) in document.headings where line >= first {
+            addHeading(heading, at: document.lineStarts[line] - start, numbered: document.numbered, to: out)
         }
         return out
     }

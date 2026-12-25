@@ -94,6 +94,7 @@ final class StatusMarkView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         play()
+        if canMove { LineFilm.prepare() }
     }
 
     func show(_ next: StatusMarkState, helpers: Int = 0, owner: String = "") {
@@ -124,14 +125,13 @@ final class StatusMarkView: UIView {
     /// Puts up the still drawing, and over it what is left of the film.
     @objc private func play() {
         guard let state else { return }
-        let now = CACurrentMediaTime(), act = state.act
+        let now = CACurrentMediaTime(), act = state.act, still = LineFilm.still(state, helpers: helpers, size: size)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for part in [line, dots] { part.removeAllAnimations() }
-        let still = act.drawing(act.isEnd ? act.length : act.still, helpers: helpers)
         line.strokeColor = UIColor(state.color).cgColor
-        line.path = size.line(still)
-        dots.path = size.dots(still)
+        line.path = still.line
+        dots.path = still.dots
         if canMove {
             let isOver = state.isStill || (act.isEnd && now > start + act.length / LineFilm.rate)
             if !isOver { add(.act(state, helpers: helpers, size: size), as: "act", at: start, forever: !act.isEnd) }
@@ -184,18 +184,60 @@ nonisolated struct LineFilm: @unchecked Sendable {
         self.init(length: 5, size: size, at: Array(stride(from: 0, to: 5, by: 0.5))) { last.home(to: first, after: $0) }
     }
 
-    /// An act is the same for every mark that shows it, so it is worked out
-    /// once.
-    @MainActor static func act(_ state: StatusMarkState, helpers: Int, size: LineSize) -> LineFilm {
-        let key = Key(state: state, helpers: state == .help ? min(2, helpers) : 0, size: size)
-        if let film = acts[key] { return film }
-        let act = state.act
+    private init(_ showing: Showing) {
+        let act = showing.state.act
         let moments = (0..<Int(act.length)).flatMap { act.isBending(Double($0)) ? [Double($0), Double($0) + 0.5] : [Double($0)] }
-        let film = LineFilm(length: act.length, size: size, at: moments) { act.drawing($0, helpers: helpers) }
-        acts[key] = film
+        self.init(length: act.length, size: showing.size, at: moments) { act.drawing($0, helpers: showing.helpers) }
+    }
+
+    // MARK: Made once
+    //
+    // An act is the same for every mark that shows it.
+
+    private struct Showing: Hashable {
+        var state: StatusMarkState, helpers: Int, size: LineSize
+
+        init(_ state: StatusMarkState, helpers: Int = 0, size: LineSize) {
+            (self.state, self.size) = (state, size)
+            self.helpers = state == .help ? min(2, helpers) : 0
+        }
+    }
+
+    @MainActor private static var acts: [Showing: LineFilm] = [:]
+    @MainActor private static var stills: [Showing: (line: CGPath, dots: CGPath)] = [:]
+
+    @MainActor static func act(_ state: StatusMarkState, helpers: Int, size: LineSize) -> LineFilm {
+        let showing = Showing(state, helpers: helpers, size: size)
+        if let film = acts[showing] { return film }
+        let film = LineFilm(showing)
+        acts[showing] = film
         return film
     }
 
-    private struct Key: Hashable { var state: StatusMarkState, helpers: Int, size: LineSize }
-    @MainActor private static var acts: [Key: LineFilm] = [:]
+    /// What stands there while nothing plays: the drawing an act stands
+    /// still on, or ends with.
+    @MainActor static func still(_ state: StatusMarkState, helpers: Int, size: LineSize) -> (line: CGPath, dots: CGPath) {
+        let showing = Showing(state, helpers: helpers, size: size)
+        if let still = stills[showing] { return still }
+        let act = state.act, drawing = act.drawing(act.isEnd ? act.length : act.still, helpers: showing.helpers)
+        let still = (line: size.line(drawing), dots: size.dots(drawing))
+        stills[showing] = still
+        return still
+    }
+
+    /// The films nearly every run needs in the header are made ahead, off
+    /// the main thread and once: a status comes while a reply streams, when
+    /// a frame has no time for them. The rest are made as they are shown.
+    @MainActor static func prepare() {
+        guard preparing == nil else { return }
+        preparing = Task.detached(priority: .utility) {
+            for showing in common where await acts[showing] == nil {
+                let film = LineFilm(showing)
+                await MainActor.run { if acts[showing] == nil { acts[showing] = film } }
+            }
+        }
+    }
+
+    @MainActor private(set) static var preparing: Task<Void, Never>?
+    private static let common = [StatusMarkState.think, .read, .write, .work, .test, .done].map { Showing($0, size: .panel) }
 }

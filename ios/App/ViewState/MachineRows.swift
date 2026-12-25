@@ -66,8 +66,9 @@ nonisolated struct MachineRows: Sendable, Equatable {
     }
     /// How much of the open row's page is out of sight.
     func hidden(_ row: MachineRow) -> CGFloat {
+        guard whole.value > 0 else { return tallRoom - room }
         let gap = gap(under: row)
-        return tallRoom - max(room, whole.value > 0 ? gap.upperBound - gap.lowerBound : 0)
+        return tallRoom - max(room, gap.upperBound - gap.lowerBound)
     }
 
     mutating func fit(_ size: CGSize, safeTop: CGFloat) {
@@ -255,14 +256,4 @@ nonisolated struct MachineRows: Sendable, Equatable {
             return GlassHole(from: gap.lowerBound, to: gap.upperBound, clear: clear, fades: row == open ? flow.value.unit : 0)
         }
     }
-}
-
-/// A clear place in a pane of glass, right across it.
-nonisolated struct GlassHole: Sendable, Equatable {
-    var from: CGFloat
-    var to: CGFloat
-    /// 0 is as soft as the glass, 1 all clear.
-    var clear: CGFloat
-    /// How far its upper part goes soft, for lines that were read already.
-    var fades: CGFloat = 0
 }
