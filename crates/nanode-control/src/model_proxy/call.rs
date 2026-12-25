@@ -9,20 +9,21 @@ use axum::extract::Request;
 use axum::response::Response;
 use bytes::Bytes;
 use chrono::Utc;
-use http::{StatusCode, header};
+use http::StatusCode;
 use nanode_proto::codes;
 use nanode_proto::daemon::TURN_HEADER;
 use uuid::Uuid;
 
 use super::forward::{Call, Forwarded, OffPlan, OffPlanWhy, Outgoing, forward};
-use super::gate::{self, call_credential, read_body};
+use super::gate::{self, call_credential, declared_length, read_body};
 use super::meter::{CallInfo, CallMeter};
 use super::refusals::{
     NoKey, account_missing, body_too_large, gate_refusal, plan_used_up, refuse, too_many_calls,
 };
+use super::request::{self, Outbound};
 use super::wire::{Wire, anthropic_request};
-use super::{Shared, request};
-use crate::seams::{PaidBy, UserCredential};
+use super::{ModelProxyState, Shared};
+use crate::seams::{PaidBy, ThreadGrant, UserCredential};
 
 pub(super) async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<Response, Response> {
     let s = &shared.state;
@@ -41,56 +42,13 @@ pub(super) async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<
         .await
         .map_err(|e| gate_refusal(&e))?;
 
-    let declared = parts
-        .headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-    if declared.is_some_and(|n| n > shared.limits.max_body as u64) {
+    if declared_length(&parts.headers).is_some_and(|n| n > shared.limits.max_body as u64) {
         return Err(body_too_large(shared.limits.max_body));
     }
     let provider = wire.provider();
     let credential = call_credential(s, &grant, &provider).await?;
     let raw = read_body(body, shared.limits.max_body).await?;
-
-    let rewrite_thinking = s.prices.rejects_disabled_thinking(&grant.model);
-    let checked = request::check(
-        raw.clone(),
-        &request::Rules {
-            thread_model: &grant.model,
-            allowed_models: wire.allowed_models(&s.config),
-            rewrite_thinking,
-            effort: grant.effort.as_deref(),
-            effort_key: wire.effort_key(),
-            plan: credential.paid_by == PaidBy::Plan,
-            responses: wire == Wire::OpenAi,
-        },
-    )
-    .map_err(|r| refuse(StatusCode::BAD_REQUEST, r.code, r.message))?;
-    // A plan's call may have to be made again on the user's key: the body
-    // as a key call sends it, checked now, while the request is at hand.
-    let on_key = if credential.paid_by == PaidBy::Plan {
-        let key_body = request::check(
-            raw.clone(),
-            &request::Rules {
-                thread_model: &grant.model,
-                allowed_models: wire.allowed_models(&s.config),
-                rewrite_thinking,
-                effort: grant.effort.as_deref(),
-                effort_key: wire.effort_key(),
-                plan: false,
-                responses: wire == Wire::OpenAi,
-            },
-        )
-        .map_err(|r| refuse(StatusCode::BAD_REQUEST, r.code, r.message))?;
-        Some(OnKey {
-            body: key_body.body,
-            rewritten: key_body.rewritten,
-            max_tokens: key_body.max_tokens,
-        })
-    } else {
-        None
-    };
+    let (outbound, on_key) = bodies(raw, s, &grant, wire, credential.paid_by)?;
     if !s.prices.knows(&grant.model) {
         // Without a price the call could not be metered or held to a budget.
         tracing::error!(model = %grant.model, "model proxy: model has no price; add it to PRICING_TABLE_PATH");
@@ -116,8 +74,8 @@ pub(super) async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<
         turn_id,
         model: grant.model.clone(),
         started_at,
-        request_bytes: checked.body.len(),
-        max_tokens: checked.max_tokens,
+        request_bytes: outbound.body.len(),
+        max_tokens: outbound.max_tokens,
         wire,
         paid_by: credential.paid_by,
         plan_stored: (credential.paid_by == PaidBy::Plan)
@@ -138,15 +96,15 @@ pub(super) async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<
             "/v1/messages",
             &parts.headers,
             &credential,
-            checked.body,
+            outbound.body,
         )),
-        Wire::OpenAi => Outgoing::Responses(checked.body),
+        Wire::OpenAi => Outgoing::Responses(outbound.body),
     };
     let call = Call {
         idle: shared.limits.idle,
         thread_id: grant.thread_id,
         user_id: grant.user_id,
-        rewritten: checked.rewritten,
+        rewritten: outbound.rewritten,
         wire,
         state: s.clone(),
         credential,
@@ -169,6 +127,34 @@ pub(super) async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<
             "The model call failed inside the proxy.",
         )),
     }
+}
+
+/// The body to send on what pays for the call, and for a plan's call the
+/// body as a key call sends it: the call may have to be made again on the
+/// user's key, so both are made while the request is at hand.
+fn bodies(
+    raw: Bytes,
+    s: &ModelProxyState,
+    grant: &ThreadGrant,
+    wire: Wire,
+    paid_by: PaidBy,
+) -> Result<(Outbound, Option<Outbound>), Response> {
+    let checked = request::check(
+        &raw,
+        &request::Rules {
+            thread_model: &grant.model,
+            allowed_models: wire.allowed_models(&s.config),
+            rewrite_thinking: s.prices.rejects_disabled_thinking(&grant.model),
+            effort: grant.effort.as_deref(),
+            effort_key: wire.effort_key(),
+            responses: wire == Wire::OpenAi,
+        },
+    )
+    .map_err(|r| refuse(StatusCode::BAD_REQUEST, r.code, r.message))?;
+    Ok(match paid_by {
+        PaidBy::Plan => (checked.on_plan(), Some(checked.on_key())),
+        PaidBy::UserKey => (checked.on_key(), None),
+    })
 }
 
 /// Whether the client still waits for a call's answer.
@@ -196,21 +182,13 @@ impl Drop for Waiting {
     }
 }
 
-/// What a plan's call is made again with, on the user's key.
-pub(super) struct OnKey {
-    /// The body as a key call sends it.
-    pub(super) body: Bytes,
-    pub(super) rewritten: bool,
-    pub(super) max_tokens: Option<i64>,
-}
-
 /// A plan's call that cannot go on on the plan, found before anything of
 /// the answer went to the sandbox: make the same call again on the user's
 /// own key, metered `user_key` (decision 0033). The plan is marked
 /// `limited` when it is used up; a plan OpenAI refused is already marked.
 /// With no key, or once the client has gone, the call ends with the plan's
 /// own answer: [`plan_used_up`], or 403 `model_account_missing`.
-pub(super) async fn on_the_key(off: OffPlan, on_key: Option<OnKey>) -> Result<Response, Response> {
+pub(super) async fn on_the_key(off: OffPlan, on_key: Option<Outbound>) -> Result<Response, Response> {
     let OffPlan { mut meter, call, why } = off;
     let provider = call.wire.provider();
     let thread_id = call.thread_id;

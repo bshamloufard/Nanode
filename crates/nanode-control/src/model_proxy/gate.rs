@@ -64,6 +64,11 @@ pub(super) async fn call_credential(
     Ok(credential)
 }
 
+/// The `Content-Length` of a request, if it has one.
+pub(super) fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    headers.get(header::CONTENT_LENGTH)?.to_str().ok()?.parse().ok()
+}
+
 /// The request's body, or the refusal to answer when it is over `limit`
 /// bytes or breaks off.
 pub(super) async fn read_body(body: Body, limit: usize) -> Result<Bytes, Response> {

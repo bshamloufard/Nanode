@@ -84,13 +84,12 @@ fn responses_request() -> Bytes {
 fn request_checks(c: &mut Criterion) {
     let body = responses_request();
     let allowed = [MODEL.to_owned()];
-    let rules = |plan| Rules {
+    let rules = Rules {
         thread_model: MODEL,
         allowed_models: &allowed,
         rewrite_thinking: false,
         effort: Some("high"),
         effort_key: "reasoning",
-        plan,
         responses: true,
     };
     let mut group = c.benchmark_group("request");
@@ -106,12 +105,12 @@ fn request_checks(c: &mut Criterion) {
         });
     });
     group.bench_function("on a key", |b| {
-        b.iter(|| request::check(black_box(body.clone()), &rules(false)).unwrap());
+        b.iter(|| request::check(black_box(&body), &rules).unwrap().on_key());
     });
     group.bench_function("on a plan, and as the key would send it", |b| {
         b.iter(|| {
-            let plan = request::check(black_box(body.clone()), &rules(true)).unwrap();
-            (plan, request::check(body.clone(), &rules(false)).unwrap())
+            let checked = request::check(black_box(&body), &rules).unwrap();
+            (checked.on_plan(), checked.on_key())
         });
     });
     group.finish();

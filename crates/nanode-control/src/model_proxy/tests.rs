@@ -1955,7 +1955,7 @@ async fn a_used_up_plan_is_not_made_again_on_the_key_once_the_client_has_gone() 
         },
         why: super::forward::OffPlanWhy::UsedUp(resets_at),
     };
-    let on_key = super::call::OnKey {
+    let on_key = super::request::Outbound {
         body: Bytes::from(openai_body()),
         rewritten: false,
         max_tokens: None,

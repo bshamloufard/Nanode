@@ -35,18 +35,18 @@ pub(super) async fn handle_count(shared: &Shared, req: Request) -> Result<Respon
     let credential = call_credential(s, &grant, &provider).await?;
     let raw = read_body(body, shared.limits.max_body).await?;
     let checked = request::check(
-        raw,
+        &raw,
         &request::Rules {
             thread_model: &grant.model,
             allowed_models: &s.config.anthropic.allowed_models,
             rewrite_thinking: s.prices.rejects_disabled_thinking(&grant.model),
             effort: None,
             effort_key: Wire::Anthropic.effort_key(),
-            plan: false,
             responses: false,
         },
     )
-    .map_err(|r| refuse(StatusCode::BAD_REQUEST, r.code, r.message))?;
+    .map_err(|r| refuse(StatusCode::BAD_REQUEST, r.code, r.message))?
+    .on_key();
     let upstream = anthropic_request(
         s,
         "/v1/messages/count_tokens",
