@@ -223,8 +223,8 @@ impl Core {
         if self.secrets_asking.on_answer() {
             self.ask_secrets(true);
         }
-        if std::mem::take(&mut self.pi_waits_for_secrets) {
-            self.start_pi();
+        if std::mem::take(&mut self.harness_waits_for_secrets) {
+            self.start_harness();
         }
     }
 }

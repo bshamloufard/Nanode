@@ -82,7 +82,7 @@ impl Core {
     }
 
     fn answer_ui(&self, id: &str, answer: Value) {
-        if let Some(pi) = &self.pi {
+        if let Some(pi) = &self.harness.running {
             let mut body = json!({"type": "extension_ui_response", "id": id});
             if let (Some(body), Some(answer)) = (body.as_object_mut(), answer.as_object()) {
                 body.extend(answer.clone());
@@ -146,7 +146,7 @@ impl Core {
             let waiter = std::mem::replace(&mut approval.waiter, Waiter::Gone);
             match waiter {
                 Waiter::Pi(id) => {
-                    if let Some(pi) = &self.pi {
+                    if let Some(pi) = &self.harness.running {
                         pi.write(&json!({"type": "extension_ui_response", "id": id, "cancelled": true}));
                     }
                 }

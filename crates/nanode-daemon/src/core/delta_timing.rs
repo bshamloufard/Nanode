@@ -173,7 +173,7 @@ async fn with_daemon<T>(measure: impl AsyncFnOnce(&mut Daemon) -> T) -> T {
         started_dropped: false,
     });
     core.items = Items::for_turn(turn);
-    let harness = core.pi_tx.clone();
+    let harness = core.harness.output();
     let terms = core.terms.clone();
     let core = tokio::spawn(core.run(inbox));
     let (_stop, shutdown) = watch::channel(false);

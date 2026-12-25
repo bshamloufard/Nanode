@@ -133,6 +133,9 @@ impl Core {
 
     /// Settles inputs whose fate `turn.started` recorded.
     pub(super) fn settle_started(&mut self, fate: StartedFate, seqs: Vec<i64>) {
+        if seqs.is_empty() {
+            return;
+        }
         match fate {
             StartedFate::Held(tag) => {
                 let outcomes = seqs

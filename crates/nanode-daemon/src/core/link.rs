@@ -156,7 +156,7 @@ impl Core {
                 self.pending_restore = Some(restore);
             }
         }
-        if !self.setup_started && !self.harness_blocked {
+        if !self.setup_started && !self.harness.is_blocked() {
             self.setup_started = true;
             if self.harness_installed() {
                 self.start_setup();
@@ -255,7 +255,7 @@ impl Core {
         let now_state = (
             self.visible_turn(),
             self.mark.mark(),
-            self.harness.clone(),
+            self.harness.status.clone(),
             self.dirty(),
             self.desktop.info(),
             self.terms.list(),
@@ -269,7 +269,7 @@ impl Core {
         if !force && !due && self.last_status.as_ref() == Some(&now_state) {
             return;
         }
-        if due && (self.items.tool_running() || self.tasks.holding()) && self.pi.is_some() {
+        if due && (self.items.tool_running() || self.tasks.holding()) && self.harness.running.is_some() {
             // A tool call is executing, or the run waits for its background
             // tasks: its silence is not inactivity.
             self.last_activity = Utc::now();

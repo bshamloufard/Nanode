@@ -2,16 +2,18 @@
 //! behind is ended or reported, and the queues that reach it are tied to the
 //! parts that fill them.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use nanode_proto::codes;
-use nanode_proto::daemon::HarnessStatus;
 use nanode_proto::events::NoticeLevel;
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
+use super::commands::Commands;
+use super::harness::Harness;
+use super::inputs::Inputs;
 use super::launch::agent_home;
 use super::stop::UNSAFE_TO_RUN;
 use super::{Core, Inbox, Internal, Msg, Timing, claude_code};
@@ -213,7 +215,6 @@ pub(super) fn assemble(
         target,
         forwarder,
         mcp,
-        pi_tx,
         local_tx,
         internal_tx,
         link: None,
@@ -229,35 +230,17 @@ pub(super) fn assemble(
         redactor: Redactor::process(),
         secrets,
         secrets_asking: Asking::default(),
-        pi_waits_for_secrets: false,
+        harness_waits_for_secrets: false,
         outbox,
         last_activity: Utc::now(),
         last_status: None,
         last_status_at: Instant::now(),
-        harness: if fatal {
-            HarnessStatus::Unavailable
-        } else {
-            HarnessStatus::Restarting
-        },
-        harness_blocked: fatal,
+        harness: Harness::new(pi_tx),
+        commands: Commands::default(),
+        inputs: Inputs::default(),
         setup_started: false,
         cwd: None,
-        pi: None,
-        pi_generation: 0,
         claude: claude_code::ClaudeState::default(),
-        pi_ready: false,
-        pi_model: None,
-        model_failed: None,
-        restart_at: None,
-        crashes: VecDeque::new(),
-        cmd_queue: VecDeque::new(),
-        in_flight: None,
-        direct: Vec::new(),
-        next_cmd: 0,
-        waiting: BTreeMap::new(),
-        handed: Vec::new(),
-        pending_starts: Vec::new(),
-        abort_through: None,
         run_abort: None,
         turn: None,
         closed_turn: None,
@@ -269,6 +252,9 @@ pub(super) fn assemble(
         next_key: 0,
         stopping: false,
     };
+    if fatal {
+        core.harness.block();
+    }
     // Fates an earlier daemon saved and the control plane did not take go
     // out first, without a turn (that daemon's turn is closed by now).
     core.resend_fates(&[]);

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use nanode_proto::capsule::EnvPart;
-use nanode_proto::daemon::{CapsuleWriteResult, DaemonToControl, HarnessStatus, Response, RestoreDone};
+use nanode_proto::daemon::{CapsuleWriteResult, DaemonToControl, Response, RestoreDone};
 use nanode_proto::events::NoticeLevel;
 use nanode_proto::{ErrorInfo, codes};
 
@@ -219,14 +219,13 @@ impl Core {
                     self.notice(NoticeLevel::Warning, codes::FILES_NOT_RESTORED, &message);
                 }
                 self.run_recipe(&outcome.env, restored.setup_script);
-                self.start_pi();
+                self.start_harness();
                 done
             }
             Err(e) => {
                 tracing::error!(error = %e, "the restore failed");
                 self.restore_failed = true;
-                self.harness_blocked = true;
-                self.harness = HarnessStatus::Unavailable;
+                self.harness.block();
                 RestoreDone {
                     ok: false,
                     capsule_n: outcome.n,

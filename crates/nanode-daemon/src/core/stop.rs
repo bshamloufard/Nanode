@@ -4,7 +4,6 @@
 use std::time::Duration;
 
 use nanode_proto::codes;
-use nanode_proto::daemon::HarnessStatus;
 use nanode_proto::events::NoticeLevel;
 use tokio::sync::mpsc;
 
@@ -34,9 +33,7 @@ impl Core {
     /// harness and every terminal end, none starts again, and the owner
     /// gets the notice a firewall that cannot be added gives at start.
     pub(super) fn on_firewall_lost(&mut self, message: &str) {
-        self.harness_blocked = true;
-        self.harness = HarnessStatus::Unavailable;
-        self.restart_at = None;
+        self.harness.block();
         self.terms.refuse(UNSAFE_TO_RUN.to_owned());
         let terms = self.terms.clone();
         tokio::spawn(async move { terms.end_all().await });
@@ -46,7 +43,7 @@ impl Core {
         self.agents.refuse(UNSAFE_TO_RUN.to_owned());
         self.agents.end_all("the machine's firewall went away");
         // Its exit is handled as any other, and it is not restarted.
-        if let Some(pi) = self.pi.take() {
+        if let Some(pi) = self.harness.running.take() {
             tokio::spawn(pi.stop(Duration::from_secs(1)));
         }
         let message = format!("{message}; the harness is stopped");
@@ -61,7 +58,7 @@ impl Core {
         self.cancel_approvals();
         // Before the harness: its `run_subagent` calls then end at once.
         self.agents.shutdown().await;
-        if let Some(pi) = self.pi.take() {
+        if let Some(pi) = self.harness.running.take() {
             pi.stop(HARNESS_STOP_GRACE).await;
         }
         // All after the harness, so that no tool call or command starts one

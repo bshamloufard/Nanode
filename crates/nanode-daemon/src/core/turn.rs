@@ -14,7 +14,6 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::Core;
-use super::inputs::Cmd;
 use crate::harness::Output;
 use crate::items::Items;
 use crate::state::Outcome;
@@ -43,7 +42,7 @@ impl Core {
     /// Pi holds a prompt that will open a turn (it is unanswered, or was
     /// answered `started`) and no turn is open yet.
     pub(super) fn turn_expected(&self) -> bool {
-        self.turn.is_none() && (self.prompt_in_flight() || !self.pending_starts.is_empty())
+        self.turn.is_none() && self.run_open()
     }
 
     /// Tells the forwarder the open turn and whether one is about to open,
@@ -66,15 +65,15 @@ impl Core {
         }
     }
 
-    pub(super) fn on_pi(&mut self, generation: u64, output: Output) {
-        if generation != self.pi_generation {
+    pub(super) fn on_harness(&mut self, generation: u64, output: Output) {
+        if generation != self.harness.generation() {
             return;
         }
         match output {
             Output::Record(record) => {
                 self.last_activity = Utc::now();
                 let claude = self.is_claude();
-                let heard = match self.pi.as_mut() {
+                let heard = match self.harness.running.as_mut() {
                     Some(running) => running.output(record),
                     // A Claude Code process being stopped: nothing it says
                     // now counts, and it has no translator left.
@@ -85,14 +84,14 @@ impl Core {
                     self.on_heard(heard);
                 }
             }
-            Output::Exited(how) => self.on_pi_exit(&how),
+            Output::Exited(how) => self.on_harness_exit(&how),
         }
     }
 
     pub(super) fn on_record(&mut self, r: &Value) {
         let kind = r.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
-            "response" => self.on_pi_response(r),
+            "response" => self.on_answer(r),
             "agent_start" => self.on_agent_start(),
             "agent_settled" => {
                 let aborted = r.get("aborted").and_then(Value::as_bool).unwrap_or(false);
@@ -198,17 +197,12 @@ impl Core {
         if self.turn.is_some() {
             return;
         }
-        let starts = std::mem::take(&mut self.pending_starts);
+        let starts = self.inputs.take_starts();
         let trigger = match starts.first() {
             Some((_, InputKind::Trigger)) => TurnTrigger::Trigger,
             _ => TurnTrigger::User,
         };
-        let seqs: Vec<i64> = starts.iter().map(|(s, _)| *s).collect();
-        for held in &mut self.handed {
-            if seqs.contains(&held.input.seq) {
-                held.in_turn_started = true;
-            }
-        }
+        let seqs: Vec<i64> = starts.iter().map(|(seq, _)| *seq).collect();
         let id = Uuid::now_v7();
         self.changes += 1;
         self.turn = Some(Turn {
@@ -245,17 +239,9 @@ impl Core {
         }
         // Inputs Pi wrote to the session before this point are settled now
         // that the event recording their fate exists.
-        let seen: Vec<i64> = self
-            .handed
-            .iter()
-            .filter(|h| h.seen && h.in_turn_started)
-            .map(|h| h.input.seq)
-            .collect();
-        if !seen.is_empty() {
-            self.handed.retain(|h| !(h.seen && h.in_turn_started));
-            let fate = self.started_fate();
-            self.settle_started(fate, seen);
-        }
+        let seen = self.inputs.take_seen_starts();
+        let fate = self.started_fate();
+        self.settle_started(fate, seen);
         if let Some((event, _)) = staged {
             self.transmit(event);
         }
@@ -289,15 +275,9 @@ impl Core {
                 .join(""),
             _ => return,
         };
-        let Some(i) = self.handed.iter().position(|h| !h.seen && h.sent == text) else {
+        let Some(held) = self.inputs.seen(&text) else {
             return;
         };
-        if self.handed[i].started && !self.handed[i].in_turn_started {
-            // Its fate is the `turn.started` still to come.
-            self.handed[i].seen = true;
-            return;
-        }
-        let held = self.handed.remove(i);
         let seq = held.input.seq;
         if held.in_turn_started {
             let fate = self.started_fate();
@@ -343,16 +323,8 @@ impl Core {
         self.emit_completed(&turn, status, error, aborted_by);
         // Inputs that started this run and were never seen in the session
         // have their fate recorded by `turn.started`.
-        let recorded: Vec<i64> = self
-            .handed
-            .iter()
-            .filter(|h| h.in_turn_started)
-            .map(|h| h.input.seq)
-            .collect();
-        self.handed.retain(|h| !h.in_turn_started);
-        if !recorded.is_empty() {
-            self.settle_started(fate, recorded);
-        }
+        let recorded = self.inputs.take_recorded();
+        self.settle_started(fate, recorded);
         // The end of every turn writes a capsule.
         self.changes += 1;
         self.ask_write(None, false);
@@ -382,12 +354,12 @@ impl Core {
         self.emit(Some(turn.id), data);
     }
 
-    fn on_pi_exit(&mut self, how: &str) {
+    fn on_harness_exit(&mut self, how: &str) {
         if self.is_claude() && self.on_planned_exit() {
             return;
         }
         tracing::warn!(%how, "the harness exited");
-        self.pi = None;
+        self.harness.running = None;
         self.mcp.revoke();
         // A turn being carried on into this process ends with it.
         self.claude.switching = None;
@@ -399,12 +371,10 @@ impl Core {
         // The browser and a recording do not outlive the harness.
         let tools = self.tools.clone();
         tokio::spawn(async move { tools.stop().await });
-        self.pi_ready = false;
-        if let Some((_, Cmd::Prompt(input))) = self.in_flight.take() {
-            self.waiting.insert(input.seq, input);
+        self.harness.ready = false;
+        if let Some(input) = self.commands.harness_gone() {
+            self.inputs.wait(input);
         }
-        self.cmd_queue.clear();
-        self.direct.clear();
         self.cancel_approvals();
         // Its subagents go with it.
         self.agents.end_all("the main agent's harness exited");
@@ -423,58 +393,39 @@ impl Core {
             self.emit_completed(&turn, TurnStatus::Failed, Some(error), None);
         }
         self.run_abort = None;
-        self.pending_starts.clear();
+        // Inputs the harness held and had not consumed go back, in order;
+        // those whose fate `turn.started` recorded are settled.
+        let recorded = self.inputs.harness_gone();
         self.publish_turn();
-        // Inputs Pi held and had not consumed go back, in order; those whose
-        // fate `turn.started` recorded are settled.
-        let mut recorded = Vec::new();
-        for held in std::mem::take(&mut self.handed) {
-            if held.in_turn_started {
-                recorded.push(held.input.seq);
-            } else {
-                self.waiting.insert(held.input.seq, held.input);
-            }
-        }
-        if !recorded.is_empty() {
-            self.settle_started(fate, recorded);
-        }
+        self.settle_started(fate, recorded);
         // A turn the crash ended is a turn's end too.
         self.changes += 1;
         self.ask_write(None, false);
-        if self.harness_blocked {
+        if self.harness.is_blocked() {
             // Stopped on purpose (the firewall is gone): not restarted.
-            self.harness = HarnessStatus::Unavailable;
+            self.harness.status = HarnessStatus::Unavailable;
             return;
         }
 
         let now = Instant::now();
-        self.crashes.push_back(now);
-        while self
-            .crashes
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > self.timing.crash_window)
-        {
-            self.crashes.pop_front();
-        }
-        if self.crashes.len() >= self.timing.crash_limit {
-            self.harness = HarnessStatus::Unavailable;
-            self.harness_blocked = true;
+        let crashes = self.harness.died(now, self.timing.crash_window);
+        if crashes >= self.timing.crash_limit {
+            self.harness.block();
             self.notice(
                 NoticeLevel::Error,
                 codes::HARNESS_UNAVAILABLE,
                 &format!(
-                    "The harness died {} times in five minutes and is not restarted; inputs are held. Last exit: {how}",
-                    self.crashes.len()
+                    "The harness died {crashes} times in five minutes and is not restarted; inputs are held. Last exit: {how}"
                 ),
             );
         } else {
-            self.harness = HarnessStatus::Restarting;
+            self.harness.status = HarnessStatus::Restarting;
             self.notice(
                 NoticeLevel::Warning,
                 codes::HARNESS_RESTARTED,
                 &format!("The harness exited ({how}) and is being restarted on the same session"),
             );
-            self.restart_at = Some(now + self.timing.restart_delay);
+            self.harness.restart_at = Some(now + self.timing.restart_delay);
         }
     }
 }

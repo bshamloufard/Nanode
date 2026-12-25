@@ -14,19 +14,18 @@
 //!   harness, from their start to their end.
 //! - `link`, `served`, `requests`, `events`: the control plane: messages,
 //!   what it asks, what it is asked, and the events on their way to it.
-//! - `inputs`, `turn`, `approvals`, `children`, `claude_code`: the agent's
-//!   run.
+//! - `harness`, `commands`, `inputs`, `turn`, `approvals`, `children`,
+//!   `claude_code`: the agent's run.
 //! - `local`, `pushes`: the local socket's methods.
 //! - `capsules`: when the sandbox is captured, and what a restored one says.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use nanode_proto::daemon::{
-    ControlToDaemon, DaemonCall, DaemonConfig, DaemonToControl, HarnessStatus, InputKind, PrOpen, Restore,
-    RestoreDone, Welcome,
+    ControlToDaemon, DaemonCall, DaemonConfig, DaemonToControl, PrOpen, Restore, RestoreDone, Welcome,
 };
 use nanode_proto::events::{DesktopState, EventData, NoticeLevel};
 use nanode_proto::{AbortReason, CancelReason, ErrorInfo, Secret, codes};
@@ -38,7 +37,7 @@ use uuid::Uuid;
 use crate::capsule;
 use crate::capsule::schedule::Schedule;
 use crate::forwarder::Target;
-use crate::harness::{Output, Running};
+use crate::harness::Output;
 use crate::items::Items;
 use crate::messages::HelloState;
 use crate::outbox::Outbox;
@@ -51,7 +50,9 @@ use crate::uplink::Uplink;
 use crate::users::Runner;
 use approvals::Approval;
 use capsules::{RestoreOutcome, WriteWaiter};
-use inputs::{Cmd, Held, Waiting};
+use commands::Commands;
+use harness::Harness;
+use inputs::Inputs;
 use link::StatusState;
 use pushes::PushApproval;
 use requests::{CapsuleCall, PendingRequest, Purpose, THREAD_START_UNKNOWN, take_expired};
@@ -61,7 +62,9 @@ mod approvals;
 mod capsules;
 mod children;
 mod claude_code;
+mod commands;
 mod events;
+mod harness;
 mod inputs;
 mod launch;
 mod link;
@@ -242,7 +245,6 @@ struct Core {
     forwarder: std::net::SocketAddr,
     /// Nanode's tools for Claude Code (`mcp.rs`).
     mcp: crate::mcp::Server,
-    pi_tx: mpsc::Sender<(u64, Output)>,
     local_tx: mpsc::UnboundedSender<socket::Incoming>,
     internal_tx: mpsc::UnboundedSender<Internal>,
 
@@ -262,47 +264,22 @@ struct Core {
     secrets: Secrets,
     secrets_asking: Asking,
     /// The harness was to start before the first `secrets.list` answer.
-    pi_waits_for_secrets: bool,
+    harness_waits_for_secrets: bool,
     outbox: Outbox,
     mark: InputMark,
     last_activity: chrono::DateTime<Utc>,
     last_status: Option<StatusState>,
     last_status_at: Instant,
 
-    harness: HarnessStatus,
-    /// The harness must not be started (a start-up error).
-    harness_blocked: bool,
+    harness: Harness,
+    commands: Commands,
+    inputs: Inputs,
     setup_started: bool,
     /// Pi's working directory, once set-up is done.
     cwd: Option<PathBuf>,
-    /// The harness: Pi, or Claude Code behind its translator.
-    pi: Option<Running>,
-    pi_generation: u64,
     /// What is Claude Code's alone (`core/claude_code.rs`).
     claude: claude_code::ClaudeState,
-    /// `get_state` was answered.
-    pi_ready: bool,
-    /// The model Pi runs on, and is started on. The thread's model
-    /// (`config.model`) can move away from it; Pi is then given that one
-    /// with `set_model` between runs (harness-pi.md, Changing model).
-    pi_model: Option<String>,
-    /// A model Pi refused: not asked for again.
-    model_failed: Option<String>,
-    restart_at: Option<Instant>,
-    crashes: VecDeque<Instant>,
-    cmd_queue: VecDeque<Cmd>,
-    in_flight: Option<(String, Cmd)>,
-    /// Commands written outside that order (a full outbox's abort).
-    direct: Vec<(String, Cmd)>,
-    next_cmd: u64,
-
-    waiting: BTreeMap<i64, Waiting>,
-    handed: Vec<Held>,
-    /// Inputs Pi answered `started` for, for the next `turn.started`.
-    pending_starts: Vec<(i64, InputKind)>,
-    /// Inputs at or below this are cancelled when they arrive.
-    abort_through: Option<(i64, CancelReason)>,
-    /// The reason of the abort sent to Pi for the current run.
+    /// Why the current run was aborted.
     run_abort: Option<AbortReason>,
     turn: Option<Turn>,
     /// The last turn the control plane closed (`welcome.closed_turn_id`).
@@ -377,7 +354,7 @@ impl Core {
                 },
                 Some((generation, output)) = inbox.harness.recv(), if read_harness => {
                     let only_text = output.only_adds_text();
-                    self.on_pi(generation, output);
+                    self.on_harness(generation, output);
                     self.check_outbox();
                     if only_text {
                         // Nothing below looks at streamed text, and text
@@ -415,7 +392,7 @@ impl Core {
                 self.setup_done = true;
                 match restored {
                     Some(outcome) => self.on_restored(*outcome),
-                    None => self.start_pi(),
+                    None => self.start_harness(),
                 }
                 self.maybe_write();
             }
@@ -497,8 +474,8 @@ impl Core {
 
     fn on_tick(&mut self) {
         let now = Instant::now();
-        if self.restart_at.is_some_and(|at| now >= at) {
-            self.start_pi();
+        if self.harness.restart_at.is_some_and(|at| now >= at) {
+            self.start_harness();
         }
         // Every ten minutes of an open turn, counted from the last write.
         if self.turn.is_some()

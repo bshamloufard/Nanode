@@ -5,13 +5,12 @@
 use std::path::PathBuf;
 
 use nanode_proto::codes;
-use nanode_proto::daemon::HarnessStatus;
 use nanode_proto::events::NoticeLevel;
 
 use super::Core;
-use super::inputs::Cmd;
+use super::commands::Cmd;
 use crate::gitsetup;
-use crate::harness::{self, Launch, Process, Running};
+use crate::harness::{self, Launch, Running};
 use crate::settings::Settings;
 use crate::users::Runner;
 
@@ -99,10 +98,10 @@ impl Core {
                 // Pi would otherwise resume the session on the model it
                 // last ran, which a refused change may have left it off.
                 "--provider".into(),
-                self.pi_provider(self.pi_model.as_deref().unwrap_or_default())
+                self.pi_provider(self.harness.model.as_deref().unwrap_or_default())
                     .into(),
                 "--model".into(),
-                self.pi_model.clone().unwrap_or_default(),
+                self.harness.model.clone().unwrap_or_default(),
                 "--no-approve".into(),
                 "--no-extensions".into(),
                 "-e".into(),
@@ -117,9 +116,9 @@ impl Core {
         }
     }
 
-    pub(super) fn start_pi(&mut self) {
-        self.restart_at = None;
-        if self.stopping || self.harness_blocked {
+    pub(super) fn start_harness(&mut self) {
+        self.harness.restart_at = None;
+        if self.stopping || self.harness.is_blocked() {
             return;
         }
         if !self.harness_installed() {
@@ -127,7 +126,7 @@ impl Core {
         }
         if !self.secrets_asking.settled {
             // Started when the first `secrets.list` is answered or fails.
-            self.pi_waits_for_secrets = true;
+            self.harness_waits_for_secrets = true;
             return;
         }
         if self.is_claude() {
@@ -141,19 +140,19 @@ impl Core {
             );
             self.notice(NoticeLevel::Error, codes::EXTENSION_ERROR, &message);
         }
-        // A harness restarted after it died goes on with the model it ran.
-        if self.pi_model.is_none() {
-            self.pi_model = self.config.as_ref().map(|c| c.model.clone());
-        }
-        self.pi_generation += 1;
-        match Process::spawn(
-            &self.runner,
-            &self.launch(),
-            self.pi_generation,
-            self.pi_tx.clone(),
-        ) {
+        self.choose_model();
+        let launch = self.launch();
+        match self.harness.spawn(&self.runner, &launch) {
             Ok(process) => self.spawned(Running::pi(process)),
             Err(e) => self.spawn_failed(&e),
+        }
+    }
+
+    /// The thread's model for the harness's first start. One started again
+    /// goes on with the model it ran.
+    pub(super) fn choose_model(&mut self) {
+        if self.harness.model.is_none() {
+            self.harness.model = self.config.as_ref().map(|c| c.model.clone());
         }
     }
 
@@ -165,15 +164,14 @@ impl Core {
         // Its pid is its group's: the socket's methods are its alone
         // (`socket.rs`). Set before its extension can connect.
         self.calls.set_main_pid(running.pgid());
-        self.pi = Some(running);
-        self.pi_ready = false;
-        self.cmd_queue.push_front(Cmd::GetState);
+        self.harness.running = Some(running);
+        self.harness.ready = false;
+        self.commands.queue_first(Cmd::GetState);
     }
 
     pub(super) fn spawn_failed(&mut self, e: &anyhow::Error) {
         self.claude.switching = None;
-        self.harness_blocked = true;
-        self.harness = HarnessStatus::Unavailable;
+        self.harness.block();
         let message = format!("the harness could not be started: {e:#}; inputs are held");
         tracing::error!(%message);
         self.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
@@ -199,8 +197,7 @@ impl Core {
         if program.exists() {
             return true;
         }
-        self.harness_blocked = true;
-        self.harness = HarnessStatus::Unavailable;
+        self.harness.block();
         let message = format!(
             "The harness is not installed: {} does not exist. Inputs are held.",
             program.display()
