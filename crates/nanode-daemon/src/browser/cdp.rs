@@ -247,18 +247,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "prints timings; run it by name, in release"]
     async fn timing_a_large_answer() {
+        const ROUNDS: usize = 15;
         let (cdp, mut reads, mut writes) = pair();
         let node = "{\"nodeId\":\"1\",\"role\":{\"type\":\"role\",\"value\":\"link\"},\"childIds\":[\"2\"]}";
         let nodes = vec![node; 8_000_000 / node.len()].join(",");
         tokio::spawn(async move {
-            loop {
+            for _ in 0..ROUNDS {
                 let id = read_message(&mut reads).await["id"].clone();
                 let answer = format!("{{\"id\":{id},\"result\":{{\"nodes\":[{nodes}]}}}}\0");
                 writes.write_all(answer.as_bytes()).await.expect("write");
             }
         });
         let mut took = Vec::new();
-        for _ in 0..15 {
+        for _ in 0..ROUNDS {
             let started = std::time::Instant::now();
             let tree = cdp.call(None, "Accessibility.getFullAXTree", json!({})).await;
             took.push(started.elapsed());
@@ -267,7 +268,7 @@ mod tests {
         took.sort_unstable();
         println!(
             "browser: an answer of 8 MB takes {:.0} ms",
-            took[7].as_secs_f64() * 1e3
+            took[ROUNDS / 2].as_secs_f64() * 1e3
         );
     }
 
