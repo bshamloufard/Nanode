@@ -398,7 +398,9 @@ The capsule is the thread's portable memory and the source of truth for a
 cold thread ([capsule.md](contracts/capsule.md); decision
 [0005](decisions/0005-content-addressed-capsule.md)).
 
-**What is saved.** The Pi session log (redacted), per repository a git
+**What is saved.** The Pi session log (redacted, and in segments, so that a
+turn uploads its end only; decision
+[0038](decisions/0038-session-log-in-segments.md)), per repository a git
 bundle with the commits since the base plus two work-in-progress commits
 (the index, and tracked files as on disk), untracked files under a cap,
 loose files outside any repository, the environment recipe (base image,

@@ -578,6 +578,69 @@ async fn a_restore_plan_signs_every_blob_and_names_the_fallback() {
     assert!(matches!(e, CapsuleError::NoCapsule), "{e:?}");
 }
 
+/// The manifest of `log`, a session log's segments with the open one last.
+fn segmented(thread_id: Uuid, log: &[&Blob]) -> Manifest {
+    let mut manifest = manifest_of(thread_id, 0, log);
+    let repos = std::mem::take(&mut manifest.repos);
+    let mut segments: Vec<_> = std::iter::once(manifest.harness.session.clone())
+        .chain(repos.into_iter().map(|repo| repo.bundle))
+        .collect();
+    manifest.harness.session = segments.pop().expect("an open segment");
+    manifest.harness.session_sealed = segments;
+    manifest.schema = manifest.harness.schema();
+    manifest
+}
+
+#[tokio::test]
+async fn the_sealed_segments_of_a_session_log_are_kept_checked_and_signed() {
+    let db = need_db!();
+    let fx = Fx::new(db, CapsuleLimits::default()).await;
+    let (one, two) = (blob("lines 1"), blob("lines 2"));
+    let ends = [blob("a"), blob("ab"), blob("abc")];
+    let commit = |m: Manifest| fx.caps.commit(fx.thread, CapsuleCommit { manifest: m });
+    let of = |end: &Blob| segmented(fx.thread.thread_id, &[&one, &two, end]);
+
+    // One that storage lacks is missed.
+    fx.upload(&[&one, &ends[0]]);
+    let e = commit(of(&ends[0])).await.unwrap_err();
+    assert!(
+        matches!(&e, CapsuleError::BlobMissing(s) if *s == two.sha),
+        "{e:?}"
+    );
+    // At schema 1 an older reader would take the end for the whole log, and at
+    // schema 2 with no segments, some were dropped.
+    fx.upload(&[&two]);
+    let mut old = of(&ends[0]);
+    old.schema = 1;
+    let mut dropped = of(&ends[0]);
+    dropped.harness.session_sealed.clear();
+    for disagrees in [old, dropped] {
+        let e = commit(disagrees).await.unwrap_err();
+        assert!(matches!(e, CapsuleError::ManifestInvalid(_)), "{e:?}");
+    }
+
+    // Three turns: only the ends of the log are left behind.
+    for end in &ends {
+        fx.upload(&[end]);
+        commit(of(end)).await.unwrap();
+    }
+    assert_eq!(fx.stamped().await, shas(&[&ends[0]]));
+    fx.backdate(&ends[0], 25).await;
+    assert_eq!(fx.caps.sweep_blobs().await.unwrap(), 1);
+
+    let plan = fx.caps.restore_plan(fx.thread, None).await.unwrap();
+    let signed = plan.restore.blobs.keys().map(|r| r.digest().as_str().to_owned());
+    assert_eq!(signed.collect::<BTreeSet<_>>(), shas(&[&one, &two, &ends[2]]));
+
+    // Verifying reads them back.
+    fx.mem.insert(&fx.key(&one), b"lines X".to_vec());
+    let bad = fx.caps.verify_latest(fx.thread).await.unwrap();
+    assert!(
+        matches!(&bad, VerifyOutcome::Bad { sha256, .. } if *sha256 == one.sha),
+        "{bad:?}"
+    );
+}
+
 #[tokio::test]
 async fn the_sweep_takes_only_blobs_unreferenced_for_a_day() {
     let db = need_db!();

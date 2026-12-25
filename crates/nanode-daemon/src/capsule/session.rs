@@ -1,8 +1,16 @@
-//! The harness's session log in a capsule: a zstd-compressed tar archive
-//! holding the one file.
+//! The harness's session log in a capsule (capsule.md, The session log): cut
+//! into segments, each a zstd-compressed tar archive holding that part of the
+//! file, so that a turn stores the end of the log and not all of it again.
+//!
+//! Every write redacts every segment with the values known now, so nothing
+//! has to remember what was redacted before: a segment is stored again when
+//! its redacted text is not what it was.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 use super::archive::ZSTD_LEVEL;
 use super::blob::{Digested, HashedFile};
@@ -11,38 +19,109 @@ use crate::redact::Redactor;
 /// The largest session log and notes file captured.
 pub(super) const MAX_SESSION_BYTES: u64 = 512 * 1024 * 1024;
 
-/// The session log as a capsule holds it.
-pub(super) struct PackedSession {
-    pub(super) archive: Digested,
-    /// The length of the log in it.
-    pub(super) len: usize,
+/// The most sealed segments: with the repositories' blobs, a capsule stays
+/// under the 2,048 blobs `capsule.begin` takes whatever segment length the
+/// control plane asks for. What is past them stays in the open segment.
+const MAX_SEALED: usize = 1024;
+
+/// A segment of the log that later lines do not change.
+pub(super) struct Sealed {
+    /// Names what its archive holds: the file's name and the redacted text.
+    pub(super) key: String,
+    pub(super) text: String,
+}
+
+/// The session log as a capsule holds it: redacted, in segments.
+pub(super) struct SessionLog {
+    pub(super) sealed: Vec<Sealed>,
+    /// The end of the log, which the next turn makes longer.
+    pub(super) open: String,
     /// It was cut to fit the cap.
     pub(super) cut: bool,
 }
 
-/// Packs `log` into `out`: to its last complete line, redacted, and at most
-/// `cap` bytes. Blocking, and long for a long thread.
-pub(super) fn pack_session(
-    name: &str,
-    log: &[u8],
-    cap: u64,
-    redactor: &Redactor,
-    out: &Path,
-) -> std::io::Result<PackedSession> {
-    let text = String::from_utf8_lossy(to_last_line(log));
-    let mut redacted = redactor.text(&text);
-    let cap = usize::try_from(cap).unwrap_or(usize::MAX);
-    let cut = redacted.len() > cap;
-    if cut {
-        // Redaction, or bytes that are not UTF-8, made it longer.
-        let end = to_last_line(&redacted.as_bytes()[..cap]).len();
-        redacted.truncate(end);
+impl SessionLog {
+    /// `log`, the file `name`, to its last complete line, redacted, and at
+    /// most `cap` bytes. Without a `segment` length all of it is the open
+    /// segment. Blocking, and long for a long thread.
+    pub(super) fn read(
+        name: &str,
+        log: &[u8],
+        cap: u64,
+        segment: Option<NonZeroUsize>,
+        redactor: &Redactor,
+    ) -> Self {
+        let mut left = usize::try_from(cap).unwrap_or(usize::MAX);
+        let (sealed, open) = segments(to_last_line(log), segment);
+        let mut read = Self {
+            sealed: Vec::with_capacity(sealed.len()),
+            open: String::new(),
+            cut: false,
+        };
+        for part in sealed {
+            let text = redactor.text(&String::from_utf8_lossy(part));
+            if text.len() > left {
+                read.end_with(text, left);
+                return read;
+            }
+            left -= text.len();
+            let key = Sha256::new()
+                .chain_update(name)
+                .chain_update([0])
+                .chain_update(&text);
+            read.sealed.push(Sealed {
+                key: hex::encode(key.finalize()),
+                text,
+            });
+        }
+        read.end_with(redactor.text(&String::from_utf8_lossy(open)), left);
+        read
     }
-    Ok(PackedSession {
-        archive: single_file_archive(name, redacted.as_bytes(), out)?,
-        len: redacted.len(),
-        cut,
-    })
+
+    /// Makes `text` the open segment, cut at a line to `left` bytes: redaction,
+    /// or bytes that are not UTF-8, may have made the log longer than its cap.
+    fn end_with(&mut self, mut text: String, left: usize) {
+        self.cut = text.len() > left;
+        if self.cut {
+            text.truncate(to_last_line(&text.as_bytes()[..left]).len());
+        }
+        self.open = text;
+    }
+
+    /// The length of the log in it.
+    pub(super) fn len(&self) -> usize {
+        self.sealed
+            .iter()
+            .map(|segment| segment.text.len())
+            .sum::<usize>()
+            + self.open.len()
+    }
+}
+
+/// `log`, whole lines, as its sealed segments and its open one. A segment is
+/// sealed at the first line end `len` bytes or more from its start, once there
+/// are lines after it. The cuts are made before redaction: a value replaced
+/// later then changes one segment and moves no cut.
+fn segments(log: &[u8], len: Option<NonZeroUsize>) -> (Vec<&[u8]>, &[u8]) {
+    let mut sealed = Vec::new();
+    let mut open = log;
+    while let Some(len) = len
+        && sealed.len() < MAX_SEALED
+        && open.len() > len.get()
+    {
+        let last = len.get() - 1;
+        let end = open[last..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|i| last + i + 1);
+        let Some(end) = end.filter(|&end| end < open.len()) else {
+            break;
+        };
+        let (segment, rest) = open.split_at(end);
+        sealed.push(segment);
+        open = rest;
+    }
+    (sealed, open)
 }
 
 /// `bytes` cut after its last newline.
@@ -54,7 +133,7 @@ fn to_last_line(bytes: &[u8]) -> &[u8] {
 }
 
 /// Writes a zstd-compressed tar archive holding one file to `out`.
-fn single_file_archive(name: &str, data: &[u8], out: &Path) -> std::io::Result<Digested> {
+pub(super) fn single_file_archive(name: &str, data: &[u8], out: &Path) -> std::io::Result<Digested> {
     let encoder = zstd::stream::Encoder::new(HashedFile::create(out)?, ZSTD_LEVEL)?;
     let mut builder = tar::Builder::new(encoder);
     let mut header = tar::Header::new_gnu();
@@ -68,9 +147,32 @@ fn single_file_archive(name: &str, data: &[u8], out: &Path) -> std::io::Result<D
     Ok(file.finish())
 }
 
-/// The session file in a session blob: its name and bytes. The blob is
-/// root's own download; nothing of it is written anywhere by root. Blocking.
-pub fn session_from(path: &Path) -> Result<(String, Vec<u8>), String> {
+/// The session file whose segments are in `blobs`, in order: its name and
+/// bytes. Blocking.
+pub fn joined_session(blobs: &[PathBuf]) -> Result<(String, Vec<u8>), String> {
+    let mut joined: Option<(String, Vec<u8>)> = None;
+    for blob in blobs {
+        let (name, bytes) = session_from(blob)?;
+        match &mut joined {
+            None => joined = Some((name, bytes)),
+            Some((first, log)) => {
+                if *first != name {
+                    return Err("the session's segments are of different files".to_owned());
+                }
+                if (log.len() + bytes.len()) as u64 > MAX_SESSION_BYTES {
+                    return Err("the session is too large".to_owned());
+                }
+                log.extend_from_slice(&bytes);
+            }
+        }
+    }
+    joined.ok_or_else(|| "the capsule names no session blob".to_owned())
+}
+
+/// The session file, or a segment of it, in a session blob: its name and
+/// bytes. The blob is root's own download; nothing of it is written anywhere
+/// by root. Blocking.
+pub(super) fn session_from(path: &Path) -> Result<(String, Vec<u8>), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("opening the session blob: {e}"))?;
     let decoder = zstd::stream::Decoder::new(file).map_err(|e| format!("the session blob: {e}"))?;
     let mut archive = tar::Archive::new(decoder);
@@ -121,6 +223,72 @@ pub fn rewrite_cwd(log: &[u8], cwd: &Path) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cut(log: &str, len: usize) -> Vec<&str> {
+        let (mut parts, open) = segments(log.as_bytes(), NonZeroUsize::new(len));
+        parts.push(open);
+        let parts: Vec<&str> = parts
+            .into_iter()
+            .map(|p| std::str::from_utf8(p).expect("utf-8"))
+            .collect();
+        assert_eq!(parts.concat(), log);
+        parts
+    }
+
+    #[test]
+    fn a_segment_ends_at_a_line_end_and_only_when_lines_follow() {
+        assert_eq!(cut("", 4), [""]);
+        assert_eq!(cut("abc\n", 4), ["abc\n"]);
+        assert_eq!(cut("abc\nd\n", 4), ["abc\n", "d\n"]);
+        assert_eq!(cut("abcdefgh\n", 4), ["abcdefgh\n"], "one long line");
+        assert_eq!(cut("abcdefgh\ni\n", 4), ["abcdefgh\n", "i\n"]);
+        assert_eq!(cut("a\nb\nc\nd\ne\n", 4), ["a\nb\n", "c\nd\n", "e\n"]);
+        assert_eq!(cut("a\nb\nc\n", 100), ["a\nb\nc\n"]);
+        let (sealed, open) = segments(b"a\nb\nc\n", None);
+        assert_eq!(
+            (sealed.len(), open),
+            (0, &b"a\nb\nc\n"[..]),
+            "no length, no segments"
+        );
+    }
+
+    #[test]
+    fn there_are_never_more_segments_than_a_capsule_can_name() {
+        let log = "a\n".repeat(MAX_SEALED + 10);
+        let parts = cut(&log, 1);
+        assert_eq!(parts.len(), MAX_SEALED + 1);
+        assert_eq!(parts[MAX_SEALED].len(), 20);
+    }
+
+    #[test]
+    fn lines_added_later_leave_the_sealed_segments_as_they_were() {
+        let log: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        for shorter in (0..log.len()).step_by(7) {
+            let before = &log[..to_last_line(&log.as_bytes()[..shorter]).len()];
+            let before = cut(before, 40);
+            let after = cut(&log, 40);
+            assert_eq!(before[..before.len() - 1], after[..before.len() - 1]);
+        }
+    }
+
+    #[test]
+    fn a_log_that_redaction_makes_too_long_is_cut_in_whichever_segment_passes_the_cap() {
+        let redactor = Redactor::default();
+        redactor.add_secrets([("A_LONG_NAME", "12345678")]);
+        let log = "12345678\n".repeat(6);
+        let line = "[redacted:A_LONG_NAME]\n";
+        let read = |cap: usize| {
+            let read = SessionLog::read("s", log.as_bytes(), cap as u64, NonZeroUsize::new(18), &redactor);
+            (read.sealed.len(), read.open.clone(), read.cut, read.len())
+        };
+        let all = line.len() * 6;
+        assert_eq!(read(all), (2, line.repeat(2), false, all));
+        assert_eq!(read(all - 1), (2, line.to_owned(), true, line.len() * 5));
+        assert_eq!(
+            read(line.len() * 3 + 1),
+            (1, line.to_owned(), true, line.len() * 3)
+        );
+    }
 
     #[test]
     fn the_header_cwd_is_rewritten_and_the_rest_kept() {

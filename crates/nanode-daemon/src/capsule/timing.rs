@@ -9,12 +9,14 @@
 //! elsewhere is stood in for by a fixed wait, so that runs compare: the
 //! remote's first answer, the object store's, and the package listings.
 
+use std::num::NonZeroUsize;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use nanode_proto::capsule::DEFAULT_SESSION_SEGMENT_BYTES;
+
 use super::agentop::{Input, Op, Output};
-use super::session::pack_session;
 use super::tests::{Cloud, World};
 use super::{Last, capture};
 
@@ -244,9 +246,9 @@ impl Lines {
 }
 
 /// A turn's cost by the length of the log: the read; the scan for secrets
-/// and a hash of the result; the packing, which is a scan and then the
-/// compression; and a whole write of a workspace with nothing else in it,
-/// with what it uploads.
+/// with a hash of the result, which every write does to all of it; and a whole
+/// write of a workspace with nothing else in it, with what it uploads. Each is
+/// timed with the log in one blob and in segments.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "prints timings; run it by name, in release"]
 async fn a_turn_by_the_length_of_the_session() {
@@ -266,72 +268,69 @@ async fn a_turn_by_the_length_of_the_session() {
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()));
     world.ctx.redactor.add_secrets(named);
+
+    println!("session   stored in   read ms   scan ms   write ms   uploaded KiB (median, most)");
+    let segment = usize::try_from(DEFAULT_SESSION_SEGMENT_BYTES).expect("a length");
+    for size in std::iter::once(0).chain(SESSION_SIZES) {
+        for (stored_in, segment) in [("one blob", None), ("segments", NonZeroUsize::new(segment))] {
+            world.ctx.session_segment = segment;
+            let [read, scan, write, uploaded, most] = turns(&world, size).await;
+            println!(
+                "{:>3} MiB   {stored_in}   {read:>7.1}   {scan:>7.1}   {write:>8.1}   {uploaded:>12.0} {most:>7.0}",
+                size / MIB,
+            );
+        }
+    }
+}
+
+/// [`ROUNDS`] turns of a session that is `size` long: the medians of the read,
+/// the scan and the write in milliseconds and of the upload in KiB, and the
+/// largest upload.
+async fn turns(world: &World, size: usize) -> [f64; 5] {
     let thread = world.ctx.thread_id;
     let file = world.ctx.sessions_dir.join(format!("2026-01-01_{thread}.jsonl"));
+    let cloud = Cloud::start().await;
+    cloud.store.lock().expect("lock").wait = STORE_WAIT;
+    let mut lines = Lines::new();
+    let mut log = format!("{{\"type\":\"session\",\"version\":3,\"id\":\"{thread}\",\"cwd\":\"/w\"}}\n");
+    lines.grow(&mut log, size);
+    std::fs::write(&file, &log).expect("session");
+    let (written, mut last) = world.write(Last::default(), &cloud).await;
+    written.expect("the first capsule");
 
-    println!("session   ratio   read ms   scan ms   pack ms   write ms   uploaded KiB");
-    for size in std::iter::once(0).chain(SESSION_SIZES) {
-        let cloud = Cloud::start().await;
-        cloud.store.lock().expect("lock").wait = STORE_WAIT;
-        let mut lines = Lines::new();
-        let mut log = format!("{{\"type\":\"session\",\"version\":3,\"id\":\"{thread}\",\"cwd\":\"/w\"}}\n");
-        lines.grow(&mut log, size);
+    let (mut reads, mut scans, mut writes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut uploads = Vec::new();
+    for round in 0..ROUNDS {
+        let longer = if size == 0 { 0 } else { log.len() + TURN };
+        lines.grow(&mut log, longer);
+        log.push_str(&format!("{{\"round\":{round}}}\n"));
         std::fs::write(&file, &log).expect("session");
-        let (written, mut last) = world.write(Last::default(), &cloud).await;
-        written.expect("the first capsule");
 
-        let (mut reads, mut scans) = (Vec::new(), Vec::new());
-        let (mut packs, mut writes) = (Vec::new(), Vec::new());
-        let mut uploaded = Vec::new();
-        let mut ratio = 0.0;
-        for round in 0..ROUNDS {
-            let longer = if size == 0 { 0 } else { log.len() + TURN };
-            lines.grow(&mut log, longer);
-            log.push_str(&format!("{{\"round\":{round}}}\n"));
-            std::fs::write(&file, &log).expect("session");
+        let started = Instant::now();
+        let find = Op::ReadSession {
+            dir: world.ctx.sessions_dir.clone(),
+            id: thread.to_string(),
+            max_bytes: u64::MAX - 1,
+        };
+        let all = Output::Bytes(u64::MAX - 1);
+        let read = world.ctx.git.op(find, Input::None, all).await;
+        let read = read.expect("read").bytes;
+        reads.push(started.elapsed());
 
-            let started = Instant::now();
-            let find = Op::ReadSession {
-                dir: world.ctx.sessions_dir.clone(),
-                id: thread.to_string(),
-                max_bytes: u64::MAX - 1,
-            };
-            let read = world
-                .ctx
-                .git
-                .op(find, Input::None, Output::Bytes(u64::MAX - 1))
-                .await;
-            let read = read.expect("read").bytes;
-            reads.push(started.elapsed());
+        let started = Instant::now();
+        let text = world.ctx.redactor.text(&String::from_utf8_lossy(&read));
+        std::hint::black_box(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()));
+        scans.push(started.elapsed());
 
-            let started = Instant::now();
-            let text = world.ctx.redactor.text(&String::from_utf8_lossy(&read));
-            std::hint::black_box(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()));
-            scans.push(started.elapsed());
-
-            let out = world.root.join("packed");
-            let started = Instant::now();
-            let packed = pack_session("s.jsonl", &read, u64::MAX, &world.ctx.redactor, &out).expect("packed");
-            packs.push(started.elapsed());
-            ratio = read.len() as f64 / packed.archive.bytes as f64;
-
-            let stored = cloud.stored_bytes();
-            let started = Instant::now();
-            let (written, now) = world.write(last, &cloud).await;
-            writes.push(started.elapsed());
-            written.expect("a capsule");
-            uploaded.push(cloud.stored_bytes() - stored);
-            last = now;
-        }
-        uploaded.sort_unstable();
-        println!(
-            "{:>4} MiB  {ratio:>5.1}  {:>8.1}  {:>8.1}  {:>8.1}  {:>9.1}  {:>13}",
-            size / MIB,
-            median(reads),
-            median(scans),
-            median(packs),
-            median(writes),
-            uploaded[ROUNDS / 2] / 1024,
-        );
+        let stored = cloud.stored_bytes();
+        let started = Instant::now();
+        let (written, now) = world.write(last, &cloud).await;
+        writes.push(started.elapsed());
+        written.expect("a capsule");
+        uploads.push((cloud.stored_bytes() - stored) as f64 / 1024.0);
+        last = now;
     }
+    uploads.sort_unstable_by(f64::total_cmp);
+    let (uploaded, most) = (uploads[ROUNDS / 2], uploads[ROUNDS - 1]);
+    [median(reads), median(scans), median(writes), uploaded, most]
 }

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nanode_proto::capsule::{DEFAULT_BLOB_CAP_BYTES, DEFAULT_TOTAL_CAP_BYTES};
+use nanode_proto::capsule::{DEFAULT_BLOB_CAP_BYTES, DEFAULT_SESSION_SEGMENT_BYTES, DEFAULT_TOTAL_CAP_BYTES};
 use nanode_proto::daemon::{
     BlobSize, CapsuleBegin, CapsuleBeginResult, CapsuleCommit, CapsuleCommitResult, MissingBlob, Restore,
 };
@@ -46,6 +46,8 @@ pub struct CapsuleLimits {
     pub blob_max_bytes: u64,
     /// The largest capsule, all blobs together (2 GiB).
     pub capsule_max_bytes: u64,
+    /// How long the daemon makes each segment of a session log (4 MiB).
+    pub session_segment_bytes: u64,
     /// The most blobs one `capsule.begin` may name (2,048).
     pub begin_max_blobs: usize,
     /// How long an upload URL from `begin` is good for (15 minutes).
@@ -63,6 +65,7 @@ impl Default for CapsuleLimits {
         Self {
             blob_max_bytes: DEFAULT_BLOB_CAP_BYTES,
             capsule_max_bytes: DEFAULT_TOTAL_CAP_BYTES,
+            session_segment_bytes: DEFAULT_SESSION_SEGMENT_BYTES,
             begin_max_blobs: 2048,
             put_url_ttl: Duration::from_secs(15 * 60),
             get_url_ttl: Duration::from_secs(30 * 60),

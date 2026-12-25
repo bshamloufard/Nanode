@@ -464,7 +464,9 @@ seconds to 10 seconds, with jitter, forever.
   default given: `untracked_file_cap` (5 MiB), `untracked_total_cap`
   (50 MiB), `capsule_blob_cap` (512 MiB), `capsule_total_cap` (2 GiB). The
   control plane sends the caps it enforces; a reader ignores fields it does
-  not know.
+  not know. `capsule_session_segment` (4 MiB) has no default: with it the
+  daemon stores the session log in segments of that length, and without it,
+  or with 0, in one blob (capsule.md, The session log).
 - `restore` is offered in every `welcome` until the control plane has
   recorded `restore.done` for it, whatever `hello.start` says. A daemon
   that is already running that restore ignores the repeat; one that has

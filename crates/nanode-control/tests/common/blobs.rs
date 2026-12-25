@@ -6,7 +6,7 @@ use std::sync::Arc;
 use nanode_control::capsule::{CapsuleError, CapsuleThread, Capsules};
 use nanode_control::objects::blob_key;
 use nanode_control::objects::memory::MemoryStore;
-use nanode_proto::capsule::{MANIFEST_SCHEMA, Manifest, Sha256Hex};
+use nanode_proto::capsule::{Manifest, Sha256Hex};
 use nanode_proto::daemon::{BlobSize, CapsuleBegin, CapsuleCommit};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -56,7 +56,7 @@ pub fn manifest_of(thread_id: Uuid, last_input_seq: i64, blobs: &[&Blob]) -> Man
         .map(|s| blobs.iter().find(|b| b.sha == *s).map(|b| b.size()).unwrap_or(0))
         .sum();
     serde_json::from_value(json!({
-        "schema": MANIFEST_SCHEMA,
+        "schema": 1,
         "thread_id": thread_id,
         "created_at": "2026-12-03T01:02:03.123Z",
         "at_seq": 5,
