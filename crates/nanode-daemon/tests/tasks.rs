@@ -10,7 +10,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Cp, NextWelcome, ROOT_AGENT, Reply, Sandbox, Setup, local_call, pi_or_skip, unique};
+use common::{
+    Cp, NextWelcome, ROOT_AGENT, Sandbox, Setup, flatten, last_text, local_call, messages, pi_or_skip, say,
+    tool, unique,
+};
 use nanode_proto::daemon::{ControlCall, DaemonEvent, TaskRead, TaskStop};
 use nanode_proto::{MessageMode, TaskState};
 use nix::sys::signal::{Signal, kill};
@@ -23,56 +26,13 @@ const NOTICE: &str = "[Nanode notice: automated, not a message from the user]";
 /// The daemon's log line when a run starts to wait for its tasks.
 const HOLDING: &str = "a run waits for its background tasks";
 
-fn tool(name: &str, input: Value) -> Reply {
-    Reply::Tool {
-        name: name.to_owned(),
-        input,
-    }
-}
-
-fn say(text: &str) -> Reply {
-    Reply::Text(vec![text.to_owned()], Duration::from_millis(5))
-}
-
-/// The text of a model request's last message, whatever its kind (a tool
-/// result's text included).
-fn last_text(body: &Value) -> String {
-    let Some(last) = body["messages"].as_array().and_then(|m| m.last()) else {
-        return String::new();
-    };
-    flatten(&last["content"])
-}
-
-fn flatten(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .map(|p| match p["type"].as_str() {
-                Some("text") => p["text"].as_str().unwrap_or_default().to_owned(),
-                Some("tool_result") => flatten(&p["content"]),
-                _ => String::new(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
-}
-
 /// Every model request's whole text, in order.
 fn request_texts(cp: &Cp) -> Vec<String> {
     cp.model_requests()
         .iter()
         .map(|r| {
-            r.body["messages"]
-                .as_array()
-                .map(|m| {
-                    m.iter()
-                        .map(|m| flatten(&m["content"]))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_default()
+            let texts: Vec<String> = messages(&r.body).iter().map(|m| flatten(&m["content"])).collect();
+            texts.join("\n")
         })
         .collect()
 }
@@ -83,10 +43,6 @@ async fn wait_requests(cp: &Cp, n: usize) -> Vec<common::ModelRequest> {
         (r.len() >= n).then_some(r)
     })
     .await
-}
-
-async fn completed(cp: &Cp, turn: uuid::Uuid) -> DaemonEvent {
-    cp.wait_event("turn.completed", |e| e.turn_id == Some(turn)).await
 }
 
 /// Waits until the daemon's log has `needle` `n` times.
@@ -125,11 +81,7 @@ async fn a_turn_waits_for_its_task_and_the_model_is_told_how_it_ended() {
         say("The tests passed."),
     ]);
     s.cp.input(1, MessageMode::Queue, "run the tests");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     let started = s.cp.wait_event("task.started", |_| true).await;
     assert_eq!(started.turn_id, Some(turn));
     assert_eq!(started.data["title"], "Tests");
@@ -156,7 +108,7 @@ async fn a_turn_waits_for_its_task_and_the_model_is_told_how_it_ended() {
     assert_eq!(ended.data["status"], "exited");
     assert_eq!(ended.data["exit_code"], 0);
     assert_eq!(ended.turn_id, Some(turn));
-    let done = completed(&s.cp, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed");
     let events = unique(s.cp.events());
     let at_end = position(&events, |e| e.event_type == "task.ended").expect("ended");
@@ -212,12 +164,8 @@ async fn a_task_that_ends_while_the_agent_works_is_told_with_the_next_tool_resul
         say("Both done."),
     ]);
     s.cp.input(1, MessageMode::Queue, "work");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
-    let done = completed(&s.cp, turn).await;
+    let turn = s.cp.first_turn().await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed");
     let requests = s.cp.model_requests();
     assert_eq!(requests.len(), 3, "no extra request for the notice");
@@ -251,13 +199,9 @@ async fn a_task_that_ends_between_turns_is_told_at_the_next_start_with_what_stil
         say("Servers started."),
     ]);
     s.cp.input(1, MessageMode::Queue, "start the servers");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     // `notify: false` holds no run: the turn completes while both run.
-    let done = completed(&s.cp, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed");
     let started: Vec<DaemonEvent> = unique(s.cp.events())
         .into_iter()
@@ -287,7 +231,7 @@ async fn a_task_that_ends_between_turns_is_told_at_the_next_start_with_what_stil
             .await
             .turn_id
             .expect("turn");
-    let done = completed(&s.cp, turn2).await;
+    let done = s.cp.completed(turn2).await;
     assert_eq!(done.data["status"], "completed");
     let requests = s.cp.model_requests();
     assert_eq!(requests.len(), before + 1);
@@ -334,11 +278,7 @@ async fn an_abort_during_the_wait_ends_the_turn_and_leaves_the_task_running() {
         say("Waiting for it."),
     ]);
     s.cp.input(1, MessageMode::Queue, "start it");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     let task_id = s.cp.wait_event("task.started", |_| true).await.data["task_id"]
         .as_str()
         .expect("id")
@@ -354,7 +294,7 @@ async fn an_abort_during_the_wait_ends_the_turn_and_leaves_the_task_running() {
     );
     let asked = Instant::now();
     s.cp.abort(1);
-    let done = completed(&s.cp, turn).await;
+    let done = s.cp.completed(turn).await;
     assert!(
         asked.elapsed() < Duration::from_secs(10),
         "promptly: {:?}",
@@ -367,13 +307,9 @@ async fn an_abort_during_the_wait_ends_the_turn_and_leaves_the_task_running() {
     // ended what it held.
     s.cp.push_replies([say("Hello again.")]);
     s.cp.input(2, MessageMode::Queue, "something else");
-    let next =
-        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
-            .await
-            .turn_id
-            .expect("turn");
+    let next = s.cp.turn_of(2).await;
     let asked = Instant::now();
-    let done = completed(&s.cp, next).await;
+    let done = s.cp.completed(next).await;
     assert_eq!(done.data["status"], "completed");
     assert!(
         asked.elapsed() < Duration::from_secs(20),
@@ -416,11 +352,7 @@ async fn a_message_during_the_wait_runs_in_the_same_turn() {
         say("It was stopped."),
     ]);
     s.cp.input(1, MessageMode::Queue, "start it");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     let task_id = s.cp.wait_event("task.started", |_| true).await.data["task_id"]
         .as_str()
         .expect("id")
@@ -444,7 +376,7 @@ async fn a_message_during_the_wait_runs_in_the_same_turn() {
         .await;
     assert!(res.ok, "{res:?}");
     assert_eq!(res.result.as_ref().expect("result")["task"]["state"], "stopped");
-    let done = completed(&s.cp, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed");
     let requests = s.cp.model_requests();
     assert_eq!(requests.len(), 4);
@@ -477,16 +409,12 @@ async fn the_control_plane_lists_reads_and_stops_tasks() {
         say("Started the counter."),
     ]);
     s.cp.input(1, MessageMode::Queue, "start the counter");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     let started = s.cp.wait_event("task.started", |_| true).await;
     assert_eq!(started.turn_id, Some(turn));
     assert_eq!(started.data["title"], "Counter");
     let task_id = started.data["task_id"].as_str().expect("id").to_owned();
-    completed(&s.cp, turn).await;
+    s.cp.completed(turn).await;
     let answer = last_text(&s.cp.model_requests()[1].body);
     assert!(answer.contains(&format!("tasks/{task_id}.log")), "{answer}");
     let status =
@@ -585,14 +513,10 @@ async fn a_task_the_agent_stops_gives_no_notice() {
         say("Started it."),
     ]);
     s.cp.input(1, MessageMode::Queue, "start it");
-    let turn0 =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn0 = s.cp.first_turn().await;
     let started = s.cp.wait_event("task.started", |_| true).await;
     let task_id = started.data["task_id"].as_str().expect("id").to_owned();
-    completed(&s.cp, turn0).await;
+    s.cp.completed(turn0).await;
     s.cp.push_replies([tool("task_stop", json!({"task_id": task_id})), say("Stopped it.")]);
     s.cp.input(2, MessageMode::Queue, "stop it");
     let turn =
@@ -600,7 +524,7 @@ async fn a_task_the_agent_stops_gives_no_notice() {
             .await
             .turn_id
             .expect("turn");
-    let done = completed(&s.cp, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed");
     let ended = s.cp.wait("its end", |cp| task_ended(cp, &task_id)).await;
     assert_eq!(ended.data["stopped_by"], "agent");
@@ -629,7 +553,7 @@ async fn a_task_the_agent_stops_gives_no_notice() {
         .await
         .turn_id
         .expect("turn");
-    completed(&s.cp, turn2).await;
+    s.cp.completed(turn2).await;
     let requests = s.cp.model_requests();
     assert_eq!(requests.len(), 5);
     let last = last_text(&requests[4].body);
@@ -668,7 +592,7 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
     let started = s.cp.wait_event("task.started", |_| true).await;
     let task_id = started.data["task_id"].as_str().expect("id").to_owned();
     let turn = started.turn_id.expect("in the turn");
-    completed(&s.cp, turn).await;
+    s.cp.completed(turn).await;
     let sleep =
         s.cp.wait("the task's sleep", |_| running("sleep 4171021").first().copied())
             .await;
@@ -757,7 +681,7 @@ async fn a_task_ended_by_a_shutdown_is_reported_before_the_connection_closes() {
     s.cp.input(1, MessageMode::Queue, "start it");
     let started = s.cp.wait_event("task.started", |_| true).await;
     let task_id = started.data["task_id"].as_str().expect("id").to_owned();
-    completed(&s.cp, started.turn_id.expect("in the turn")).await;
+    s.cp.completed(started.turn_id.expect("in the turn")).await;
 
     s.cp.request(ControlCall::Shutdown(nanode_proto::daemon::Shutdown {
         reason: "test".to_owned(),
@@ -839,11 +763,7 @@ async fn a_closed_turns_task_events_come_again_without_the_turn() {
     // Nothing of the turn is taken before the control plane closes it.
     s.cp.set_auto_ack(false);
     s.cp.input(1, MessageMode::Queue, "start it");
-    let open =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let open = s.cp.first_turn().await;
     let started = s.cp.wait_event("task.started", |_| true).await;
     assert_eq!(started.turn_id, Some(open));
     let task_id = started.data["task_id"].as_str().expect("id").to_owned();
@@ -926,12 +846,8 @@ async fn a_task_from_a_machine_that_is_gone_is_reported_lost_and_told() {
         say("It is gone; I will start it again if needed."),
     ]);
     s.cp.input(1, MessageMode::Queue, "how is the server?");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
-    completed(&s.cp, turn).await;
+    let turn = s.cp.first_turn().await;
+    s.cp.completed(turn).await;
     let texts = request_texts(&s.cp);
     assert!(
         texts[0].contains(NOTICE)

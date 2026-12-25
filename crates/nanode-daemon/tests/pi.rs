@@ -26,10 +26,6 @@ fn types_of_turn(cp: &Cp, turn: &str) -> Vec<String> {
         .collect()
 }
 
-async fn completed(cp: &Cp, turn: uuid::Uuid) -> nanode_proto::daemon::DaemonEvent {
-    cp.wait_event("turn.completed", |e| e.turn_id == Some(turn)).await
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_streams_a_text_item_and_completes_with_harness_usage() {
     let pi = pi_or_skip!("a_prompt_streams_a_text_item_and_completes_with_harness_usage");
@@ -44,7 +40,7 @@ async fn a_prompt_streams_a_text_item_and_completes_with_harness_usage() {
     assert_eq!(started.data["input_seqs"], json!([1]));
     assert_eq!(started.data["trigger"], "user");
     let turn = started.turn_id.expect("turn id");
-    let done = completed(&s.cp, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed");
     let usage = &done.data["harness_usage"];
     assert_eq!(usage["model_calls"], 1);
@@ -92,12 +88,8 @@ async fn a_bash_call_becomes_a_tool_item_with_suffix_deltas_and_an_exit_code() {
         MessageMode::Queue,
         "BASH:for i in 1 2 3; do echo line$i; sleep 0.4; done",
     );
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
-    let done = completed(&s.cp, turn).await;
+    let turn = s.cp.first_turn().await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed");
     assert_eq!(done.data["harness_usage"]["model_calls"], 2);
 
@@ -139,17 +131,13 @@ async fn queue_and_steer_join_the_running_turn_and_an_input_after_idle_starts_a_
     let pi = pi_or_skip!("queue_and_steer_join_the_running_turn_and_an_input_after_idle_starts_a_new_one");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 2; echo slept");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     s.cp.wait_event("item.started", |e| item(e)["kind"] == "tool_call")
         .await;
     s.cp.input(2, MessageMode::Queue, "queued words");
     s.cp.input(3, MessageMode::Steer, "steered words");
 
-    let done = completed(&s.cp, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed");
     for seq in [2, 3] {
         let consumed =
@@ -175,7 +163,7 @@ async fn queue_and_steer_join_the_running_turn_and_an_input_after_idle_starts_a_
     let second = s.cp.wait_nth("turn.started", 1).await;
     assert_eq!(second.data["input_seqs"], json!([4]));
     assert_ne!(second.turn_id, Some(turn));
-    completed(&s.cp, second.turn_id.expect("turn")).await;
+    s.cp.completed(second.turn_id.expect("turn")).await;
     s.cp.wait_status(|st| st.last_input_seq == 4).await;
 }
 
@@ -187,7 +175,7 @@ async fn a_text_starting_with_a_slash_reaches_the_model_and_is_not_a_command() {
     s.cp.input(1, MessageMode::Queue, "/model something");
     let started = s.cp.wait_event("turn.started", |_| true).await;
     assert_eq!(started.data["input_seqs"], json!([1]));
-    completed(&s.cp, started.turn_id.expect("turn")).await;
+    s.cp.completed(started.turn_id.expect("turn")).await;
     let text = common::last_user_text(&s.cp.model_requests()[0].body);
     assert_eq!(text.trim_start(), "/model something");
 }
@@ -197,11 +185,7 @@ async fn abort_cancels_queued_inputs_ends_the_turn_aborted_and_cancels_late_inpu
     let pi = pi_or_skip!("abort_cancels_queued_inputs_ends_the_turn_aborted_and_cancels_late_inputs");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     s.cp.wait_event("item.started", |e| item(e)["kind"] == "tool_call")
         .await;
     s.cp.input(2, MessageMode::Queue, "queued then aborted");
@@ -214,7 +198,7 @@ async fn abort_cancels_queued_inputs_ends_the_turn_aborted_and_cancels_late_inpu
             .await;
     assert_eq!(cancelled.data["reason"], "user");
     assert_eq!(cancelled.turn_id, None);
-    let done = completed(&s.cp, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "aborted");
     assert_eq!(done.data["aborted_by"], "user");
     let tool =
@@ -232,7 +216,7 @@ async fn abort_cancels_queued_inputs_ends_the_turn_aborted_and_cancels_late_inpu
     s.cp.input(4, MessageMode::Queue, "after the abort");
     let next = s.cp.wait_nth("turn.started", 1).await;
     assert_eq!(next.data["input_seqs"], json!([4]));
-    completed(&s.cp, next.turn_id.expect("turn")).await;
+    s.cp.completed(next.turn_id.expect("turn")).await;
     s.cp.wait_status(|st| st.last_input_seq == 4).await;
 }
 
@@ -247,21 +231,17 @@ async fn an_input_sent_with_an_abort_runs_in_a_turn_of_its_own() {
     let pi = pi_or_skip!("an_input_sent_with_an_abort_runs_in_a_turn_of_its_own");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
-    let first =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let first = s.cp.first_turn().await;
     s.cp.wait_event("item.started", |e| item(e)["tool"] == "bash")
         .await;
     s.cp.abort(1);
     s.cp.input(2, MessageMode::Queue, "say hello");
-    let done = completed(&s.cp, first).await;
+    let done = s.cp.completed(first).await;
     assert_eq!(done.data["status"], "aborted");
     let next =
         s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
             .await;
-    let done = completed(&s.cp, next.turn_id.expect("turn")).await;
+    let done = s.cp.completed(next.turn_id.expect("turn")).await;
     assert_eq!(done.data["status"], "completed");
     let message =
         s.cp.wait_event("item.completed", |e| {
@@ -282,11 +262,7 @@ async fn an_approval_is_asked_for_and_its_decision_reaches_the_tool() {
     let pi = pi_or_skip!("an_approval_is_asked_for_and_its_decision_reaches_the_tool");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "APPROVE:Deploy the thing");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     let req = s.cp.wait_request("approval.request", 0).await;
     let DaemonCall::ApprovalRequest(params) = &req.call else {
         panic!("not an approval request")
@@ -301,7 +277,7 @@ async fn an_approval_is_asked_for_and_its_decision_reaches_the_tool() {
     s.cp.wait_status(|st| st.turn_id == Some(turn)).await;
 
     s.cp.resolve(s.cp.approval_id(&req), ApprovalDecision::Approved);
-    let done = completed(&s.cp, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed");
     let tool =
         s.cp.wait_event("item.completed", |e| item(e)["tool"] == "request_approval")
@@ -314,11 +290,7 @@ async fn an_open_approval_does_not_keep_an_aborted_run_alive() {
     let pi = pi_or_skip!("an_open_approval_does_not_keep_an_aborted_run_alive");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "APPROVE:Spend money");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     let req = s.cp.wait_request("approval.request", 0).await;
     s.cp.abort(1);
     // Pi does not cancel its own dialog on abort: the daemon answers it,
@@ -328,7 +300,7 @@ async fn an_open_approval_does_not_keep_an_aborted_run_alive() {
         panic!("not a cancel")
     };
     assert_eq!(c.approval_id, s.cp.approval_id(&req));
-    let done = completed(&s.cp, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "aborted");
     assert_eq!(done.data["aborted_by"], "user");
 }
@@ -339,12 +311,8 @@ async fn after_a_reconnect_unacknowledged_events_come_again_with_the_same_n() {
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.set_auto_ack(false);
     s.cp.input(1, MessageMode::Queue, "say hello");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
-    completed(&s.cp, turn).await;
+    let turn = s.cp.first_turn().await;
+    s.cp.completed(turn).await;
     let first: Vec<_> = s.cp.events_on(1);
     let k = first.iter().map(|e| e.n).min().expect("events") + 1;
     s.cp.set_next_welcome(NextWelcome {
@@ -378,11 +346,7 @@ async fn a_closed_turn_is_dropped_and_repair_deltas_follow_welcome() {
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     // Repair: a slow text item is open across a reconnect.
     s.cp.input(1, MessageMode::Queue, "SLOW");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     s.cp.wait("a few deltas", |cp| (cp.deltas().len() >= 3).then_some(()))
         .await;
     s.cp.close(1001);
@@ -392,7 +356,7 @@ async fn a_closed_turn_is_dropped_and_repair_deltas_follow_welcome() {
         })
         .await;
     assert!(repair.text.starts_with("part0 part1 "), "{repair:?}");
-    let done = completed(&s.cp, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed");
     let message =
         s.cp.wait_event("item.completed", |e| item(e)["kind"] == "agent_message")
@@ -424,10 +388,8 @@ async fn a_closed_turn_is_dropped_and_repair_deltas_follow_welcome() {
     s.cp.wait_status(|st| st.turn_id.is_none() && st.last_input_seq == 3)
         .await;
     s.cp.input(4, MessageMode::Queue, "next");
-    let next =
-        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([4]))
-            .await;
-    completed(&s.cp, next.turn_id.expect("turn")).await;
+    let next = s.cp.turn_of(4).await;
+    s.cp.completed(next).await;
     let after = s.cp.events_on(3);
     assert!(
         after.iter().all(|e| e.turn_id != Some(open)),
@@ -450,11 +412,7 @@ async fn killing_pi_fails_the_turn_restarts_it_and_three_crashes_stop_the_restar
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     let first = wait_pi(s.daemon.pid, &[]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     s.cp.wait_event("item.started", |e| item(e)["kind"] == "tool_call")
         .await;
     // Held by Pi, not consumed: handed over again after the restart.
@@ -462,7 +420,7 @@ async fn killing_pi_fails_the_turn_restarts_it_and_three_crashes_stop_the_restar
     tokio::time::sleep(Duration::from_millis(500)).await;
     kill(Pid::from_raw(first), Signal::SIGKILL).expect("kill Pi");
 
-    let done = completed(&s.cp, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "failed");
     assert_eq!(done.data["error"]["code"], "harness_crashed");
     let tool =
@@ -472,10 +430,8 @@ async fn killing_pi_fails_the_turn_restarts_it_and_three_crashes_stop_the_restar
     s.cp.wait_event("notice", |e| e.data["code"] == "harness_restarted")
         .await;
     let second = wait_pi(s.daemon.pid, &[first]).await;
-    let resumed =
-        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
-            .await;
-    completed(&s.cp, resumed.turn_id.expect("turn")).await;
+    let resumed = s.cp.turn_of(2).await;
+    s.cp.completed(resumed).await;
     // The same session: the restarted Pi sends the model the conversation
     // so far.
     let last = s.cp.model_requests().last().cloned().expect("a model call");
@@ -518,17 +474,13 @@ async fn a_new_model_runs_from_the_next_turn_on_the_same_session() {
     assert_eq!(ids, [common::MODEL, common::OTHER_MODEL]);
 
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 2; echo on the first model");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     s.cp.wait_event("item.started", |e| item(e)["kind"] == "tool_call")
         .await;
 
     // Told during the run: the run keeps its model to the end.
     s.cp.config(common::OTHER_MODEL);
-    completed(&s.cp, turn).await;
+    s.cp.completed(turn).await;
     assert!(
         s.cp.model_requests()
             .iter()
@@ -539,7 +491,7 @@ async fn a_new_model_runs_from_the_next_turn_on_the_same_session() {
     // The next input runs on the new model, in the same session.
     s.cp.input(2, MessageMode::Queue, "now on the other model");
     let second = s.cp.wait_nth("turn.started", 1).await;
-    let done = completed(&s.cp, second.turn_id.expect("turn")).await;
+    let done = s.cp.completed(second.turn_id.expect("turn")).await;
     assert_eq!(done.data["status"], "completed");
     let last = s.cp.model_requests().last().cloned().expect("a model call");
     assert_eq!(last.body["model"], common::OTHER_MODEL);
@@ -570,12 +522,8 @@ async fn a_model_pi_refuses_leaves_the_one_it_had() {
     wait_pi(s.daemon.pid, &[]).await;
     s.cp.config("nanode-undeclared-model");
     s.cp.input(1, MessageMode::Queue, "hello");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
-    let done = completed(&s.cp, turn).await;
+    let turn = s.cp.first_turn().await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed");
     s.cp.wait_event("notice", |e| e.data["code"] == "model_unchanged")
         .await;
@@ -668,11 +616,7 @@ async fn open_pull_request_reaches_the_control_plane_and_returns_its_url() {
     let pi = pi_or_skip!("open_pull_request_reaches_the_control_plane_and_returns_its_url");
     let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "PR:Fix the thing");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     let req = s.cp.wait_request("pr.open", 0).await;
     let DaemonCall::PrOpen(pr) = &req.call else {
         panic!("not pr.open")
@@ -681,7 +625,7 @@ async fn open_pull_request_reaches_the_control_plane_and_returns_its_url() {
     assert_eq!(pr.head, "main", "the current branch");
     assert_eq!(pr.base, "main", "the thread's base branch");
     assert_eq!(pr.title, "Fix the thing");
-    completed(&s.cp, turn).await;
+    s.cp.completed(turn).await;
     let tool =
         s.cp.wait_event("item.completed", |e| item(e)["tool"] == "open_pull_request")
             .await;
@@ -704,12 +648,8 @@ async fn the_extension_declares_the_screen_tools_and_forwards_them() {
         input: json!({}),
     }]);
     s.cp.input(1, MessageMode::Queue, "look at the page");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
-    completed(&s.cp, turn).await;
+    let turn = s.cp.first_turn().await;
+    s.cp.completed(turn).await;
     let tool =
         s.cp.wait_event("item.completed", |e| item(e)["tool"] == "browser_snapshot")
             .await;
@@ -755,12 +695,8 @@ async fn a_push_to_the_default_branch_is_blocked_until_approved() {
     let pi = pi_or_skip!("a_push_to_the_default_branch_is_blocked_until_approved");
     let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:git push origin main");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
-    completed(&s.cp, turn).await;
+    let turn = s.cp.first_turn().await;
+    s.cp.completed(turn).await;
     let tool =
         s.cp.wait_event("item.completed", |e| item(e)["tool"] == "bash")
             .await;
@@ -771,7 +707,7 @@ async fn a_push_to_the_default_branch_is_blocked_until_approved() {
     // A push of another branch is not touched by the hook.
     s.cp.input(2, MessageMode::Queue, "BASH:git push origin HEAD:refs/heads/work");
     let next = s.cp.wait_nth("turn.started", 1).await.turn_id.expect("turn");
-    completed(&s.cp, next).await;
+    s.cp.completed(next).await;
     let tool =
         s.cp.wait("the second bash item", |cp| {
             unique(cp.events())
@@ -797,15 +733,6 @@ async fn bash_output(cp: &Cp, nth: usize) -> String {
     item(&tool)["output"]["text"].as_str().unwrap_or("").to_owned()
 }
 
-/// Runs `text` as the next input and waits for its turn to complete.
-async fn run_input(cp: &Cp, seq: i64, text: &str) {
-    cp.input(seq, MessageMode::Queue, text);
-    let started = cp
-        .wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
-        .await;
-    completed(cp, started.turn_id.expect("turn")).await;
-}
-
 /// Input `seq` asks for a push approval with `details`; the user approves
 /// it (the `nth` approval request) and the turn completes.
 async fn approve_push(cp: &Cp, seq: i64, details: &Value, nth: usize) {
@@ -815,7 +742,7 @@ async fn approve_push(cp: &Cp, seq: i64, details: &Value, nth: usize) {
         .await;
     let req = cp.wait_request("approval.request", nth).await;
     cp.resolve(cp.approval_id(&req), ApprovalDecision::Approved);
-    completed(cp, started.turn_id.expect("turn")).await;
+    cp.completed(started.turn_id.expect("turn")).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -833,7 +760,7 @@ async fn a_push_approval_names_the_old_commit_and_lets_one_push_through_and_tags
     // The remote's main is where the clone is: old_sha and new_sha agree.
     let details = json!({"repo": "o/r", "ref": "refs/heads/main", "old_sha": head, "new_sha": head});
 
-    run_input(&s.cp, 1, "BASH:git push origin main").await;
+    s.cp.run_input(1, "BASH:git push origin main").await;
     let blocked = bash_output(&s.cp, 0).await;
     assert!(blocked.contains("approval_required"), "{blocked}");
     assert!(blocked.contains(&format!("\"old_sha\":\"{head}\"")), "{blocked}");
@@ -846,28 +773,28 @@ async fn a_push_approval_names_the_old_commit_and_lets_one_push_through_and_tags
     // An approval for another old commit does not do.
     let wrong = json!({"repo": "o/r", "ref": "refs/heads/main", "old_sha": "1".repeat(40), "new_sha": head});
     approve_push(&s.cp, 2, &wrong, 0).await;
-    run_input(&s.cp, 3, "BASH:git push origin main").await;
+    s.cp.run_input(3, "BASH:git push origin main").await;
     let output = bash_output(&s.cp, 1).await;
     assert!(output.contains("approval_required"), "{output}");
 
     // The right one lets one push through, and only one.
     approve_push(&s.cp, 4, &details, 1).await;
-    run_input(&s.cp, 5, "BASH:git push origin main").await;
+    s.cp.run_input(5, "BASH:git push origin main").await;
     let output = bash_output(&s.cp, 2).await;
     assert!(!output.contains("approval_required"), "{output}");
-    run_input(&s.cp, 6, "BASH:git push origin main").await;
+    s.cp.run_input(6, "BASH:git push origin main").await;
     let output = bash_output(&s.cp, 3).await;
     assert!(output.contains("approval_required"), "used once: {output}");
 
     // Tags are not pushed at all. (The hook reads the repository before
     // the command runs, so the tag is made first.)
-    run_input(&s.cp, 7, "BASH:git tag v1").await;
+    s.cp.run_input(7, "BASH:git tag v1").await;
     for (seq, command) in [
         (8, "git push origin v1"),
         (9, "git push --tags origin"),
         (10, "git push origin HEAD:refs/tags/v2"),
     ] {
-        run_input(&s.cp, seq, &format!("BASH:{command}")).await;
+        s.cp.run_input(seq, &format!("BASH:{command}")).await;
         let output = bash_output(&s.cp, seq as usize - 3).await;
         assert!(output.contains("ref_not_allowed"), "{command}: {output}");
     }
@@ -925,12 +852,8 @@ async fn no_token_reaches_the_daemons_or_pis_environment_and_pi_holds_only_the_d
         MessageMode::Queue,
         "BASH:cat ~/.gitconfig $GIT_CONFIG_GLOBAL; echo tok-proxy-1",
     );
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
-    completed(&s.cp, turn).await;
+    let turn = s.cp.first_turn().await;
+    s.cp.completed(turn).await;
     let tool =
         s.cp.wait_event("item.completed", |e| item(e)["tool"] == "bash")
             .await;
@@ -946,12 +869,8 @@ async fn the_input_mark_survives_sigkill_of_the_daemon() {
     let pi = pi_or_skip!("the_input_mark_survives_sigkill_of_the_daemon");
     let mut s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "say hello");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
-    completed(&s.cp, turn).await;
+    let turn = s.cp.first_turn().await;
+    s.cp.completed(turn).await;
     s.cp.input(2, MessageMode::Queue, "BASH:sleep 30");
     s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
         .await;
@@ -1041,42 +960,30 @@ async fn every_input_keeps_one_fate_when_the_daemon_dies_before_the_control_plan
 
     // 1: an input that started a turn (its fate is `turn.started`).
     s.cp.input(1, MessageMode::Queue, "say hello");
-    let turn =
-        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([1]))
-            .await
-            .turn_id
-            .expect("turn");
-    completed(&s.cp, turn).await;
+    let turn = s.cp.turn_of(1).await;
+    s.cp.completed(turn).await;
     wait_saved_mark(&s.cp, &s.sb, 1).await;
     s.daemon.kill().await;
 
     // 2 starts a turn and 3, queued behind it, is cancelled by an abort.
     restart(&mut s, &[ROOT_AGENT]).await;
     s.cp.input(2, MessageMode::Queue, "BASH:sleep 30");
-    let turn =
-        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.turn_of(2).await;
     s.cp.input(3, MessageMode::Queue, "say later");
     tokio::time::sleep(Duration::from_millis(300)).await;
     s.cp.abort(3);
-    completed(&s.cp, turn).await;
+    s.cp.completed(turn).await;
     wait_saved_mark(&s.cp, &s.sb, 3).await;
     s.daemon.kill().await;
 
     // 4 starts a turn and 5, queued behind it, is consumed into it.
     restart(&mut s, &[ROOT_AGENT]).await;
     s.cp.input(4, MessageMode::Queue, "BASH:sleep 1");
-    let turn =
-        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([4]))
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.turn_of(4).await;
     s.cp.input(5, MessageMode::Queue, "say hi");
     s.cp.wait_event("input.consumed", |e| e.data["input_seq"] == 5)
         .await;
-    completed(&s.cp, turn).await;
+    s.cp.completed(turn).await;
     wait_saved_mark(&s.cp, &s.sb, 5).await;
     s.daemon.kill().await;
 
@@ -1152,10 +1059,8 @@ async fn a_full_outbox_stops_the_run_and_holds_no_more_than_its_limit() {
     assert!(s.cp.model_requests().len() < 20, "the run was not stopped");
     // And new work runs again.
     s.cp.input(2, MessageMode::Queue, "say hello");
-    let next =
-        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
-            .await;
-    let done = completed(&s.cp, next.turn_id.expect("turn")).await;
+    let next = s.cp.turn_of(2).await;
+    let done = s.cp.completed(next).await;
     assert_eq!(done.data["status"], "completed");
 }
 
@@ -1164,18 +1069,14 @@ async fn a_daemon_away_from_the_control_plane_aborts_its_run() {
     let pi = pi_or_skip!("a_daemon_away_from_the_control_plane_aborts_its_run");
     let s = Setup::start(pi, false, &[ROOT_AGENT, ("NANODE_TEST_OFFLINE_ABORT_MS", "1500")]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     s.cp.wait_event("item.started", |e| item(e)["tool"] == "bash")
         .await;
     s.cp.set_refuse(true);
     s.cp.close(1001);
     tokio::time::sleep(Duration::from_secs(3)).await;
     s.cp.set_refuse(false);
-    let done = completed(&s.cp, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "aborted");
     assert_eq!(done.data["aborted_by"], "offline");
     let took = done.data["duration_ms"].as_u64().expect("duration");
@@ -1306,12 +1207,8 @@ async fn pi_and_its_tools_run_as_the_agent_user() {
             socket.display()
         ),
     );
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
-    completed(&s.cp, turn).await;
+    let turn = s.cp.first_turn().await;
+    s.cp.completed(turn).await;
     let tool =
         s.cp.wait_event("item.completed", |e| item(e)["tool"] == "bash")
             .await;
@@ -1407,12 +1304,8 @@ async fn a_failed_model_call_fails_the_turn_with_the_code_of_its_status() {
     let body = json!({"type": "error", "error": {"type": "budget_exceeded", "message": "the thread's budget is spent"}});
     s.cp.push_replies((0..4).map(|_| Reply::Error(402, body.to_string())));
     s.cp.input(1, MessageMode::Queue, "say hello");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
-    let done = completed(&s.cp, turn).await;
+    let turn = s.cp.first_turn().await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "failed");
     assert_eq!(done.data["error"]["code"], "budget_exceeded");
 }

@@ -54,14 +54,6 @@ async fn written(cp: &Cp, id: u64) -> CapsuleWriteResult {
     res.result_as().expect("a capsule.write result")
 }
 
-async fn completed_turn(cp: &Cp, seq: i64) {
-    let started = cp
-        .wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
-        .await;
-    let turn = started.turn_id.expect("turn id");
-    cp.wait_event("turn.completed", |e| e.turn_id == Some(turn)).await;
-}
-
 /// A second sandbox at another path whose daemon is welcomed with a
 /// restore of capsule `n`.
 fn restored_sandbox(cp: &Cp, pi: PathBuf, n: i64, env: &[(&str, &str)]) -> (Sandbox, common::Daemon) {
@@ -123,7 +115,7 @@ async fn a_capsule_restores_at_another_path_and_pi_resumes_the_conversation() {
             notes.display()
         ),
     );
-    completed_turn(&s.cp, 1).await;
+    s.cp.completed(s.cp.turn_of(1).await).await;
     // The end of the turn writes a capsule.
     s.cp.wait("a capsule after the turn", |cp| cp.manifests().first().cloned())
         .await;
@@ -256,8 +248,7 @@ async fn a_capsule_restores_at_another_path_and_pi_resumes_the_conversation() {
     // Pi resumes the conversation: the next model call carries the first.
     let conn = s.cp.connections();
     s.cp.wait_running_on(conn).await;
-    s.cp.input(2, MessageMode::Queue, "What is the word?");
-    completed_turn(&s.cp, 2).await;
+    s.cp.run_input(2, "What is the word?").await;
     let calls = s.cp.model_requests();
     let resumed = calls.get(model_calls).expect("a model call after the restore");
     let messages = resumed.body["messages"].as_array().expect("messages");
@@ -395,8 +386,7 @@ async fn a_write_in_progress_survives_a_new_turn() {
     s.cp.wait_request("capsule.begin", 0).await;
 
     // A turn starts and ends while the write is uploading.
-    s.cp.input(1, MessageMode::Queue, "say hello");
-    completed_turn(&s.cp, 1).await;
+    s.cp.run_input(1, "say hello").await;
     let first = written(&s.cp, id).await;
     assert_eq!(first.capsule_n, 1);
     // The turn's own write follows, and has the turn.
@@ -558,7 +548,7 @@ async fn as_root_the_capsule_is_written_and_restored_as_the_agent_user() {
             repo.display()
         ),
     );
-    completed_turn(&s.cp, 1).await;
+    s.cp.completed(s.cp.turn_of(1).await).await;
     let n = written(&s.cp, s.cp.capsule_write()).await.capsule_n;
     let uid = nobody.uid.as_raw();
     // Git ran as the agent: everything it wrote (objects, refs, the

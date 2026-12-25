@@ -8,9 +8,8 @@ mod common;
 use std::path::Path;
 
 use common::{Cp, ROOT_AGENT, Sandbox, Setup, environ, pi_or_skip, rebuild, unique, wait_pi};
-use nanode_proto::MessageMode;
 use nanode_proto::daemon::{DaemonEvent, HarnessStatus};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const APP_VALUE: &str = "nanode-dummy-app-value-1";
 const NEW_APP_VALUE: &str = "nanode-dummy-app-value-2";
@@ -35,18 +34,11 @@ fn env_value(pid: i32, name: &str) -> Option<String> {
 /// Runs `command` in a turn of its own; returns the bash item's output
 /// and every delta of that item, rebuilt.
 async fn run(cp: &Cp, seq: i64, command: &str) -> (String, String) {
-    cp.input(seq, MessageMode::Queue, &format!("BASH:{command}"));
-    let started = cp
-        .wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
-        .await;
-    let turn = started.turn_id.expect("turn");
-    cp.wait_event("turn.completed", |e| e.turn_id == Some(turn)).await;
+    let turn = cp.run_input(seq, &format!("BASH:{command}")).await.turn_id;
     let tool: DaemonEvent = cp
         .wait("the bash item", |cp| {
             unique(cp.events()).into_iter().find(|e| {
-                e.turn_id == Some(turn)
-                    && e.event_type == "item.completed"
-                    && e.data["item"]["tool"] == "bash"
+                e.turn_id == turn && e.event_type == "item.completed" && e.data["item"]["tool"] == "bash"
             })
         })
         .await;

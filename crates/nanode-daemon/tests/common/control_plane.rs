@@ -8,6 +8,7 @@ mod link;
 mod model_proxy;
 mod record;
 mod terminals;
+mod turns;
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;

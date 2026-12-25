@@ -39,6 +39,13 @@ impl Cp {
             .collect()
     }
 
+    /// The events of `event_type`, each once.
+    pub fn events_of(&self, event_type: &str) -> Vec<DaemonEvent> {
+        let mut events = unique(self.events());
+        events.retain(|e| e.event_type == event_type);
+        events
+    }
+
     /// The events the control plane acknowledged, each once, in order.
     pub fn taken(&self) -> Vec<DaemonEvent> {
         lock(&self.inner).taken.clone()

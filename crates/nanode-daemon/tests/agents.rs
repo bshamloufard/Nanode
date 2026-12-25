@@ -9,7 +9,10 @@ mod common;
 
 use std::time::Duration;
 
-use common::{ROOT_AGENT, Reply, Setup, local_call, pi_or_skip, running, unique};
+use common::{
+    ROOT_AGENT, Reply, Setup, flatten, last_text, local_call, messages, pi_or_skip, running, say, tool,
+    unique,
+};
 use nanode_proto::ErrorInfo;
 use nanode_proto::MessageMode;
 use nanode_proto::daemon::{DaemonCall, DaemonEvent};
@@ -21,45 +24,6 @@ use tokio::time::Instant;
 const FRESH: &str = "[Nanode: you are a subagent]";
 const FORK: &str = "[Nanode: you are a fork]";
 const REFUSED: &str = "Not available to a subagent: report back to the main agent.";
-
-fn tool(name: &str, input: Value) -> Reply {
-    Reply::Tool {
-        name: name.to_owned(),
-        input,
-    }
-}
-
-fn say(text: &str) -> Reply {
-    Reply::Text(vec![text.to_owned()], Duration::from_millis(5))
-}
-
-fn flatten(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .map(|p| match p["type"].as_str() {
-                Some("text") => p["text"].as_str().unwrap_or_default().to_owned(),
-                Some("tool_result") => flatten(&p["content"]),
-                _ => String::new(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
-}
-
-fn messages(body: &Value) -> Vec<Value> {
-    body["messages"].as_array().cloned().unwrap_or_default()
-}
-
-/// The text of a request's last message, a tool result's included.
-fn last_text(body: &Value) -> String {
-    messages(body)
-        .last()
-        .map(|m| flatten(&m["content"]))
-        .unwrap_or_default()
-}
 
 /// The tool results of a request's last message: `(text, is_error)`.
 fn last_results(body: &Value) -> Vec<(String, bool)> {
@@ -144,23 +108,11 @@ fn no_cache_marks(v: &Value) -> Value {
     }
 }
 
-async fn completed(s: &Setup, turn: uuid::Uuid) -> DaemonEvent {
-    s.cp.wait_event("turn.completed", |e| e.turn_id == Some(turn))
-        .await
-}
-
 async fn turn_of(s: &Setup, not: &[uuid::Uuid]) -> uuid::Uuid {
     s.cp.wait_event("turn.started", |e| e.turn_id.is_some_and(|t| !not.contains(&t)))
         .await
         .turn_id
         .expect("turn")
-}
-
-fn items(s: &Setup, kind: &str) -> Vec<DaemonEvent> {
-    unique(s.cp.events())
-        .into_iter()
-        .filter(|e| e.event_type == kind)
-        .collect()
 }
 
 async fn until_gone(s: &Setup, what: &str, f: impl Fn() -> bool) {
@@ -209,7 +161,7 @@ async fn a_subagent_runs_its_own_shell_and_its_final_message_is_the_result() {
     });
     s.cp.input(1, MessageMode::Queue, "delegate");
     let turn = turn_of(&s, &[]).await;
-    let done = completed(&s, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed", "{:?}", done.data);
 
     // The main agent's tool result is the child's final message.
@@ -264,7 +216,7 @@ async fn a_subagent_runs_its_own_shell_and_its_final_message_is_the_result() {
 
     // The items: the call on the `agent` channel, titled; the child's
     // `bash` in the same turn, with `agent_id` and no terminal.
-    let started = items(&s, "item.started");
+    let started = s.cp.events_of("item.started");
     let call = started
         .iter()
         .find(|e| e.data["item"]["tool"] == "run_subagent")
@@ -283,7 +235,7 @@ async fn a_subagent_runs_its_own_shell_and_its_final_message_is_the_result() {
     assert_eq!(child_items[0].turn_id, Some(turn));
     let child_id = item["id"].as_str().expect("id");
     assert_ne!(child_id, agent_id);
-    let ended = items(&s, "item.completed");
+    let ended = s.cp.events_of("item.completed");
     let end = ended
         .iter()
         .find(|e| e.data["item"]["id"] == child_id)
@@ -316,7 +268,7 @@ async fn a_subagent_runs_its_own_shell_and_its_final_message_is_the_result() {
             .starts_with("CHILD-ANSWER")
     );
     // The main agent's terminal opened once; the child opened none.
-    assert_eq!(items(&s, "terminal.opened").len(), 1);
+    assert_eq!(s.cp.events_of("terminal.opened").len(), 1);
     // The turn's usage counts the child's calls.
     assert_eq!(done.data["harness_usage"]["model_calls"], 5, "{}", done.data);
     // And its session file is gone.
@@ -361,7 +313,7 @@ async fn two_subagents_in_one_message_run_in_parallel() {
     });
     s.cp.input(1, MessageMode::Queue, "two at once");
     let turn = turn_of(&s, &[]).await;
-    let done = completed(&s, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed");
     let main = main_requests(&s);
     let mut answers: Vec<String> = last_results(main.last().expect("last"))
@@ -370,10 +322,11 @@ async fn two_subagents_in_one_message_run_in_parallel() {
         .collect();
     answers.sort();
     assert_eq!(answers, ["a-saw-b", "b-saw-a"]);
-    let calls: Vec<DaemonEvent> = items(&s, "item.started")
-        .into_iter()
-        .filter(|e| e.data["item"]["tool"] == "run_subagent")
-        .collect();
+    let calls: Vec<DaemonEvent> =
+        s.cp.events_of("item.started")
+            .into_iter()
+            .filter(|e| e.data["item"]["tool"] == "run_subagent")
+            .collect();
     assert_eq!(calls.len(), 2);
 }
 
@@ -410,10 +363,10 @@ async fn a_fork_starts_from_the_main_agents_context_and_cannot_fork() {
     });
     s.cp.input(1, MessageMode::Queue, "hello");
     let turn1 = turn_of(&s, &[]).await;
-    completed(&s, turn1).await;
+    s.cp.completed(turn1).await;
     s.cp.input(2, MessageMode::Queue, "fork it");
     let turn2 = turn_of(&s, &[turn1]).await;
-    let done = completed(&s, turn2).await;
+    let done = s.cp.completed(turn2).await;
     assert_eq!(done.data["status"], "completed", "{:?}", done.data);
 
     let main = main_requests(&s);
@@ -508,7 +461,7 @@ async fn an_abort_ends_the_subagent_and_its_processes_promptly() {
     assert_eq!(s.cp.model_requests().len(), 3);
     let asked = Instant::now();
     s.cp.abort(1);
-    let done = completed(&s, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "aborted");
     assert!(asked.elapsed() < Duration::from_secs(15), "{:?}", asked.elapsed());
     until_gone(&s, "the child's processes", || {
@@ -517,10 +470,11 @@ async fn an_abort_ends_the_subagent_and_its_processes_promptly() {
     .await;
     // The child's open item was closed, inside the turn, before its
     // `run_subagent` call's item.
-    let child = items(&s, "item.started")
-        .into_iter()
-        .rfind(|e| e.data["item"]["agent_id"].is_string())
-        .expect("the child's item");
+    let child =
+        s.cp.events_of("item.started")
+            .into_iter()
+            .rfind(|e| e.data["item"]["agent_id"].is_string())
+            .expect("the child's item");
     let id = child.data["item"]["id"].as_str().expect("id").to_owned();
     let agent_id = child.data["item"]["agent_id"].as_str().expect("agent").to_owned();
     let events = unique(s.cp.events());
@@ -567,7 +521,7 @@ async fn a_child_whose_model_call_fails_is_an_error_not_an_answer() {
     });
     s.cp.input(1, MessageMode::Queue, "go");
     let turn = turn_of(&s, &[]).await;
-    completed(&s, turn).await;
+    s.cp.completed(turn).await;
     let main = main_requests(&s);
     let result = last_results(main.last().expect("last"));
     assert!(result[0].1, "an error result: {result:?}");
@@ -598,7 +552,7 @@ async fn a_child_past_its_time_limit_is_ended_and_reported() {
     });
     s.cp.input(1, MessageMode::Queue, "go");
     let turn = turn_of(&s, &[]).await;
-    completed(&s, turn).await;
+    s.cp.completed(turn).await;
     let main = main_requests(&s);
     let result = last_results(main.last().expect("last"));
     assert!(result[0].1, "{result:?}");
@@ -632,7 +586,7 @@ async fn a_main_pi_that_dies_takes_its_subagents_with_it() {
     let main_pi = common::pi_pids(s.daemon.pid);
     assert_eq!(main_pi.len(), 1, "the main Pi alone: {main_pi:?}");
     let _ = killpg(Pid::from_raw(main_pi[0]), Signal::SIGKILL);
-    let done = completed(&s, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "failed");
     until_gone(&s, "the child's processes", || {
         running("sleep 4172051").is_empty() && common::agent_groups(s.daemon.pid).is_empty()
@@ -655,7 +609,7 @@ async fn start_thread_asks_the_control_plane_and_tells_the_model() {
     });
     s.cp.input(1, MessageMode::Queue, "start a thread");
     let turn = turn_of(&s, &[]).await;
-    completed(&s, turn).await;
+    s.cp.completed(turn).await;
     let req = s.cp.wait_request("thread.start", 0).await;
     let DaemonCall::ThreadStart(call) = &req.call else {
         panic!("{req:?}");
@@ -663,10 +617,11 @@ async fn start_thread_asks_the_control_plane_and_tells_the_model() {
     assert_eq!(call.title, "Docs site");
     assert_eq!(call.prompt, "Build the docs site.");
     assert_eq!(call.base_branch.as_deref(), Some("feature/x"));
-    let item = items(&s, "item.started")
-        .into_iter()
-        .find(|e| e.data["item"]["tool"] == "start_thread")
-        .expect("the item");
+    let item =
+        s.cp.events_of("item.started")
+            .into_iter()
+            .find(|e| e.data["item"]["tool"] == "start_thread")
+            .expect("the item");
     assert_eq!(call.item_id.as_deref(), item.data["item"]["id"].as_str());
     assert_eq!(item.data["item"]["channel"], "nanode");
     assert_eq!(item.data["item"]["title"], "Start thread: Docs site");
@@ -687,7 +642,7 @@ async fn start_thread_asks_the_control_plane_and_tells_the_model() {
     )));
     s.cp.input(2, MessageMode::Queue, "another one");
     let turn2 = turn_of(&s, &[turn]).await;
-    completed(&s, turn2).await;
+    s.cp.completed(turn2).await;
     let main = main_requests(&s);
     let result = last_results(main.last().expect("last"));
     assert!(result[0].1, "{result:?}");
@@ -754,7 +709,7 @@ async fn start_thread_can_be_aborted_and_a_late_answer_is_not_asked_again() {
     s.cp.wait_request("thread.start", 0).await;
     let asked = Instant::now();
     s.cp.abort(1);
-    let done = completed(&s, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "aborted");
     assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
 
@@ -762,7 +717,7 @@ async fn start_thread_can_be_aborted_and_a_late_answer_is_not_asked_again() {
     // and not to start it again.
     s.cp.input(2, MessageMode::Queue, "start it again");
     let turn2 = turn_of(&s, &[turn]).await;
-    let done = completed(&s, turn2).await;
+    let done = s.cp.completed(turn2).await;
     assert_eq!(done.data["status"], "completed");
     let main = main_requests(&s);
     let result = last_results(main.last().expect("last"));
@@ -886,7 +841,7 @@ async fn only_the_main_agents_harness_may_use_its_socket_methods() {
     });
     s.cp.input(1, MessageMode::Queue, "probe");
     let turn = turn_of(&s, &[]).await;
-    let done = completed(&s, turn).await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "completed", "{:?}", done.data);
     let main = main_requests(&s);
     assert_eq!(main.len(), 5, "{main:#?}");

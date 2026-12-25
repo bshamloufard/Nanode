@@ -24,6 +24,19 @@ pub enum Reply {
     Error(u16, String),
 }
 
+/// A call of `name` with `input`.
+pub fn tool(name: &str, input: Value) -> Reply {
+    Reply::Tool {
+        name: name.to_owned(),
+        input,
+    }
+}
+
+/// `text`, in one part.
+pub fn say(text: &str) -> Reply {
+    Reply::Text(vec![text.to_owned()], Duration::from_millis(5))
+}
+
 /// The default script: the last user message decides.
 ///
 /// - after a tool result: "Done."
@@ -74,6 +87,37 @@ pub fn default_reply(body: &Value) -> Reply {
     )
 }
 
+/// A message's text, its tool results' included.
+pub fn flatten(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .map(|p| match p["type"].as_str() {
+                Some("text") => p["text"].as_str().unwrap_or_default().to_owned(),
+                Some("tool_result") => flatten(&p["content"]),
+                _ => String::new(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The messages of a model request.
+pub fn messages(body: &Value) -> Vec<Value> {
+    body["messages"].as_array().cloned().unwrap_or_default()
+}
+
+/// The text of a request's last message, a tool result's included.
+pub fn last_text(body: &Value) -> String {
+    messages(body)
+        .last()
+        .map(|m| flatten(&m["content"]))
+        .unwrap_or_default()
+}
+
+/// The text of a request's last message, a tool result's left out.
 pub fn last_user_text(body: &Value) -> String {
     let Some(last) = body["messages"].as_array().and_then(|m| m.last()) else {
         return String::new();

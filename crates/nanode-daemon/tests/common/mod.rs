@@ -24,7 +24,10 @@ pub use self::{
     control_plane::{Cp, NextWelcome},
     events::{rebuild, unique},
     harness::{AS_NOBODY, ROOT_AGENT, agent_user, nobody, pi, repo_root},
-    model::{MODEL, ModelRequest, OTHER_MODEL, Reply, default_reply, last_user_text},
+    model::{
+        MODEL, ModelRequest, OTHER_MODEL, Reply, default_reply, flatten, last_text, last_user_text, messages,
+        say, tool,
+    },
     processes::{
         Process, agent_groups, command_line, environ, is_agent, is_task, kill_sessions, pi_pids, process,
         processes, processes_and_zombies, running, session_members, task_groups, terminal_sessions, uid_of,

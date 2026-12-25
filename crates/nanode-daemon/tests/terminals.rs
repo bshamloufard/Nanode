@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use common::{Cp, Reply, Sandbox, Setup, running, unique};
 use nanode_proto::MessageMode;
-use nanode_proto::daemon::{ControlCall, DaemonEvent, HarnessStatus, Shutdown, TermDetach, TermResize};
+use nanode_proto::daemon::{ControlCall, HarnessStatus, Shutdown, TermDetach, TermResize};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
@@ -58,13 +58,6 @@ impl Machine {
             env,
         })
     }
-}
-
-fn events_of(cp: &Cp, event_type: &str) -> Vec<DaemonEvent> {
-    unique(cp.events())
-        .into_iter()
-        .filter(|e| e.event_type == event_type)
-        .collect()
 }
 
 /// Types a line into terminal number `number`.
@@ -160,7 +153,7 @@ async fn a_user_terminal_echoes_resizes_shares_and_closes_with_its_exit_code() {
     let closed = cp.wait_event("terminal.closed", |_| true).await;
     assert_eq!(closed.data, json!({"terminal_id": "u1", "exit_code": 3}));
     cp.wait_status(|s| s.terminals.is_empty()).await;
-    assert_eq!(events_of(cp, "terminal.opened").len(), 1);
+    assert_eq!(cp.events_of("terminal.opened").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -275,8 +268,8 @@ async fn a_reconnect_keeps_the_terminal_and_its_scrollback() {
     cp.wait_output(1, "kept-25").await;
     type_line(cp, 1, "echo still-$((6*6))");
     cp.wait_output(1, "still-36").await;
-    assert_eq!(events_of(cp, "terminal.opened").len(), 1);
-    assert!(events_of(cp, "terminal.closed").is_empty());
+    assert_eq!(cp.events_of("terminal.opened").len(), 1);
+    assert!(cp.events_of("terminal.closed").is_empty());
 }
 
 /// The number a shell loop keeps writing to `path` with `echo $i >`; 0
@@ -532,18 +525,13 @@ fn bash_items(cp: &Cp) -> Vec<Value> {
 /// Sends input `seq` and waits for its turn to end; returns the turn's
 /// last `bash` item.
 async fn agent_runs(cp: &Cp, seq: i64, text: &str) -> Value {
-    cp.input(seq, MessageMode::Queue, text);
-    let started = cp
-        .wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
-        .await;
-    let turn = started.turn_id.expect("turn");
-    cp.wait_event("turn.completed", |e| e.turn_id == Some(turn)).await;
+    let turn = cp.run_input(seq, text).await.turn_id;
     bash_items(cp)
         .into_iter()
         .rev()
         .find(|i| {
             unique(cp.events()).iter().any(|e| {
-                e.turn_id == Some(turn) && e.event_type == "item.completed" && e.data["item"]["id"] == i["id"]
+                e.turn_id == turn && e.event_type == "item.completed" && e.data["item"]["id"] == i["id"]
             })
         })
         .expect("a bash item in the turn")
@@ -619,7 +607,7 @@ async fn the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it() 
         "[a  b] single $X\nit's \"quoted\" $HOME \\n\n"
     );
     assert_eq!(
-        events_of(&s.cp, "terminal.opened").len(),
+        s.cp.events_of("terminal.opened").len(),
         1,
         "one agent terminal throughout"
     );
@@ -664,11 +652,7 @@ async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
     };
     let s = Setup::start(pi, false, &env).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 4170021; echo not-reached");
-    let turn =
-        s.cp.wait_event("turn.started", |_| true)
-            .await
-            .turn_id
-            .expect("turn");
+    let turn = s.cp.first_turn().await;
     s.cp.wait("the command to run", |_| {
         (!running("sleep 4170021").is_empty()).then_some(())
     })
@@ -712,7 +696,7 @@ async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
     // The same shell runs the next command.
     let item = agent_runs(&s.cp, 3, "BASH:echo after-$((4+4))").await;
     assert_eq!(item["output"]["text"], "after-8\n");
-    assert_eq!(events_of(&s.cp, "terminal.opened").len(), 1);
+    assert_eq!(s.cp.events_of("terminal.opened").len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -812,7 +796,7 @@ async fn a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced() {
     let text = item["output"]["text"].as_str().expect("text");
     assert!(text.starts_with("alive-5\n"), "{text}");
     assert!(text.contains("shell was started again"), "{text}");
-    assert_eq!(events_of(&s.cp, "terminal.opened").len(), 2);
+    assert_eq!(s.cp.events_of("terminal.opened").len(), 2);
 }
 
 // ---- The local provider -----------------------------------------------------
