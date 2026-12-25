@@ -19,6 +19,8 @@
 //! - **patches** and **bytes**: what one client's socket carries per event.
 //! - **burst**: events sent without waiting for their acks, the time until
 //!   every client has the last, per event.
+//! - **message**: a user's message, from the call to its `seq`, which is what a
+//!   client waits for before it shows the message as sent.
 //! - **delta**: a delta alone, after a pause; and what a stream of them
 //!   becomes.
 //! - **replay**: `subscribe` to `caught_up` with [`REPLAYED`] events.
@@ -35,9 +37,10 @@ use std::time::{Duration, Instant};
 use common::{ClientConn, DaemonConn, Frame, TestApp, TestDb, ev, item, turn_completed, turn_started};
 use database_proxy::Traffic;
 use nanode_control::config::Config;
+use nanode_control::ops::send_message;
 use nanode_control::store::pool_options;
 use nanode_proto::client::ServerMsg;
-use nanode_proto::common::DeltaKind;
+use nanode_proto::common::{DeltaKind, MessageMode};
 use nanode_proto::daemon::{ControlToDaemon, DaemonDelta, DaemonToControl};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -49,6 +52,8 @@ const EVENTS: usize = 200;
 const BURST: usize = 400;
 /// Turns opened and closed.
 const TURNS: usize = 20;
+/// Messages sent.
+const MESSAGES: usize = 50;
 /// Lone deltas.
 const DELTAS: usize = 40;
 /// Events a client catches up on: the most a subscription replays.
@@ -102,6 +107,7 @@ async fn run(db: TestDb) {
             thread.events_in_a_burst().await;
             if clients == 1 {
                 thread.turns(&app, &traffic).await;
+                thread.messages(&app, &traffic).await;
                 thread.deltas().await;
             }
             traffic.set_delay(Duration::ZERO);
@@ -266,6 +272,26 @@ impl Thread {
             "  turn.started      statements {:.2}, round trips {:.2} per event",
             statements as f64 / TURNS as f64,
             round_trips as f64 / TURNS as f64,
+        );
+    }
+
+    async fn messages(&self, app: &TestApp, traffic: &Traffic) {
+        let user = stored(app, self.id).await.user_id;
+        let before = traffic.counts();
+        let mut waits = Vec::new();
+        for i in 0..MESSAGES {
+            let (id, sent) = (format!("message-{i}"), Instant::now());
+            send_message(&app.core, user, self.id, &id, "Go on.", MessageMode::Queue)
+                .await
+                .expect("the message is stored");
+            waits.push(sent.elapsed());
+        }
+        let after = traffic.counts();
+        println!(
+            "  message           statements {:.2}, round trips {:.2} each, stored after {}",
+            (after.statements - before.statements) as f64 / MESSAGES as f64,
+            (after.round_trips - before.round_trips) as f64 / MESSAGES as f64,
+            spread(waits),
         );
     }
 
