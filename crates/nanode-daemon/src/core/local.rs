@@ -4,7 +4,11 @@
 use std::path::PathBuf;
 
 use chrono::Utc;
-use nanode_proto::daemon::{ApprovalRequest, DaemonCall, PrOpen};
+use nanode_proto::daemon::{
+    ApprovalRequest, DaemonCall, GIT_USERNAME, MAX_THREAD_START_PROMPT_BYTES, MAX_THREAD_START_TITLE_CHARS,
+    PrOpen,
+};
+use nanode_proto::text::cut_to_chars;
 use nanode_proto::{ErrorInfo, codes};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -16,9 +20,6 @@ use super::requests::Purpose;
 use super::{Core, Internal};
 use crate::gitsetup::{self, GitContext};
 use crate::socket::{self, LocalReply};
-
-/// The user name the git proxy expects.
-const GIT_USERNAME: &str = "x-nanode";
 
 impl Core {
     pub(super) fn on_local(&mut self, incoming: socket::Incoming) {
@@ -197,11 +198,11 @@ impl Core {
             invalid("no turn is open".to_owned())
         } else if prompt.trim().is_empty() {
             invalid("prompt is empty: say what the new thread is to do".to_owned())
-        } else if prompt.len() > crate::agents::MAX_PROMPT {
+        } else if prompt.len() > MAX_THREAD_START_PROMPT_BYTES {
             invalid(format!(
                 "prompt is {} bytes, more than the {} KiB a thread's first message takes",
                 prompt.len(),
-                crate::agents::MAX_PROMPT / 1024
+                MAX_THREAD_START_PROMPT_BYTES / 1024
             ))
         } else {
             Ok(())
@@ -215,7 +216,7 @@ impl Core {
         self.add_request(
             key,
             DaemonCall::ThreadStart(nanode_proto::daemon::ThreadStart {
-                title: nanode_proto::text::cut_to_chars(title.trim(), 200).to_owned(),
+                title: cut_to_chars(title.trim(), MAX_THREAD_START_TITLE_CHARS).to_owned(),
                 prompt,
                 base_branch,
                 item_id: Some(crate::items::item_id(&item_id)),

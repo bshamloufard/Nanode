@@ -8,6 +8,7 @@
 
 use std::sync::{Arc, RwLock};
 
+use nanode_proto::client::{is_reserved_secret_name, is_valid_secret_name};
 use nanode_proto::daemon::{DaemonToControl, SecretsListResult};
 use nanode_proto::{ErrorInfo, Secret};
 use serde_json::Value;
@@ -16,23 +17,6 @@ use crate::redact::Redactor;
 
 /// The environment a new process adds: `(name, value)` pairs.
 pub use crate::term::EnvFn;
-
-/// Whether `name` is one a secret may not have: the machine sets it
-/// itself, or it would change how the agent's programs run or where their
-/// traffic goes (a secret named `HTTPS_PROXY` would send the agent's model
-/// calls through that proxy).
-pub fn is_reserved(name: &str) -> bool {
-    nanode_proto::client::is_reserved_secret_name(name)
-}
-
-/// Whether `name` is a name a secret may have: `[A-Z_][A-Z0-9_]{0,63}`
-/// (client-protocol.md, Secrets).
-fn is_valid_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars.next().is_some_and(|c| c.is_ascii_uppercase() || c == '_')
-        && name.len() <= 64
-        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-}
 
 /// The current secrets. Clones share them.
 #[derive(Clone, Default)]
@@ -48,8 +32,12 @@ impl Secrets {
         let mut kept: Vec<(String, Secret)> = Vec::new();
         let mut left_out = Vec::new();
         for secret in list.secrets {
-            let usable = is_valid_name(&secret.name)
-                && !is_reserved(&secret.name)
+            // A reserved name is the machine's own, or would change how the
+            // agent's programs run or where their traffic goes (a secret
+            // named `HTTPS_PROXY` would send the agent's model calls through
+            // that proxy).
+            let usable = is_valid_secret_name(&secret.name)
+                && !is_reserved_secret_name(&secret.name)
                 && !secret.value.expose().contains('\0')
                 && !kept.iter().any(|(n, _)| *n == secret.name);
             if usable {

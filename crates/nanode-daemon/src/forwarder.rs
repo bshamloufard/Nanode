@@ -26,10 +26,13 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{MethodRouter, post};
 use axum::serve::{ListenerExt, TapIo};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use nanode_proto::Secret;
+use nanode_proto::daemon::{
+    ANTHROPIC_COUNT_TOKENS_PATH, ANTHROPIC_MESSAGES_PATH, OPENAI_RESPONSES_PATH, TURN_HEADER,
+};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use url::Url;
@@ -47,9 +50,6 @@ pub struct Target {
     /// that call can arrive here before the core has read it.
     pub turn_expected: bool,
 }
-
-/// The header that names the open turn.
-pub const TURN_HEADER: &str = "x-nanode-turn";
 
 /// How long a 401 waits for a fresh proxy token.
 const TOKEN_WAIT: Duration = Duration::from_secs(60);
@@ -99,12 +99,9 @@ async fn start_with(
         turn_wait,
     };
     let app = Router::new()
-        .route("/v1/messages", post(messages).fallback(not_found))
-        .route(
-            "/v1/messages/count_tokens",
-            post(count_tokens).fallback(not_found),
-        )
-        .route("/v1/responses", post(responses).fallback(not_found))
+        .route("/v1/messages", to_proxy(ANTHROPIC_MESSAGES_PATH))
+        .route("/v1/messages/count_tokens", to_proxy(ANTHROPIC_COUNT_TOKENS_PATH))
+        .route("/v1/responses", to_proxy(OPENAI_RESPONSES_PATH))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(shared);
@@ -153,44 +150,14 @@ async fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
 }
 
-/// The model proxy's Anthropic route.
-const ANTHROPIC_PROXY_PATH: &str = "/v1/proxy/anthropic/v1/messages";
-/// The model proxy's Anthropic token-counting route.
-const ANTHROPIC_COUNT_PATH: &str = "/v1/proxy/anthropic/v1/messages/count_tokens";
-/// The model proxy's OpenAI route.
-const OPENAI_PROXY_PATH: &str = "/v1/proxy/openai/v1/responses";
-
-async fn messages(
-    State(s): State<Shared>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    debug_assert_eq!(method, Method::POST);
-    relay(&s, ANTHROPIC_PROXY_PATH, &uri, &headers, body).await
-}
-
-async fn count_tokens(
-    State(s): State<Shared>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    debug_assert_eq!(method, Method::POST);
-    relay(&s, ANTHROPIC_COUNT_PATH, &uri, &headers, body).await
-}
-
-async fn responses(
-    State(s): State<Shared>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    debug_assert_eq!(method, Method::POST);
-    relay(&s, OPENAI_PROXY_PATH, &uri, &headers, body).await
+/// `POST` alone, sent on to the model proxy's `path`; any other method is 404.
+fn to_proxy(path: &'static str) -> MethodRouter<Shared> {
+    post(
+        move |State(s): State<Shared>, uri: Uri, headers: HeaderMap, body: Bytes| async move {
+            relay(&s, path, &uri, &headers, body).await
+        },
+    )
+    .fallback(not_found)
 }
 
 /// One call to the model proxy at `proxy_path`, retried once after a 401

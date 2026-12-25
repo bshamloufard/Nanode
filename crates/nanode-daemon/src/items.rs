@@ -13,7 +13,8 @@ use nanode_proto::events::{
     EventData, Item, ItemDetail, ItemEvent, TextItem, ToolCall, ToolOutput, ToolStatus,
 };
 use nanode_proto::text::{
-    STREAM_WINDOW_BYTES, TOOL_OUTPUT_HEAD_BYTES, TOOL_OUTPUT_TAIL_BYTES, char_len, cut_to_bytes, tail_bytes,
+    STREAM_WINDOW_BYTES, TOOL_OUTPUT_HEAD_BYTES, TOOL_OUTPUT_TAIL_BYTES, char_len, cut_strings, cut_to_bytes,
+    keep_tail, tail_bytes,
 };
 use nanode_proto::{DeltaKind, HarnessUsage};
 use serde_json::Value;
@@ -274,11 +275,11 @@ impl Items {
         let call = ToolCall {
             tool: tool.clone(),
             channel,
-            input: nanode_proto::text::cut_strings(&redactor.json(&args), INPUT_STRING_BYTES),
+            input: cut_strings(&redactor.json(&args), INPUT_STRING_BYTES),
             status: ToolStatus::Running,
             output: None,
             exit_code: None,
-            // Phase 6: Nanode's `bash` runs in the `agent` terminal; a
+            // Nanode's `bash` runs in the `agent` terminal; a
             // subagent's runs in a private shell of its own.
             terminal_id: (tool == "bash" && self.agent.is_none())
                 .then(|| nanode_proto::AGENT_TERMINAL_ID.to_owned()),
@@ -496,7 +497,7 @@ impl OpenTool {
         self.sent_bytes += text.len() as u64;
         self.window.push_str(&text);
         if self.window.len() > 2 * STREAM_WINDOW_BYTES {
-            self.window = tail_bytes(&self.window, STREAM_WINDOW_BYTES).to_owned();
+            keep_tail(&mut self.window, STREAM_WINDOW_BYTES);
         }
         vec![Out::Delta(delta)]
     }
@@ -537,7 +538,7 @@ fn close_text(open: OpenText, full: String, out: &mut Vec<Out>) {
     if full.is_empty() && !open.started {
         return;
     }
-    let full = nanode_proto::text::cut_to_bytes(&full, TEXT_ITEM_BYTES).to_owned();
+    let full = cut_to_bytes(&full, TEXT_ITEM_BYTES).to_owned();
     if !open.started {
         out.push(Out::Event(EventData::ItemStarted(ItemEvent {
             item: open.kind.item(&open.id, String::new()),

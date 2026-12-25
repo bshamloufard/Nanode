@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 
 use nanode_proto::daemon::DaemonEvent;
+use nanode_proto::json::encoded_len;
 use uuid::Uuid;
 
 /// The most events the daemon holds unacknowledged.
@@ -91,7 +92,7 @@ impl Outbox {
         self.next_n += 1;
         let tag = self.next_tag;
         self.next_tag += 1;
-        let size = serde_json::to_vec(&event).map(|v| v.len()).unwrap_or(0);
+        let size = encoded_len(&event).unwrap_or(0);
         self.bytes += size;
         self.events.push_back(Entry {
             event: event.clone(),
