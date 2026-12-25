@@ -757,7 +757,11 @@ async fn a_failed_restore_with_nothing_older_fails_the_thread() {
     assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
     d.send(&restore_failed(1)).await;
     app.wait_state(thread, "failed").await;
-    assert!(app.provider.with(|s| s.live.is_empty()));
+    // Destroyed after the state is committed.
+    eventually("the machine is destroyed", || async {
+        app.provider.with(|s| s.live.is_empty())
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -195,7 +195,7 @@ impl ProxyBackend for StoreBackend {
             .await
             .map_err(unavailable)?;
         if let Some(thread) = thread {
-            self.core.hub.thread_patch(&thread.to_api(), thread.user_id);
+            self.core.hub.thread_patch(&thread);
         }
         tracing::debug!(%thread_id, status = call.status, "model call recorded");
         Ok(())

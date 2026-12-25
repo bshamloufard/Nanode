@@ -908,7 +908,6 @@ impl Session {
             }
             DaemonCmd::Abort(abort) => send(sink, &ControlToDaemon::Abort(abort)).await,
             DaemonCmd::Approval(r) => send(sink, &ControlToDaemon::ApprovalResolved(r)).await,
-            DaemonCmd::Tokens(t) => send(sink, &ControlToDaemon::Token(t)).await,
             DaemonCmd::Close(code) => Err(Close(
                 code,
                 match code {
@@ -1086,9 +1085,20 @@ impl Session {
                 tracing::warn!(%thread_id, %turn, "model calls still in flight at turn end");
             }
         }
-        let (boot_id, generation) = (self.boot_id, self.generation);
+        let generation = self.generation;
+        let mut event = NewEvent::daemon(self.boot_id, event);
         let outcome = core
             .commit(thread_id, move |store| async move {
+                if row_decides(&event, &data) {
+                    match store.append_in_open_turn(thread_id, generation, event).await? {
+                        Ok(committed) => {
+                            let seq = committed.events.first().map(|e| e.seq);
+                            return Ok((Verdict::Ack(seq), committed));
+                        }
+                        // The checks below find out why.
+                        Err(refused) => event = refused,
+                    }
+                }
                 let Some(thread) = store.thread(thread_id).await? else {
                     return Ok((Verdict::Gone, Committed::none()));
                 };
@@ -1104,7 +1114,6 @@ impl Session {
                     _ => false,
                 };
                 let verdict = check_daemon_event(&event.event_type, turn_id, open, |_| in_log);
-                let mut event = event;
                 let mut closed = match verdict {
                     DaemonEventVerdict::Reject => return Ok((Verdict::Reject, Committed::none())),
                     DaemonEventVerdict::Drop => true,
@@ -1161,7 +1170,7 @@ impl Session {
                     }
                 }
                 let appended = store
-                    .append_daemon(thread_id, NewEvent::daemon(boot_id, event), closed, serves_input)
+                    .append_daemon(thread_id, event, closed, serves_input)
                     .await?;
                 match appended {
                     DaemonAppend::Appended(committed) => {
@@ -1352,6 +1361,22 @@ impl Session {
             let _ = res_tx.send(res);
         });
     }
+}
+
+/// Whether the thread's row alone says if the event may be appended
+/// ([`crate::store::Store::append_in_open_turn`]): a type that the daemon may
+/// write in the open turn, or without one, and that opens or ends no turn and
+/// settles no input.
+fn row_decides(event: &NewEvent, data: &EventData) -> bool {
+    let reads_more = matches!(
+        data,
+        EventData::TurnStarted(_)
+            | EventData::TurnCompleted(_)
+            | EventData::InputConsumed(_)
+            | EventData::InputCancelled(_)
+    );
+    let turn = event.turn_id;
+    !reads_more && check_daemon_event(&event.event_type, turn, turn, |_| true) == DaemonEventVerdict::Append
 }
 
 /// An event's `data` as stored.

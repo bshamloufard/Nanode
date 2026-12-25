@@ -377,11 +377,6 @@ impl Store {
         Ok(rows.saturating_add(storage))
     }
 
-    /// The user's spend this calendar month (UTC), every meter.
-    pub async fn month_spend(&self, user_id: Uuid) -> StoreResult<i64> {
-        self.month_spend_at(user_id, Utc::now()).await
-    }
-
     /// `GET /v1/threads/{id}/usage`: the thread's ledger rows, summed, and
     /// what it holds in storage now.
     pub async fn thread_ledger_usage(&self, thread: &ThreadRow) -> StoreResult<Usage> {
@@ -502,7 +497,7 @@ impl Store {
                     message: message.to_owned(),
                 }),
             )?;
-            append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+            append_into(&mut tx, thread_id, notice, &mut committed).await?;
         }
         tx.commit().await?;
         Ok(committed)

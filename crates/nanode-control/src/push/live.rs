@@ -106,6 +106,14 @@ const MAX_AGE: TimeDelta = TimeDelta::hours(8);
 /// How long Apple keeps an update for a phone that is offline.
 const STORE_FOR: Duration = Duration::from_secs(60 * 60);
 
+/// The wait before an activity that could not be told is tried again, after
+/// `failures` tries in a row: the beat, so that a passing failure is made up
+/// for soon, then twice as long each time, up to the heartbeat.
+fn retry_after(failures: u32, timings: &LiveTimings) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    (timings.beat * 2u32.pow(doublings)).min(timings.heartbeat)
+}
+
 /// The wait before the database is asked again.
 const RETRY_DATABASE: Duration = Duration::from_secs(10);
 
@@ -314,6 +322,7 @@ pub(super) fn follow(inner: &Arc<Inner>, core: &Core, user_id: Uuid) {
             user_id,
             inbox: Arc::default(),
             told: HashMap::new(),
+            untold: HashMap::new(),
         };
         let inbox = follower.inbox.clone();
         tokio::spawn(follower.run());
@@ -353,6 +362,16 @@ struct Follower {
     inbox: Arc<Inbox>,
     /// What each device was told last.
     told: HashMap<Uuid, Told>,
+    /// The devices whose last news did not arrive.
+    untold: HashMap<Uuid, Untold>,
+}
+
+/// What came of looking whether an activity has news to hear.
+enum Telling {
+    /// It hears nothing: it knows, it is gone, or it is not time to try again.
+    Nothing,
+    Told(Told),
+    Failed(Untold),
 }
 
 struct Told {
@@ -362,12 +381,29 @@ struct Told {
     at: Instant,
 }
 
+/// Of an activity that APNs refused, or could not be reached for.
+struct Untold {
+    token: Secret,
+    /// What it would have been told.
+    threads: Vec<LiveThread>,
+    /// Tries in a row that failed.
+    failures: u32,
+    at: Instant,
+    retry_at: Instant,
+}
+
+/// Where the user would see that a turn began, asks something or is over.
+fn phases(threads: &[LiveThread]) -> Vec<(Uuid, LivePhase)> {
+    threads.iter().map(|t| (t.thread_id, t.phase.clone())).collect()
+}
+
 impl Follower {
     async fn run(mut self) {
         let mut look_at = None;
         let timings = self.inner.settings.live.clone();
         loop {
-            let told_at = self.told.values().map(|t| t.at).max();
+            let told = self.told.values().map(|t| t.at);
+            let told_at = told.chain(self.untold.values().map(|u| u.at)).max();
             let Some(pending) = self.inbox.due(&self.core, &timings, told_at, look_at).await else {
                 return;
             };
@@ -396,8 +432,9 @@ impl Follower {
         for old in activities.extract_if(.., |a| now - a.started_at >= MAX_AGE) {
             self.forget(&old).await?;
         }
-        self.told
-            .retain(|device, _| activities.iter().any(|a| a.device_id == *device));
+        let is_shown = |device: &Uuid| activities.iter().any(|a| a.device_id == *device);
+        self.told.retain(|device, _| is_shown(device));
+        self.untold.retain(|device, _| is_shown(device));
         if activities.is_empty() {
             return Ok(None);
         }
@@ -414,7 +451,7 @@ impl Follower {
         let wanted: Vec<&Alert> = alerts.iter().filter(|a| a.kind.wanted(&notify)).collect();
 
         let this = &*self;
-        let told = join_all(activities.iter().map(|activity| async {
+        let tellings = join_all(activities.iter().map(|activity| async {
             let alert = wanted
                 .iter()
                 .filter(|a| !a.on_screen.contains(&activity.device_id))
@@ -423,10 +460,25 @@ impl Follower {
             this.tell(activity, &threads, alert.copied(), timings).await
         }))
         .await;
-        for (activity, told) in activities.iter().zip(told) {
-            if let Some(told) = told? {
-                self.told.insert(activity.device_id, told);
+        for (activity, telling) in activities.iter().zip(tellings) {
+            match telling? {
+                Telling::Nothing => {}
+                Telling::Told(told) => {
+                    self.untold.remove(&activity.device_id);
+                    self.told.insert(activity.device_id, told);
+                }
+                Telling::Failed(untold) => {
+                    self.untold.insert(activity.device_id, untold);
+                }
             }
+        }
+        let retries: Option<Vec<Instant>> = activities
+            .iter()
+            .map(|a| Some(self.untold.get(&a.device_id)?.retry_at).filter(|at| *at > Instant::now()))
+            .collect();
+        if let Some(retry_at) = retries.and_then(|retries| retries.into_iter().min()) {
+            // Nobody hears anything before the next try.
+            return Ok(Some(retry_at));
         }
 
         let mut waits: Vec<Duration> = threads
@@ -447,14 +499,13 @@ impl Follower {
     }
 
     /// Tell one activity where the threads are, if that is news to it.
-    /// Returns what it was told, when it was.
     async fn tell(
         &self,
         activity: &LiveActivity,
         threads: &[LiveThread],
         alert: Option<&Alert>,
         timings: &LiveTimings,
-    ) -> StoreResult<Option<Told>> {
+    ) -> StoreResult<Telling> {
         let now = Utc::now();
         let threads = news::arrange(threads, activity.started_at);
         let told = self.told.get(&activity.device_id);
@@ -465,7 +516,7 @@ impl Follower {
                 self.post(activity, 5, &news::farewell(now)).await;
                 self.forget(activity).await?;
             }
-            return Ok(None);
+            return Ok(Telling::Nothing);
         }
         let silence = threads.iter().filter_map(|t| timings.silence(t)).min();
         let runs = silence.is_some();
@@ -475,28 +526,36 @@ impl Follower {
                 && silence.is_none_or(|silence| told.at.elapsed() < silence)
         });
         if is_known && alert.is_none() {
-            return Ok(None);
+            return Ok(Telling::Nothing);
+        }
+        // Another token is another activity, which starts over.
+        let untold = self
+            .untold
+            .get(&activity.device_id)
+            .filter(|untold| untold.token.expose() == activity.token.expose());
+        let is_backing_off = untold.is_some_and(|untold| {
+            Instant::now() < untold.retry_at && phases(&untold.threads) == phases(&threads)
+        });
+        if is_backing_off && alert.is_none() {
+            return Ok(Telling::Nothing);
         }
         // Where the user is asked, or a turn is over, they wait for it.
-        let is_waited_for = alert.is_some()
-            || told.is_none_or(|told| {
-                let phases = |threads: &[LiveThread]| -> Vec<_> {
-                    threads.iter().map(|t| (t.thread_id, t.phase.clone())).collect()
-                };
-                phases(&told.threads) != phases(&threads)
-            });
+        let is_waited_for =
+            alert.is_some() || told.is_none_or(|told| phases(&told.threads) != phases(&threads));
 
         let Some(n) = self.core.store.count_live_update(self.user_id, activity).await? else {
-            return Ok(None);
+            return Ok(Telling::Nothing);
         };
         let Some(body) = self.write(activity, &threads, n, now, runs, alert) else {
-            return Ok(None);
+            return Ok(Telling::Nothing);
         };
         let priority = if is_waited_for { 10 } else { 5 };
-        match self.post(activity, priority, &body).await {
+        let outcome = self.post(activity, priority, &body).await;
+        let is_gone = matches!(outcome, Outcome::DeadToken(_));
+        match outcome {
             Outcome::Delivered => {
                 tracing::debug!(device_id = %activity.device_id, n, "Live Activity told");
-                return Ok(Some(Told {
+                return Ok(Telling::Told(Told {
                     token: activity.token.clone(),
                     threads,
                     at: Instant::now(),
@@ -516,7 +575,18 @@ impl Follower {
         if let Some(alert) = alert {
             self.alert_the_old_way(activity.device_id, alert).await?;
         }
-        Ok(None)
+        if is_gone {
+            return Ok(Telling::Nothing);
+        }
+        let failures = untold.map_or(0, |untold| untold.failures) + 1;
+        let at = Instant::now();
+        Ok(Telling::Failed(Untold {
+            token: activity.token.clone(),
+            threads,
+            failures,
+            at,
+            retry_at: at + retry_after(failures, timings),
+        }))
     }
 
     /// The payload, sealed; `None` (and logged) when it cannot be.

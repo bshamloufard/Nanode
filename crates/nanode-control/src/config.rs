@@ -361,6 +361,12 @@ impl Config {
                 why: "not a whole number".to_owned(),
             }),
         };
+        let count = |name: &'static str, default: u32| {
+            u32::try_from(number(name, default.into())?).map_err(|_| ConfigError::Invalid {
+                name,
+                why: "too large".to_owned(),
+            })
+        };
         let key = |name: &'static str| {
             let value = req(name)?;
             if value.len() < crate::tokens::MIN_KEY_BYTES {
@@ -504,11 +510,6 @@ impl Config {
                 secret_key: Secret::new(key),
             }),
         };
-        let trusted_proxy_hops =
-            u32::try_from(number("NANODE_TRUSTED_PROXY_HOPS", 0)?).map_err(|_| ConfigError::Invalid {
-                name: "NANODE_TRUSTED_PROXY_HOPS",
-                why: "too large".to_owned(),
-            })?;
 
         let port = number("PORT", 8080)?;
         Ok(Self {
@@ -526,7 +527,7 @@ impl Config {
             public_base_url: url("PUBLIC_BASE_URL", req("PUBLIC_BASE_URL")?)?,
             env: opt("NANODE_ENV").unwrap_or_else(|| "dev".to_owned()),
             database_url: Secret::new(req("DATABASE_URL")?),
-            database_max_connections: u32::try_from(number("DATABASE_MAX_CONNECTIONS", 10)?).unwrap_or(10),
+            database_max_connections: count("DATABASE_MAX_CONNECTIONS", 10)?,
             database_idle_timeout: Duration::from_secs(number("DATABASE_IDLE_TIMEOUT_SECS", 30)?),
             auth: AuthConfig {
                 issuer,
@@ -590,8 +591,7 @@ impl Config {
             sandbox,
             sandbox_image: opt("NANODE_SANDBOX_IMAGE").unwrap_or_else(|| "default".to_owned()),
             sandbox_size: opt("NANODE_SANDBOX_SIZE").unwrap_or_else(|| "medium".to_owned()),
-            max_active_threads_limit: u32::try_from(number("NANODE_MAX_ACTIVE_THREADS_LIMIT", 20)?)
-                .unwrap_or(20),
+            max_active_threads_limit: count("NANODE_MAX_ACTIVE_THREADS_LIMIT", 20)?,
             tick_interval: Duration::from_secs(number("NANODE_TICK_INTERVAL_SECS", 10)?.max(1)),
             max_sandboxes: u32::try_from(number("NANODE_MAX_SANDBOXES", DEFAULT_MAX_SANDBOXES.into())?)
                 .unwrap_or(u32::MAX),
@@ -602,7 +602,7 @@ impl Config {
                 opt("SECRETS_ENCRYPTION_KEYS"),
             )?,
             sign_in_admin,
-            trusted_proxy_hops,
+            trusted_proxy_hops: count("NANODE_TRUSTED_PROXY_HOPS", 0)?,
         })
     }
 
@@ -906,6 +906,33 @@ mod tests {
         assert_eq!(Config::from_lookup(with(None)).unwrap().max_sandboxes, 20);
         assert_eq!(Config::from_lookup(with(Some("0"))).unwrap().max_sandboxes, 0);
         assert_eq!(Config::from_lookup(with(Some("3"))).unwrap().max_sandboxes, 3);
+    }
+
+    #[test]
+    fn a_count_too_large_to_hold_is_refused_not_replaced() {
+        for name in [
+            "NANODE_MAX_ACTIVE_THREADS_LIMIT",
+            "DATABASE_MAX_CONNECTIONS",
+            "NANODE_TRUSTED_PROXY_HOPS",
+        ] {
+            let error = Config::from_lookup(|asked| match asked {
+                _ if asked == name => Some("5000000000".to_owned()),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
+                _ => None,
+            })
+            .expect_err(name);
+            assert_eq!(
+                error,
+                ConfigError::Invalid {
+                    name,
+                    why: "too large".to_owned()
+                }
+            );
+        }
     }
 
     /// H1: the service does not start without the list.

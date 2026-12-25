@@ -100,10 +100,10 @@ async fn insert_message(
     committed: &mut Committed,
 ) -> StoreResult<Option<i64>> {
     let (client_msg_id, text, mode) = message;
-    let event = append_into(
+    let seq = append_into(
         conn,
         thread_id,
-        &message_event(client_msg_id, text, mode)?,
+        message_event(client_msg_id, text, mode)?,
         committed,
     )
     .await?;
@@ -114,11 +114,11 @@ async fn insert_message(
     .bind(user_id)
     .bind(client_msg_id)
     .bind(thread_id)
-    .bind(event.seq)
+    .bind(seq)
     .execute(&mut *conn)
     .await?
     .rows_affected();
-    Ok((inserted == 1).then_some(event.seq))
+    Ok((inserted == 1).then_some(seq))
 }
 
 /// Insert the thread's row; `false` when its id is taken.
@@ -271,9 +271,9 @@ impl Store {
             }
         }
         let mut child = Committed::none();
-        append_into(&mut tx, new.id, &created_event(new)?, &mut child).await?;
+        append_into(&mut tx, new.id, created_event(new)?, &mut child).await?;
         let trigger = NewEvent::control(None, &EventData::TriggerReceived(spawn.trigger.clone()))?;
-        append_into(&mut tx, new.id, &trigger, &mut child).await?;
+        append_into(&mut tx, new.id, trigger, &mut child).await?;
         sqlx::query("UPDATE threads SET spawn_count = spawn_count + 1 WHERE id = $1")
             .bind(parent_id)
             .execute(&mut *tx)
@@ -287,7 +287,7 @@ impl Store {
                 item_id: spawn.item_id.clone(),
             }),
         )?;
-        append_into(&mut tx, parent_id, &spawned, &mut parent).await?;
+        append_into(&mut tx, parent_id, spawned, &mut parent).await?;
         let answer = StoredResponse::Ok {
             result: Some(serde_json::json!({ "thread_id": new.id })),
         };
@@ -422,7 +422,7 @@ impl Store {
             });
         }
         let mut committed = Committed::none();
-        append_into(&mut tx, new.id, &created_event(new)?, &mut committed).await?;
+        append_into(&mut tx, new.id, created_event(new)?, &mut committed).await?;
         if let Some((id, text, mode)) = &new.message
             && insert_message(&mut tx, new.user_id, new.id, (id, text, mode), &mut committed)
                 .await?
@@ -619,16 +619,5 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(())
-    }
-
-    /// The newest input's `seq`.
-    pub async fn last_input_seq(&self, thread_id: Uuid) -> StoreResult<i64> {
-        Ok(
-            sqlx::query_scalar("SELECT last_input_seq FROM threads WHERE id = $1")
-                .bind(thread_id)
-                .fetch_optional(&self.pool)
-                .await?
-                .unwrap_or(0),
-        )
     }
 }

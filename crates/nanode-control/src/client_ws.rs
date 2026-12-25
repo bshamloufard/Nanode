@@ -147,6 +147,33 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
     let _ = writer.await;
 }
 
+/// The most frames written before a flush, so that a socket that is behind
+/// still sends pings and hears that it is to close.
+const FRAMES_PER_FLUSH: usize = 64;
+
+impl From<Outbound> for Message {
+    fn from(frame: Outbound) -> Self {
+        match frame {
+            Outbound::Text(text) => Self::Text(text),
+            Outbound::Binary(bytes) => Self::Binary(bytes),
+        }
+    }
+}
+
+/// Writes `first` and the frames queued behind it, then flushes them as one.
+async fn write_queued(
+    ws: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    first: Outbound,
+    rx: &mut ClientQueue,
+) -> Result<(), axum::Error> {
+    ws.feed(first.into()).await?;
+    for _ in 1..FRAMES_PER_FLUSH {
+        let Some(frame) = rx.try_recv() else { break };
+        ws.feed(frame.into()).await?;
+    }
+    ws.flush().await
+}
+
 /// Sends queued frames and pings; on close, sends the close frame.
 async fn write_loop(
     mut ws: futures_util::stream::SplitSink<WebSocket, Message>,
@@ -161,12 +188,8 @@ async fn write_loop(
             biased;
             () = closer.closed() => break,
             frame = rx.recv() => {
-                let message = match frame {
-                    Some(Outbound::Text(text)) => Message::Text(Utf8Bytes::from(&*text)),
-                    Some(Outbound::Binary(bytes)) => Message::Binary(bytes),
-                    None => break,
-                };
-                if ws.send(message).await.is_err() {
+                let Some(frame) = frame else { break };
+                if write_queued(&mut ws, frame, &mut rx).await.is_err() {
                     closer.close(close::GOING_AWAY);
                     return;
                 }

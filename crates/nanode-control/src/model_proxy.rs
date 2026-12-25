@@ -166,6 +166,13 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long a connection to the provider may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often an HTTP/2 connection with a call on it is pinged. A model may
+/// think for minutes without a byte: the pings keep a NAT or load balancer
+/// from dropping the connection, and find one that is gone long before
+/// [`IDLE_TIMEOUT`].
+const HTTP2_PING_EVERY: Duration = Duration::from_secs(20);
+/// How long a ping may go unanswered before the connection is given up.
+const HTTP2_PING_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Everything the model proxy needs.
 #[derive(Clone)]
@@ -199,6 +206,8 @@ pub fn upstream_http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
+        .http2_keep_alive_interval(HTTP2_PING_EVERY)
+        .http2_keep_alive_timeout(HTTP2_PING_TIMEOUT)
         .user_agent("nanode-control")
 }
 

@@ -1538,3 +1538,33 @@ async fn an_activity_says_what_the_agent_waits_for_and_why_a_turn_failed() {
     store.mark_read(user, thread, seq).await.unwrap();
     assert!(store.live_threads(user, hour_ago).await.unwrap().is_empty());
 }
+
+/// APNs refuses the activity for good (its topic, say): it is tried again
+/// soon once, then less and less often, not at every beat.
+#[tokio::test]
+async fn a_refused_activity_is_tried_less_and_less_often() {
+    let db = need_db!();
+    let beat = Duration::from_millis(100);
+    let w = World::start_tuned(db, |s| {
+        live_timings(s);
+        s.live.beat = beat;
+    })
+    .await;
+    let (user, token) = w.app.user().await;
+    let thread = w.app.thread_with_repo(&token).await;
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+    open_turn(&w.app, thread, &mut d, 1).await;
+    w.apns.answer(&tok(9), Answer::error(403, "TopicDisallowed"));
+    let shown = Instant::now();
+    w.activity(&token, Uuid::new_v4(), &tok(9)).await;
+
+    // One, two, four and eight beats between them.
+    w.pushes(5).await;
+    let waited = shown.elapsed();
+    assert!(waited >= beat * 15, "five tries within {waited:?}");
+    assert_eq!(w.activities(user).await, 1);
+
+    // One with a new token is another activity: it starts over at once.
+    w.activity(&token, Uuid::new_v4(), &tok(10)).await;
+    w.news(|t| t.phase == LivePhase::Working).await;
+}

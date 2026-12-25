@@ -159,7 +159,7 @@ impl Store {
                     approval_id: p.approval_id,
                 }),
             )?;
-            match super::events::append(&mut tx, thread_id, &event).await? {
+            match super::events::append(&mut tx, thread_id, event).await? {
                 Some((stored, thread)) => committed.push(stored, thread),
                 // The thread is gone: nothing to record.
                 None => return Ok(Committed::none()),
@@ -287,7 +287,7 @@ impl Store {
                 append_into(
                     &mut tx,
                     watch.thread_id,
-                    &NewEvent::control(None, event)?,
+                    NewEvent::control(None, event)?,
                     &mut committed,
                 )
                 .await?;

@@ -90,7 +90,7 @@ pub(crate) async fn resolve(
             by: by.clone(),
         }),
     )?;
-    append_into(conn, thread_id, &event, committed).await?;
+    append_into(conn, thread_id, event, committed).await?;
     Ok(true)
 }
 
@@ -141,7 +141,7 @@ pub(crate) async fn request(
             expires_at: None,
         }),
     )?;
-    let stored = append_into(conn, thread_id, &event, committed).await?;
+    let seq = append_into(conn, thread_id, event, committed).await?;
     sqlx::query(
         "INSERT INTO approvals (id, thread_id, user_id, turn_id, item_id, kind, summary, details, requested_seq)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
@@ -154,7 +154,7 @@ pub(crate) async fn request(
     .bind(new.kind.as_str())
     .bind(&new.summary)
     .bind(Value::Object(new.details.clone()))
-    .bind(stored.seq)
+    .bind(seq)
     .execute(&mut *conn)
     .await?;
     Ok(id)

@@ -7,6 +7,7 @@ use chrono::Utc;
 use common::{DaemonConn, Read, TestApp, ev, hello, item, status, turn_completed, turn_started};
 use nanode_control::backend::StoreBackend;
 use nanode_control::seams::{ModelCall, ModelUsage, ProxyBackend};
+use nanode_control::store::{NewEvent, Origin};
 use nanode_control::tokens::TokenKind;
 use nanode_proto::daemon::{ControlToDaemon, DaemonToControl, close};
 use serde_json::json;
@@ -1302,4 +1303,67 @@ async fn a_model_change_waits_for_the_thread_to_be_idle() {
         })
         .await;
     assert_eq!(got, last);
+}
+
+/// An event that the thread's row alone decides on is appended in one
+/// statement, which changes nothing when the row does not admit it: another
+/// generation or boot, a turn that is not open, an `n` that is not the next.
+#[tokio::test]
+async fn an_append_on_the_row_alone_checks_everything_the_row_says() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user().await;
+    let thread = app.thread(&token).await;
+    let (mut daemon, _) = app.running_daemon(&token, thread).await;
+    let turn = Uuid::new_v4();
+    let store = &app.core.store;
+    let input = store.thread(thread).await.unwrap().unwrap().last_input_seq;
+    daemon.event(turn_started(1, turn, &[input])).await.unwrap();
+    let before = store.thread(thread).await.unwrap().unwrap();
+    let boot = before.daemon_boot_id.unwrap();
+    let event = |boot_id: Uuid, n: i64, turn: Uuid| NewEvent {
+        ts: chrono::Utc::now(),
+        event_type: "item.started".to_owned(),
+        turn_id: Some(turn),
+        data: json!({ "item": { "id": "it", "kind": "agent_message", "title": "", "text": "" } }),
+        origin: Origin::Daemon { boot_id, n },
+    };
+    let refused = [
+        (before.generation + 1, event(boot, 2, turn)),
+        (before.generation, event(Uuid::new_v4(), 2, turn)),
+        (before.generation, event(boot, 1, turn)),
+        (before.generation, event(boot, 3, turn)),
+        (before.generation, event(boot, 2, Uuid::new_v4())),
+    ];
+    for (generation, event) in refused {
+        let what = format!("{generation} {:?} {:?}", event.origin, event.turn_id);
+        let answer = store
+            .append_in_open_turn(thread, generation, event)
+            .await
+            .unwrap();
+        assert!(answer.is_err(), "{what}");
+    }
+    assert_eq!(store.thread(thread).await.unwrap().unwrap(), before);
+
+    let answer = store
+        .append_in_open_turn(thread, before.generation, event(boot, 2, turn))
+        .await
+        .unwrap();
+    let committed = answer.expect("the row admits it");
+    let after = store.thread(thread).await.unwrap().unwrap();
+    assert_eq!(committed.events[0].seq, before.last_seq + 1);
+    assert_eq!((after.last_seq, after.acked_event_n), (before.last_seq + 1, 2));
+    assert_eq!(committed.thread, Some(after));
+
+    // Asleep, the thread admits no daemon.
+    sqlx::query("UPDATE threads SET state = 'cold' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    let answer = store
+        .append_in_open_turn(thread, before.generation, event(boot, 3, turn))
+        .await
+        .unwrap();
+    assert!(answer.is_err());
 }

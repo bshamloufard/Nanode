@@ -39,6 +39,20 @@ pub(super) enum Dialect {
     OpenAi,
 }
 
+impl Dialect {
+    /// The longest SSE line kept to read its usage. A longer one passes
+    /// through unread. Anthropic's long lines are large content blocks, never
+    /// usage. OpenAI's last event repeats the instructions, the tools and the
+    /// whole output beside the usage, so its lines may be as long as a JSON
+    /// answer: a call holds at most that much, and only while the line comes.
+    fn max_line(self) -> usize {
+        match self {
+            Self::Anthropic => MAX_CONTENT_LINE,
+            Self::OpenAi => MAX_JSON_BODY,
+        }
+    }
+}
+
 /// OpenAI's `usage`.
 #[derive(Debug, Default, Deserialize)]
 struct OpenAiUsage {
@@ -94,9 +108,8 @@ struct OpenAiBody {
     error: Option<serde_json::Value>,
 }
 
-/// Longest SSE line parsed for usage. Longer lines (large content blocks)
-/// pass through unread: usage is never in them.
-const MAX_LINE: usize = 1 << 20;
+/// Longest SSE line kept where a longer one is a large content block.
+const MAX_CONTENT_LINE: usize = 1 << 20;
 /// Largest non-streamed body kept for reading its usage.
 pub(super) const MAX_JSON_BODY: usize = 16 << 20;
 /// Bytes of content per token in an estimate. Text averages nearer four
@@ -279,7 +292,8 @@ pub(super) struct UsageReader {
     /// used up ([`super::plan_limit`]).
     saw_plan_used_up: bool,
     /// Bytes of generated content seen (SSE), or of the body (JSON). Lines
-    /// too long to parse count whole.
+    /// too long to parse count whole, but for OpenAI's, whose long lines
+    /// repeat what the deltas said.
     content_bytes: u64,
 }
 
@@ -353,15 +367,11 @@ impl UsageReader {
             };
             chunk = rest;
             if self.skipping_line {
-                self.content_bytes = self.content_bytes.saturating_add(part.len() as u64);
-            } else if self.line.len() + part.len() > MAX_LINE {
-                // Usage is never on such a line; its bytes count toward an
-                // estimate as if they were all content.
+                self.count_unread(part.len());
+            } else if self.line.len() + part.len() > self.dialect.max_line() {
                 self.skipping_line = true;
-                self.content_bytes = self
-                    .content_bytes
-                    .saturating_add((self.line.len() + part.len()) as u64);
-                self.line.clear();
+                self.count_unread(self.line.len() + part.len());
+                self.line = Vec::new();
             } else {
                 self.line.extend_from_slice(part);
             }
@@ -373,6 +383,14 @@ impl UsageReader {
                 self.skipping_line = false;
                 self.line.clear();
             }
+        }
+    }
+
+    /// Count `bytes` of a line too long to read toward an estimate: all of
+    /// Anthropic's as if they were content, none of OpenAI's.
+    fn count_unread(&mut self, bytes: usize) {
+        if self.dialect == Dialect::Anthropic {
+            self.content_bytes = self.content_bytes.saturating_add(bytes as u64);
         }
     }
 
@@ -790,10 +808,10 @@ mod tests {
         let mut r = UsageReader::new(BodyKind::Sse);
         let big = format!(
             "data: {{\"type\":\"content_block_start\",\"x\":\"{}\"}}\n",
-            "a".repeat(MAX_LINE + 10)
+            "a".repeat(MAX_CONTENT_LINE + 10)
         );
         r.observe(big.as_bytes());
-        assert!(r.line.capacity() <= MAX_LINE + 64 * 1024);
+        assert!(r.line.capacity() <= MAX_CONTENT_LINE + 64 * 1024);
         r.observe(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n");
         assert_eq!(r.finish().output_tokens, 4);
     }
@@ -850,6 +868,44 @@ mod tests {
         let mut r = UsageReader::reading(BodyKind::Json, Dialect::OpenAi);
         r.observe(br#"{"id":"r","usage":{"input_tokens":5,"output_tokens":2}}"#);
         assert_eq!(r.finish().input_tokens, 5);
+    }
+
+    /// `response.completed` repeats the instructions, the tools and the whole
+    /// output on one line, and the usage with them.
+    #[test]
+    fn openai_usage_is_read_from_a_last_event_of_several_megabytes() {
+        let output = "a".repeat(3 << 20);
+        let last = format!(
+            "data: {{\"type\":\"response.completed\",\"response\":{{\"output\":[{{\"text\":\"{output}\"}}],\
+             \"usage\":{{\"input_tokens\":100,\"output_tokens\":7}}}}}}\n\n"
+        );
+        let mut r = UsageReader::reading(BodyKind::Sse, Dialect::OpenAi);
+        for chunk in last.as_bytes().chunks(16 * 1024) {
+            r.observe(chunk);
+        }
+        let c = r.charge(10_000, None);
+        assert!(!c.estimated);
+        assert_eq!((c.usage.input_tokens, c.usage.output_tokens), (100, 7));
+    }
+
+    /// OpenAI's long lines repeat what its deltas said, so one that is too
+    /// long to keep adds nothing to an estimate.
+    #[test]
+    fn an_openai_line_too_long_to_keep_is_not_counted_as_content() {
+        let mut r = UsageReader::reading(BodyKind::Sse, Dialect::OpenAi);
+        sse(
+            &mut r,
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"abcdef\"}\n\n",
+        );
+        r.observe(b"data: {\"type\":\"response.completed\",\"response\":{\"output\":\"");
+        for _ in 0..=MAX_JSON_BODY / (1 << 20) {
+            r.observe(&vec![b'a'; 1 << 20]);
+        }
+        assert!(r.line.capacity() <= MAX_JSON_BODY, "the line is let go");
+        r.observe(b"\"}}\n\n");
+        let c = r.charge(30, None);
+        assert!(c.estimated);
+        assert_eq!((c.usage.input_tokens, c.usage.output_tokens), (10, 2));
     }
 
     #[test]

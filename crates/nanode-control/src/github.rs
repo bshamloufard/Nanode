@@ -61,6 +61,13 @@ const TOKEN_MARGIN: chrono::Duration = chrono::Duration::minutes(5);
 const BRANCH_TTL: Duration = Duration::from_secs(300);
 /// Longest GitHub message passed on in [`GitHubError::Rejected`].
 const MAX_MESSAGE: usize = 500;
+/// How long one REST call may take, its answer read. A repository's token
+/// is fetched under a lock, so a call without an end would hold up every
+/// later one for the repository.
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest answer to a REST call that is read: many times a full page of
+/// repositories or jobs, the longest that GitHub sends.
+const MAX_ANSWER: usize = 8 << 20;
 /// How long fetching a job's log may take, redirect included.
 pub const LOG_TIMEOUT: Duration = Duration::from_secs(20);
 /// How much of a job's log is read at most (webhooks.md, CI runs).
@@ -122,7 +129,20 @@ struct CachedToken {
     expires_at: DateTime<Utc>,
 }
 
+/// Whether a repository's slot is still of use: a call holds it, or its
+/// token can be used again.
+fn is_kept(slot: &Arc<tokio::sync::Mutex<Option<CachedToken>>>) -> bool {
+    Arc::strong_count(slot) > 1
+        || slot
+            .try_lock()
+            .is_ok_and(|cached| cached.as_ref().is_some_and(CachedToken::is_usable))
+}
+
 impl CachedToken {
+    fn is_usable(&self) -> bool {
+        Utc::now() + TOKEN_MARGIN < self.expires_at
+    }
+
     fn installation_token(&self) -> InstallationToken {
         InstallationToken {
             token: self.token.clone(),
@@ -264,6 +284,7 @@ impl Inner {
         let mut req = self
             .http
             .request(method.clone(), url)
+            .timeout(CALL_TIMEOUT)
             .bearer_auth(bearer)
             .header("accept", "application/vnd.github+json")
             .header("x-github-api-version", &self.api_version);
@@ -276,10 +297,10 @@ impl Inner {
             GitHubError::Upstream { status: None }
         })?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|_| GitHubError::Upstream {
+        let body = read_up_to(resp, MAX_ANSWER).await.ok_or(GitHubError::Upstream {
             status: Some(status.as_u16()),
         })?;
-        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if !status.is_success() {
             tracing::info!(status = status.as_u16(), %method, path = %path.join("/"), "github: not successful");
         }
@@ -397,15 +418,15 @@ impl Inner {
                 .tokens
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::clone(map.entry(cache_key(repo)).or_default())
+            let key = cache_key(repo);
+            if !map.contains_key(&key) {
+                map.retain(|_, slot| is_kept(slot));
+            }
+            Arc::clone(map.entry(key).or_default())
         };
         // One fetch per repository at a time; others wait for its result.
         let mut cached = slot.lock().await;
-        if !fresh
-            && let Some(c) = cached
-                .as_ref()
-                .filter(|c| Utc::now() + TOKEN_MARGIN < c.expires_at)
-        {
+        if !fresh && let Some(c) = cached.as_ref().filter(|c| c.is_usable()) {
             return Ok(c.installation_token());
         }
         *cached = None;
@@ -473,6 +494,21 @@ struct JobJson {
     id: u64,
     name: String,
     conclusion: Option<String>,
+}
+
+/// An answer's body; `None` when it is longer than `limit` bytes or broke off.
+async fn read_up_to(resp: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    use futures_util::StreamExt as _;
+    let mut body = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.ok()?;
+        if body.len() + chunk.len() > limit {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
 }
 
 /// Read `resp`'s body to its end, or to `max_read` bytes, keeping only its
@@ -557,11 +593,12 @@ impl GitHubApi for GitHubClient {
                     default_branch: String,
                 }
                 let branch = parse::<Repo>(&a)?.default_branch;
-                inner
+                let mut map = inner
                     .branches
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(key, (branch.clone(), Instant::now()));
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                map.retain(|_, (_, at)| at.elapsed() < BRANCH_TTL);
+                map.insert(key, (branch.clone(), Instant::now()));
                 Ok(branch)
             }
             StatusCode::NOT_FOUND => Err(GitHubError::NotAccessible),

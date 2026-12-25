@@ -294,11 +294,11 @@ async fn a_restore_offered_again_runs_once_and_its_result_is_sent_again() {
     let mut daemon = s.daemon;
     daemon.kill().await;
 
-    // Each download is slow, so the restore is still running when the
+    // No download is answered yet, so the restore is still running when the
     // connection drops.
-    s.cp.set_get_delay(Duration::from_millis(700));
+    s.cp.hold_gets(true);
     let (sb2, _daemon2) = restored_sandbox(&s.cp, pi, n, &[ROOT_AGENT]);
-    s.cp.wait("the first download", |cp| (cp.gets() > 0).then_some(()))
+    s.cp.wait("the first download", |cp| (cp.gets_asked() > 0).then_some(()))
         .await;
     let conn = s.cp.connections();
     // The control plane offers the restore on every welcome until it is
@@ -313,6 +313,9 @@ async fn a_restore_offered_again_runs_once_and_its_result_is_sent_again() {
     // Away while the restore ends: its result cannot be sent.
     s.cp.set_refuse(true);
     s.cp.close(1011);
+    s.cp.wait("a refused connection", |cp| (cp.refused() > 0).then_some(()))
+        .await;
+    s.cp.hold_gets(false);
     let state = sb2.home.join("state.json");
     s.cp.wait("the restore to end", |_| {
         std::fs::read_to_string(&state)

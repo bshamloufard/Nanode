@@ -1,6 +1,8 @@
 //! The append transaction (data-model.md, Appending an event) and reading
 //! the log.
 
+use std::sync::{Arc, LazyLock};
+
 use chrono::{DateTime, Utc};
 use nanode_proto::client::EventsPageRequest;
 use nanode_proto::daemon::DaemonEvent;
@@ -82,44 +84,81 @@ pub enum DaemonAppend {
     Dropped,
 }
 
-const APPEND_UPDATE: &str = "UPDATE threads SET
-      last_seq = last_seq + 1,
-      rev = rev + 1,
-      last_activity_at = CASE WHEN $2 THEN now() ELSE last_activity_at END,
-      last_used_at = CASE WHEN $3 OR ($6 = 'turn.completed' AND open_turn_for_input) THEN now()
-                          ELSE last_used_at END,
-      woken_for = CASE WHEN $3 THEN NULL ELSE woken_for END,
-      last_input_seq = CASE WHEN $3 THEN last_seq + 1 ELSE last_input_seq END,
-      acked_event_n = CASE WHEN $4::uuid IS NULL THEN acked_event_n ELSE $5 END,
-      last_daemon_output_at = CASE WHEN $4::uuid IS NULL THEN last_daemon_output_at ELSE now() END,
-      open_turn_id = CASE WHEN $6 = 'turn.started' THEN $7
-                          WHEN $6 = 'turn.completed' THEN NULL ELSE open_turn_id END,
-      turn_started_at = CASE WHEN $6 = 'turn.started' THEN now()
-                             WHEN $6 = 'turn.completed' THEN NULL ELSE turn_started_at END,
-      abort_requested_at = CASE WHEN $6 IN ('turn.started', 'turn.completed') THEN NULL
-                                ELSE abort_requested_at END,
-      pending_abort = CASE WHEN $6 IN ('turn.started', 'turn.completed') THEN NULL ELSE pending_abort END,
-      open_turn_for_input = CASE WHEN $6 IN ('turn.started', 'turn.completed') THEN false
-                                 ELSE open_turn_for_input END
-    WHERE id = $1 AND ($4::uuid IS NULL OR (daemon_boot_id = $4 AND acked_event_n = $5 - 1))
-    RETURNING ";
+/// The append of an event (data-model.md, Appending an event): the thread's
+/// row moves, and the event is inserted at the `seq` that gave it. One
+/// statement, so one round trip; no row back means that neither happened.
+static APPEND: LazyLock<Arc<str>> = LazyLock::new(|| {
+    format!(
+        "WITH thread AS (
+           UPDATE threads SET
+             last_seq = last_seq + 1,
+             rev = rev + 1,
+             last_activity_at = CASE WHEN $2 THEN now() ELSE last_activity_at END,
+             last_used_at = CASE WHEN $3 OR ($6 = 'turn.completed' AND open_turn_for_input) THEN now()
+                                 ELSE last_used_at END,
+             woken_for = CASE WHEN $3 THEN NULL ELSE woken_for END,
+             last_input_seq = CASE WHEN $3 THEN last_seq + 1 ELSE last_input_seq END,
+             acked_event_n = CASE WHEN $4::uuid IS NULL THEN acked_event_n ELSE $5 END,
+             last_daemon_output_at = CASE WHEN $4::uuid IS NULL THEN last_daemon_output_at ELSE now() END,
+             open_turn_id = CASE WHEN $6 = 'turn.started' THEN $7
+                                 WHEN $6 = 'turn.completed' THEN NULL ELSE open_turn_id END,
+             turn_started_at = CASE WHEN $6 = 'turn.started' THEN now()
+                                    WHEN $6 = 'turn.completed' THEN NULL ELSE turn_started_at END,
+             abort_requested_at = CASE WHEN $6 IN ('turn.started', 'turn.completed') THEN NULL
+                                       ELSE abort_requested_at END,
+             pending_abort = CASE WHEN $6 IN ('turn.started', 'turn.completed') THEN NULL
+                                  ELSE pending_abort END,
+             open_turn_for_input = CASE WHEN $6 = 'turn.started' THEN $10
+                                        WHEN $6 = 'turn.completed' THEN false
+                                        ELSE open_turn_for_input OR ($10 AND open_turn_id IS NOT NULL) END
+           WHERE id = $1
+             AND ($4::uuid IS NULL OR (daemon_boot_id = $4 AND acked_event_n = $5 - 1))
+             AND ($11::bigint IS NULL
+                  OR (generation = $11 AND state IN ('waking', 'active', 'pausing')
+                      AND ($7::uuid IS NULL OR open_turn_id = $7)))
+           RETURNING {THREAD_COLS}, now() AS commit_time
+         ), event AS (
+           INSERT INTO events (thread_id, seq, user_id, ts, type, turn_id, data, boot_id, boot_n)
+           SELECT id, last_seq, user_id, LEAST($8, commit_time), $6, $7, $9,
+                  $4, CASE WHEN $4::uuid IS NULL THEN NULL ELSE $5 END
+           FROM thread
+         )
+         SELECT * FROM thread"
+    )
+    .into()
+});
 
-/// Append one event inside the caller's transaction. Returns `None` when no
-/// row was updated: the thread is gone, or (for a daemon event) its `n` is
-/// not the next one for the boot.
-pub(crate) async fn append(
+/// What an append asks of the thread's row, beside that a daemon event's `n`
+/// is the next one of its boot, and what it notes there.
+#[derive(Debug, Clone, Copy, Default)]
+struct AppendTerms {
+    /// The open turn serves inputs from now on ([`Store::append_daemon`]).
+    serves_input: bool,
+    /// Append only for the daemon of this generation, in a state that admits
+    /// one ([`nanode_proto::common::ThreadState::admits_daemon`]), and only
+    /// while the turn the event names, if any, is the open one.
+    generation: Option<i64>,
+}
+
+/// Append one event on `terms`. Gives the event back when no row was
+/// updated: the thread is gone or does not meet them, or (for a daemon
+/// event) its `n` is not the next one for the boot.
+///
+/// Outside a transaction this is the whole commit: the row is returned only
+/// once Postgres has confirmed it.
+async fn append_on(
     conn: &mut PgConnection,
     thread_id: Uuid,
-    event: &NewEvent,
-) -> StoreResult<Option<(Event, ThreadRow)>> {
+    event: NewEvent,
+    terms: AppendTerms,
+) -> StoreResult<Result<(Event, ThreadRow), NewEvent>> {
     let input = is_input_type(&event.event_type);
     let (boot_id, n) = match event.origin {
         Origin::Control => (None, 0),
         Origin::Daemon { boot_id, n } => (Some(boot_id), n),
     };
     let activity = input || boot_id.is_some();
-    let sql = format!("{APPEND_UPDATE}{THREAD_COLS}, now() AS commit_time");
-    let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
+    let Some(row) = sqlx::query(sqlx::AssertSqlSafe(APPEND.clone()))
         .bind(thread_id)
         .bind(activity)
         .bind(input)
@@ -127,51 +166,54 @@ pub(crate) async fn append(
         .bind(n)
         .bind(&event.event_type)
         .bind(event.turn_id)
+        .bind(event.ts)
+        .bind(&event.data)
+        .bind(terms.serves_input)
+        .bind(terms.generation)
         .fetch_optional(&mut *conn)
         .await?
     else {
-        return Ok(None);
+        return Ok(Err(event));
     };
     let thread = <ThreadRow as sqlx::FromRow<_>>::from_row(&row)?;
-    let commit_time: DateTime<Utc> = row.try_get("commit_time")?;
     let stored = Event {
         thread_id,
         seq: thread.last_seq,
-        ts: event.ts.min(commit_time),
-        event_type: event.event_type.clone(),
+        ts: event.ts.min(row.try_get("commit_time")?),
+        event_type: event.event_type,
         turn_id: event.turn_id,
-        data: event.data.clone(),
+        data: event.data,
     };
-    sqlx::query(
-        "INSERT INTO events (thread_id, seq, user_id, ts, type, turn_id, data, boot_id, boot_n)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-    )
-    .bind(thread_id)
-    .bind(stored.seq)
-    .bind(thread.user_id)
-    .bind(stored.ts)
-    .bind(&stored.event_type)
-    .bind(stored.turn_id)
-    .bind(&stored.data)
-    .bind(boot_id)
-    .bind(boot_id.map(|_| n))
-    .execute(&mut *conn)
-    .await?;
-    Ok(Some((stored, thread)))
+    Ok(Ok((stored, thread)))
+}
+
+/// Append one event inside the caller's transaction. Returns `None` when no
+/// row was updated: the thread is gone, or (for a daemon event) its `n` is
+/// not the next one for the boot.
+pub(crate) async fn append(
+    conn: &mut PgConnection,
+    thread_id: Uuid,
+    event: NewEvent,
+) -> StoreResult<Option<(Event, ThreadRow)>> {
+    Ok(append_on(conn, thread_id, event, AppendTerms::default())
+        .await?
+        .ok())
 }
 
 /// Append and record it in `committed`; a missing thread is an error here.
+/// Returns the event's `seq`.
 pub(crate) async fn append_into(
     conn: &mut PgConnection,
     thread_id: Uuid,
-    event: &NewEvent,
+    event: NewEvent,
     committed: &mut Committed,
-) -> StoreResult<Event> {
+) -> StoreResult<i64> {
     let (stored, thread) = append(conn, thread_id, event)
         .await?
         .ok_or_else(|| StoreError::Corrupt(format!("append to missing thread {thread_id}")))?;
-    committed.push(stored.clone(), thread);
-    Ok(stored)
+    let seq = stored.seq;
+    committed.push(stored, thread);
+    Ok(seq)
 }
 
 /// Input `s` of thread `$1` is settled: its fate stands and it is not sent
@@ -231,7 +273,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let mut committed = Committed::none();
         for event in events {
-            append_into(&mut tx, thread_id, event, &mut committed).await?;
+            append_into(&mut tx, thread_id, event.clone(), &mut committed).await?;
         }
         tx.commit().await?;
         Ok(committed)
@@ -253,7 +295,6 @@ impl Store {
         let Origin::Daemon { boot_id, n } = event.origin else {
             return Err(StoreError::Corrupt("daemon append of a control event".into()));
         };
-        let mut tx = self.pool.begin().await?;
         if closed_turn {
             let moved = sqlx::query(
                 "UPDATE threads SET acked_event_n = $3
@@ -262,51 +303,73 @@ impl Store {
             .bind(thread_id)
             .bind(boot_id)
             .bind(n)
-            .execute(&mut *tx)
+            .execute(&self.pool)
             .await?
             .rows_affected();
-            tx.commit().await?;
-            return Ok(if moved == 1 {
-                DaemonAppend::Dropped
-            } else {
-                DaemonAppend::Resent(self.seq_of_boot_n(thread_id, boot_id, n).await?)
-            });
-        }
-        match append(&mut tx, thread_id, &event).await? {
-            Some((stored, thread)) => {
-                if serves_input && thread.open_turn_id.is_some() {
-                    sqlx::query("UPDATE threads SET open_turn_for_input = true WHERE id = $1")
-                        .bind(thread_id)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                let mut committed = Committed::none();
-                committed.push(stored, thread);
-                // A turn's pending approvals end with it, in the same
-                // transaction, so a resend never finds the turn closed and
-                // its approvals still open.
-                if event.event_type == "turn.completed"
-                    && let Some(turn) = event.turn_id
-                {
-                    super::approvals::cancel_turn(
-                        &mut tx,
-                        thread_id,
-                        turn,
-                        &nanode_proto::common::ResolvedBy::Daemon,
-                        &mut committed,
-                    )
-                    .await?;
-                }
-                tx.commit().await?;
-                Ok(DaemonAppend::Appended(committed))
+            if moved == 1 {
+                return Ok(DaemonAppend::Dropped);
             }
-            None => {
-                tx.rollback().await?;
-                Ok(DaemonAppend::Resent(
-                    self.seq_of_boot_n(thread_id, boot_id, n).await?,
-                ))
-            }
+            return self.resent(thread_id, boot_id, n).await;
         }
+        let terms = AppendTerms {
+            serves_input,
+            generation: None,
+        };
+        let ended_turn = event.turn_id.filter(|_| event.event_type == "turn.completed");
+        let Some(turn) = ended_turn else {
+            let mut conn = self.pool.acquire().await?;
+            return match append_on(&mut conn, thread_id, event, terms).await? {
+                Ok((stored, thread)) => Ok(DaemonAppend::Appended(Committed::one(stored, thread))),
+                Err(_) => self.resent(thread_id, boot_id, n).await,
+            };
+        };
+        // A turn's pending approvals end with it, in the same transaction, so
+        // a resend never finds the turn closed and its approvals still open.
+        let mut tx = self.pool.begin().await?;
+        let Ok((stored, thread)) = append_on(&mut tx, thread_id, event, terms).await? else {
+            tx.rollback().await?;
+            return self.resent(thread_id, boot_id, n).await;
+        };
+        let mut committed = Committed::one(stored, thread);
+        super::approvals::cancel_turn(
+            &mut tx,
+            thread_id,
+            turn,
+            &nanode_proto::common::ResolvedBy::Daemon,
+            &mut committed,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(DaemonAppend::Appended(committed))
+    }
+
+    /// The answer to an event whose `n` was taken before.
+    async fn resent(&self, thread_id: Uuid, boot_id: Uuid, n: i64) -> StoreResult<DaemonAppend> {
+        let seq = self.seq_of_boot_n(thread_id, boot_id, n).await?;
+        Ok(DaemonAppend::Resent(seq))
+    }
+
+    /// Append an event of the daemon of `generation` for which the thread's
+    /// row alone decides, in one round trip: the row must be at that
+    /// generation and admit a daemon, `n` must be the next, and the turn the
+    /// event names, if any, must be the open one. Gives the event back when
+    /// any of it is not so; the caller then finds out what is.
+    pub async fn append_in_open_turn(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        event: NewEvent,
+    ) -> StoreResult<Result<Committed, NewEvent>> {
+        let terms = AppendTerms {
+            serves_input: false,
+            generation: Some(generation),
+        };
+        let mut conn = self.pool.acquire().await?;
+        let appended = append_on(&mut conn, thread_id, event, terms).await?;
+        Ok(appended.map(|(event, thread)| Committed {
+            only_log_moved: true,
+            ..Committed::one(event, thread)
+        }))
     }
 
     /// Which of the inputs `seqs` already have an outcome in the log: an
