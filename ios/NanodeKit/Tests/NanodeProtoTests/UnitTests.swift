@@ -142,6 +142,11 @@ struct CommonTests {
         #expect(ThreadState.failed.summary == .cold)
     }
 
+    @Test func aThreadIsAsleepWhileItsMachineIsPausedOrGone() {
+        #expect(ThreadState.known.filter(\.isAsleep) == [.cold, .warm, .archiving])
+        #expect(ThreadState.known.filter(\.isAsleepOrPausing) == [.cold, .pausing, .warm, .archiving])
+    }
+
     @Test func switchOverAnOpenEnum() {
         func label(_ s: ThreadState) -> String {
             switch s {

@@ -31,7 +31,7 @@ final class TerminalController {
     /// message) starts it.
     private var threadAsleep: Bool {
         guard let thread, !thread.archived else { return false }
-        return [.pausing, .warm, .archiving, .cold].contains(thread.state)
+        return thread.state.isAsleepOrPausing
     }
     /// The user asked for the machine; its `waking` has not come yet.
     private var wakeAsked = false

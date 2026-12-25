@@ -98,10 +98,6 @@ nonisolated enum ThreadMapper {
 
     // MARK: The header
 
-    static func isAsleep(_ state: ThreadState) -> Bool {
-        state == .warm || state == .cold || state == .archiving
-    }
-
     static func title(thread: NanodeThread?, header: ThreadCreated?) -> String {
         let title = thread?.title ?? header?.title ?? ""
         return title.isEmpty ? "New thread" : title

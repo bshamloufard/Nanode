@@ -68,7 +68,7 @@ nonisolated struct ThreadStory {
         self.now = now
         let timeline = input.timeline
         turnIsOpen = timeline.openTurn != nil
-        queued = input.thread.map { Map.isAsleep($0.state) } ?? false ? .waitingForWake : turnIsOpen ? .waiting : .sent
+        queued = input.thread.map { $0.state.isAsleep } ?? false ? .waitingForWake : turnIsOpen ? .waiting : .sent
         owners = Set(timeline.entries.compactMap { entry -> String? in
             guard case .item(let item) = entry.kind, case .toolCall(let call) = item.item.detail,
                   call.channel == .agent else { return nil }

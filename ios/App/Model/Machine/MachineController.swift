@@ -108,7 +108,7 @@ final class MachineController {
         }
         state = next
         if thread?.state == .active, !wasActive { parked = false }
-        if let state = thread?.state, ![.pausing, .warm, .archiving, .cold].contains(state) { wakeAsked = false }
+        if let state = thread?.state, !state.isAsleepOrPausing { wakeAsked = false }
         evaluate()
     }
 

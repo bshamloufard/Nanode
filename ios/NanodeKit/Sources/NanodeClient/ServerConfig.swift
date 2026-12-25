@@ -29,8 +29,7 @@ public struct ServerConfig: Codable, Hashable, Sendable {
     /// in hex.
     public var cacheKey: String {
         let normal = Self.normalized(nanodeURL)
-        let digest = SHA256.hash(data: Data(normal.utf8))
-        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        return Data(SHA256.hash(data: Data(normal.utf8)).prefix(16)).hex
     }
 
     static func normalized(_ url: URL) -> String {
