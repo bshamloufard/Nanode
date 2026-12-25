@@ -259,7 +259,7 @@ async fn a_restore_offered_again_runs_once_and_its_result_is_sent_again() {
     let (sb2, _daemon2) = restored_sandbox(&s.cp, pi, n, &[ROOT_AGENT]);
     s.cp.wait("the first download", |cp| (cp.gets_asked() > 0).then_some(()))
         .await;
-    let conn = s.cp.connections();
+    let next = s.cp.connections() + 1;
     // The control plane offers the restore on every welcome until it is
     // acknowledged: the daemon, still restoring, ignores this one.
     s.cp.set_next_welcome(NextWelcome {
@@ -267,8 +267,7 @@ async fn a_restore_offered_again_runs_once_and_its_result_is_sent_again() {
         ..NextWelcome::default()
     });
     s.cp.close(1011);
-    s.cp.wait("a reconnect", |cp| (cp.connections() > conn).then_some(()))
-        .await;
+    s.cp.wait_connection(next).await;
     // Away while the restore ends: its result cannot be sent.
     s.cp.set_refuse(true);
     s.cp.close(1011);

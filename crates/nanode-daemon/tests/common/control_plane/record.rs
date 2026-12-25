@@ -148,6 +148,14 @@ impl Cp {
         self.wait_status(|s| s.harness == HarnessStatus::Running).await;
     }
 
+    /// Waits for the daemon's connection of this number, counted from 1.
+    pub async fn wait_connection(&self, connection: usize) {
+        self.wait(&format!("connection {connection}"), |cp| {
+            (cp.connections() >= connection).then_some(())
+        })
+        .await;
+    }
+
     /// [`Cp::wait_running`], for the daemon on this connection.
     pub async fn wait_running_on(&self, connection: usize) {
         self.wait(&format!("the harness to run on connection {connection}"), |cp| {

@@ -60,6 +60,15 @@ macro_rules! skip_without_programs {
     };
 }
 
+/// The settings that say whom the daemon runs the agent as here.
+fn agent_env() -> Vec<(&'static str, &'static str)> {
+    if agent_uid().is_some() {
+        vec![common::AS_NOBODY]
+    } else {
+        vec![common::ROOT_AGENT]
+    }
+}
+
 /// The agent user when the tests run as root and that user can run the
 /// daemon's binary. The daemon runs its own binary as the agent user (the
 /// web bridge); where that user cannot reach the build directory, the
@@ -105,11 +114,7 @@ async fn start() -> (Cp, Sandbox, Daemon) {
     }
     let cp = Cp::start(&sb.git_root).await;
     sb.write_boot(&cp, "tok-boot-1");
-    let env: Vec<(&str, &str)> = if agent_uid().is_some() {
-        vec![common::AS_NOBODY]
-    } else {
-        vec![common::ROOT_AGENT]
-    };
+    let env = agent_env();
     let daemon = sb.spawn(&env);
     cp.wait("a hello", |cp| cp.hellos().into_iter().next()).await;
     (cp, sb, daemon)
@@ -780,11 +785,7 @@ async fn a_pause_is_answered_only_once_the_desktop_is_gone() {
         return;
     };
     let browser = browser.display().to_string();
-    let mut env: Vec<(&str, &str)> = if agent_uid().is_some() {
-        vec![common::AS_NOBODY]
-    } else {
-        vec![common::ROOT_AGENT]
-    };
+    let mut env = agent_env();
     env.push(("NANODE_CHROMIUM_BIN", &browser));
     let s = common::Setup::start(pi, true, &env).await;
     // A capsule already written, as at the end of every turn: the pause's

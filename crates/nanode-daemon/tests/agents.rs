@@ -128,6 +128,16 @@ fn main_requests(s: &Setup) -> Vec<Value> {
         .collect()
 }
 
+/// Subagents' session files are gone, the copies of forks included.
+fn assert_no_sessions_left(s: &Setup) {
+    let left: Vec<_> = std::fs::read_dir(s.sb.home.join("pi-agents"))
+        .expect("pi-agents")
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_runs_its_own_shell_and_its_final_message_is_the_result() {
     let pi = pi_or_skip!("a_subagent_runs_its_own_shell_and_its_final_message_is_the_result");
@@ -272,12 +282,7 @@ async fn a_subagent_runs_its_own_shell_and_its_final_message_is_the_result() {
     // The turn's usage counts the child's calls.
     assert_eq!(done.data["harness_usage"]["model_calls"], 5, "{}", done.data);
     // And its session file is gone.
-    let left: Vec<_> = std::fs::read_dir(s.sb.home.join("pi-agents"))
-        .expect("pi-agents")
-        .flatten()
-        .map(|e| e.file_name())
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
+    assert_no_sessions_left(&s);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -419,12 +424,7 @@ async fn a_fork_starts_from_the_main_agents_context_and_cannot_fork() {
     assert!(result[0].0.starts_with("FORK-ANSWER"), "{result:?}");
     assert!(result[0].0.contains(REFUSED), "{result:?}");
     // The copy is gone.
-    let left: Vec<_> = std::fs::read_dir(s.sb.home.join("pi-agents"))
-        .expect("pi-agents")
-        .flatten()
-        .map(|e| e.file_name())
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
+    assert_no_sessions_left(&s);
     // The thread's own session is the one file in pi-sessions.
     let sessions = std::fs::read_dir(s.sb.home.join("pi-sessions"))
         .expect("sessions")
@@ -926,12 +926,9 @@ async fn a_new_daemon_ends_what_an_earlier_ones_subagents_left() {
     s.daemon.kill_alone().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!running("sleep 4172071").is_empty(), "left running");
-    let before = s.cp.connections();
+    let next = s.cp.connections() + 1;
     s.daemon = s.sb.spawn(&[ROOT_AGENT]);
-    s.cp.wait("the second daemon", |cp| {
-        (cp.connections() > before).then_some(())
-    })
-    .await;
+    s.cp.wait_connection(next).await;
     let agent_dir = format!("PI_CODING_AGENT_DIR={}", s.sb.home.join("pi-agent").display());
     let children = || {
         common::processes()
@@ -946,10 +943,5 @@ async fn a_new_daemon_ends_what_an_earlier_ones_subagents_left() {
         (running("sleep 417207").is_empty() && children() == 0).then_some(())
     })
     .await;
-    let left: Vec<_> = std::fs::read_dir(&agents_dir)
-        .expect("pi-agents")
-        .flatten()
-        .map(|e| e.file_name())
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
+    assert_no_sessions_left(&s);
 }

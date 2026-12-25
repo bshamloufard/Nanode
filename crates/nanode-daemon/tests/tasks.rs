@@ -601,12 +601,9 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
         !running("sleep 4171021").is_empty(),
         "the orphan outlives the daemon"
     );
-    let before = s.cp.connections();
+    let next = s.cp.connections() + 1;
     s.daemon = s.sb.spawn(&env);
-    s.cp.wait("the second daemon", |cp| {
-        (cp.connections() > before).then_some(())
-    })
-    .await;
+    s.cp.wait_connection(next).await;
     s.cp.wait("the leftovers to be ended", |_| {
         running("sleep 4171021").is_empty().then_some(())
     })

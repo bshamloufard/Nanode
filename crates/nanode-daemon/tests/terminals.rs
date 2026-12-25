@@ -253,10 +253,9 @@ async fn a_reconnect_keeps_the_terminal_and_its_scrollback() {
     let t = cp.term_open(None, 80, 24).await.expect("term.open");
     type_line(cp, t.number, "echo kept-$((5*5))");
     cp.wait_output(t.number, "kept-25").await;
-    let before = cp.connections();
+    let next = cp.connections() + 1;
     cp.close(1000);
-    cp.wait("a new connection", |cp| (cp.connections() > before).then_some(()))
-        .await;
+    cp.wait_connection(next).await;
     cp.wait_status(|s| s.terminals.iter().any(|t| t.terminal_id == "u1"))
         .await;
     // The attach ended with the connection; the terminal did not.
@@ -487,12 +486,9 @@ async fn a_restarted_daemon_ends_what_the_last_ones_terminals_left() {
         !running("sleep 4170011").is_empty(),
         "a program that ignores hangups outlives the daemon"
     );
-    let before = m.cp.connections();
+    let next = m.cp.connections() + 1;
     m.daemon = m.sb.spawn(&m.env);
-    m.cp.wait("the second daemon", |cp| {
-        (cp.connections() > before).then_some(())
-    })
-    .await;
+    m.cp.wait_connection(next).await;
     m.cp.wait("the leftovers to be ended", |_| {
         (running("sleep 4170011").is_empty() && running("sleep 4170012").is_empty()).then_some(())
     })
