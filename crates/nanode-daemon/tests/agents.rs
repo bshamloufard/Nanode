@@ -651,8 +651,10 @@ async fn start_thread_asks_the_control_plane_and_tells_the_model() {
         "{result:?}"
     );
 
-    // Nobody but the main agent's running call may ask.
-    for (method, params) in [
+    // Nobody but the main agent's running call may ask. Each is refused only
+    // after the wait for a call the daemon has not seen yet, so all ask at once.
+    let socket = s.sb.socket();
+    let calls = [
         (
             "thread.start",
             json!({"title": "x", "prompt": "y", "item_id": "toolu_nothing"}),
@@ -670,8 +672,16 @@ async fn start_thread_asks_the_control_plane_and_tells_the_model() {
             "thread.start",
             json!({"title": "x", "prompt": "y", "item_id": call.item_id}),
         ),
-    ] {
-        let answer = local_call(&s.sb.socket(), method, params).await;
+    ];
+    let answers = calls.map(|(method, params)| {
+        let socket = socket.clone();
+        (
+            method,
+            tokio::spawn(async move { local_call(&socket, method, params).await }),
+        )
+    });
+    for (method, answer) in answers {
+        let answer = answer.await.expect("an answer");
         assert_eq!(answer["ok"], false, "{method}: {answer}");
         assert_eq!(answer["error"]["code"], "invalid_request", "{method}: {answer}");
     }
