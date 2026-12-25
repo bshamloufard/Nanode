@@ -6,16 +6,14 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Cp, NextWelcome, ROOT_AGENT, Reply, Setup, environ, pi_or_skip, rebuild, unique, wait_pi};
+use common::{
+    Cp, NextWelcome, ROOT_AGENT, Reply, Setup, environ, item, pi_or_skip, rebuild, unique, wait_pi,
+};
 use nanode_proto::daemon::{DaemonCall, HarnessStatus};
 use nanode_proto::{ApprovalDecision, MessageMode};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
-
-fn item(e: &nanode_proto::daemon::DaemonEvent) -> &Value {
-    &e.data["item"]
-}
 
 /// The turn's events, by type, in order, each `n` once.
 fn types_of_turn(cp: &Cp, turn: &str) -> Vec<String> {

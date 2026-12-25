@@ -2,6 +2,12 @@
 //! from its deltas.
 
 use nanode_proto::daemon::{DaemonDelta, DaemonEvent};
+use serde_json::Value;
+
+/// The item an `item.` event is about.
+pub fn item(e: &DaemonEvent) -> &Value {
+    &e.data["item"]
+}
 
 /// Events by `n`, each once (the last copy received), in `n` order. Only
 /// right within one `boot_id`.

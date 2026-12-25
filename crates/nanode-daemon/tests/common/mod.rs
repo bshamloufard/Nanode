@@ -23,7 +23,7 @@ pub(crate) use self::harness::pi_or_skip;
 #[allow(unused_imports)]
 pub use self::{
     control_plane::{Cp, NextWelcome},
-    events::{rebuild, unique},
+    events::{item, rebuild, unique},
     harness::{AS_NOBODY, ROOT_AGENT, agent_user, nobody, pi},
     machines::{KillMachines, python_desktop},
     model::{
