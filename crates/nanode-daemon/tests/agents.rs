@@ -525,6 +525,9 @@ async fn an_abort_ends_the_subagent_and_its_processes_promptly() {
     })
     .await;
     assert!(!common::agent_groups(s.daemon.pid).is_empty());
+    // The main agent's one model call, and the child's two. Counted here:
+    // a Pi whose command is ended before it exits may ask once more.
+    assert_eq!(s.cp.model_requests().len(), 3);
     let asked = Instant::now();
     s.cp.abort(1);
     let done = completed(&s, turn).await;
@@ -563,9 +566,7 @@ async fn an_abort_ends_the_subagent_and_its_processes_promptly() {
             .all(|e| e.data["item"]["agent_id"] != agent_id.as_str()),
         "{events:#?}"
     );
-    // What the child used before the abort counts in the turn: the main
-    // agent's one model call, and the child's two.
-    assert_eq!(s.cp.model_requests().len(), 3);
+    // What the child used before the abort counts in the turn.
     assert_eq!(done.data["harness_usage"]["model_calls"], 3, "{}", done.data);
 }
 
