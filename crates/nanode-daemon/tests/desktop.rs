@@ -146,9 +146,8 @@ fn browser() -> Option<PathBuf> {
 
 /// The `desktop.state` events so far.
 fn states(cp: &Cp) -> Vec<DesktopState> {
-    common::unique(cp.events())
+    cp.events_of("desktop.state")
         .into_iter()
-        .filter(|e| e.event_type == "desktop.state")
         .map(|e| serde_json::from_value(e.data).expect("desktop.state"))
         .collect()
 }
@@ -364,11 +363,8 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
 /// The window alone is not enough: it is listed while the browser still
 /// starts, and the browser takes the focus again when it has.
 async fn until_the_browser_shows(sb: &Sandbox, display: &str) {
-    until("the browser to open", || {
-        sb.log(1)
-            .contains("the browser was opened for the screen's viewer")
-    })
-    .await;
+    sb.wait_log("the browser was opened for the screen's viewer", 1)
+        .await;
     let deadline = Instant::now() + DEADLINE;
     loop {
         let windows = as_agent("xprop", display)

@@ -4,16 +4,39 @@
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
+use tokio::time::Instant;
+use uuid::Uuid;
 
 use super::control_plane::Cp;
 use super::harness::repo_root;
 use super::processes::{agent_groups, kill_sessions, pi_pids, task_groups, terminal_sessions};
 use super::wait::DEADLINE;
+
+/// Writes a boot file, whole at once and for its owner alone, as a provider
+/// does.
+pub fn write_boot_file(path: &Path, control_url: &str, token: &str, thread: Uuid) {
+    let body = json!({
+        "control_url": control_url,
+        "boot_token": token,
+        "thread_id": thread,
+    });
+    let tmp = path.with_extension("tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .expect("boot file");
+    std::io::Write::write_all(&mut file, body.to_string().as_bytes()).expect("write");
+    std::fs::rename(&tmp, path).expect("rename");
+}
 
 /// A temporary sandbox: `NANODE_HOME`, a workspace, a boot file path and a
 /// `HOME`, with the daemon's logs printed when a test fails.
@@ -51,21 +74,7 @@ impl Sandbox {
     }
 
     pub fn write_boot(&self, cp: &Cp, token: &str) {
-        let body = json!({
-            "control_url": cp.url(),
-            "boot_token": token,
-            "thread_id": cp.thread_id(),
-        });
-        let tmp = self.boot.with_extension("tmp");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .expect("boot file");
-        std::io::Write::write_all(&mut file, body.to_string().as_bytes()).expect("write");
-        std::fs::rename(&tmp, &self.boot).expect("rename");
+        write_boot_file(&self.boot, &cp.url(), token, cp.thread_id());
     }
 
     /// Makes the workspace, open to every user, before the daemon does.
@@ -122,6 +131,18 @@ impl Sandbox {
         Daemon { child, pid }
     }
 
+    /// Waits until the first daemon's log has `needle` `n` times.
+    pub async fn wait_log(&self, needle: &str, n: usize) {
+        let until = Instant::now() + DEADLINE;
+        while self.log(1).matches(needle).count() < n {
+            assert!(
+                Instant::now() < until,
+                "the daemon never logged {needle:?} {n} times"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     pub fn log(&self, n: usize) -> String {
         std::fs::read_to_string(self.tmp.path().join(format!("daemon-{n}.log"))).unwrap_or_default()
     }
@@ -144,6 +165,12 @@ pub struct Daemon {
 }
 
 impl Daemon {
+    /// Kills the daemon alone, as the kernel would: what it started is left.
+    pub async fn kill_alone(&mut self) {
+        nix::sys::signal::kill(Pid::from_raw(self.pid), Signal::SIGKILL).expect("kill");
+        let _ = self.child.wait().await;
+    }
+
     /// Kills the daemon and its whole process tree (Pi runs in a group of
     /// its own).
     pub async fn kill(&mut self) {

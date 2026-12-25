@@ -9,31 +9,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{Cp, NextWelcome, ROOT_AGENT, Sandbox, Setup, local_call, pi_or_skip};
+use common::{Cp, NextWelcome, ROOT_AGENT, Sandbox, Setup, git, local_call, pi_or_skip};
 use nanode_proto::MessageMode;
 use nanode_proto::capsule::OmittedReason;
 use nanode_proto::daemon::{
     CapsuleWriteReason, CapsuleWriteResult, ControlCall, HarnessStatus, Shutdown, StartKind,
 };
 use serde_json::{Value, json};
-
-/// `git <args>` in `dir`, as the test process, ignoring its own config.
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .args(["-c", "safe.directory=*"])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .expect("git");
-    assert!(
-        out.status.success(),
-        "git {args:?} in {}: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 
 /// What a repository looks like from outside: head, branch, index, the
 /// working tree's changes, and the untracked files.

@@ -3,7 +3,7 @@
 
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use nanode_proto::daemon::{
@@ -25,7 +25,7 @@ pub(super) enum Out {
     Close(u16),
 }
 
-pub(super) async fn upgrade(State(cp): State<Cp>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+pub(super) async fn upgrade(State(cp): State<Cp>, ws: WebSocketUpgrade) -> Response {
     {
         let mut inner = lock(&cp.inner);
         if inner.refuse {
@@ -33,16 +33,10 @@ pub(super) async fn upgrade(State(cp): State<Cp>, headers: HeaderMap, ws: WebSoc
             return (StatusCode::SERVICE_UNAVAILABLE, "away").into_response();
         }
     }
-    let bearer = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("")
-        .to_owned();
-    ws.on_upgrade(move |socket| serve(cp, socket, bearer))
+    ws.on_upgrade(move |socket| serve(cp, socket))
 }
 
-async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
+async fn serve(cp: Cp, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     // `hello` first.
     let hello = loop {
@@ -63,7 +57,6 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
         let mut inner = lock(&cp.inner);
         inner.connections += 1;
         let conn = inner.connections;
-        inner.bearers.push(bearer);
         if inner.boot_id != Some(hello.boot_id) {
             inner.boot_id = Some(hello.boot_id);
             inner.acked = 0;
@@ -91,7 +84,7 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
                 models: vec![MODEL.into(), OTHER_MODEL.into()],
                 model_providers: Default::default(),
                 repo: inner.repo.clone(),
-                limits: inner.limits.clone(),
+                limits: serde_json::Map::new(),
                 git_user: GitUser {
                     name: "Nanode Test".into(),
                     email: "agent@nanode.test".into(),

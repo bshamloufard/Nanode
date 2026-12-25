@@ -112,8 +112,7 @@ async fn a_call_sent_before_agent_start_is_read_carries_the_turn_and_a_handled_p
     s.cp.input(1, MessageMode::Queue, "start a turn");
     let started = s.cp.wait_event("turn.started", |_| true).await;
     let turn = started.turn_id.expect("turn id");
-    s.cp.wait_event("turn.completed", |e| e.turn_id == Some(turn))
-        .await;
+    s.cp.completed(turn).await;
     let first = call_entry(dir.path(), "first").await;
     assert_eq!(first["status"], 200, "{first}");
     let requests = s.cp.model_requests();

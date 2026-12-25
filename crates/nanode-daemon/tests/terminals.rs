@@ -11,11 +11,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{Cp, Reply, Sandbox, Setup, running, unique};
+use common::{Cp, Sandbox, Setup, running, tool};
 use nanode_proto::MessageMode;
 use nanode_proto::daemon::{ControlCall, HarnessStatus, Shutdown, TermDetach, TermResize};
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -483,8 +481,7 @@ async fn a_restarted_daemon_ends_what_the_last_ones_terminals_left() {
     })
     .await;
     // Killed outright: nothing of its own is cleaned up.
-    kill(Pid::from_raw(m.daemon.pid), Signal::SIGKILL).expect("kill");
-    let _ = m.daemon.child.wait().await;
+    m.daemon.kill_alone().await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
         !running("sleep 4170011").is_empty(),
@@ -512,29 +509,11 @@ async fn a_restarted_daemon_ends_what_the_last_ones_terminals_left() {
 
 // ---- The shared shell, through the real Pi --------------------------------
 
-/// The agent's `bash` tool items, completed, in order.
-fn bash_items(cp: &Cp) -> Vec<Value> {
-    unique(cp.events())
-        .into_iter()
-        .filter(|e| e.event_type == "item.completed" && e.data["item"]["kind"] == "tool_call")
-        .map(|e| e.data["item"].clone())
-        .filter(|i| i["tool"] == "bash")
-        .collect()
-}
-
-/// Sends input `seq` and waits for its turn to end; returns the turn's
-/// last `bash` item.
+/// Runs `text` as input `seq`; the last `bash` item of its turn.
 async fn agent_runs(cp: &Cp, seq: i64, text: &str) -> Value {
     let turn = cp.run_input(seq, text).await.turn_id;
-    bash_items(cp)
-        .into_iter()
-        .rev()
-        .find(|i| {
-            unique(cp.events()).iter().any(|e| {
-                e.turn_id == turn && e.event_type == "item.completed" && e.data["item"]["id"] == i["id"]
-            })
-        })
-        .expect("a bash item in the turn")
+    let call = cp.bash_calls().into_iter().rfind(|e| e.turn_id == turn);
+    call.expect("a bash item in the turn").data["item"].clone()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -658,15 +637,13 @@ async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
     })
     .await;
     s.cp.abort(1);
-    let done =
-        s.cp.wait_event("turn.completed", |e| e.turn_id == Some(turn))
-            .await;
+    let done = s.cp.completed(turn).await;
     assert_eq!(
         done.data["status"],
         "aborted",
         "{}; its command: {:?}",
         done.data,
-        bash_items(&s.cp)
+        s.cp.bash_calls()
     );
     s.cp.wait("the command to stop", |_| {
         running("sleep 4170021").is_empty().then_some(())
@@ -674,17 +651,11 @@ async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
     .await;
 
     let started = Instant::now();
-    s.cp.push_replies([Reply::Tool {
-        name: "bash".into(),
-        input: json!({"command": "echo partial; sleep 4170022; echo not-reached", "timeout": 1}),
-    }]);
-    s.cp.input(2, MessageMode::Queue, "a command with a timeout");
-    let started_turn =
-        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
-            .await;
-    s.cp.wait_event("turn.completed", |e| e.turn_id == started_turn.turn_id)
-        .await;
-    let item = bash_items(&s.cp).pop().expect("the item");
+    s.cp.push_replies([tool(
+        "bash",
+        json!({"command": "echo partial; sleep 4170022; echo not-reached", "timeout": 1}),
+    )]);
+    let item = agent_runs(&s.cp, 2, "a command with a timeout").await;
     assert_eq!(item["status"], "error");
     let text = item["output"]["text"].as_str().expect("text");
     assert!(text.starts_with("partial\n"), "{text}");
@@ -721,17 +692,11 @@ async fn the_bash_tool_takes_a_timeout_as_pi_does_and_says_what_its_shell_keeps(
             "Invalid timeout: maximum is 2147483.647 seconds",
         ),
     ] {
-        s.cp.push_replies([Reply::Tool {
-            name: "bash".into(),
-            input: json!({"command": "echo ran-4170091", "timeout": timeout}),
-        }]);
-        s.cp.input(seq, MessageMode::Queue, "a command with a bad timeout");
-        let started =
-            s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
-                .await;
-        s.cp.wait_event("turn.completed", |e| e.turn_id == started.turn_id)
-            .await;
-        let item = bash_items(&s.cp).pop().expect("the item");
+        s.cp.push_replies([tool(
+            "bash",
+            json!({"command": "echo ran-4170091", "timeout": timeout}),
+        )]);
+        let item = agent_runs(&s.cp, seq, "a command with a bad timeout").await;
         assert_eq!(item["status"], "error", "{timeout}: {item}");
         let text = item["output"]["text"].as_str().expect("text");
         assert!(text.contains(refusal), "{timeout}: {text}");
@@ -801,40 +766,6 @@ async fn a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced() {
 
 // ---- The local provider -----------------------------------------------------
 
-/// Kills, when dropped, every process that names `root` in its environment
-/// and the machines' groups and sessions, so a failing test leaves nothing
-/// running.
-struct KillMachines(PathBuf);
-
-impl Drop for KillMachines {
-    fn drop(&mut self) {
-        let needle = self.0.to_string_lossy().into_owned();
-        for p in common::processes() {
-            if common::environ(p.pid).iter().any(|v| v.contains(&needle)) {
-                let _ = kill(Pid::from_raw(p.pid), Signal::SIGKILL);
-            }
-        }
-        for entry in std::fs::read_dir(&self.0).into_iter().flatten().flatten() {
-            let Ok(bytes) = std::fs::read(entry.path().join("meta.json")) else {
-                continue;
-            };
-            let Ok(meta) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
-            if let Some(pgid) = meta["pgid"].as_i64().and_then(|p| i32::try_from(p).ok()) {
-                let _ = nix::sys::signal::killpg(Pid::from_raw(pgid), Signal::SIGKILL);
-            }
-            let sids: Vec<i32> = meta["sessions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s["sid"].as_i64().and_then(|p| i32::try_from(p).ok()))
-                .collect();
-            common::kill_sessions(&sids);
-        }
-    }
-}
-
 /// The state letters of the processes whose command line holds `needle`.
 fn states(needle: &str) -> Vec<char> {
     running(needle)
@@ -862,7 +793,7 @@ async fn the_local_provider_freezes_resumes_and_ends_a_terminals_child() {
     let tmp = tempfile::tempdir().expect("temporary directory");
     std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).expect("mode");
     let root = tmp.path().join("machines");
-    let _guard = KillMachines(root.clone());
+    let _guard = common::KillMachines(root.clone());
     let shared = tmp.path().join("shared");
     std::fs::create_dir(&shared).expect("shared");
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).expect("mode");

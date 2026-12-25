@@ -8,7 +8,7 @@ mod common;
 use std::path::Path;
 
 use common::{Cp, ROOT_AGENT, Sandbox, Setup, environ, pi_or_skip, rebuild, unique, wait_pi};
-use nanode_proto::daemon::{DaemonEvent, HarnessStatus};
+use nanode_proto::daemon::HarnessStatus;
 use serde_json::Value;
 
 const APP_VALUE: &str = "nanode-dummy-app-value-1";
@@ -35,11 +35,9 @@ fn env_value(pid: i32, name: &str) -> Option<String> {
 /// and every delta of that item, rebuilt.
 async fn run(cp: &Cp, seq: i64, command: &str) -> (String, String) {
     let turn = cp.run_input(seq, &format!("BASH:{command}")).await.turn_id;
-    let tool: DaemonEvent = cp
+    let tool = cp
         .wait("the bash item", |cp| {
-            unique(cp.events()).into_iter().find(|e| {
-                e.turn_id == turn && e.event_type == "item.completed" && e.data["item"]["tool"] == "bash"
-            })
+            cp.bash_calls().into_iter().find(|e| e.turn_id == turn)
         })
         .await;
     let item = &tool.data["item"];

@@ -28,6 +28,13 @@ impl Cp {
             .await
     }
 
+    /// The agent's `bash` calls that have ended, in order.
+    pub fn bash_calls(&self) -> Vec<DaemonEvent> {
+        let mut ended = self.events_of("item.completed");
+        ended.retain(|e| e.data["item"]["tool"] == "bash");
+        ended
+    }
+
     /// Runs `text` as input `seq`, in a turn of its own, to the turn's end.
     pub async fn run_input(&self, seq: i64, text: &str) -> DaemonEvent {
         self.input(seq, MessageMode::Queue, text);

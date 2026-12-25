@@ -566,15 +566,11 @@ async fn the_repository_is_cloned_through_the_git_proxy_with_the_credential_help
     assert_eq!(auth.first(), Some(&None));
     assert!(auth.iter().flatten().count() >= 1);
     // The remote keeps its GitHub URL; the rewrite happens in the config.
-    let remote = std::process::Command::new("git")
-        .args(["config", "--get", "remote.origin.url"])
-        .current_dir(s.sb.workspace.join("r"))
-        .output()
-        .expect("git");
-    assert_eq!(
-        String::from_utf8_lossy(&remote.stdout).trim(),
-        "https://github.com/o/r.git"
+    let remote = common::git(
+        &s.sb.workspace.join("r"),
+        &["config", "--get", "remote.origin.url"],
     );
+    assert_eq!(remote.trim(), "https://github.com/o/r.git");
     // No token was written into the workspace.
     let grep = std::process::Command::new("grep")
         .args(["-r", "-l", "tok-", "."])
@@ -708,41 +704,28 @@ async fn a_push_to_the_default_branch_is_blocked_until_approved() {
     s.cp.input(2, MessageMode::Queue, "BASH:git push origin HEAD:refs/heads/work");
     let next = s.cp.wait_nth("turn.started", 1).await.turn_id.expect("turn");
     s.cp.completed(next).await;
-    let tool =
-        s.cp.wait("the second bash item", |cp| {
-            unique(cp.events())
-                .into_iter()
-                .filter(|e| e.event_type == "item.completed" && item(e)["tool"] == "bash")
-                .nth(1)
-        })
-        .await;
-    let output = item(&tool)["output"]["text"].as_str().unwrap_or("").to_owned();
+    let output = bash_output(&s.cp, 1).await;
     assert!(!output.contains("approval_required"), "{output}");
 }
 
 /// The output of the `nth` (from 0) completed bash item.
 async fn bash_output(cp: &Cp, nth: usize) -> String {
-    let tool = cp
+    let call = cp
         .wait(&format!("bash item #{nth}"), |cp| {
-            unique(cp.events())
-                .into_iter()
-                .filter(|e| e.event_type == "item.completed" && item(e)["tool"] == "bash")
-                .nth(nth)
+            cp.bash_calls().into_iter().nth(nth)
         })
         .await;
-    item(&tool)["output"]["text"].as_str().unwrap_or("").to_owned()
+    item(&call)["output"]["text"].as_str().unwrap_or("").to_owned()
 }
 
 /// Input `seq` asks for a push approval with `details`; the user approves
 /// it (the `nth` approval request) and the turn completes.
 async fn approve_push(cp: &Cp, seq: i64, details: &Value, nth: usize) {
     cp.input(seq, MessageMode::Queue, &format!("PUSH:{details}"));
-    let started = cp
-        .wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
-        .await;
+    let turn = cp.turn_of(seq).await;
     let req = cp.wait_request("approval.request", nth).await;
     cp.resolve(cp.approval_id(&req), ApprovalDecision::Approved);
-    cp.completed(started.turn_id.expect("turn")).await;
+    cp.completed(turn).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -751,11 +734,7 @@ async fn a_push_approval_names_the_old_commit_and_lets_one_push_through_and_tags
         pi_or_skip!("a_push_approval_names_the_old_commit_and_lets_one_push_through_and_tags_are_refused");
     let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
     let clone = s.sb.workspace.join("r");
-    let head = std::process::Command::new("git")
-        .args(["-C", &clone.to_string_lossy(), "rev-parse", "HEAD"])
-        .output()
-        .expect("git");
-    let head = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+    let head = common::git(&clone, &["rev-parse", "HEAD"]).trim().to_owned();
     assert_eq!(head.len(), 40);
     // The remote's main is where the clone is: old_sha and new_sha agree.
     let details = json!({"repo": "o/r", "ref": "refs/heads/main", "old_sha": head, "new_sha": head});
@@ -1031,10 +1010,7 @@ async fn a_full_outbox_stops_the_run_and_holds_no_more_than_its_limit() {
     let base = highest_n(&s.cp);
     s.cp.set_auto_ack(false);
     // A run that would go on calling tools for a long time.
-    s.cp.push_replies((0..40).map(|i| Reply::Tool {
-        name: "bash".into(),
-        input: json!({ "command": format!("echo {i}") }),
-    }));
+    s.cp.push_replies((0..40).map(|i| common::tool("bash", json!({ "command": format!("echo {i}") }))));
     s.cp.input(1, MessageMode::Queue, "go");
     s.cp.wait("a full outbox", |cp| {
         (highest_n(cp) >= base + LIMIT).then_some(())

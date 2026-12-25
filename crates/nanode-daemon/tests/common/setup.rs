@@ -3,9 +3,6 @@
 
 use std::path::PathBuf;
 
-use nanode_proto::daemon::DaemonEvent;
-use serde_json::Value;
-
 use super::control_plane::Cp;
 use super::repository::make_repo;
 use super::sandbox::{Daemon, Sandbox};
@@ -39,10 +36,5 @@ impl Setup {
         let daemon = sb.spawn(extra_env);
         cp.wait_running().await;
         Setup { cp, sb, daemon }
-    }
-
-    /// Data of an event as JSON.
-    pub fn data(e: &DaemonEvent) -> &Value {
-        &e.data
     }
 }

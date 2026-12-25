@@ -22,10 +22,6 @@ impl Cp {
         lock(&self.inner).hellos.clone()
     }
 
-    pub fn bearers(&self) -> Vec<String> {
-        lock(&self.inner).bearers.clone()
-    }
-
     pub fn events(&self) -> Vec<DaemonEvent> {
         lock(&self.inner).events.iter().map(|(_, e)| e.clone()).collect()
     }

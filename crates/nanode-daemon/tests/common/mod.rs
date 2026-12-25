@@ -10,6 +10,7 @@
 mod control_plane;
 mod events;
 mod harness;
+mod machines;
 mod model;
 mod processes;
 mod repository;
@@ -23,18 +24,17 @@ pub(crate) use self::harness::pi_or_skip;
 pub use self::{
     control_plane::{Cp, NextWelcome},
     events::{rebuild, unique},
-    harness::{AS_NOBODY, ROOT_AGENT, agent_user, nobody, pi, repo_root},
+    harness::{AS_NOBODY, ROOT_AGENT, agent_user, nobody, pi},
+    machines::{KillMachines, python_desktop},
     model::{
-        MODEL, ModelRequest, OTHER_MODEL, Reply, default_reply, flatten, last_text, last_user_text, messages,
-        say, tool,
+        MODEL, ModelRequest, OTHER_MODEL, Reply, flatten, last_text, last_user_text, messages, say, tool,
     },
     processes::{
-        Process, agent_groups, command_line, environ, is_agent, is_task, kill_sessions, pi_pids, process,
-        processes, processes_and_zombies, running, session_members, task_groups, terminal_sessions, uid_of,
-        wait_pi,
+        agent_groups, command_line, environ, pi_pids, process, processes, processes_and_zombies, running,
+        session_members, terminal_sessions, uid_of, wait_pi,
     },
-    repository::make_repo,
-    sandbox::{Daemon, Sandbox, local_call},
+    repository::{git, git_output},
+    sandbox::{Daemon, Sandbox, local_call, write_boot_file},
     setup::Setup,
     wait::DEADLINE,
 };

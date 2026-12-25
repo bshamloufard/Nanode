@@ -1,12 +1,15 @@
 //! The real `nanoded` binary against the provider check's control plane:
 //! boot file, environment, session token, close codes, single instance.
 
+mod common;
+
 use std::collections::HashSet;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
+use common::{DEADLINE, local_call, write_boot_file};
 use nanode_provider_check::control_plane::ControlPlane;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
@@ -14,9 +17,6 @@ use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 use uuid::Uuid;
-
-/// Generous: the machine running the tests may be busy.
-const DEADLINE: Duration = Duration::from_secs(60);
 
 /// A control plane, a `NANODE_HOME` and a boot-file path in a temporary
 /// directory. On a failing test it prints the daemons' logs.
@@ -47,21 +47,8 @@ impl Env {
     }
 
     fn write_boot(&self, token: &str) {
-        let body = serde_json::json!({
-            "control_url": format!("http://{}", self.cp.local_addr()),
-            "boot_token": token,
-            "thread_id": self.thread,
-        });
-        let tmp = self.boot.with_extension("tmp");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .expect("boot file");
-        std::io::Write::write_all(&mut file, body.to_string().as_bytes()).expect("write");
-        std::fs::rename(&tmp, &self.boot).expect("rename");
+        let url = format!("http://{}", self.cp.local_addr());
+        write_boot_file(&self.boot, &url, token, self.thread);
     }
 
     fn session_token_file(&self) -> PathBuf {
@@ -441,39 +428,11 @@ async fn sigterm_exits_cleanly_and_closes_the_connection() {
     assert!(wait_until(|| e.cp.open_connections() == 0).await);
 }
 
-/// One request on the daemon's local socket, as the extension sends it.
-async fn local_call(socket: &std::path::Path, method: &str, params: serde_json::Value) -> serde_json::Value {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::UnixStream::connect(socket).await.expect("connect");
-    let request = serde_json::json!({"method": method, "params": params});
-    stream
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .expect("write");
-    let mut line = String::new();
-    tokio::io::BufReader::new(stream)
-        .read_line(&mut line)
-        .await
-        .expect("read");
-    serde_json::from_str(&line).expect("json")
-}
-
 /// The names of a process's children.
 fn children_of(pid: i32) -> Vec<String> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir("/proc").expect("proc").flatten() {
-        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
-            continue;
-        };
-        let ppid = stat[close + 1..].split_whitespace().nth(1);
-        if ppid == Some(pid.to_string().as_str()) {
-            out.push(stat[open + 1..close].to_owned());
-        }
-    }
-    out
+    let mut all = common::processes_and_zombies();
+    all.retain(|p| p.ppid == pid);
+    all.into_iter().map(|p| p.name).collect()
 }
 
 #[tokio::test]

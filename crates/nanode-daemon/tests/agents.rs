@@ -16,7 +16,7 @@ use common::{
 use nanode_proto::ErrorInfo;
 use nanode_proto::MessageMode;
 use nanode_proto::daemon::{DaemonCall, DaemonEvent};
-use nix::sys::signal::{Signal, kill, killpg};
+use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -913,8 +913,7 @@ async fn a_new_daemon_ends_what_an_earlier_ones_subagents_left() {
     let agents_dir = s.sb.home.join("pi-agents");
     std::fs::write(agents_dir.join("stray.jsonl"), "{}\n").expect("stray");
     // Killed outright: what its subagent started outlives it.
-    kill(Pid::from_raw(s.daemon.pid), Signal::SIGKILL).expect("kill");
-    let _ = s.daemon.child.wait().await;
+    s.daemon.kill_alone().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!running("sleep 4172071").is_empty(), "left running");
     let before = s.cp.connections();

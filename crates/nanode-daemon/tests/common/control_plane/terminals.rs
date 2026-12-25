@@ -36,11 +36,6 @@ impl Cp {
         String::from_utf8_lossy(&self.output_on(connection, number)).into_owned()
     }
 
-    /// The bytes of every output frame received.
-    pub fn output_bytes(&self) -> usize {
-        lock(&self.inner).frames.iter().map(|(_, _, d)| d.len()).sum()
-    }
-
     /// Waits until number `number`'s output holds `needle`; returns it.
     pub async fn wait_output(&self, number: u32, needle: &str) -> String {
         self.wait(&format!("{needle:?} on terminal number {number}"), |cp| {

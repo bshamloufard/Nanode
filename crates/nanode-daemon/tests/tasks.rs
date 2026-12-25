@@ -16,8 +16,6 @@ use common::{
 };
 use nanode_proto::daemon::{ControlCall, DaemonEvent, TaskRead, TaskStop};
 use nanode_proto::{MessageMode, TaskState};
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -43,18 +41,6 @@ async fn wait_requests(cp: &Cp, n: usize) -> Vec<common::ModelRequest> {
         (r.len() >= n).then_some(r)
     })
     .await
-}
-
-/// Waits until the daemon's log has `needle` `n` times.
-async fn wait_log(s: &Setup, needle: &str, n: usize) {
-    let until = Instant::now() + common::DEADLINE;
-    while s.sb.log(1).matches(needle).count() < n {
-        assert!(
-            Instant::now() < until,
-            "the daemon never logged {needle:?} {n} times"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
 }
 
 /// The position (by `n`) of the first event matching.
@@ -283,7 +269,7 @@ async fn an_abort_during_the_wait_ends_the_turn_and_leaves_the_task_running() {
         .as_str()
         .expect("id")
         .to_owned();
-    wait_log(&s, HOLDING, 1).await;
+    s.sb.wait_log(HOLDING, 1).await;
     // The wait keeps the turn open.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
@@ -357,7 +343,7 @@ async fn a_message_during_the_wait_runs_in_the_same_turn() {
         .as_str()
         .expect("id")
         .to_owned();
-    wait_log(&s, HOLDING, 1).await;
+    s.sb.wait_log(HOLDING, 1).await;
     s.cp.input(2, MessageMode::Queue, "a second message");
     let requests = wait_requests(&s.cp, 3).await;
     assert_eq!(last_text(&requests[2].body), "a second message");
@@ -368,7 +354,7 @@ async fn a_message_during_the_wait_runs_in_the_same_turn() {
     .await;
     // The run waits again for the task; the user stops it, and the agent
     // is told.
-    wait_log(&s, HOLDING, 2).await;
+    s.sb.wait_log(HOLDING, 2).await;
     let res =
         s.cp.wait_response(s.cp.request(ControlCall::TaskStop(TaskStop {
             task_id: task_id.clone(),
@@ -609,8 +595,7 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
 
     // Killed outright: the task's shell dies with it (as the agent user,
     // with the thread that started it), what it started does not.
-    kill(Pid::from_raw(s.daemon.pid), Signal::SIGKILL).expect("kill");
-    let _ = s.daemon.child.wait().await;
+    s.daemon.kill_alone().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         !running("sleep 4171021").is_empty(),
@@ -767,7 +752,7 @@ async fn a_closed_turns_task_events_come_again_without_the_turn() {
     let started = s.cp.wait_event("task.started", |_| true).await;
     assert_eq!(started.turn_id, Some(open));
     let task_id = started.data["task_id"].as_str().expect("id").to_owned();
-    wait_log(&s, HOLDING, 1).await;
+    s.sb.wait_log(HOLDING, 1).await;
     s.cp.set_next_welcome(NextWelcome {
         closed_turn_id: Some(open),
         ..NextWelcome::default()

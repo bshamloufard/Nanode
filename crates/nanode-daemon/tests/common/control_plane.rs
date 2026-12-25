@@ -59,7 +59,6 @@ struct Inner {
     proxy_token: String,
     git_token: String,
     hellos: Vec<Hello>,
-    bearers: Vec<String>,
     /// `(connection, event)`, every event received, resends included.
     events: Vec<(usize, DaemonEvent)>,
     /// The events acknowledged, each once: what a real control plane
@@ -77,7 +76,6 @@ struct Inner {
     git_auth: Vec<Option<String>>,
     next_control_req: u64,
     approval_ids: std::collections::HashMap<String, Uuid>,
-    limits: serde_json::Map<String, Value>,
     store: Store,
     restore_dones: Vec<RestoreDone>,
     /// What `secrets.list` answers: the secrets, or a failure.
@@ -139,7 +137,6 @@ impl Cp {
                 proxy_token: String::new(),
                 git_token: String::new(),
                 hellos: Vec::new(),
-                bearers: Vec::new(),
                 events: Vec::new(),
                 taken: Vec::new(),
                 deltas: Vec::new(),
@@ -154,7 +151,6 @@ impl Cp {
                 git_auth: Vec::new(),
                 next_control_req: 1,
                 approval_ids: std::collections::HashMap::new(),
-                limits: serde_json::Map::new(),
                 store: Store::default(),
                 restore_dones: Vec::new(),
                 secrets: Some(Vec::new()),
@@ -259,11 +255,6 @@ impl Cp {
         lock(&self.inner).next_welcome = next;
     }
 
-    /// `welcome.config.limits` from the next connection on.
-    pub fn set_limits(&self, limits: serde_json::Map<String, Value>) {
-        lock(&self.inner).limits = limits;
-    }
-
     /// Answers model calls with `f` from now on (after the replies pushed).
     pub fn set_script(&self, f: impl Fn(&Value) -> Reply + Send + Sync + 'static) {
         lock(&self.inner).script = Arc::new(f);
@@ -290,17 +281,8 @@ impl Cp {
         lock(&self.inner).scripted.extend(replies);
     }
 
-    pub fn proxy_token(&self) -> String {
-        lock(&self.inner).proxy_token.clone()
-    }
-
     pub fn git_token(&self) -> String {
         lock(&self.inner).git_token.clone()
-    }
-
-    /// Every token handed out so far: the strings that must never leak.
-    pub fn all_token_prefixes() -> [&'static str; 3] {
-        ["tok-session-", "tok-proxy-", "tok-git-"]
     }
 
     fn send(&self, msg: ControlToDaemon) {
