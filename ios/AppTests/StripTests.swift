@@ -12,14 +12,15 @@ import Testing
 
     @Test func aHoleIsClearAndSoftAtItsEdges() throws {
         let holes = [GlassHole(from: 100, to: 300, clear: 1)]
-        let glass = Strip.glass(height: 401, grey: 0.5, density: 0.4) { holes.glass(at: $0) }
+        let glass = Strip.glass(height: 400, grey: 0.5, density: 0.4) { holes.glass(at: $0) }
         let blur = try pixels(glass.blur).map(\.alpha), veil = try pixels(glass.veil)
-        #expect(blur.count == 401 && veil.count == 401)
+        #expect(blur.count == 400 && veil.count == 400)
         #expect(blur[200] == 0 && veil[200].alpha == 0)
         // Whole again 40 points outside it, the veil after 24.
-        #expect(blur[60] == 255 && blur[340] == 255 && veil[76].alpha == 102 && veil[76].grey == 51)
+        #expect(blur[59] == 255 && blur[340] == 255 && veil[75].alpha == 102 && veil[75].grey == 51)
         for y in 60..<200 { #expect(blur[y] >= blur[y + 1] && veil[y].alpha >= veil[y + 1].alpha, "\(y)") }
-        for y in 0...200 { #expect(blur[y] == blur[400 - y] && veil[y] == veil[400 - y], "\(y)") }
+        // The hole is in the middle, so the lower half is the upper turned over.
+        for y in 0..<200 { #expect(blur[y] == blur[399 - y] && veil[y] == veil[399 - y], "\(y)") }
     }
 
     @Test func whatWasReadAlreadyGoesSoft() throws {
