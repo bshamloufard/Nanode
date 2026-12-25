@@ -8,6 +8,7 @@ use serde_json::json;
 
 use super::cdp::Cdp;
 use super::outline;
+use super::page::pages;
 use super::process::Running;
 use crate::sync::lock;
 
@@ -55,22 +56,10 @@ impl Notes {
 /// Closes every page but the agent's (a link or script that opened a new
 /// tab or a popup), noting each with the address it was opening.
 pub(super) async fn close_new_tabs(running: &Running) {
-    let others = || async {
-        let targets = running
-            .cdp
-            .call(None, "Target.getTargets", json!({}))
-            .await
-            .unwrap_or_default();
-        targets["targetInfos"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|t| t["type"] == "page" && t["targetId"].as_str() != Some(running.page.as_str()))
-            .filter_map(|t| {
-                let id = t["targetId"].as_str()?.to_owned();
-                Some((id, t["url"].as_str().unwrap_or("").to_owned()))
-            })
-            .collect::<Vec<_>>()
+    let others = async || {
+        let mut tabs = pages(&running.cdp).await.unwrap_or_default();
+        tabs.retain(|(id, _)| *id != running.page);
+        tabs
     };
     let unnamed =
         |tabs: &[(String, String)]| tabs.iter().any(|(_, url)| url.is_empty() || url == "about:blank");

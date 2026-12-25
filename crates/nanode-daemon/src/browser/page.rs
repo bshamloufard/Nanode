@@ -6,10 +6,11 @@ use std::time::Duration;
 use nanode_proto::ErrorInfo;
 use serde_json::{Value, json};
 
+use super::cdp::{Cdp, Event};
 use super::outline::Target;
 use super::popups::watch_dialogs;
 use super::process::Running;
-use super::{cdp, code, error, keys};
+use super::{code, error, failed, keys};
 
 /// How long after a click or key press a navigation is waited for to begin,
 /// and then to finish.
@@ -32,16 +33,8 @@ pub(super) const SELECT_CONTENTS: &str = "function () {
 /// for dialogs.
 pub(super) async fn attach_page(running: &mut Running) -> Result<(), String> {
     let cdp = &running.cdp;
-    let targets = cdp.call(None, "Target.getTargets", json!({})).await?;
-    let page = targets["targetInfos"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|t| t["type"] == "page")
-        .and_then(|t| t["targetId"].as_str())
-        .map(str::to_owned);
-    let page = match page {
-        Some(page) => page,
+    let page = match pages(cdp).await?.into_iter().next() {
+        Some((page, _)) => page,
         None => cdp
             .call(None, "Target.createTarget", json!({"url": "about:blank"}))
             .await?["targetId"]
@@ -70,12 +63,23 @@ pub(super) async fn attach_page(running: &mut Running) -> Result<(), String> {
     Ok(())
 }
 
+/// The browser's pages (tabs and popups): each one's target and address.
+pub(super) async fn pages(cdp: &Cdp) -> Result<Vec<(String, String)>, String> {
+    let targets = cdp.call(None, "Target.getTargets", json!({})).await?;
+    let targets = targets["targetInfos"].as_array().into_iter().flatten();
+    let pages = targets.filter(|t| t["type"] == "page").filter_map(|t| {
+        let url = t["url"].as_str().unwrap_or("");
+        Some((t["targetId"].as_str()?.to_owned(), url.to_owned()))
+    });
+    Ok(pages.collect())
+}
+
 /// Waits up to `limit` for an event of `session` that `pred` accepts.
 pub(super) async fn wait_for(
-    events: &mut tokio::sync::broadcast::Receiver<cdp::Event>,
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
     session: &str,
     limit: Duration,
-    pred: impl Fn(&cdp::Event) -> bool,
+    pred: impl Fn(&Event) -> bool,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + limit;
     loop {
@@ -93,12 +97,9 @@ pub(super) async fn wait_for(
 
 /// After an input: when the page's main frame starts loading soon after,
 /// waits for it to stop. Returns whether it did start.
-pub(super) async fn settle(
-    running: &Running,
-    events: &mut tokio::sync::broadcast::Receiver<cdp::Event>,
-) -> bool {
+pub(super) async fn settle(running: &Running, events: &mut tokio::sync::broadcast::Receiver<Event>) -> bool {
     let page = running.page.clone();
-    let main_frame = |e: &cdp::Event| e.params["frameId"].as_str() == Some(page.as_str());
+    let main_frame = |e: &Event| e.params["frameId"].as_str() == Some(page.as_str());
     let started = wait_for(events, &running.session, NAVIGATION_START_WAIT, |e| {
         e.method == "Page.frameStartedLoading" && main_frame(e)
     })
@@ -124,9 +125,7 @@ fn gone(target: &Target, e: &str) -> ErrorInfo {
 
 pub(super) async fn scroll_into_view(running: &Running, target: &Target) -> Result<(), ErrorInfo> {
     running
-        .cdp
         .call(
-            Some(&running.session),
             "DOM.scrollIntoViewIfNeeded",
             json!({"backendNodeId": target.backend_node}),
         )
@@ -138,9 +137,7 @@ pub(super) async fn scroll_into_view(running: &Running, target: &Target) -> Resu
 /// The centre of the element's first box, in CSS pixels of the viewport.
 pub(super) async fn centre(running: &Running, target: &Target) -> Result<(f64, f64), ErrorInfo> {
     let quads = running
-        .cdp
         .call(
-            Some(&running.session),
             "DOM.getContentQuads",
             json!({"backendNodeId": target.backend_node}),
         )
@@ -166,36 +163,27 @@ pub(super) async fn centre(running: &Running, target: &Target) -> Result<(f64, f
     Ok((x, y))
 }
 
+/// A remote object for a node of the page.
+async fn object(running: &Running, node: i64) -> Result<Option<String>, String> {
+    let found = running
+        .call("DOM.resolveNode", json!({"backendNodeId": node}))
+        .await?;
+    Ok(found["object"]["objectId"].as_str().map(str::to_owned))
+}
+
 /// A remote object for the element.
 pub(super) async fn resolve(running: &Running, target: &Target) -> Result<String, ErrorInfo> {
-    let object = running
-        .cdp
-        .call(
-            Some(&running.session),
-            "DOM.resolveNode",
-            json!({"backendNodeId": target.backend_node}),
-        )
+    object(running, target.backend_node)
         .await
-        .map_err(|e| gone(target, &e))?;
-    object["object"]["objectId"]
-        .as_str()
-        .map(str::to_owned)
+        .map_err(|e| gone(target, &e))?
         .ok_or_else(|| gone(target, "no object"))
 }
 
 /// Whether the element under `(x, y)` is `node` or inside it. Unknown counts
 /// as a hit.
 pub(super) async fn hits(running: &Running, node: i64, x: f64, y: f64) -> bool {
-    let cdp = &running.cdp;
-    let session = Some(running.session.as_str());
-    let Ok(hit) = cdp
-        .call(
-            session,
-            "DOM.getNodeForLocation",
-            json!({"x": x.round() as i64, "y": y.round() as i64, "includeUserAgentShadowDOM": true}),
-        )
-        .await
-    else {
+    let point = json!({"x": x.round() as i64, "y": y.round() as i64, "includeUserAgentShadowDOM": true});
+    let Ok(hit) = running.call("DOM.getNodeForLocation", point).await else {
         return true;
     };
     let Some(hit) = hit["backendNodeId"].as_i64() else {
@@ -204,27 +192,21 @@ pub(super) async fn hits(running: &Running, node: i64, x: f64, y: f64) -> bool {
     if hit == node {
         return true;
     }
-    let object = |id: i64| async move {
-        cdp.call(session, "DOM.resolveNode", json!({"backendNodeId": id}))
-            .await
-            .ok()
-            .and_then(|o| o["object"]["objectId"].as_str().map(str::to_owned))
-    };
-    let (Some(outer), Some(inner)) = (object(node).await, object(hit).await) else {
+    let (Ok(Some(outer)), Ok(Some(inner))) = (object(running, node).await, object(running, hit).await) else {
         return true;
     };
-    cdp.call(
-        session,
-        "Runtime.callFunctionOn",
-        json!({
-            "objectId": outer,
-            "functionDeclaration": "function (other) { return this === other || this.contains(other); }",
-            "arguments": [{"objectId": inner}],
-            "returnByValue": true,
-        }),
-    )
-    .await
-    .map_or(true, |r| r["result"]["value"] != Value::Bool(false))
+    running
+        .call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": outer,
+                "functionDeclaration": "function (other) { return this === other || this.contains(other); }",
+                "arguments": [{"objectId": inner}],
+                "returnByValue": true,
+            }),
+        )
+        .await
+        .map_or(true, |r| r["result"]["value"] != Value::Bool(false))
 }
 
 /// One key press with its release.
@@ -247,21 +229,21 @@ pub(super) async fn press(running: &Running, key: &keys::Press) -> Result<(), Er
             params["unmodifiedText"] = json!(key.text);
         }
         running
-            .cdp
-            .call(Some(&running.session), "Input.dispatchKeyEvent", params)
+            .call("Input.dispatchKeyEvent", params)
             .await
-            .map_err(|e| error(code::BROWSER_ERROR, e))?;
+            .map_err(failed)?;
     }
     Ok(())
 }
 
-/// The page's URL and title, from its history (no script runs).
-pub(super) async fn page_location(running: &Running) -> (String, String) {
-    let Ok(history) = running
+/// The page's URL and title, from its history (no script runs); both empty
+/// when it does not say within `limit`.
+pub(super) async fn page_location(running: &Running, limit: Duration) -> (String, String) {
+    let session = Some(running.session.as_str());
+    let history = running
         .cdp
-        .call(Some(&running.session), "Page.getNavigationHistory", json!({}))
-        .await
-    else {
+        .call_within(session, "Page.getNavigationHistory", json!({}), limit);
+    let Ok(history) = history.await else {
         return (String::new(), String::new());
     };
     let index = history["currentIndex"].as_u64().unwrap_or(0) as usize;

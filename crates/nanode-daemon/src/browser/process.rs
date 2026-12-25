@@ -6,7 +6,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::json;
+use nanode_proto::text;
+use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
 use super::Browser;
@@ -15,12 +16,10 @@ use super::page::attach_page;
 use super::popups::Notes;
 use crate::desktop::Screen;
 use crate::sync::lock;
+use crate::users::AGENT_PATH;
 
 /// The names looked up on `PATH` when no binary is configured.
 pub const BROWSER_NAMES: &[&str] = &["chromium", "chromium-browser", "google-chrome"];
-
-/// `PATH` for the browser.
-const AGENT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// Runs the browser with its stdin as fd 3 and its stdout as fd 4, where
 /// `--remote-debugging-pipe` reads and writes. A shell does it because
@@ -60,6 +59,9 @@ const LINK_PREFIX: &str = "/tmp/nanode-b-";
 /// How long a starting browser has to answer its first command.
 const START_WAIT: Duration = Duration::from_secs(20);
 
+/// How much of the end of the browser's standard error is kept.
+const KEPT_STDERR: usize = 4096;
+
 pub(super) struct Running {
     pub(super) child: tokio::process::Child,
     pub(super) pgid: Option<i32>,
@@ -81,6 +83,11 @@ pub(super) struct Running {
 }
 
 impl Running {
+    /// Sends a command to the page and waits for its result.
+    pub(super) async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.cdp.call(Some(&self.session), method, params).await
+    }
+
     pub(super) fn take_notes(&self) -> Vec<String> {
         lock(&self.notes).take()
     }
@@ -212,7 +219,7 @@ impl Browser {
             return Err(("the browser's pipes are missing".into(), String::new()));
         };
         let stderr = Arc::new(Mutex::new(String::new()));
-        tokio::spawn(keep_tail(err, stderr.clone()));
+        tokio::spawn(keep_end(err, stderr.clone()));
         let cdp = Cdp::new(from, to);
         let mut running = Running {
             child,
@@ -309,22 +316,16 @@ pub(super) fn remove_temp_link(home: &Path) {
     }
 }
 
-/// Keeps the last 4 KiB a stream writes.
-async fn keep_tail(mut from: tokio::process::ChildStderr, tail: Arc<Mutex<String>>) {
-    let mut buf = [0u8; 4096];
+/// Keeps the last [`KEPT_STDERR`] bytes a stream writes.
+async fn keep_end(mut from: tokio::process::ChildStderr, tail: Arc<Mutex<String>>) {
+    let mut buf = [0u8; KEPT_STDERR];
     loop {
         match from.read(&mut buf).await {
             Ok(0) | Err(_) => return,
             Ok(n) => {
                 let mut tail = lock(&tail);
                 tail.push_str(&String::from_utf8_lossy(&buf[..n]));
-                if tail.len() > 4096 {
-                    let mut cut = tail.len() - 4096;
-                    while !tail.is_char_boundary(cut) {
-                        cut += 1;
-                    }
-                    tail.drain(..cut);
-                }
+                text::keep_tail(&mut tail, KEPT_STDERR);
             }
         }
     }
