@@ -205,6 +205,8 @@ jobs:
           sw_vers
           xcodebuild -version
           xcrun simctl list devices available
+      - name: Check the layout
+        run: cd ios && xcrun swift-format lint --strict --recursive App AppTests UITests Widget NanodeKit
       - name: Test NanodeKit
         run: swift test --package-path ios/NanodeKit
       - name: Install XcodeGen
