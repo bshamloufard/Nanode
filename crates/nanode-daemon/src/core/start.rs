@@ -2,7 +2,6 @@
 //! behind is ended or reported, and the queues that reach it are tied to the
 //! parts that fill them.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -11,13 +10,16 @@ use nanode_proto::events::NoticeLevel;
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
+use super::capsules::{Captures, Restoring};
+use super::children::Children;
 use super::commands::Commands;
 use super::harness::Harness;
 use super::inputs::Inputs;
 use super::launch::agent_home;
+use super::link::Link;
+use super::requests::Requests;
 use super::stop::UNSAFE_TO_RUN;
 use super::{Core, Inbox, Internal, Msg, Timing, claude_code};
-use crate::capsule::schedule::Schedule;
 use crate::forwarder::Target;
 use crate::items::Items;
 use crate::outbox::Outbox;
@@ -175,19 +177,9 @@ pub(super) fn assemble(
     let mut core = Core {
         pi_version: harness::version(&settings.pi_bin),
         mark: InputMark::load(&settings.home),
-        capsules: Schedule::default(),
-        capsule_last: Some(capsule::Last::load(&settings.home.join("capsule"))),
-        capsule_calls: capsule_tx,
-        last_capsule_at: Instant::now(),
-        changes: 0,
-        captured: 0,
-        write_from: 0,
+        captures: Captures::new(capsule::Last::load(&settings.home.join("capsule")), capsule_tx),
         acked_seq: 0,
-        conn_gen: 0,
-        pending_restore: None,
-        restoring: false,
-        restore_done: None,
-        restore_failed: false,
+        restoring: Restoring::No,
         setup_done: false,
         shutdown_requested: false,
         http: capsule::transfer::client(),
@@ -203,13 +195,11 @@ pub(super) fn assemble(
         tasks,
         agents,
         calls: crate::calls::Calls::default(),
-        child_items: BTreeMap::new(),
-        ended_children: BTreeSet::new(),
+        children: Children::default(),
         aborting: false,
         hold_aborted: false,
         settings,
         runner,
-        boot_id,
         timing,
         stop,
         target,
@@ -217,15 +207,11 @@ pub(super) fn assemble(
         mcp,
         local_tx,
         internal_tx,
-        link: None,
-        link_ready: false,
-        disconnected_since: Some(Instant::now()),
-        offline_aborted: false,
+        link: Link::new(),
         full_aborted: false,
         thread_id: None,
         config: None,
         git_token: None,
-        git_token_until: None,
         // The log is scrubbed with the same list.
         redactor: Redactor::process(),
         secrets,
@@ -247,9 +233,7 @@ pub(super) fn assemble(
         items: Items::default(),
         approvals: Vec::new(),
         approved_pushes: Vec::new(),
-        requests: Vec::new(),
-        next_req_id: 1,
-        next_key: 0,
+        requests: Requests::new(boot_id),
         stopping: false,
     };
     if fatal {

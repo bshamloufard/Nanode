@@ -92,9 +92,8 @@ impl Core {
             return;
         }
         self.claude.asking = true;
-        let key = self.new_key("claude-plan");
-        self.add_request(
-            key,
+        self.ask(
+            "claude-plan",
             DaemonCall::ClaudePlanGet(nanode_proto::Empty {}),
             Purpose::ClaudePlanGet,
         );
@@ -136,9 +135,8 @@ impl Core {
 
     fn report_plan(&mut self, report: ClaudePlanReportParams) {
         tracing::info!(status = report.status.as_str(), resets_at = ?report.resets_at, "claude_plan.report");
-        let key = self.new_key("claude-plan-report");
-        self.add_request(
-            key,
+        self.ask(
+            "claude-plan-report",
             DaemonCall::ClaudePlanReport(report),
             Purpose::ClaudePlanReport,
         );

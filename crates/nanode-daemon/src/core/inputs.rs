@@ -202,7 +202,7 @@ impl Core {
             && !self.shutdown_requested
             && !self.harness.is_blocked()
             && !self.aborting
-            && !self.offline_aborted
+            && !self.link.offline
             && !self.full_aborted
     }
 

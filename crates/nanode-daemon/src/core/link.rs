@@ -2,9 +2,9 @@
 //! settles, the messages after it, and the daemon's `status`
 //! (daemon-protocol.md).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use nanode_proto::daemon::{
     Capability, ControlToDaemon, DaemonToControl, HarnessStatus, RestoreDone, Status, Welcome,
 };
@@ -13,9 +13,9 @@ use url::Url;
 use uuid::Uuid;
 
 use super::approvals::Waiter;
+use super::capsules::Restoring;
 use super::inputs::Waiting;
 use super::{Core, Msg};
-use crate::items::Items;
 use crate::messages::HelloState;
 use crate::secrets;
 use crate::uplink::Uplink;
@@ -36,6 +36,70 @@ pub(super) type StatusState = (
 /// are opaque to the sandbox; they live 15 minutes (daemon-protocol.md)
 /// and the control plane sends new ones when a third of that is left.
 const GIT_TOKEN_LIFE: chrono::TimeDelta = chrono::TimeDelta::minutes(14);
+
+/// The connection to the control plane.
+pub(super) struct Link {
+    /// Where messages go; `None` while there is no connection.
+    to: Option<Uplink>,
+    /// Events may be sent (not while a `welcome` is acted on).
+    pub(super) ready: bool,
+    /// Counts connections, so an answer never goes to a later one.
+    pub(super) generation: u64,
+    /// Since when there is none.
+    down_since: Option<Instant>,
+    /// It was gone for so long that the run was aborted: no new work starts
+    /// until the next `welcome`.
+    pub(super) offline: bool,
+}
+
+impl Link {
+    /// Not connected yet.
+    pub(super) fn new() -> Self {
+        Self {
+            to: None,
+            ready: false,
+            generation: 0,
+            down_since: Some(Instant::now()),
+            offline: false,
+        }
+    }
+
+    /// Where an answer to a request of this connection goes.
+    pub(super) fn uplink(&self) -> Option<Uplink> {
+        self.to.clone()
+    }
+
+    /// The connection, while it is far behind with what it was given.
+    pub(super) fn behind(&self) -> Option<Uplink> {
+        self.to.as_ref().filter(|to| !to.has_room()).cloned()
+    }
+
+    /// Whether it has been gone for `limit` at `now`.
+    pub(super) fn gone_for(&self, limit: Duration, now: Instant) -> bool {
+        self.down_since
+            .is_some_and(|since| now.duration_since(since) >= limit)
+    }
+
+    fn connected(&mut self, to: Uplink) {
+        self.to = Some(to);
+        self.ready = false;
+        self.down_since = None;
+        self.offline = false;
+    }
+
+    fn disconnected(&mut self) {
+        self.to = None;
+        self.ready = false;
+        self.down_since = Some(Instant::now());
+        self.generation += 1;
+    }
+}
+
+/// The token of the git proxy, and until when it is taken to be good.
+pub(super) struct GitToken {
+    pub(super) token: Secret,
+    pub(super) until: DateTime<Utc>,
+}
 
 impl Core {
     pub(super) fn on_msg(&mut self, msg: Msg) {
@@ -74,26 +138,18 @@ impl Core {
             } => self.on_welcome(*welcome, link, control_url, &opened_with),
             Msg::Control(msg) => self.on_control(*msg),
             Msg::Disconnected => {
-                self.link = None;
-                self.link_ready = false;
-                self.disconnected_since = Some(Instant::now());
-                for r in &mut self.requests {
-                    r.id = None;
-                }
+                self.link.disconnected();
+                self.requests.forget_ids();
                 // A `capsule.write` is answered on its own connection only;
                 // the control plane asks again on the next.
-                self.conn_gen += 1;
-                self.capsules.drain_waiters();
+                self.captures.forget_waiters();
             }
             Msg::Stop(_) => unreachable!("handled in run"),
         }
     }
 
     fn on_welcome(&mut self, welcome: Welcome, link: Uplink, control_url: Url, opened_with: &str) {
-        self.link = Some(link);
-        self.link_ready = false;
-        self.disconnected_since = None;
-        self.offline_aborted = false;
+        self.link.connected(link);
         self.thread_id = Some(welcome.thread_id);
         self.redactor.add("daemon_token", opened_with);
         self.redactor.add("session_token", welcome.session_token.expose());
@@ -143,17 +199,19 @@ impl Core {
         let asks_restore = welcome.restore.is_some();
         if let Some(restore) = welcome.restore {
             let n = restore.manifest.n.unwrap_or(0);
-            if self.restore_done.is_none() && self.mark.restored_n() == Some(n) {
+            if !matches!(self.restoring, Restoring::No | Restoring::Asked(_)) {
+                // Under way, or done.
+            } else if self.mark.restored_n() == Some(n) {
                 // A daemon that started again in a home already restored.
-                self.restore_done = Some(RestoreDone {
+                self.restoring = Restoring::Done(RestoreDone {
                     ok: true,
                     capsule_n: n,
                     last_input_seq: self.mark.mark(),
                     error: None,
                     warnings: Vec::new(),
                 });
-            } else if self.restore_done.is_none() && !self.setup_started {
-                self.pending_restore = Some(restore);
+            } else if !self.setup_started {
+                self.restoring = Restoring::Asked(Box::new(restore));
             }
         }
         if !self.setup_started && !self.harness.is_blocked() {
@@ -164,26 +222,26 @@ impl Core {
         }
 
         // Resend what is not acknowledged, in order, then the repair deltas.
-        self.link_ready = true;
+        self.link.ready = true;
         for event in self.outbox.held() {
             self.send(DaemonToControl::Event(event));
         }
-        for i in 0..self.requests.len() {
-            self.send_request(i);
+        for request in self.requests.number_all() {
+            self.send(DaemonToControl::Req(request));
         }
         if self.visible_turn().is_some() {
             let deltas: Vec<_> = self
                 .items
                 .repair()
                 .into_iter()
-                .chain(self.child_items.values().flat_map(Items::repair))
+                .chain(self.children.repair())
                 .collect();
             for delta in deltas {
                 self.send(DaemonToControl::Delta(delta));
             }
         }
-        if asks_restore && let Some(done) = self.restore_done.clone() {
-            self.send(DaemonToControl::RestoreDone(done));
+        if asks_restore && let Restoring::Done(done) = &self.restoring {
+            self.send(DaemonToControl::RestoreDone(done.clone()));
         }
     }
 
@@ -230,8 +288,10 @@ impl Core {
     fn set_tokens(&mut self, proxy: &Secret, git: &Secret) {
         self.redactor.add("proxy_token", proxy.expose());
         self.redactor.add("git_token", git.expose());
-        self.git_token = Some(git.clone());
-        self.git_token_until = Some(Utc::now() + GIT_TOKEN_LIFE);
+        self.git_token = Some(GitToken {
+            token: git.clone(),
+            until: Utc::now() + GIT_TOKEN_LIFE,
+        });
         self.target.send_modify(|t| t.proxy_token = Some(proxy.clone()));
     }
 
@@ -240,16 +300,16 @@ impl Core {
     /// events are scrubbed before they are kept, deltas as they are made.
     pub(super) fn send(&mut self, msg: DaemonToControl) {
         let msg = secrets::scrub_message(&self.redactor, msg);
-        if let Some(link) = &self.link
-            && link.send(msg).is_err()
+        if let Some(to) = &self.link.to
+            && to.send(msg).is_err()
         {
-            self.link = None;
-            self.link_ready = false;
+            self.link.to = None;
+            self.link.ready = false;
         }
     }
 
     pub(super) fn maybe_status(&mut self, force: bool) {
-        if self.link.is_none() {
+        if self.link.to.is_none() {
             return;
         }
         let now_state = (

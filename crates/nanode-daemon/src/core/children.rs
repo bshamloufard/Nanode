@@ -1,15 +1,53 @@
 //! What runs beside the main agent, as the thread's log shows it: background
 //! tasks (`tasks.rs`) and the tool calls of subagents (`agents.rs`).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use chrono::Utc;
+use nanode_proto::daemon::DaemonDelta;
 use nanode_proto::events::EventData;
 use serde_json::Value;
 
 use super::Core;
 use super::events::note_unsaved;
 use super::turn::Turn;
-use crate::items::Items;
+use crate::items::{Items, Out};
+use crate::redact::Redactor;
 use crate::usage;
+
+/// The tool calls of the open turn's subagents, by agent id (the item id of
+/// the `run_subagent` call).
+#[derive(Default)]
+pub(super) struct Children {
+    items: BTreeMap<String, Items>,
+    /// Those whose `run_subagent` call ended: their items were closed with
+    /// it, and what they report now is dropped.
+    ended: BTreeSet<String>,
+}
+
+impl Children {
+    /// What a tool record of the subagent `agent_id` adds.
+    fn tool(&mut self, agent_id: String, record: &Value, redactor: &Redactor) -> Vec<Out> {
+        if self.ended.contains(&agent_id) {
+            return Vec::new();
+        }
+        let items = self
+            .items
+            .entry(agent_id)
+            .or_insert_with_key(|agent_id| Items::for_agent(agent_id));
+        match record.get("type").and_then(Value::as_str) {
+            Some("tool_execution_start") => items.tool_start(record, redactor),
+            Some("tool_execution_update") => items.tool_update(record, redactor),
+            Some("tool_execution_end") => items.tool_end(record, redactor),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The deltas that repeat what is open.
+    pub(super) fn repair(&self) -> impl Iterator<Item = DaemonDelta> {
+        self.items.values().flat_map(Items::repair)
+    }
+}
 
 impl Core {
     /// A background task started or ended: its event, in the open turn when
@@ -76,27 +114,18 @@ impl Core {
     /// A tool record of the open turn's subagent `agent_id` (the item id of
     /// the call that started it): its items. Dropped once that call ended.
     pub(super) fn on_child_tool(&mut self, agent_id: String, record: &Value) {
-        if self.turn.is_none() || self.ended_children.contains(&agent_id) {
+        if self.turn.is_none() {
             return;
         }
-        let items = self
-            .child_items
-            .entry(agent_id.clone())
-            .or_insert_with(|| Items::for_agent(&agent_id));
-        let outs = match record.get("type").and_then(Value::as_str) {
-            Some("tool_execution_start") => items.tool_start(record, &self.redactor),
-            Some("tool_execution_update") => items.tool_update(record, &self.redactor),
-            Some("tool_execution_end") => items.tool_end(record, &self.redactor),
-            _ => Vec::new(),
-        };
+        let outs = self.children.tool(agent_id, record, &self.redactor);
         self.emit_outs(outs);
     }
 
     /// A subagent's call ended, or the child did: its items still open are
     /// closed, and nothing more of it is shown.
     pub(super) fn end_child(&mut self, agent_id: &str) {
-        self.ended_children.insert(agent_id.to_owned());
-        if let Some(mut items) = self.child_items.remove(agent_id) {
+        self.children.ended.insert(agent_id.to_owned());
+        if let Some(mut items) = self.children.items.remove(agent_id) {
             let outs = items.close_all(&self.redactor);
             self.emit_outs(outs);
         }
@@ -115,14 +144,14 @@ impl Core {
     pub(super) fn end_children(&mut self, why: &str) {
         self.calls.clear();
         self.agents.turn_ended();
-        if !self.child_items.is_empty() {
+        if !self.children.items.is_empty() {
             tracing::info!(
                 why,
-                children = self.child_items.len(),
+                children = self.children.items.len(),
                 "closing subagents' open items"
             );
         }
-        for (_, mut items) in std::mem::take(&mut self.child_items) {
+        for (_, mut items) in std::mem::take(&mut self.children.items) {
             let outs = items.close_all(&self.redactor);
             self.emit_outs(outs);
         }

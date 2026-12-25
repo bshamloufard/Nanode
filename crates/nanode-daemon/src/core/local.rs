@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 
-use chrono::Utc;
 use nanode_proto::daemon::{
     ApprovalRequest, DaemonCall, GIT_USERNAME, MAX_THREAD_START_PROMPT_BYTES, MAX_THREAD_START_TITLE_CHARS,
     PrOpen,
@@ -91,7 +90,7 @@ impl Core {
 
     /// The git token for the git proxy's host; nothing for any other.
     fn git_credential(&self, params: &Value) -> Value {
-        let (Some(config), Some(token)) = (&self.config, &self.git_token) else {
+        let (Some(config), Some(git)) = (&self.config, &self.git_token) else {
             return json!({});
         };
         let Ok(proxy) = Url::parse(&config.git_proxy_url) else {
@@ -107,12 +106,11 @@ impl Core {
         {
             return json!({});
         }
-        let until = self.git_token_until.unwrap_or_else(Utc::now);
         json!({
             "username": GIT_USERNAME,
-            "password": token.expose(),
-            "expires_at": nanode_proto::time::format_ts(&until),
-            "expires_at_unix": until.timestamp(),
+            "password": git.token.expose(),
+            "expires_at": nanode_proto::time::format_ts(&git.until),
+            "expires_at_unix": git.until.timestamp(),
         })
     }
 
@@ -212,9 +210,8 @@ impl Core {
             return;
         }
         tracing::info!(item_id = %item_id, "the agent starts a thread");
-        let key = self.new_key("thread");
-        self.add_request(
-            key,
+        self.ask(
+            "thread",
             DaemonCall::ThreadStart(nanode_proto::daemon::ThreadStart {
                 title: cut_to_chars(title.trim(), MAX_THREAD_START_TITLE_CHARS).to_owned(),
                 prompt,
@@ -243,7 +240,7 @@ impl Core {
         }
         match self.mark.record_step(command) {
             Ok(Some(added)) => {
-                self.changes += 1;
+                self.captures.changed();
                 Ok(json!({ "recorded": true, "new": added }))
             }
             Ok(None) => Err(ErrorInfo::new(

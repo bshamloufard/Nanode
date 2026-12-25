@@ -61,7 +61,7 @@ impl Core {
 
     /// Sends a staged event, when events may be sent.
     pub(super) fn transmit(&mut self, event: DaemonEvent) {
-        if self.link_ready {
+        if self.link.ready {
             self.send(DaemonToControl::Event(event));
         }
     }
@@ -76,7 +76,7 @@ impl Core {
                 Out::Event(data) => {
                     self.emit(Some(turn), data);
                 }
-                Out::Delta(delta) if visible && self.link_ready => self.send(DaemonToControl::Delta(delta)),
+                Out::Delta(delta) if visible && self.link.ready => self.send(DaemonToControl::Delta(delta)),
                 Out::Delta(_) => {}
             }
         }

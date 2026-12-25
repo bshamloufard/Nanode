@@ -92,15 +92,19 @@ impl Core {
     }
 
     pub(super) fn request_approval(&mut self, request: ApprovalRequest, waiter: Waiter) {
-        let key = self.new_key("approval");
+        let (kind, details) = (request.kind.clone(), request.details.clone());
+        let key = self.ask(
+            "approval",
+            DaemonCall::ApprovalRequest(request),
+            Purpose::Approval,
+        );
         self.approvals.push(Approval {
-            key: key.clone(),
+            key,
             approval_id: None,
-            kind: request.kind.clone(),
-            details: request.details.clone(),
+            kind,
+            details,
             waiter,
         });
-        self.add_request(key, DaemonCall::ApprovalRequest(request), Purpose::Approval);
     }
 
     pub(super) fn on_resolved(&mut self, resolution: &ApprovalResolution) {
@@ -163,9 +167,8 @@ impl Core {
         // arrives, then are cancelled.
         self.approvals.retain(|a| a.approval_id.is_none());
         for id in cancels {
-            let key = self.new_key("cancel");
-            self.add_request(
-                key,
+            self.ask(
+                "cancel",
                 DaemonCall::ApprovalCancel(ApprovalCancel { approval_id: id }),
                 Purpose::Cancel,
             );

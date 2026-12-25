@@ -14,6 +14,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::Core;
+use super::children::Children;
 use crate::harness::Output;
 use crate::items::Items;
 use crate::state::Outcome;
@@ -204,7 +205,7 @@ impl Core {
         };
         let seqs: Vec<i64> = starts.iter().map(|(seq, _)| *seq).collect();
         let id = Uuid::now_v7();
-        self.changes += 1;
+        self.captures.changed();
         self.turn = Some(Turn {
             id,
             started: Instant::now(),
@@ -216,8 +217,7 @@ impl Core {
             started_dropped: false,
         });
         self.items = Items::for_turn(id);
-        self.child_items.clear();
-        self.ended_children.clear();
+        self.children = Children::default();
         // Its subagents start as the main Pi did, on its model.
         self.agents.turn_started(id, self.launch());
         self.publish_turn();
@@ -326,7 +326,7 @@ impl Core {
         let recorded = self.inputs.take_recorded();
         self.settle_started(fate, recorded);
         // The end of every turn writes a capsule.
-        self.changes += 1;
+        self.captures.changed();
         self.ask_write(None, false);
     }
 
@@ -399,7 +399,7 @@ impl Core {
         self.publish_turn();
         self.settle_started(fate, recorded);
         // A turn the crash ended is a turn's end too.
-        self.changes += 1;
+        self.captures.changed();
         self.ask_write(None, false);
         if self.harness.is_blocked() {
             // Stopped on purpose (the firewall is gone): not restarted.

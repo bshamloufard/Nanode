@@ -19,23 +19,19 @@
 //! - `local`, `pushes`: the local socket's methods.
 //! - `capsules`: when the sandbox is captured, and what a restored one says.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use nanode_proto::daemon::{
-    ControlToDaemon, DaemonCall, DaemonConfig, DaemonToControl, PrOpen, Restore, RestoreDone, Welcome,
-};
+use nanode_proto::daemon::{ControlToDaemon, DaemonCall, DaemonConfig, DaemonToControl, PrOpen, Welcome};
 use nanode_proto::events::{DesktopState, EventData, NoticeLevel};
-use nanode_proto::{AbortReason, CancelReason, ErrorInfo, Secret, codes};
+use nanode_proto::{AbortReason, CancelReason, ErrorInfo, codes};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 use uuid::Uuid;
 
 use crate::capsule;
-use crate::capsule::schedule::Schedule;
 use crate::forwarder::Target;
 use crate::harness::Output;
 use crate::items::Items;
@@ -49,13 +45,14 @@ use crate::state::InputMark;
 use crate::uplink::Uplink;
 use crate::users::Runner;
 use approvals::Approval;
-use capsules::{RestoreOutcome, WriteWaiter};
+use capsules::{Captures, RestoreOutcome, Restoring};
+use children::Children;
 use commands::Commands;
 use harness::Harness;
 use inputs::Inputs;
-use link::StatusState;
+use link::{GitToken, Link, StatusState};
 use pushes::PushApproval;
-use requests::{CapsuleCall, PendingRequest, Purpose, THREAD_START_UNKNOWN, take_expired};
+use requests::{CapsuleCall, Purpose, Requests, THREAD_START_UNKNOWN};
 use turn::Turn;
 
 mod approvals;
@@ -225,19 +222,14 @@ struct Core {
     /// The main agent's running tool calls, which the requests only it may
     /// make must name (`calls.rs`).
     calls: crate::calls::Calls,
-    /// The open turn's subagents' tool calls, by agent id (the item id of
-    /// the `run_subagent` call).
-    child_items: BTreeMap<String, Items>,
-    /// The open turn's subagents whose `run_subagent` call ended: their
-    /// items were closed with it, and what they report now is dropped.
-    ended_children: BTreeSet<String>,
+    /// The tool calls of the open turn's subagents.
+    children: Children,
     /// An abort of the current run was sent to Pi (or is about to be):
     /// no wait at the end of the run holds it.
     aborting: bool,
     /// That abort ended a wait at the end of the run: the run that ends
     /// next ended because of it.
     hold_aborted: bool,
-    boot_id: Uuid,
     timing: Timing,
     pi_version: String,
     stop: watch::Sender<bool>,
@@ -248,17 +240,12 @@ struct Core {
     local_tx: mpsc::UnboundedSender<socket::Incoming>,
     internal_tx: mpsc::UnboundedSender<Internal>,
 
-    link: Option<Uplink>,
-    /// Events may be sent on `link` (false while a `welcome` is acted on).
-    link_ready: bool,
-    disconnected_since: Option<Instant>,
-    offline_aborted: bool,
+    link: Link,
     /// The run was aborted because the outbox is full (until it has room).
     full_aborted: bool,
     thread_id: Option<Uuid>,
     config: Option<DaemonConfig>,
-    git_token: Option<Secret>,
-    git_token_until: Option<chrono::DateTime<Utc>>,
+    git_token: Option<GitToken>,
     redactor: Redactor,
     /// The user's secrets (`secrets.rs`).
     secrets: Secrets,
@@ -288,35 +275,14 @@ struct Core {
 
     approvals: Vec<Approval>,
     approved_pushes: Vec<PushApproval>,
-    requests: Vec<PendingRequest>,
-    next_req_id: u64,
-    next_key: u64,
+    requests: Requests,
     stopping: bool,
 
-    /// Capsule writes asked for and running.
-    capsules: Schedule<WriteWaiter>,
-    /// What is remembered of the last capsule; a running write holds it.
-    capsule_last: Option<capsule::Last>,
-    capsule_calls: mpsc::UnboundedSender<CapsuleCall>,
-    /// When the last write started (the ten minutes of an open turn count
-    /// from it).
-    last_capsule_at: Instant,
-    /// Counts what may have changed the workspace (turns, recorded steps);
-    /// `captured` is the count the last good capsule saw, `write_from` the
-    /// count when the running write started.
-    changes: u64,
-    captured: u64,
-    write_from: u64,
+    /// When capsules are written.
+    captures: Captures,
     /// The highest `seq` the control plane acknowledged (`at_seq`).
     acked_seq: i64,
-    /// Counts connections, so an answer never goes to a later one.
-    conn_gen: u64,
-    /// `welcome.restore`, for set-up.
-    pending_restore: Option<Restore>,
-    restoring: bool,
-    /// The `restore.done` sent, sent again while the control plane asks.
-    restore_done: Option<RestoreDone>,
-    restore_failed: bool,
+    restoring: Restoring,
     /// Set-up (and any restore) is over.
     setup_done: bool,
     /// `shutdown` arrived: the daemon exits once a running write ends.
@@ -332,7 +298,7 @@ impl Core {
             // The harness's output is not read while the outbox is full, or
             // while the connection is far behind: the harness stalls until
             // the control plane takes events again, or the connection text.
-            let behind = self.link.as_ref().filter(|link| !link.has_room()).cloned();
+            let behind = self.link.behind();
             let read_harness = behind.is_none() && !self.outbox.is_full();
             tokio::select! {
                 msg = inbox.connection.recv() => match msg {
@@ -366,8 +332,7 @@ impl Core {
                 Some(incoming) = inbox.socket.recv() => self.on_local(incoming),
                 Some(internal) = inbox.internal.recv() => self.on_internal(internal),
                 Some((call, reply)) = inbox.capsules.recv() => {
-                    let key = self.new_key("capsule");
-                    self.add_request(key, call, Purpose::Capsule(reply));
+                    self.ask("capsule", call, Purpose::Capsule(reply));
                 }
                 _ = tick.tick() => self.on_tick(),
             }
@@ -404,8 +369,7 @@ impl Core {
                 self.notice(NoticeLevel::Warning, codes::SETUP_STEP_FAILED, &message);
             }
             Internal::PrReady { call, reply } => {
-                let key = self.new_key("pr");
-                self.add_request(key, DaemonCall::PrOpen(call), Purpose::PrOpen(reply));
+                self.ask("pr", DaemonCall::PrOpen(call), Purpose::PrOpen(reply));
             }
             Internal::PushApprovalsUsed(used) => {
                 for approval in used {
@@ -419,8 +383,7 @@ impl Core {
                 deadline,
                 reply,
             } => {
-                let key = self.new_key("tool");
-                self.add_request_until(key, *call, Purpose::Tool(reply), deadline);
+                self.ask_until("tool", *call, Purpose::Tool(reply), deadline);
             }
             Internal::FirewallLost(message) => self.on_firewall_lost(&message),
             Internal::ClaudePermission {
@@ -456,7 +419,7 @@ impl Core {
             } => {
                 // The desktop's stop came through this same channel first,
                 // so its event is already out.
-                if conn != self.conn_gen {
+                if conn != self.link.generation {
                     return;
                 }
                 match self.refuse_write(id) {
@@ -478,23 +441,16 @@ impl Core {
             self.start_harness();
         }
         // Every ten minutes of an open turn, counted from the last write.
-        if self.turn.is_some()
-            && now.duration_since(self.last_capsule_at) >= self.timing.capsule_interval
-            && !self.capsules.is_running()
-            && !self.capsules.is_pending()
-        {
+        if self.turn.is_some() && self.captures.due(self.timing.capsule_interval, now) {
             self.ask_write(None, false);
         }
-        let offline = self
-            .disconnected_since
-            .is_some_and(|since| now.duration_since(since) >= self.timing.offline_abort);
-        if offline && !self.offline_aborted {
+        if self.link.gone_for(self.timing.offline_abort, now) && !self.link.offline {
             tracing::warn!("the control plane is out of reach; aborting the run and holding new work");
             // Held until the next `welcome`.
-            self.offline_aborted = true;
+            self.link.offline = true;
             self.abort_run(Some(AbortReason::Offline), CancelReason::Offline);
         }
-        for request in take_expired(&mut self.requests, now) {
+        for request in self.requests.take_expired(now) {
             tracing::warn!(key = %request.key, method = request.call.tag(), "a request got no answer in time");
             if matches!(request.purpose, Purpose::Tool(_)) {
                 // The tool stopped waiting at this deadline; whether the

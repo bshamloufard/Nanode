@@ -10,7 +10,7 @@ use nanode_proto::daemon::{DaemonConfig, Restore};
 use nanode_proto::events::NoticeLevel;
 use tokio::sync::mpsc;
 
-use super::capsules::RestoreOutcome;
+use super::capsules::{RestoreOutcome, Restoring};
 use super::events::note_unsaved;
 use super::turn::first_line;
 use super::{Core, Internal};
@@ -30,18 +30,24 @@ impl Core {
         let forwarder = self.forwarder;
         let internal = self.internal_tx.clone();
         let base_env = self.base_env();
-        let restore = match (self.pending_restore.take(), self.capsule_ctx()) {
-            (Some(restore), Some(ctx)) => {
+        let restore = match (
+            std::mem::replace(&mut self.restoring, Restoring::No),
+            self.capsule_ctx(),
+        ) {
+            (Restoring::Asked(restore), Some(ctx)) => {
                 // A restore an earlier daemon started and did not finish
                 // left files behind. This one is recorded before it writes
                 // anything.
                 let clear = self.mark.restoring_n().is_some();
                 note_unsaved(self.mark.begin_restore(restore.manifest.n.unwrap_or(0)));
-                Some((restore, ctx, self.http.clone(), clear))
+                self.restoring = Restoring::UnderWay;
+                Some((*restore, ctx, self.http.clone(), clear))
             }
-            _ => None,
+            (restoring, _) => {
+                self.restoring = restoring;
+                None
+            }
         };
-        self.restoring = restore.is_some();
         tokio::spawn(async move {
             let (cwd, restored) = setup(
                 &settings, &runner, &config, forwarder, base_env, &internal, restore,

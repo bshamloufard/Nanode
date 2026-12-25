@@ -30,7 +30,7 @@ impl Core {
                 // The answer is queued before the stop: the connection
                 // sends what is queued once it sees the stop, then closes.
                 self.send(DaemonToControl::Res(Response::done(req.id)));
-                if !self.capsules.is_running() {
+                if !self.captures.is_writing() {
                     let _ = self.stop.send(true);
                 }
                 return;
@@ -51,7 +51,7 @@ impl Core {
                     let tools = self.tools.clone();
                     let desktop = self.desktop.clone();
                     let internal = self.internal_tx.clone();
-                    let request = (self.conn_gen, req.id);
+                    let request = (self.link.generation, req.id);
                     tokio::spawn(async move {
                         let _ = tokio::time::timeout(Duration::from_secs(2), tools.stop()).await;
                         desktop.kill_now();
@@ -74,7 +74,7 @@ impl Core {
             }
             // Files and diffs, as the agent user, off the loop.
             ControlCall::FsRead(_) | ControlCall::GitDiff(_) => {
-                crate::workspace::serve(self.capsule_ctx(), req, self.link.clone());
+                crate::workspace::serve(self.capsule_ctx(), req, self.link.uplink());
                 return;
             }
             ControlCall::TaskList(_) | ControlCall::TaskRead(_) | ControlCall::TaskStop(_) => {
@@ -98,7 +98,7 @@ impl Core {
     fn on_desktop_request(&mut self, req: ControlRequest) {
         let desktop = self.desktop.clone();
         let tools = self.tools.clone();
-        let link = self.link.clone();
+        let link = self.link.uplink();
         let id = req.id;
         let unavailable = |why: String| ErrorInfo::new(codes::DESKTOP_UNAVAILABLE, why);
         // `desktop_unavailable` only for what has no desktop to offer; a
@@ -169,7 +169,7 @@ impl Core {
     fn on_task_request(&mut self, req: ControlRequest) {
         let tasks = self.tasks.clone();
         let redactor = self.redactor.clone();
-        let link = self.link.clone();
+        let link = self.link.uplink();
         let id = req.id;
         tokio::spawn(async move {
             let res = match req.call {

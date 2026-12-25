@@ -2,15 +2,18 @@
 //! (capsule.md). The writing and restoring itself is `capsule/`.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nanode_proto::capsule::EnvPart;
-use nanode_proto::daemon::{CapsuleWriteResult, DaemonToControl, Response, RestoreDone};
+use nanode_proto::daemon::{CapsuleWriteResult, DaemonToControl, Response, Restore, RestoreDone};
 use nanode_proto::events::NoticeLevel;
 use nanode_proto::{ErrorInfo, codes};
+use tokio::sync::mpsc;
 
 use super::events::note_unsaved;
+use super::requests::CapsuleCall;
 use super::{Core, Internal};
+use crate::capsule::schedule::Schedule;
 use crate::{capsule, gitsetup, messages};
 
 /// A restore's result, with what of its manifest the core takes over.
@@ -24,14 +27,79 @@ pub(super) struct RestoreOutcome {
     pub(super) result: Result<capsule::restore::Restored, String>,
 }
 
+/// Where `welcome.restore` stands.
+pub(super) enum Restoring {
+    /// None was asked for.
+    No,
+    /// Set-up is to do it.
+    Asked(Box<Restore>),
+    UnderWay,
+    /// How it ended, said again while the control plane asks.
+    Done(RestoreDone),
+}
+
 /// A `capsule.write` waiting for its answer: the connection it came on
 /// and its id there.
-pub(super) type WriteWaiter = (u64, u64);
+type WriteWaiter = (u64, u64);
+
+/// When capsules are written: the writes asked for, and whether the
+/// workspace may have changed since the last one.
+pub(super) struct Captures {
+    writes: Schedule<WriteWaiter>,
+    /// What is remembered of the last capsule; a running write holds it.
+    last: Option<capsule::Last>,
+    /// The writer's requests to the control plane, for the core to make.
+    calls: mpsc::UnboundedSender<CapsuleCall>,
+    /// When the last write started.
+    started_at: Instant,
+    /// Counts what may have changed the workspace (turns, recorded steps);
+    /// `captured` is the count the last good capsule saw, `writing` the
+    /// count when the running write started.
+    changes: u64,
+    captured: u64,
+    writing: u64,
+}
+
+impl Captures {
+    pub(super) fn new(last: capsule::Last, calls: mpsc::UnboundedSender<CapsuleCall>) -> Self {
+        Self {
+            writes: Schedule::default(),
+            last: Some(last),
+            calls,
+            started_at: Instant::now(),
+            changes: 0,
+            captured: 0,
+            writing: 0,
+        }
+    }
+
+    /// The workspace may have changed.
+    pub(super) fn changed(&mut self) {
+        self.changes += 1;
+    }
+
+    pub(super) fn is_writing(&self) -> bool {
+        self.writes.is_running()
+    }
+
+    /// Whether the last write started `interval` ago or longer and no other
+    /// runs or waits.
+    pub(super) fn due(&self, interval: Duration, now: Instant) -> bool {
+        now.duration_since(self.started_at) >= interval
+            && !self.writes.is_running()
+            && !self.writes.is_pending()
+    }
+
+    /// The connection that asked for writes is gone: nobody is answered.
+    pub(super) fn forget_waiters(&mut self) {
+        self.writes.drain_waiters();
+    }
+}
 
 impl Core {
     /// Whether the workspace may have changed since the last capsule.
     pub(super) fn dirty(&self) -> bool {
-        self.turn.is_some() || self.changes != self.captured
+        self.turn.is_some() || self.captures.changes != self.captures.captured
     }
 
     /// What the capsule writer and restorer work with, once the thread is
@@ -81,7 +149,7 @@ impl Core {
     /// The answer to `capsule.write` request `id` when no capsule can be
     /// written now.
     pub(super) fn refuse_write(&self, id: u64) -> Option<Response> {
-        (self.restore_failed || self.shutdown_requested).then(|| {
+        (self.restore_failed() || self.shutdown_requested).then(|| {
             Response::failure(
                 id,
                 ErrorInfo::new(codes::INTERNAL, "no capsule can be written now"),
@@ -89,26 +157,36 @@ impl Core {
         })
     }
 
+    fn restore_failed(&self) -> bool {
+        matches!(&self.restoring, Restoring::Done(done) if !done.ok)
+    }
+
     /// Asks for a capsule write; `request` is a `capsule.write` to answer
     /// when it ends, `repair` one that must not be skipped.
     pub(super) fn ask_write(&mut self, request: Option<u64>, repair: bool) {
-        self.capsules.ask(request.map(|id| (self.conn_gen, id)), repair);
+        self.captures
+            .writes
+            .ask(request.map(|id| (self.link.generation, id)), repair);
         self.maybe_write();
     }
 
     /// Starts the next write when one is asked for, none runs, and the
     /// workspace is ready (set-up and any restore are over).
     pub(super) fn maybe_write(&mut self) {
-        if !self.setup_done || self.restoring || self.restore_failed || self.shutdown_requested {
+        if !self.setup_done
+            || matches!(self.restoring, Restoring::UnderWay)
+            || self.restore_failed()
+            || self.shutdown_requested
+        {
             return;
         }
         let Some(ctx) = self.capsule_ctx() else {
             return;
         };
-        let Some(repair) = self.capsules.next() else {
+        let Some(repair) = self.captures.writes.next() else {
             return;
         };
-        let last = self.capsule_last.take().unwrap_or_default();
+        let last = self.captures.last.take().unwrap_or_default();
         let marks = capsule::Marks {
             at_seq: self.acked_seq,
             last_input_seq: self.mark.mark(),
@@ -116,10 +194,10 @@ impl Core {
             steps: self.mark.setup_steps().to_vec(),
             running_tasks: self.mark.running_tasks().to_vec(),
         };
-        self.write_from = self.changes;
-        self.last_capsule_at = Instant::now();
+        self.captures.writing = self.captures.changes;
+        self.captures.started_at = Instant::now();
         let caller = capsule::Caller {
-            tx: self.capsule_calls.clone(),
+            tx: self.captures.calls.clone(),
         };
         let client = self.http.clone();
         let internal = self.internal_tx.clone();
@@ -135,12 +213,12 @@ impl Core {
         result: Result<capsule::Written, String>,
         last: capsule::Last,
     ) {
-        self.capsule_last = Some(last);
-        let waiters = self.capsules.finished();
+        self.captures.last = Some(last);
+        let waiters = self.captures.writes.finished();
         let answer = match &result {
             Ok(capsule::Written::Committed { n, uploaded }) => {
                 tracing::info!(n, uploaded, "capsule written");
-                self.captured = self.write_from;
+                self.captures.captured = self.captures.writing;
                 Ok(CapsuleWriteResult {
                     capsule_n: *n,
                     skipped: false,
@@ -148,7 +226,7 @@ impl Core {
             }
             Ok(capsule::Written::Skipped { n }) => {
                 tracing::info!(n, "nothing changed since the last capsule");
-                self.captured = self.write_from;
+                self.captures.captured = self.captures.writing;
                 Ok(CapsuleWriteResult {
                     capsule_n: n.unwrap_or(0),
                     skipped: true,
@@ -169,7 +247,7 @@ impl Core {
             }
         };
         for (conn, id) in waiters {
-            if conn != self.conn_gen {
+            if conn != self.link.generation {
                 continue;
             }
             let res = messages::answer(id, answer.clone());
@@ -186,7 +264,6 @@ impl Core {
     /// the notice, the recipe, the harness (capsule.md, Restoring steps 4
     /// to 6).
     pub(super) fn on_restored(&mut self, outcome: RestoreOutcome) {
-        self.restoring = false;
         let done = match outcome.result {
             Ok(restored) => {
                 note_unsaved(self.mark.restore(
@@ -198,7 +275,7 @@ impl Core {
                 ));
                 // What the capsule's machine ran is gone with it.
                 self.adopt_gone_tasks();
-                self.capsule_last = Some(capsule::Last {
+                self.captures.last = Some(capsule::Last {
                     n: Some(outcome.n),
                     ..capsule::Last::default()
                 });
@@ -224,7 +301,6 @@ impl Core {
             }
             Err(e) => {
                 tracing::error!(error = %e, "the restore failed");
-                self.restore_failed = true;
                 self.harness.block();
                 RestoreDone {
                     ok: false,
@@ -238,8 +314,8 @@ impl Core {
                 }
             }
         };
-        self.restore_done = Some(done.clone());
-        if self.link_ready {
+        self.restoring = Restoring::Done(done.clone());
+        if self.link.ready {
             self.send(DaemonToControl::RestoreDone(done));
         }
     }

@@ -13,6 +13,7 @@ use nanode_proto::{ApprovalDecision, ErrorInfo, codes};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
+use uuid::Uuid;
 
 use super::Core;
 use super::approvals::Waiter;
@@ -53,70 +54,122 @@ pub(super) struct PendingRequest {
     pub(super) key: String,
     pub(super) call: DaemonCall,
     /// Its `id` on the current connection.
-    pub(super) id: Option<u64>,
-    pub(super) deadline: Instant,
+    id: Option<u64>,
+    deadline: Instant,
     pub(super) purpose: Purpose,
 }
 
-impl Core {
-    pub(super) fn new_key(&mut self, what: &str) -> String {
-        self.next_key += 1;
-        format!("{what}-{}-{}", self.boot_id.simple(), self.next_key)
+/// The requests not answered yet, in the order they were made.
+pub(super) struct Requests {
+    pending: Vec<PendingRequest>,
+    /// Makes the keys unique among daemons.
+    boot_id: Uuid,
+    last_key: u64,
+    last_id: u64,
+}
+
+impl Requests {
+    pub(super) fn new(boot_id: Uuid) -> Self {
+        Self {
+            pending: Vec::new(),
+            boot_id,
+            last_key: 0,
+            last_id: 0,
+        }
     }
 
-    pub(super) fn add_request(&mut self, key: String, call: DaemonCall, purpose: Purpose) {
+    fn new_key(&mut self, what: &str) -> String {
+        self.last_key += 1;
+        format!("{what}-{}-{}", self.boot_id.simple(), self.last_key)
+    }
+
+    /// Every request as it is sent on this connection, each with a new id.
+    pub(super) fn number_all(&mut self) -> Vec<DaemonRequest> {
+        let last_id = &mut self.last_id;
+        self.pending
+            .iter_mut()
+            .map(|request| request.number(last_id))
+            .collect()
+    }
+
+    /// The connection is gone: an answer on another is to none of these ids.
+    pub(super) fn forget_ids(&mut self) {
+        for request in &mut self.pending {
+            request.id = None;
+        }
+    }
+
+    /// Takes the request that the answer with this id is to.
+    fn take(&mut self, id: u64) -> Option<PendingRequest> {
+        let i = self.pending.iter().position(|r| r.id == Some(id))?;
+        Some(self.pending.remove(i))
+    }
+
+    /// Takes the requests whose deadline has passed, in the order they were
+    /// made.
+    pub(super) fn take_expired(&mut self, now: Instant) -> Vec<PendingRequest> {
+        self.pending.extract_if(.., |r| now >= r.deadline).collect()
+    }
+}
+
+impl PendingRequest {
+    fn number(&mut self, last_id: &mut u64) -> DaemonRequest {
+        *last_id += 1;
+        self.id = Some(*last_id);
+        DaemonRequest {
+            id: *last_id,
+            key: self.key.clone(),
+            call: self.call.clone(),
+        }
+    }
+}
+
+impl Core {
+    /// Asks the control plane; the answer is `purpose`'s, or its deadline's.
+    /// Returns the request's key, which starts with `what`.
+    pub(super) fn ask(&mut self, what: &str, call: DaemonCall, purpose: Purpose) -> String {
         let deadline = Instant::now() + self.timing.request_timeout;
-        self.add_request_until(key, call, purpose, deadline);
+        self.ask_until(what, call, purpose, deadline)
     }
 
     /// Sends a request now if the link is up, and again after every
     /// reconnect with the same key, until it is answered or `deadline`.
-    pub(super) fn add_request_until(
+    pub(super) fn ask_until(
         &mut self,
-        key: String,
+        what: &str,
         call: DaemonCall,
         purpose: Purpose,
         deadline: Instant,
-    ) {
-        self.requests.push(PendingRequest {
-            key,
+    ) -> String {
+        let key = self.requests.new_key(what);
+        let mut request = PendingRequest {
+            key: key.clone(),
             call,
             id: None,
             deadline,
             purpose,
-        });
-        let i = self.requests.len() - 1;
-        self.send_request(i);
-    }
-
-    pub(super) fn send_request(&mut self, i: usize) {
-        if !self.link_ready {
-            return;
+        };
+        let sent = self
+            .link
+            .ready
+            .then(|| request.number(&mut self.requests.last_id));
+        self.requests.pending.push(request);
+        if let Some(sent) = sent {
+            self.send(DaemonToControl::Req(sent));
         }
-        let id = self.next_req_id;
-        self.next_req_id += 1;
-        let request = &mut self.requests[i];
-        request.id = Some(id);
-        let msg = DaemonToControl::Req(DaemonRequest {
-            id,
-            key: request.key.clone(),
-            call: request.call.clone(),
-        });
-        self.send(msg);
+        key
     }
 
     pub(super) fn on_response(&mut self, res: Response) {
-        let Some(i) = self.requests.iter().position(|r| r.id == Some(res.id)) else {
+        let Some(request) = self.requests.take(res.id) else {
             tracing::debug!(id = res.id, "a response to no pending request");
             return;
         };
-        let request = self.requests.remove(i);
         let outcome: Result<Value, ErrorInfo> = if res.ok {
-            Ok(res.result.clone().unwrap_or(Value::Null))
+            Ok(res.result.unwrap_or(Value::Null))
         } else {
             Err(res
                 .error
-                .clone()
                 .unwrap_or_else(|| ErrorInfo::new(codes::INTERNAL, "no error given")))
         };
         self.finish_request(request, outcome);
@@ -140,9 +193,8 @@ impl Core {
                 match id {
                     Ok(id) if matches!(self.approvals[i].waiter, Waiter::Gone) => {
                         self.approvals.remove(i);
-                        let key = self.new_key("cancel");
-                        self.add_request(
-                            key,
+                        self.ask(
+                            "cancel",
                             DaemonCall::ApprovalCancel(ApprovalCancel { approval_id: id }),
                             Purpose::Cancel,
                         );
@@ -184,9 +236,8 @@ impl Core {
             self.secrets_asking.on_connect()
         };
         if send {
-            let key = self.new_key("secrets");
-            self.add_request(
-                key,
+            self.ask(
+                "secrets",
                 DaemonCall::SecretsList(nanode_proto::Empty {}),
                 Purpose::Secrets,
             );
@@ -235,16 +286,6 @@ pub(super) fn read_result<T: DeserializeOwned>(method: &str, value: Value) -> Re
         .map_err(|e| ErrorInfo::new(codes::INTERNAL, format!("a malformed {method} result: {e}")))
 }
 
-/// Removes the requests whose deadline has passed, in the order they were
-/// made.
-pub(super) fn take_expired(requests: &mut Vec<PendingRequest>, now: Instant) -> Vec<PendingRequest> {
-    let (expired, kept) = std::mem::take(requests)
-        .into_iter()
-        .partition(|r| now >= r.deadline);
-    *requests = kept;
-    expired
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,7 +309,8 @@ mod tests {
         let now = Instant::now();
         let (tool_tx, mut tool_rx) = oneshot::channel();
         let (capsule_tx, _capsule_rx) = oneshot::channel();
-        let mut requests = vec![
+        let mut requests = Requests::new(Uuid::nil());
+        requests.pending = vec![
             pending("tool-1", Purpose::Tool(tool_tx), now + Duration::from_secs(600)),
             pending(
                 "capsule-1",
@@ -277,13 +319,13 @@ mod tests {
             ),
         ];
         let keys = |r: &[PendingRequest]| r.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
-        let gone = take_expired(&mut requests, now + Duration::from_secs(61));
+        let gone = requests.take_expired(now + Duration::from_secs(61));
         assert_eq!(keys(&gone), ["capsule-1"]);
-        assert_eq!(keys(&requests), ["tool-1"]);
-        assert!(take_expired(&mut requests, now + Duration::from_secs(599)).is_empty());
-        let gone = take_expired(&mut requests, now + Duration::from_secs(600));
+        assert_eq!(keys(&requests.pending), ["tool-1"]);
+        assert!(requests.take_expired(now + Duration::from_secs(599)).is_empty());
+        let gone = requests.take_expired(now + Duration::from_secs(600));
         assert_eq!(keys(&gone), ["tool-1"]);
-        assert!(requests.is_empty());
+        assert!(requests.pending.is_empty());
         // Dropped, the tool hears there was no answer.
         drop(gone);
         assert!(matches!(

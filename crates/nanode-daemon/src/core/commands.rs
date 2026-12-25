@@ -138,7 +138,7 @@ impl Core {
                 // An agent that cannot report may not start new work, nor
                 // one that is shutting down.
                 if !self.harness.ready
-                    || self.offline_aborted
+                    || self.link.offline
                     || self.outbox.is_full()
                     || self.shutdown_requested
                 {
