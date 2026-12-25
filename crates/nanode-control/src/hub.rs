@@ -36,7 +36,7 @@ use crate::store::ThreadRow;
 pub use self::daemons::{DaemonCmd, DaemonLink};
 pub use self::held_text::{HELD_ITEMS_PER_THREAD, HELD_TEXT_BYTES};
 pub use self::sink::{ClientQueue, ClientSink, Closer, MAX_QUEUED_BINARY_BYTES, Outbound, encode};
-pub use self::tasks::{MAX_ENDED_TASKS, MAX_RUNNING_TASKS, MAX_TASK_TEXT_BYTES};
+pub use self::tasks::MAX_TASK_TEXT_BYTES;
 
 /// Sockets one user may hold open at once.
 pub const MAX_SOCKETS_PER_USER: usize = 20;

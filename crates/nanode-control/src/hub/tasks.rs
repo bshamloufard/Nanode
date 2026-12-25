@@ -3,19 +3,12 @@
 use std::collections::HashSet;
 
 use nanode_proto::Event;
-use nanode_proto::common::{TaskInfo, TaskState};
+use nanode_proto::common::{MAX_ENDED_TASKS, MAX_RUNNING_TASKS, TaskInfo, TaskState};
 use nanode_proto::events::EventData;
 use nanode_proto::text::cut_to_bytes;
 use uuid::Uuid;
 
-/// The most running tasks the control plane keeps for a thread
-/// (daemon-protocol.md, Background tasks).
-pub const MAX_RUNNING_TASKS: usize = 8;
-
-/// The most ended tasks it keeps.
-pub const MAX_ENDED_TASKS: usize = 32;
-
-/// The longest `title` or `command` it keeps, in bytes.
+/// The longest `title` or `command` the control plane keeps, in bytes.
 pub const MAX_TASK_TEXT_BYTES: usize = 512;
 
 /// A task's text as the control plane keeps it: cut on a character

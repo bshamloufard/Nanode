@@ -14,10 +14,11 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use nanode_proto::client::{
-    Ack, AuthOk, ClientOp, ErrorMsg, EventMsgRef, MAX_REPLAY_EVENTS, PresenceState, Ready, Resync, ServerMsg,
-    Subscribe, TermFrame, close,
+    Ack, AuthOk, ClientOp, ErrorMsg, EventMsgRef, MAX_REPLAY_EVENTS, MAX_TERMINAL_INPUT_BYTES, PresenceState,
+    Ready, Resync, ServerMsg, Subscribe, TermFrameRef, close,
 };
-use nanode_proto::common::{MessageMode, ThreadState};
+use nanode_proto::common::{MAX_MESSAGE_BYTES, MessageMode, ThreadState};
+use nanode_proto::daemon::DaemonFrameRef;
 use nanode_proto::frame::FrameKind;
 use nanode_proto::{ErrorCode, PROTOCOL_VERSION, Secret};
 use uuid::Uuid;
@@ -25,9 +26,6 @@ use uuid::Uuid;
 use crate::core::Core;
 use crate::error::ApiError;
 use crate::hub::{ClientQueue, ClientSink, Outbound, TooManySockets};
-
-/// The close code for a terminal input frame over 64 KiB.
-pub const MESSAGE_TOO_BIG: u16 = 1009;
 
 /// `GET /v1/ws`. The upgrade always completes; refusals are close codes.
 pub async fn upgrade(
@@ -38,7 +36,7 @@ pub async fn upgrade(
 ) -> Response {
     let token = crate::auth::bearer(&headers).map(Secret::new);
     let device = query.get("device_id").and_then(|d| Uuid::parse_str(d).ok());
-    ws.max_message_size(1024 * 1024)
+    ws.max_message_size(MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| run(core, socket, token, device))
 }
 
@@ -210,7 +208,7 @@ async fn write_loop(
         close::UNAUTHORIZED => "unauthorized",
         close::TOO_SLOW => "too slow",
         close::REPLACED => "replaced",
-        MESSAGE_TOO_BIG => "frame too large",
+        close::TOO_BIG => "frame too large",
         close::SERVER_RESTART => "server restarting",
         close::ACCOUNT_DELETING => "account deleting",
         _ => "",
@@ -263,7 +261,7 @@ impl Conn {
                         // Over the socket's 1 MiB cap, so over 64 KiB too.
                         // The library says so only in its error's text.
                         Some(Err(e)) if e.to_string().contains("Message too long") => {
-                            closer.close(MESSAGE_TOO_BIG);
+                            closer.close(close::TOO_BIG);
                             return;
                         }
                         _ => return,
@@ -409,18 +407,18 @@ impl Conn {
     /// that code (1009 for a frame over 64 KiB).
     async fn on_binary(&mut self, frame: bytes::Bytes, closer: &crate::hub::Closer) -> Result<(), u16> {
         let relay = &self.core.terminals;
-        let Some((kind, channel)) = crate::terminals::client_header(&frame) else {
+        if frame.len() > TermFrameRef::HEADER_LEN + MAX_TERMINAL_INPUT_BYTES {
+            return Err(close::TOO_BIG);
+        }
+        let Ok(TermFrameRef {
+            kind: FrameKind::Input,
+            to: channel,
+            data,
+        }) = TermFrameRef::decode(&frame)
+        else {
             relay.count_dropped();
             return Ok(());
         };
-        let data = &frame[TermFrame::HEADER_LEN..];
-        if data.len() > crate::terminals::MAX_INPUT_BYTES {
-            return Err(MESSAGE_TOO_BIG);
-        }
-        if kind != FrameKind::Input as u8 {
-            relay.count_dropped();
-            return Ok(());
-        }
         let Some(target) = relay.input_target(self.sink.id, channel) else {
             relay.count_dropped();
             return Ok(());
@@ -428,11 +426,15 @@ impl Conn {
         if let Some(user_id) = target.touch {
             self.core.touch_used_soon(user_id, target.thread_id);
         }
-        let out = crate::terminals::daemon_input_frame(target.number, data);
+        let out = DaemonFrameRef {
+            kind: FrameKind::Input,
+            to: target.number,
+            data,
+        };
         tokio::select! {
             // A connection that ended has ended the attach: the frame goes
             // nowhere, as the contract allows.
-            _ = target.queue.send(out) => {}
+            _ = target.queue.send(out.encode().into()) => {}
             () = closer.closed() => {}
             () = self.core.shutdown.cancelled() => {}
         }

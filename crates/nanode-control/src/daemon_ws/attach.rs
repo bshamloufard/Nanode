@@ -3,7 +3,7 @@
 
 use nanode_proto::ErrorCode;
 use nanode_proto::common::ErrorInfo;
-use nanode_proto::daemon::{ControlCall, DaemonFrame, Response, TermDetach, TermOpenResult};
+use nanode_proto::daemon::{ControlCall, DaemonFrameRef, Response, TermDetach, TermOpenResult};
 use nanode_proto::frame::FrameKind;
 
 use super::{Close, Session, Sink};
@@ -14,10 +14,12 @@ impl Session {
     /// A terminal output frame: relayed to its channel without reading
     /// its bytes. Anything else is dropped.
     pub(super) fn on_binary(&mut self, frame: bytes::Bytes) {
-        match crate::terminals::daemon_header(&frame) {
-            Some((kind, number)) if kind == FrameKind::Output as u8 => {
-                self.route_output(number, frame.slice(DaemonFrame::HEADER_LEN..));
-            }
+        match DaemonFrameRef::decode(&frame) {
+            Ok(DaemonFrameRef {
+                kind: FrameKind::Output,
+                to: number,
+                ..
+            }) => self.route_output(number, frame.slice(DaemonFrameRef::HEADER_LEN..)),
             _ => self.core.terminals.count_dropped(),
         }
     }

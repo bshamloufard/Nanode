@@ -173,7 +173,7 @@ fn answer_of<T: DeserializeOwned>(id: Uuid, method: &str, answer: Response) -> A
         });
     }
     let result = answer.result.unwrap_or(Value::Null);
-    if serde_json::from_value::<T>(result.clone()).is_err() {
+    if T::deserialize(&result).is_err() {
         tracing::warn!(thread_id = %id, method, "daemon answered a malformed result");
         return Err(unreadable());
     }
