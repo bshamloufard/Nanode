@@ -257,8 +257,11 @@ impl Stack {
         record(ctx, pgid);
         let rest = async {
             let display = display_ready(&mut xvfb).await?;
-            let wm = start_window_manager(ctx, display, pgid).await?;
-            let (vnc, vnc_port) = start_vnc(ctx, display, pgid, vnc_port, view_only).await?;
+            // Both need only the display.
+            let (wm, (vnc, vnc_port)) = tokio::try_join!(
+                start_window_manager(ctx, display, pgid),
+                start_vnc(ctx, display, pgid, vnc_port, view_only),
+            )?;
             let bridge = start_bridge(ctx, pgid, vnc_port).await?;
             Ok::<_, String>((display, wm, vnc, vnc_port, bridge))
         };
