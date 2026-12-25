@@ -233,7 +233,11 @@ async fn a_killed_browser_leaves_nothing_in_tmp() {
             assert!(Instant::now() < deadline, "the browser did not end");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(group_members(pgid).is_empty());
+        // Its other processes, killed with it, may take a moment more.
+        eventually("the browser's processes to end", Duration::from_secs(10), || {
+            group_members(pgid).is_empty()
+        })
+        .await;
     }
     // The next start removed what the killed browser left.
     assert_ne!(dirs[0], dirs[1]);
