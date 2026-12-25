@@ -85,9 +85,7 @@ impl ClientConn {
             }
         }
     }
-}
 
-impl ClientConn {
     pub async fn send_binary(&mut self, bytes: Vec<u8>) {
         self.ws.send(Message::binary(bytes)).await.expect("send");
     }

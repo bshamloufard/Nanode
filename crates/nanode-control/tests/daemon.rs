@@ -9,7 +9,7 @@ use nanode_control::backend::StoreBackend;
 use nanode_control::seams::{ModelCall, ModelUsage, ProxyBackend};
 use nanode_control::store::{NewEvent, Origin};
 use nanode_control::tokens::TokenKind;
-use nanode_proto::daemon::{ControlToDaemon, DaemonToControl, close};
+use nanode_proto::daemon::{ControlToDaemon, DaemonToControl, Welcome, close};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -75,7 +75,7 @@ async fn boot_token_is_single_use() {
         DaemonConn::connect(&app, None).await.err(),
         Some(close::UNAUTHORIZED)
     );
-    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    let t = app.row(thread).await;
     let (proxy, _) = app
         .core
         .signer
@@ -108,7 +108,7 @@ async fn a_token_of_an_older_generation_is_refused() {
     let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (_d, _) = app.running_daemon(&token, thread).await;
-    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let generation = app.row(thread).await.generation;
     let (old, _) = app
         .core
         .signer
@@ -119,6 +119,18 @@ async fn a_token_of_an_older_generation_is_refused() {
     );
 }
 
+/// Wake the thread, let its daemon come up as `boot_id`, and drop the
+/// connection: the welcome it was given.
+async fn first_session(app: &TestApp, token: &str, thread: Uuid, boot_id: Uuid) -> Welcome {
+    app.message(token, thread, "m-1", "hi").await;
+    let boot = app.provider.boot(1).await;
+    let mut d = DaemonConn::connect(app, Some(&boot.boot_token)).await.unwrap();
+    let welcome = d.hello(hello(boot_id, 0, 1, None)).await;
+    d.send(&DaemonToControl::Status(status(None, 0))).await;
+    app.wait_state(thread, "active").await;
+    welcome
+}
+
 #[tokio::test]
 async fn session_token_rotates_and_a_revoked_one_bumps_the_generation() {
     let db = need_db!();
@@ -126,14 +138,7 @@ async fn session_token_rotates_and_a_revoked_one_bumps_the_generation() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let boot_id = Uuid::new_v4();
-    let boots = app.provider.with(|s| s.boots.len());
-    app.message(&token, thread, "m-1", "hi").await;
-    let boot = app.provider.boot(boots + 1).await;
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token)).await.unwrap();
-    let w1 = d.hello(hello(boot_id, 0, 1, None)).await;
-    d.send(&DaemonToControl::Status(status(None, 0))).await;
-    app.wait_state(thread, "active").await;
-    drop(d);
+    let w1 = first_session(&app, &token, thread, boot_id).await;
     let s1 = w1.session_token.expose().to_owned();
 
     // Reconnect with s1; welcome carries s2, not yet confirmed.
@@ -156,7 +161,7 @@ async fn session_token_rotates_and_a_revoked_one_bumps_the_generation() {
                 "SELECT pending_session_jti FROM sandboxes WHERE thread_id = $1 AND generation = $2",
             )
             .bind(thread)
-            .bind(app.core.store.thread(thread).await.unwrap().unwrap().generation)
+            .bind(app.row(thread).await.generation)
             .fetch_one(&app.db.pool)
             .await
             .unwrap();
@@ -168,7 +173,7 @@ async fn session_token_rotates_and_a_revoked_one_bumps_the_generation() {
     })
     .await;
     assert!(confirmed.is_ok(), "the status never confirmed s3");
-    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let generation = app.row(thread).await.generation;
 
     // s1 again: two machines hold the thread's credentials.
     assert_eq!(
@@ -177,7 +182,7 @@ async fn session_token_rotates_and_a_revoked_one_bumps_the_generation() {
     );
     // Every connection of the thread is closed with 4410.
     assert_eq!(d.closed().await, close::STALE_GENERATION);
-    let after = app.core.store.thread(thread).await.unwrap().unwrap();
+    let after = app.row(thread).await;
     assert!(after.generation > generation, "generation bumped");
     // s3 belongs to the old generation now.
     let refused = DaemonConn::connect(&app, Some(w3.session_token.expose()))
@@ -214,12 +219,12 @@ async fn a_saved_token_stays_valid_when_its_successor_is_lost() {
     d.hello(hello(boot_id, 0, 1, None)).await;
     drop(d);
     // s2 is what it holds; it must still open the socket.
-    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let generation = app.row(thread).await.generation;
     let mut d = DaemonConn::connect(&app, Some(&s2))
         .await
         .expect("s2 still valid");
     d.hello(hello(boot_id, 0, 1, None)).await;
-    let after = app.core.store.thread(thread).await.unwrap().unwrap();
+    let after = app.row(thread).await;
     assert_eq!(after.generation, generation);
     assert_eq!(after.state, "active");
 }
@@ -261,12 +266,7 @@ async fn inputs_above_the_mark_are_delivered_once_per_connection() {
     app.wait_state(thread, "active").await;
     // A live message arrives once.
     let s3 = app.message(&token, thread, "m-3", "third").await;
-    let live = d
-        .until(|m| match m {
-            ControlToDaemon::Input(i) => Some(i.seq),
-            _ => None,
-        })
-        .await;
+    let live = d.next_input().await;
     assert_eq!(live, s3);
     drop(d);
     // Reconnecting with the mark at s2 sends only s3.
@@ -274,12 +274,7 @@ async fn inputs_above_the_mark_are_delivered_once_per_connection() {
         .await
         .unwrap();
     d.hello(hello(boot_id, s2, 1, None)).await;
-    let next = d
-        .until(|m| match m {
-            ControlToDaemon::Input(i) => Some(i.seq),
-            _ => None,
-        })
-        .await;
+    let next = d.next_input().await;
     assert_eq!(next, s3);
 }
 
@@ -290,14 +285,7 @@ async fn a_resent_event_is_neither_duplicated_nor_reordered() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, w) = app.running_daemon(&token, thread).await;
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
+    let input = app.row(thread).await.last_input_seq;
     let turn = Uuid::new_v4();
     let seq1 = d.event(turn_started(1, turn, &[input])).await.expect("appended");
     // Acknowledged after commit (guarantee 13): it is in Postgres now.
@@ -313,15 +301,7 @@ async fn a_resent_event_is_neither_duplicated_nor_reordered() {
     assert_eq!(d.event(turn_started(1, turn, &[input])).await, Some(seq1));
     let before = app.event_types(thread).await.len();
     drop(d);
-    let boot_id = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .daemon_boot_id
-        .unwrap();
+    let boot_id = app.row(thread).await.daemon_boot_id.unwrap();
     let mut d = DaemonConn::connect(&app, Some(w.session_token.expose()))
         .await
         .unwrap();
@@ -353,7 +333,7 @@ async fn the_write_allowlist_closes_with_4400() {
         let (mut d, _) = app.running_daemon(&token, thread).await;
         d.send(&ev(1, event_type, None, data)).await;
         assert_eq!(d.closed().await, close::PROTOCOL_VIOLATION, "{event_type}");
-        let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+        let generation = app.row(thread).await.generation;
         app.core.daemon_lost(thread, generation).await.unwrap();
     }
     // A wrong turn_id breaks the protocol too.
@@ -376,14 +356,7 @@ async fn a_new_boot_id_closes_the_open_turn() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, w) = app.running_daemon(&token, thread).await;
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
+    let input = app.row(thread).await.last_input_seq;
     let turn = Uuid::new_v4();
     d.event(turn_started(1, turn, &[input])).await.unwrap();
     drop(d);
@@ -403,16 +376,7 @@ async fn a_new_boot_id_closes_the_open_turn() {
     assert_eq!(row.0, "turn.completed");
     assert_eq!(row.1["status"], "failed");
     assert_eq!(row.1["error"]["code"], "daemon_restarted");
-    assert!(
-        app.core
-            .store
-            .thread(thread)
-            .await
-            .unwrap()
-            .unwrap()
-            .open_turn_id
-            .is_none()
-    );
+    assert!(app.row(thread).await.open_turn_id.is_none());
     // Once connected again the agent is told its run was interrupted.
     let trigger = d
         .until(|m| match m {
@@ -435,16 +399,7 @@ async fn turn_completed_carries_usage_from_the_ledger() {
     let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
-    let turn = Uuid::new_v4();
-    d.event(turn_started(1, turn, &[input])).await.unwrap();
+    let turn = app.open_turn(&mut d, thread, 1).await;
     let backend = StoreBackend::new(app.core.clone());
     backend
         .record_model_call(ModelCall {
@@ -489,14 +444,7 @@ async fn an_abort_reaches_the_daemon_now_or_in_the_next_welcome() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, w) = app.running_daemon(&token, thread).await;
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
+    let input = app.row(thread).await.last_input_seq;
     let turn = Uuid::new_v4();
     d.event(turn_started(1, turn, &[input])).await.unwrap();
     let (code, _) = app
@@ -511,15 +459,7 @@ async fn an_abort_reaches_the_daemon_now_or_in_the_next_welcome() {
         .await;
     assert_eq!(abort.reason.as_str(), "user");
     assert_eq!(abort.through_input_seq, input);
-    let boot_id = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .daemon_boot_id
-        .unwrap();
+    let boot_id = app.row(thread).await.daemon_boot_id.unwrap();
     drop(d);
     // Away when asked: the abort comes in welcome.
     let mut d = DaemonConn::connect(&app, Some(w.session_token.expose()))
@@ -537,7 +477,7 @@ async fn an_abort_reaches_the_daemon_now_or_in_the_next_welcome() {
     ))
     .await
     .unwrap();
-    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    let t = app.row(thread).await;
     assert!(t.pending_abort.is_none() && t.open_turn_id.is_none());
 }
 
@@ -548,24 +488,15 @@ async fn an_abort_that_arrives_after_its_turn_ended_touches_no_later_turn() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
-    let x = Uuid::new_v4();
-    d.event(turn_started(1, x, &[input])).await.unwrap();
+    let x = app.open_turn(&mut d, thread, 1).await;
     // The abort reads the thread with turn X open ...
-    let read = app.core.store.thread(thread).await.unwrap().unwrap();
+    let read = app.row(thread).await;
     // ... X ends before the abort is stored.
     d.event(turn_completed(2, x)).await.unwrap();
     nanode_control::ops::send_abort(&app.core, &read, nanode_proto::common::AbortReason::User)
         .await
         .unwrap();
-    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    let t = app.row(thread).await;
     assert!(t.pending_abort.is_none(), "{:?}", t.pending_abort);
     assert!(t.abort_requested_at.is_none());
 
@@ -581,7 +512,7 @@ async fn an_abort_that_arrives_after_its_turn_ended_touches_no_later_turn() {
     let seq = app.message(&token, thread, "m-2", "again").await;
     let y = Uuid::new_v4();
     d.event(turn_started(3, y, &[seq])).await.unwrap();
-    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    let t = app.row(thread).await;
     assert_eq!(t.open_turn_id, Some(y));
     assert!(t.pending_abort.is_none() && t.abort_requested_at.is_none());
     app.core.tick().await.unwrap();
@@ -596,25 +527,10 @@ async fn the_abort_clock_starts_when_the_abort_reaches_the_daemon() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, w) = app.running_daemon(&token, thread).await;
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
+    let input = app.row(thread).await.last_input_seq;
     let turn = Uuid::new_v4();
     d.event(turn_started(1, turn, &[input])).await.unwrap();
-    let boot_id = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .daemon_boot_id
-        .unwrap();
+    let boot_id = app.row(thread).await.daemon_boot_id.unwrap();
     drop(d);
     while app.core.hub.daemon(thread).is_some() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -626,7 +542,7 @@ async fn the_abort_clock_starts_when_the_abort_reaches_the_daemon() {
         .post(&token, &format!("/v1/threads/{thread}/abort"), json!({}))
         .await;
     assert_eq!(code, 202);
-    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    let t = app.row(thread).await;
     assert!(t.pending_abort.is_some() && t.abort_requested_at.is_none());
     tokio::time::sleep(grace * 2).await;
     app.core.tick().await.unwrap();
@@ -638,13 +554,13 @@ async fn the_abort_clock_starts_when_the_abort_reaches_the_daemon() {
         .unwrap();
     let w2 = d.hello(hello(boot_id, input, 2, Some(turn))).await;
     assert!(w2.abort.is_some());
-    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    let t = app.row(thread).await;
     assert!(t.abort_requested_at.is_some());
     // A turn still open a grace after delivery means the daemon is lost:
     // the turn is closed and the thread re-driven into a new generation.
     tokio::time::sleep(grace * 2).await;
     app.core.tick().await.unwrap();
-    let after = app.core.store.thread(thread).await.unwrap().unwrap();
+    let after = app.row(thread).await;
     assert_eq!(after.state, "waking");
     assert!(after.open_turn_id.is_none());
     assert!(after.generation > t.generation);
@@ -657,36 +573,17 @@ async fn turn_completed_and_the_cancel_of_its_approvals_commit_together() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, w) = app.running_daemon(&token, thread).await;
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
+    let input = app.row(thread).await.last_input_seq;
     let turn = Uuid::new_v4();
     d.event(turn_started(1, turn, &[input])).await.unwrap();
-    d.send_raw(
-        &json!({ "t": "req", "id": 1, "key": "ap-1", "method": "approval.request",
-            "params": { "kind": "other", "summary": "May I?", "details": {} } })
-        .to_string(),
+    d.request_json(
+        1,
+        "ap-1",
+        "approval.request",
+        json!({ "kind": "other", "summary": "May I?", "details": {} }),
     )
     .await;
-    d.until(|m| match m {
-        ControlToDaemon::Res(r) if r.id == 1 => Some(()),
-        _ => None,
-    })
-    .await;
-    let boot_id = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .daemon_boot_id
-        .unwrap();
+    let boot_id = app.row(thread).await.daemon_boot_id.unwrap();
 
     // Resolving an approval fails while `fail_once` has a row.
     for sql in [
@@ -735,14 +632,7 @@ async fn an_event_after_the_generation_moved_on_is_refused() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
+    let input = app.row(thread).await.last_input_seq;
     // The thread is replaced (failed, re-driven) before this connection has
     // handled its close.
     sqlx::query("UPDATE threads SET generation = generation + 1, state = 'failed' WHERE id = $1")
@@ -752,7 +642,7 @@ async fn an_event_after_the_generation_moved_on_is_refused() {
         .unwrap();
     d.send(&turn_started(1, Uuid::new_v4(), &[input])).await;
     assert_eq!(d.closed().await, close::STALE_GENERATION);
-    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    let t = app.row(thread).await;
     assert_eq!(t.open_turn_id, None);
     let types = app.event_types(thread).await;
     assert!(types.iter().all(|(_, ty)| ty != "turn.started"), "{types:?}");
@@ -787,14 +677,7 @@ async fn a_reconnecting_daemon_gets_fresh_tokens_of_fifteen_minutes() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let boot_id = Uuid::new_v4();
-    let boots = app.provider.with(|s| s.boots.len());
-    app.message(&token, thread, "m-1", "hi").await;
-    let boot = app.provider.boot(boots + 1).await;
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token)).await.unwrap();
-    let w1 = d.hello(hello(boot_id, 0, 1, None)).await;
-    d.send(&DaemonToControl::Status(status(None, 0))).await;
-    app.wait_state(thread, "active").await;
-    drop(d);
+    let w1 = first_session(&app, &token, thread, boot_id).await;
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
 
     let mut d = DaemonConn::connect(&app, Some(w1.session_token.expose()))
@@ -830,7 +713,7 @@ async fn the_daemon_gets_fresh_proxy_and_git_tokens_on_a_timer() {
     let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let generation = app.row(thread).await.generation;
     let mut seen = Vec::new();
     while seen.len() < 2 {
         let tokens = d
@@ -865,14 +748,7 @@ async fn an_input_keeps_its_first_outcome() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let first = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
+    let first = app.row(thread).await.last_input_seq;
     let turn = Uuid::new_v4();
     d.event(turn_started(1, turn, &[first])).await.unwrap();
     let a = app.message(&token, thread, "m-a", "a").await;
@@ -930,33 +806,15 @@ async fn pr_open_with_one_key_opens_one_pull_request() {
     let req = json!({ "t": "req", "id": 1, "key": "pr-1", "method": "pr.open",
         "params": { "repo": "ACME/web", "head": "nanode/fix", "base": "main", "title": "Fix it", "body": "" } });
     d.send_raw(&req.to_string()).await;
-    let first = d
-        .until(|m| match m {
-            ControlToDaemon::Res(r) if r.id == 1 => Some(r.clone()),
-            _ => None,
-        })
-        .await;
+    let first = d.response(1).await;
     assert!(first.ok, "{:?}", first.error);
     let mut again = req.clone();
     again["id"] = json!(2);
     d.send_raw(&again.to_string()).await;
-    let second = d
-        .until(|m| match m {
-            ControlToDaemon::Res(r) if r.id == 2 => Some(r.clone()),
-            _ => None,
-        })
-        .await;
+    let second = d.response(2).await;
     assert_eq!(first.result, second.result);
     // And after a reconnect.
-    let boot_id = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .daemon_boot_id
-        .unwrap();
+    let boot_id = app.row(thread).await.daemon_boot_id.unwrap();
     drop(d);
     let mut d = DaemonConn::connect(&app, Some(w.session_token.expose()))
         .await
@@ -964,12 +822,7 @@ async fn pr_open_with_one_key_opens_one_pull_request() {
     d.hello(hello(boot_id, 100, 1, None)).await;
     again["id"] = json!(1);
     d.send_raw(&again.to_string()).await;
-    let third = d
-        .until(|m| match m {
-            ControlToDaemon::Res(r) if r.id == 1 => Some(r.clone()),
-            _ => None,
-        })
-        .await;
+    let third = d.response(1).await;
     assert_eq!(first.result, third.result);
     assert_eq!(app.github.open_calls(), 1);
     let created: Vec<serde_json::Value> = sqlx::query_scalar(
@@ -984,17 +837,13 @@ async fn pr_open_with_one_key_opens_one_pull_request() {
     assert_eq!(created[0]["url"], first.result.as_ref().unwrap()["url"]);
 
     // Another repository is refused.
-    d.send_raw(
-        &json!({ "t": "req", "id": 5, "key": "pr-2", "method": "pr.open",
-            "params": { "repo": "other/web", "head": "h", "base": "main", "title": "t", "body": "" } })
-        .to_string(),
-    )
-    .await;
     let refused = d
-        .until(|m| match m {
-            ControlToDaemon::Res(r) if r.id == 5 => Some(r.clone()),
-            _ => None,
-        })
+        .request_json(
+            5,
+            "pr-2",
+            "pr.open",
+            json!({ "repo": "other/web", "head": "h", "base": "main", "title": "t", "body": "" }),
+        )
         .await;
     assert_eq!(refused.error.unwrap().code.as_str(), "repo_not_attached");
 
@@ -1003,17 +852,13 @@ async fn pr_open_with_one_key_opens_one_pull_request() {
         .execute(&app.db.pool)
         .await
         .unwrap();
-    d.send_raw(
-        &json!({ "t": "req", "id": 6, "key": "pr-3", "method": "pr.open",
-            "params": { "repo": "acme/web", "head": "nanode/other", "base": "main", "title": "t", "body": "" } })
-        .to_string(),
-    )
-    .await;
     let refused = d
-        .until(|m| match m {
-            ControlToDaemon::Res(r) if r.id == 6 => Some(r.clone()),
-            _ => None,
-        })
+        .request_json(
+            6,
+            "pr-3",
+            "pr.open",
+            json!({ "repo": "acme/web", "head": "nanode/other", "base": "main", "title": "t", "body": "" }),
+        )
         .await;
     assert_eq!(refused.error.unwrap().code.as_str(), "repo_not_accessible");
     assert_eq!(app.github.open_calls(), 1);
@@ -1038,17 +883,13 @@ async fn artifact_link_takes_https_and_never_makes_a_pull_request() {
     ];
     for (i, (kind, url, refused)) in cases.into_iter().enumerate() {
         let id = i as u64 + 1;
-        d.send_raw(
-            &json!({ "t": "req", "id": id, "key": format!("l-{id}"), "method": "artifact.link",
-                "params": { "kind": kind, "title": "Link", "url": url } })
-            .to_string(),
-        )
-        .await;
         let res = d
-            .until(|m| match m {
-                ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
-                _ => None,
-            })
+            .request_json(
+                id,
+                &format!("l-{id}"),
+                "artifact.link",
+                json!({ "kind": kind, "title": "Link", "url": url }),
+            )
             .await;
         assert_eq!(
             res.error.as_ref().map(|e| e.code.as_str().to_owned()).as_deref(),
@@ -1071,17 +912,13 @@ async fn approvals_go_from_daemon_to_user_and_back() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    d.send_raw(
-        &json!({ "t": "req", "id": 1, "key": "ap-1", "method": "approval.request",
-            "params": { "kind": "deploy", "summary": "Deploy to staging", "details": {} } })
-        .to_string(),
-    )
-    .await;
     let res = d
-        .until(|m| match m {
-            ControlToDaemon::Res(r) if r.id == 1 => Some(r.clone()),
-            _ => None,
-        })
+        .request_json(
+            1,
+            "ap-1",
+            "approval.request",
+            json!({ "kind": "deploy", "summary": "Deploy to staging", "details": {} }),
+        )
         .await;
     let approval_id = res.result.unwrap()["approval_id"].as_str().unwrap().to_owned();
     let (code, body) = app
@@ -1155,7 +992,7 @@ async fn models_once(
 ) -> nanode_control::store::ThreadRow {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let row = app.core.store.thread(thread).await.unwrap().unwrap();
+        let row = app.row(thread).await;
         if check(&row) {
             return row;
         }
@@ -1179,14 +1016,7 @@ async fn a_model_change_waits_for_the_thread_to_be_idle() {
     let thread = app.thread(&token).await;
     let (mut d, welcome) = app.running_daemon(&token, thread).await;
     assert_eq!(welcome.config.model, "claude-opus-5-5");
-    let first = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
+    let first = app.row(thread).await.last_input_seq;
     let turn = Uuid::new_v4();
     d.event(turn_started(1, turn, &[first])).await.unwrap();
     d.send(&DaemonToControl::Status(status(Some(turn), first))).await;
@@ -1244,7 +1074,7 @@ async fn a_model_change_waits_for_the_thread_to_be_idle() {
 
     // The turn ends while that message is still owed one: not idle yet.
     d.event(turn_completed(2, turn)).await.unwrap();
-    let row = app.core.store.thread(thread).await.unwrap().unwrap();
+    let row = app.row(thread).await;
     assert_eq!(row.model, "claude-opus-5-5");
     assert_eq!(row.next_model.as_deref(), Some("claude-sonnet-5-5"));
 
@@ -1287,7 +1117,7 @@ async fn a_model_change_waits_for_the_thread_to_be_idle() {
         (body["model"].as_str(), body["effort"].as_str()),
         (Some("claude-sonnet-5-5"), Some("max"))
     );
-    let row = app.core.store.thread(thread).await.unwrap().unwrap();
+    let row = app.row(thread).await;
     assert_eq!(
         (row.model.as_str(), row.effort.as_deref(), row.next_model),
         ("claude-sonnet-5-5", Some("max"), None)

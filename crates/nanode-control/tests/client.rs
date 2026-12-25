@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{ClientConn, Read, TestApp, WAIT, item, turn_started};
+use common::{ClientConn, Read, TestApp, item, turn_started};
 use nanode_control::store::NewEvent;
 use nanode_proto::EventData;
 use nanode_proto::client::{ClientOp, SendMessage, ServerMsg, Subscribe, Thread, ThreadPatch, close};
@@ -427,14 +427,7 @@ async fn deleting_a_user_removes_their_rows_and_keeps_their_spend() {
     // The thread is kept, `deleting`, for the reaper to destroy its
     // machines and objects first (data-model.md); its rows go with it.
     assert_eq!(app.state(thread).await, "deleting");
-    let ok = tokio::time::timeout(WAIT, async {
-        while app.core.store.thread(thread).await.unwrap().is_some() {
-            app.core.tick().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    assert!(ok.is_ok(), "the reaper never deleted the thread");
+    app.reaped(thread).await;
     for table in [
         "events",
         "client_messages",
@@ -639,7 +632,7 @@ async fn subscribing_during_appends_misses_nothing() {
     for w in writers {
         w.await.unwrap();
     }
-    let last = app.core.store.thread(thread).await.unwrap().unwrap().last_seq;
+    let last = app.row(thread).await.last_seq;
     let mut seen = Vec::new();
     let mut caught_up = None;
     let mut baseline_first = None;
@@ -754,7 +747,7 @@ async fn more_than_2000_missing_events_get_resync() {
         .map(|_| NewEvent::control(None, &notice).unwrap())
         .collect();
     app.core.store.append_control(thread, &events).await.unwrap();
-    let last = app.core.store.thread(thread).await.unwrap().unwrap().last_seq;
+    let last = app.row(thread).await.last_seq;
     assert_eq!(last, 2002);
     let mut c = ClientConn::open(&app, &token).await;
     c.send(&ClientOp::Subscribe(Subscribe {
@@ -808,16 +801,7 @@ async fn deltas_are_gated_and_caught_up_carries_the_text() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
-    let turn = Uuid::new_v4();
-    d.event(turn_started(1, turn, &[input])).await.unwrap();
+    let turn = app.open_turn(&mut d, thread, 1).await;
     let delta = |item: &str, offset: u64, text: &str| {
         DaemonToControl::Delta(DaemonDelta {
             item_id: item.to_owned(),
@@ -1001,14 +985,7 @@ async fn a_run_of_events_shares_thread_patches_and_the_last_is_current() {
     let thread = app.thread(&token).await;
     let (mut daemon, _) = app.running_daemon(&token, thread).await;
     let turn = Uuid::new_v4();
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
+    let input = app.row(thread).await.last_input_seq;
     daemon.event(turn_started(1, turn, &[input])).await.unwrap();
     let mut c = ClientConn::open(&app, &token).await;
     for n in 2..=41 {
@@ -1017,7 +994,7 @@ async fn a_run_of_events_shares_thread_patches_and_the_last_is_current() {
             .await
             .unwrap();
     }
-    let stored = app.core.store.thread(thread).await.unwrap().unwrap();
+    let stored = app.row(thread).await;
     let mut revs = Vec::new();
     let last = c
         .until(|m| match m {
@@ -1043,7 +1020,7 @@ async fn a_patch_that_waits_never_follows_a_newer_one_or_the_threads_end() {
     let app = TestApp::start_with(db, |t| t.delta_flush_interval = Duration::from_secs(3600)).await;
     let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
-    let mut old = app.core.store.thread(thread).await.unwrap().unwrap();
+    let mut old = app.row(thread).await;
     old.rev += 100;
     let hub = &app.core.hub;
     let mut c = ClientConn::open(&app, &token).await;

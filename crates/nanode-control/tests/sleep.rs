@@ -5,15 +5,14 @@
 
 mod common;
 
-use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
 use common::{
-    CRON_SECRET, ClientConn, DaemonConn, StubProvider, TestApp, WAIT, fast_tunables, hello, status,
-    turn_started,
+    CRON_SECRET, ClientConn, DaemonConn, GOING_AWAY, StubProvider, TestApp, eventually, fast_tunables, hello,
+    notices, status, turn_started,
 };
 use nanode_control::capsule::VerifyOutcome;
 use nanode_control::config::Config;
@@ -22,14 +21,11 @@ use nanode_control::{Deps, ProviderHandle, Tunables};
 use nanode_proto::client::{ServerMsg, ThreadPatch};
 use nanode_proto::common::{ErrorInfo, ThreadState, ThreadStateReason};
 use nanode_proto::daemon::{
-    CapsuleWrite, CapsuleWriteReason, ControlCall, ControlToDaemon, DaemonToControl, Response, RestoreDone,
-    StartKind, Welcome, close,
+    CapsuleWrite, CapsuleWriteReason, ControlCall, ControlToDaemon, DaemonToControl, RestoreDone, StartKind,
+    Welcome, close,
 };
 use serde_json::json;
 use uuid::Uuid;
-
-/// The engine's own code for "going away".
-const GOING_AWAY: u16 = 1001;
 
 fn sleepy(t: &mut Tunables) {
     t.min_idle_to_warm_secs = 0;
@@ -42,44 +38,14 @@ async fn start(db: common::TestDb) -> TestApp {
     TestApp::start_with(db, sleepy).await
 }
 
-/// Wait until `check` holds.
-async fn eventually<F, Fut>(what: &str, mut check: F)
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = bool>,
-{
-    let ok = tokio::time::timeout(WAIT, async {
-        loop {
-            if check().await {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    assert!(ok.is_ok(), "never happened: {what}");
-}
-
-async fn row(app: &TestApp, thread: Uuid) -> nanode_control::store::ThreadRow {
-    app.core.store.thread(thread).await.unwrap().expect("thread row")
-}
-
-async fn next_input(d: &mut DaemonConn) -> i64 {
-    d.until(|m| match m {
-        ControlToDaemon::Input(i) => Some(i.seq),
-        _ => None,
-    })
-    .await
-}
-
 /// An `active` thread whose daemon has taken its one input and is idle.
 async fn idle_thread(app: &TestApp, token: &str) -> (Uuid, DaemonConn, Welcome, i64) {
     let thread = app.thread(token).await;
     let (mut d, welcome) = app.running_daemon(token, thread).await;
-    let mark = next_input(&mut d).await;
+    let mark = d.next_input().await;
     d.send(&DaemonToControl::Status(status(None, mark))).await;
     eventually("the input is delivered", || async {
-        row(app, thread).await.delivered_input_seq == mark
+        app.row(thread).await.delivered_input_seq == mark
     })
     .await;
     (thread, d, welcome, mark)
@@ -105,10 +71,19 @@ async fn archive(app: &TestApp, token: &str, thread: Uuid) {
 /// Connect the daemon of the `n`th boot file as a new machine would.
 async fn fresh_daemon(app: &TestApp, n: usize) -> (DaemonConn, Welcome) {
     let boot = app.provider.boot(n).await;
+    DaemonConn::booted(app, &boot).await
+}
+
+/// Connect the daemon of the `n`th boot file as a resumed machine would: its
+/// harness restarted, the inputs up to `mark` already taken.
+async fn resumed_daemon(app: &TestApp, n: usize, mark: i64) -> (DaemonConn, Welcome) {
+    let boot = app.provider.boot(n).await;
     let mut d = DaemonConn::connect(app, Some(&boot.boot_token))
         .await
         .expect("daemon accepted");
-    let w = d.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+    let mut h = hello(Uuid::new_v4(), mark, 1, None);
+    h.start = StartKind::Restarted;
+    let w = d.hello(h).await;
     (d, w)
 }
 
@@ -156,7 +131,7 @@ async fn the_happy_round_pauses_archives_and_restores() {
 
     // Idle: a capsule is written, the machine paused, the daemon closed.
     assert_eq!(pause(&app, &mut d, thread, true, mark).await, Some(1));
-    let t = row(&app, thread).await;
+    let t = app.row(thread).await;
     assert_eq!(t.capsule_n, Some(1));
     assert!(!t.capsule_stale);
     assert_eq!(app.provider.with(|s| s.paused.clone()), ["m-1"]);
@@ -177,7 +152,7 @@ async fn the_happy_round_pauses_archives_and_restores() {
     let (mut d, w) = fresh_daemon(&app, 2).await;
     assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
     restored(&mut d, 1, mark).await;
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
     app.wait_state(thread, "active").await;
     let types: Vec<String> = app
         .event_types(thread)
@@ -200,21 +175,15 @@ async fn a_failed_capsule_pauses_stale_and_is_woken_to_write_one_before_archivin
 
     // The capsule fails: paused anyway, stale.
     assert_eq!(pause(&app, &mut d, thread, false, mark).await, None);
-    assert!(row(&app, thread).await.capsule_stale);
+    assert!(app.row(thread).await.capsule_stale);
     assert_eq!(app.provider.with(|s| s.paused.clone()), ["m-1"]);
 
     // Aged and stale: woken (the paused machine resumed), not archived.
     app.intervals(&token, 0, 0).await;
     app.core.tick().await.unwrap();
-    let boot = app.provider.boot(2).await;
+    let (mut d, w) = resumed_daemon(&app, 2, mark).await;
     assert_eq!(app.provider.with(|s| s.resumed.clone()), ["m-1"]);
     assert!(app.provider.with(|s| s.destroyed.is_empty()));
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
-        .await
-        .expect("daemon accepted");
-    let mut h = hello(Uuid::new_v4(), mark, 1, None);
-    h.start = StartKind::Restarted;
-    let w = d.hello(h).await;
     assert!(w.restore.is_none());
     d.send(&DaemonToControl::Status(status(None, mark))).await;
 
@@ -222,7 +191,7 @@ async fn a_failed_capsule_pauses_stale_and_is_woken_to_write_one_before_archivin
     assert_eq!(d.write_capsule(thread, true, mark).await, Some(1));
     assert_eq!(d.closed().await, GOING_AWAY);
     app.wait_state(thread, "warm").await;
-    assert!(!row(&app, thread).await.capsule_stale);
+    assert!(!app.row(thread).await.capsule_stale);
     assert!(app.provider.with(|s| s.destroyed.is_empty()));
 
     // Now it is archived.
@@ -263,7 +232,7 @@ async fn a_capsule_that_takes_too_long_pauses_stale() {
     .await;
     assert_eq!(d.closed().await, GOING_AWAY);
     app.wait_state(thread, "warm").await;
-    let t = row(&app, thread).await;
+    let t = app.row(thread).await;
     assert!(t.capsule_stale);
     assert_eq!(t.capsule_n, None);
     assert_eq!(app.provider.with(|s| s.paused.len()), 1);
@@ -291,7 +260,7 @@ async fn a_corrupt_blob_destroys_nothing() {
         states.windows(2).any(|w| w == ["archiving", "warm"])
     })
     .await;
-    let t = row(&app, thread).await;
+    let t = app.row(thread).await;
     assert!(t.capsule_stale);
     assert!(app.provider.with(|s| s.destroyed.is_empty()));
     assert!(app.provider.with(|s| s.live.contains_key("m-1")));
@@ -308,13 +277,7 @@ async fn woken_for_a_capsule(
 ) -> (DaemonConn, u64, CapsuleWrite) {
     app.intervals(token, 0, 0).await;
     app.core.tick().await.unwrap();
-    let boot = app.provider.boot(n).await;
-    let mut d = DaemonConn::connect(app, Some(&boot.boot_token))
-        .await
-        .expect("daemon accepted");
-    let mut h = hello(Uuid::new_v4(), mark, 1, None);
-    h.start = StartKind::Restarted;
-    d.hello(h).await;
+    let (mut d, _) = resumed_daemon(app, n, mark).await;
     d.send(&DaemonToControl::Status(status(None, mark))).await;
     let (id, write) = d
         .until(|m| match m {
@@ -348,23 +311,17 @@ async fn a_capsule_that_did_not_verify_is_repaired_and_a_skip_keeps_it_stale() {
     app.intervals(&token, 0, 0).await;
     app.core.tick().await.unwrap();
     eventually("archiving gives up", || async {
-        row(&app, thread).await.state == "warm" && row(&app, thread).await.capsule_stale
+        app.row(thread).await.state == "warm" && app.row(thread).await.capsule_stale
     })
     .await;
 
     let (mut d, id, write) = woken_for_a_capsule(&app, &token, 2, mark).await;
     assert_eq!(write.reason, CapsuleWriteReason::Repair);
-    d.send(&DaemonToControl::Res(Response {
-        id,
-        ok: true,
-        result: Some(json!({ "capsule_n": 1, "skipped": true })),
-        error: None,
-    }))
-    .await;
+    d.answer(id, json!({ "capsule_n": 1, "skipped": true })).await;
     assert_eq!(d.closed().await, GOING_AWAY);
     app.wait_state(thread, "warm").await;
     assert!(
-        row(&app, thread).await.capsule_stale,
+        app.row(thread).await.capsule_stale,
         "a skip made a capsule that did not verify fresh"
     );
 }
@@ -377,18 +334,6 @@ async fn capsule_retry(app: &TestApp, thread: Uuid) -> (i32, f64) {
          FROM threads WHERE id = $1",
     )
     .bind(thread)
-    .fetch_one(&app.db.pool)
-    .await
-    .unwrap()
-}
-
-/// How many `notice` events with `code` the thread has.
-async fn notices(app: &TestApp, thread: Uuid, code: &str) -> i64 {
-    sqlx::query_scalar(
-        "SELECT count(*) FROM events WHERE thread_id = $1 AND type = 'notice' AND data->>'code' = $2",
-    )
-    .bind(thread)
-    .bind(code)
     .fetch_one(&app.db.pool)
     .await
     .unwrap()
@@ -411,12 +356,12 @@ async fn a_capsule_that_keeps_failing_is_retried_less_often() {
     let (failures, wait) = capsule_retry(&app, thread).await;
     assert_eq!(failures, 1);
     assert!((50.0..=60.0).contains(&wait), "{wait}");
-    assert_eq!(notices(&app, thread, "capsule_failing").await, 1);
+    assert_eq!(notices(&app.db.pool, thread, "capsule_failing").await.len(), 1);
 
     // Aged, but not yet due: not woken.
     app.intervals(&token, 60, 0).await;
     app.core.tick().await.unwrap();
-    assert_eq!(row(&app, thread).await.state, "warm");
+    assert_eq!(app.row(thread).await.state, "warm");
     assert!(app.provider.with(|s| s.resumed.is_empty()));
 
     // Due: woken, and it fails again; the delay doubles, no new notice.
@@ -426,13 +371,7 @@ async fn a_capsule_that_keeps_failing_is_retried_less_often() {
         .await
         .unwrap();
     app.core.tick().await.unwrap();
-    let boot = app.provider.boot(2).await;
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
-        .await
-        .expect("daemon accepted");
-    let mut h = hello(Uuid::new_v4(), mark, 1, None);
-    h.start = StartKind::Restarted;
-    d.hello(h).await;
+    let (mut d, _) = resumed_daemon(&app, 2, mark).await;
     d.send(&DaemonToControl::Status(status(None, mark))).await;
     assert_eq!(d.write_capsule(thread, false, mark).await, None);
     assert_eq!(d.closed().await, GOING_AWAY);
@@ -440,7 +379,7 @@ async fn a_capsule_that_keeps_failing_is_retried_less_often() {
     let (failures, wait) = capsule_retry(&app, thread).await;
     assert_eq!(failures, 2);
     assert!((110.0..=120.0).contains(&wait), "{wait}");
-    assert_eq!(notices(&app, thread, "capsule_failing").await, 1);
+    assert_eq!(notices(&app.db.pool, thread, "capsule_failing").await.len(), 1);
     assert!(app.provider.with(|s| s.destroyed.is_empty()), "nothing destroyed");
 
     // The delay stops at a day.
@@ -461,13 +400,7 @@ async fn a_capsule_that_keeps_failing_is_retried_less_often() {
         .unwrap();
     app.intervals(&token, 0, 0).await;
     app.core.tick().await.unwrap();
-    let boot = app.provider.boot(3).await;
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
-        .await
-        .expect("daemon accepted");
-    let mut h = hello(Uuid::new_v4(), mark, 1, None);
-    h.start = StartKind::Restarted;
-    d.hello(h).await;
+    let (mut d, _) = resumed_daemon(&app, 3, mark).await;
     d.send(&DaemonToControl::Status(status(None, mark))).await;
     assert_eq!(d.write_capsule(thread, true, mark).await, Some(1));
     assert_eq!(d.closed().await, GOING_AWAY);
@@ -503,10 +436,10 @@ async fn an_incomplete_capsule_keeps_the_machine_until_a_later_capsule() {
             .any(|w| w == ["archiving", "warm"])
     })
     .await;
-    let t = row(&app, thread).await;
+    let t = app.row(thread).await;
     assert!(!t.capsule_stale);
     assert!(app.provider.with(|s| s.destroyed.is_empty()));
-    assert_eq!(notices(&app, thread, "capsule_incomplete").await, 1);
+    assert_eq!(notices(&app.db.pool, thread, "capsule_incomplete").await.len(), 1);
     let message: String = sqlx::query_scalar(
         "SELECT data->>'message' FROM events WHERE thread_id = $1 AND data->>'code' = 'capsule_incomplete'",
     )
@@ -532,25 +465,19 @@ async fn an_incomplete_capsule_keeps_the_machine_until_a_later_capsule() {
     let due = app.core.tick().await.unwrap();
     assert_eq!(due.due, 0);
     assert_eq!(app.capsules.calls("verify_latest"), verifies);
-    assert_eq!(row(&app, thread).await.state, "warm");
+    assert_eq!(app.row(thread).await.state, "warm");
     assert!(app.provider.with(|s| s.resumed.is_empty()));
-    assert_eq!(notices(&app, thread, "capsule_incomplete").await, 1);
+    assert_eq!(notices(&app.db.pool, thread, "capsule_incomplete").await.len(), 1);
 
     // Used again, it writes a later capsule, which is complete.
     app.capsules.with(|s| s.verify = None);
     let seq = app.message(&token, thread, "m-more", "more").await;
-    let boot = app.provider.boot(2).await;
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
-        .await
-        .expect("daemon accepted");
-    let mut h = hello(Uuid::new_v4(), mark, 1, None);
-    h.start = StartKind::Restarted;
-    d.hello(h).await;
+    let (mut d, _) = resumed_daemon(&app, 2, mark).await;
     d.send(&DaemonToControl::Status(status(None, mark))).await;
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
     d.send(&DaemonToControl::Status(status(None, seq))).await;
     eventually("the input is delivered", || async {
-        row(&app, thread).await.delivered_input_seq == seq
+        app.row(thread).await.delivered_input_seq == seq
     })
     .await;
     assert_eq!(pause(&app, &mut d, thread, true, seq).await, Some(2));
@@ -589,20 +516,20 @@ async fn a_resume_error_never_destroys_the_only_copy_of_unsaved_work() {
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     assert_eq!(pause(&app, &mut d, thread, false, mark).await, None);
-    assert!(row(&app, thread).await.capsule_stale);
-    let generation = row(&app, thread).await.generation;
+    assert!(app.row(thread).await.capsule_stale);
+    let generation = app.row(thread).await.generation;
     app.provider.with(|s| s.resume_fails = true);
 
     // A message: the resume fails, the thread is `warm` again, the machine
     // is kept, and the next try is put off.
     app.message(&token, thread, "m-1", "one").await;
     eventually("the resume failed", || async {
-        app.provider.with(|s| s.resume_calls) >= 1 && row(&app, thread).await.state == "warm"
+        app.provider.with(|s| s.resume_calls) >= 1 && app.row(thread).await.state == "warm"
     })
     .await;
     assert!(app.provider.with(|s| s.destroyed.is_empty()));
     assert_eq!(app.provider.total_creates(), 1);
-    assert_eq!(row(&app, thread).await.generation, generation);
+    assert_eq!(app.row(thread).await.generation, generation);
     let (failures, wait) = resume_retry(&app, thread).await;
     assert_eq!(failures, 1);
     assert!((3590.0..=3600.0).contains(&wait), "{wait}");
@@ -647,14 +574,9 @@ async fn a_resume_error_never_destroys_the_only_copy_of_unsaved_work() {
     // A later message resumes it.
     app.provider.with(|s| s.resume_fails = false);
     let seq = app.message(&token, thread, "m-2", "two").await;
-    let boot = app.provider.boot(2).await;
+    let (mut d, w) = resumed_daemon(&app, 2, mark).await;
     assert_eq!(app.provider.with(|s| s.resumed.clone()), ["m-1"]);
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
-        .await
-        .expect("daemon accepted");
-    let mut h = hello(Uuid::new_v4(), mark, 1, None);
-    h.start = StartKind::Restarted;
-    assert!(d.hello(h).await.restore.is_none());
+    assert!(w.restore.is_none());
     d.send(&DaemonToControl::Status(status(None, mark))).await;
     d.until(|m| matches!(m, ControlToDaemon::Input(i) if i.seq == seq).then_some(()))
         .await;
@@ -671,22 +593,17 @@ async fn a_wake_from_warm_resumes_the_same_machine() {
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     pause(&app, &mut d, thread, true, mark).await;
-    let generation = row(&app, thread).await.generation;
+    let generation = app.row(thread).await.generation;
 
     let seq = app.message(&token, thread, "m-warm", "back").await;
-    let boot = app.provider.boot(2).await;
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
-        .await
-        .expect("daemon accepted");
-    let mut h = hello(Uuid::new_v4(), mark, 1, None);
-    h.start = StartKind::Restarted;
-    assert!(d.hello(h).await.restore.is_none());
+    let (mut d, w) = resumed_daemon(&app, 2, mark).await;
+    assert!(w.restore.is_none());
     d.send(&DaemonToControl::Status(status(None, mark))).await;
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
     app.wait_state(thread, "active").await;
     assert_eq!(app.provider.with(|s| s.resumed.clone()), ["m-1"]);
     assert_eq!(app.provider.total_creates(), 1);
-    assert_eq!(row(&app, thread).await.generation, generation);
+    assert_eq!(app.row(thread).await.generation, generation);
 }
 
 #[tokio::test]
@@ -703,7 +620,7 @@ async fn a_paused_machine_that_is_gone_is_restored_from_the_capsule() {
     let (mut d, w) = fresh_daemon(&app, 2).await;
     assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
     restored(&mut d, 1, mark).await;
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
     app.wait_state(thread, "active").await;
     assert_eq!(app.provider.total_creates(), 2);
 }
@@ -728,7 +645,7 @@ async fn a_failed_restore_falls_back_to_the_older_capsule_with_a_notice() {
     let (mut d, w) = fresh_daemon(&app, 3).await;
     assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
     restored(&mut d, 1, mark).await;
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
     app.wait_state(thread, "active").await;
     let code: Option<String> = sqlx::query_scalar(
         "SELECT data->>'code' FROM events WHERE thread_id = $1 AND type = 'notice' ORDER BY seq DESC LIMIT 1",
@@ -775,7 +692,7 @@ async fn a_message_while_pausing_wins_and_is_delivered_once() {
     app.wait_state(thread, "pausing").await;
     let seq = app.message(&token, thread, "m-pausing", "wait").await;
     assert_eq!(d.write_capsule(thread, true, mark).await, Some(1));
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
     d.send(&DaemonToControl::Status(status(None, seq))).await;
     app.wait_state(thread, "active").await;
     let later = d.drain(Duration::from_millis(500)).await;
@@ -810,7 +727,7 @@ async fn the_user_pauses_an_idle_thread_the_way_idleness_does() {
 
     // Idle and awake: when it would pause by itself.
     let (_, t) = app.get(&token, &format!("/v1/threads/{thread}")).await;
-    let r = row(&app, thread).await;
+    let r = app.row(thread).await;
     let pauses_at = r.last_used_at.max(r.state_since) + chrono::Duration::seconds(3600);
     assert_eq!(r.to_api().pauses_at, Some(pauses_at));
     assert!(t["pauses_at"].is_string(), "{t}");
@@ -825,10 +742,10 @@ async fn the_user_pauses_an_idle_thread_the_way_idleness_does() {
     assert_eq!(d.closed().await, GOING_AWAY);
     app.wait_state(thread, "warm").await;
     assert_eq!(app.provider.with(|s| s.paused.clone()), ["m-1"]);
-    assert!(!row(&app, thread).await.capsule_stale);
+    assert!(!app.row(thread).await.capsule_stale);
 
     // Warm: when its machine is shut down. Asking again does nothing.
-    let r = row(&app, thread).await;
+    let r = app.row(thread).await;
     let api = r.to_api();
     assert_eq!(api.pauses_at, None);
     assert_eq!(
@@ -866,7 +783,7 @@ async fn the_user_wakes_a_paused_thread_without_a_message() {
     })
     .await;
     assert_eq!(reason_of(&app, thread, "waking").await, "user_wake");
-    assert_eq!(row(&app, thread).await.last_input_seq, mark);
+    assert_eq!(app.row(thread).await.last_input_seq, mark);
 
     // Someone else's thread is not found.
     let (_, other) = app.user().await;
@@ -911,7 +828,7 @@ async fn a_pause_is_refused_while_a_turn_runs_or_the_machine_starts() {
     // A turn runs: stop it first. No `pauses_at` meanwhile.
     let (thread, mut d, _, _) = idle_thread(&app, &token).await;
     let seq = app.message(&token, thread, "m-turn", "work").await;
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
     assert_eq!(
         refusal(app.post(&token, &pause(thread), json!({})).await),
         (409, json!("turn_open")),
@@ -923,7 +840,7 @@ async fn a_pause_is_refused_while_a_turn_runs_or_the_machine_starts() {
         (409, json!("turn_open"))
     );
     assert_eq!(app.state(thread).await, "active");
-    assert_eq!(row(&app, thread).await.to_api().pauses_at, None);
+    assert_eq!(app.row(thread).await.to_api().pauses_at, None);
 
     // Still starting.
     let waking = app.thread(&token).await;
@@ -954,7 +871,7 @@ async fn a_change_of_the_sleep_intervals_is_sent_to_clients() {
     app.intervals(&token, 3600, 3600).await;
     let (thread, _d, _, _) = idle_thread(&app, &token).await;
     let mut client = ClientConn::open(&app, &token).await;
-    let before = row(&app, thread).await;
+    let before = app.row(thread).await;
 
     app.intervals(&token, 600, 3600).await;
     let sent = client
@@ -972,9 +889,9 @@ async fn a_change_of_the_sleep_intervals_is_sent_to_clients() {
     );
 
     // The same values again move nothing.
-    let rev = row(&app, thread).await.rev;
+    let rev = app.row(thread).await.rev;
     app.intervals(&token, 600, 3600).await;
-    assert_eq!(row(&app, thread).await.rev, rev);
+    assert_eq!(app.row(thread).await.rev, rev);
 }
 
 #[tokio::test]
@@ -1003,7 +920,7 @@ async fn a_message_while_archiving_wins_and_is_delivered_once() {
     let (mut d, w) = fresh_daemon(&app, 2).await;
     assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
     restored(&mut d, 1, mark).await;
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
     d.send(&DaemonToControl::Status(status(None, seq))).await;
     app.wait_state(thread, "active").await;
     let later = d.drain(Duration::from_millis(500)).await;
@@ -1041,15 +958,10 @@ async fn a_message_while_storage_is_down_resumes_instead_of_waiting() {
 
     // A message that comes after the error resumes the paused machine.
     let seq = app.message(&token, thread, "m-storage", "wait").await;
-    let boot = app.provider.boot(2).await;
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
-        .await
-        .expect("daemon accepted");
-    let mut h = hello(Uuid::new_v4(), mark, 1, None);
-    h.start = StartKind::Restarted;
-    assert!(d.hello(h).await.restore.is_none());
+    let (mut d, w) = resumed_daemon(&app, 2, mark).await;
+    assert!(w.restore.is_none());
     d.send(&DaemonToControl::Status(status(None, mark))).await;
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
     app.wait_state(thread, "active").await;
     assert!(app.provider.with(|s| s.destroyed.is_empty()));
     assert_eq!(app.provider.with(|s| s.resumed.clone()), ["m-1"]);
@@ -1081,7 +993,7 @@ async fn a_failed_provider_pause_leaves_the_thread_running() {
     assert!(app.provider.with(|s| s.paused.is_empty()));
 
     let seq = app.message(&token, thread, "m-after", "after").await;
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
 }
 
 /// With a provider that cannot pause, a thread whose capsule then fails
@@ -1129,7 +1041,7 @@ async fn a_machine_that_was_never_paused_is_not_resumed() {
     h.start = StartKind::Resumed;
     assert!(d.hello(h).await.restore.is_none());
     d.send(&DaemonToControl::Status(status(None, mark))).await;
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
     app.wait_state(thread, "active").await;
     assert_eq!(app.provider.with(|s| s.resume_calls), 0);
     assert_eq!(app.provider.total_creates(), 1);
@@ -1147,10 +1059,10 @@ async fn a_daemon_lost_mid_turn_is_restored_into_a_new_generation() {
     let (thread, mut d, welcome, mark) = idle_thread(&app, &token).await;
     assert_eq!(d.commit_capsule(thread, mark).await, 1);
     let seq = app.message(&token, thread, "m-turn", "work").await;
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
     let turn = Uuid::new_v4();
     d.event(turn_started(1, turn, &[seq])).await.unwrap();
-    let before = row(&app, thread).await.generation;
+    let before = app.row(thread).await.generation;
 
     drop(d);
     // Unseen for longer than `daemon_lost_after`, and no longer connected:
@@ -1159,7 +1071,7 @@ async fn a_daemon_lost_mid_turn_is_restored_into_a_new_generation() {
     app.wait_daemon_gone(thread).await;
     app.core.tick().await.unwrap();
     app.wait_state(thread, "waking").await;
-    assert!(row(&app, thread).await.generation > before);
+    assert!(app.row(thread).await.generation > before);
     let data: serde_json::Value = sqlx::query_scalar(
         "SELECT data FROM events WHERE thread_id = $1 AND type = 'turn.completed' AND turn_id = $2",
     )
@@ -1651,7 +1563,7 @@ async fn two_reports_of_the_same_lost_daemon_make_one_machine() {
     let app = start(db).await;
     let (_, token) = app.user().await;
     let (thread, _d, _, _) = idle_thread(&app, &token).await;
-    let seen = row(&app, thread).await.generation;
+    let seen = app.row(thread).await.generation;
 
     // Two ticks (or two processes) saw the same daemon gone at `seen`.
     app.core.daemon_lost(thread, seen).await.unwrap();
@@ -1662,7 +1574,7 @@ async fn two_reports_of_the_same_lost_daemon_make_one_machine() {
     .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(app.provider.total_creates(), 2);
-    assert_eq!(row(&app, thread).await.generation, seen + 1);
+    assert_eq!(app.row(thread).await.generation, seen + 1);
 }
 
 #[tokio::test]
@@ -1715,7 +1627,7 @@ async fn a_restore_result_sent_again_is_taken_and_changes_nothing() {
     let (mut d, w) = fresh_daemon(&app, 2).await;
     assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
     // The result reaches the control plane over the earlier link.
-    let generation = row(&app, thread).await.generation;
+    let generation = app.row(thread).await.generation;
     let done = RestoreDone {
         ok: true,
         capsule_n: 1,
@@ -1746,7 +1658,7 @@ async fn a_restore_result_sent_again_is_taken_and_changes_nothing() {
         restored_events(&app.event_types(thread).await),
         restored_events(&before)
     );
-    assert_eq!(row(&app, thread).await.generation, generation);
+    assert_eq!(app.row(thread).await.generation, generation);
 
     // A result for another capsule is still refused.
     let other = RestoreDone {
@@ -1803,21 +1715,21 @@ async fn inputs_settled_after_the_capsule_are_not_sent_again_after_a_restore() {
 
     // An input after the capsule runs to the end of its turn.
     let seq = app.message(&token, thread, "m-ran", "ran").await;
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
     let turn = Uuid::new_v4();
     d.event(turn_started(1, turn, &[seq])).await.unwrap();
     d.event(common::turn_completed(2, turn)).await.unwrap();
 
     // Another starts a turn that the lost machine never finishes.
     let lost = app.message(&token, thread, "m-lost", "lost").await;
-    assert_eq!(next_input(&mut d).await, lost);
+    assert_eq!(d.next_input().await, lost);
     d.event(turn_started(3, Uuid::new_v4(), &[lost])).await.unwrap();
 
     // The machine is lost; the new one restores the capsule, whose mark is
     // below both inputs. The finished one is not sent again; the one whose
     // turn was closed for the lost daemon runs again (events.md, guarantee
     // 12), before the recovery trigger.
-    let generation = row(&app, thread).await.generation;
+    let generation = app.row(thread).await.generation;
     app.core.daemon_lost(thread, generation).await.unwrap();
     let (mut d, w) = fresh_daemon(&app, 2).await;
     assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
@@ -1850,7 +1762,7 @@ async fn daemon_activity_with_no_turn_open_does_not_hold_the_thread_awake() {
     app.intervals(&token, 60, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     backdate_use(&app, thread).await;
-    let used = row(&app, thread).await.last_used_at;
+    let used = app.row(thread).await.last_used_at;
 
     // The daemon reports activity again and again, with no turn open.
     for _ in 0..3 {
@@ -1858,13 +1770,13 @@ async fn daemon_activity_with_no_turn_open_does_not_hold_the_thread_awake() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     eventually("the activity is recorded", || async {
-        row(&app, thread)
+        app.row(thread)
             .await
             .last_daemon_output_at
             .is_some_and(|t| t > used)
     })
     .await;
-    assert_eq!(row(&app, thread).await.last_used_at, used);
+    assert_eq!(app.row(thread).await.last_used_at, used);
     app.core.tick().await.unwrap();
     app.wait_state(thread, "pausing").await;
 }
@@ -1876,17 +1788,17 @@ async fn the_idle_clock_runs_from_the_end_of_the_last_turn() {
     let (_, token) = app.user().await;
     let (thread, mut d, _, _) = idle_thread(&app, &token).await;
     let seq = app.message(&token, thread, "m-turn", "work").await;
-    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(d.next_input().await, seq);
     let turn = Uuid::new_v4();
     d.event(turn_started(1, turn, &[seq])).await.unwrap();
     backdate_use(&app, thread).await;
-    let used = row(&app, thread).await.last_used_at;
+    let used = app.row(thread).await.last_used_at;
     d.event(common::item(2, "item.started", turn, "it_1", ""))
         .await
         .unwrap();
-    assert_eq!(row(&app, thread).await.last_used_at, used);
+    assert_eq!(app.row(thread).await.last_used_at, used);
     d.event(common::turn_completed(3, turn)).await.unwrap();
-    assert!(row(&app, thread).await.last_used_at > used);
+    assert!(app.row(thread).await.last_used_at > used);
 }
 
 #[tokio::test]
@@ -1901,7 +1813,7 @@ async fn a_message_clears_the_capsule_wake_mark() {
         .await
         .unwrap();
     app.message(&token, thread, "m-user", "hello").await;
-    assert_eq!(row(&app, thread).await.woken_for, None);
+    assert_eq!(app.row(thread).await.woken_for, None);
 }
 
 #[tokio::test]
@@ -1963,12 +1875,7 @@ async fn a_capsule_begin_stores_no_upload_url_and_a_resend_gets_fresh_ones() {
     let mut urls = Vec::new();
     for id in [1, 2] {
         d.send(&begin(id)).await;
-        let res = d
-            .until(|m| match m {
-                ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
-                _ => None,
-            })
-            .await;
+        let res = d.response(id).await;
         assert!(res.ok, "{:?}", res.error);
         let result = res.result.unwrap();
         urls.push(result["missing"][0]["put_url"].as_str().unwrap().to_owned());

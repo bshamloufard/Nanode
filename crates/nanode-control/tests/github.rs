@@ -4,10 +4,9 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{DaemonConn, TestApp, WAIT};
+use common::{DaemonConn, TestApp, capture_log_of, eventually};
 use nanode_control::config::GitHubAppConfig;
 use nanode_control::seams::PushedBranch;
 use nanode_control::store::{CiRun, DeliveryAction, Recorded};
@@ -15,7 +14,6 @@ use nanode_fakes::github::{
     AppInfo, CiJob, CiScript, FakeGitHub, FakeGitHubConfig, RunOrigin, UserInfo, signature_256,
 };
 use nanode_proto::Secret;
-use nanode_proto::daemon::ControlToDaemon;
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -33,47 +31,6 @@ const ACCESS_TTL: Duration = Duration::from_millis(300);
 /// A watch as `Store::thread_watches` gives it: repository, branch, pull
 /// request, commit, CI failures in a row.
 type Watch = (String, String, Option<i64>, Option<String>, i32);
-
-/// Everything this test binary logged, at every level. Global: a
-/// subscriber scoped to one test's thread misses events when tests run in
-/// parallel (the callsite interest cache is shared), and more text only
-/// makes the "nothing secret was logged" check stricter.
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl Logs {
-    fn global() -> Self {
-        static LOGS: std::sync::OnceLock<Logs> = std::sync::OnceLock::new();
-        LOGS.get_or_init(|| {
-            let logs = Logs::default();
-            let writer = logs.clone();
-            tracing::subscriber::set_global_default(
-                tracing_subscriber::fmt()
-                    .with_env_filter(tracing_subscriber::EnvFilter::new("trace"))
-                    .with_writer(move || writer.clone())
-                    .with_ansi(false)
-                    .finish(),
-            )
-            .expect("the only global subscriber");
-            logs
-        })
-        .clone()
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-}
-
-impl std::io::Write for Logs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 /// The control plane with its GitHub client on a fake GitHub where `acme`
 /// (`web`, `api`) and `other` (`site`) have the App installed.
@@ -310,18 +267,33 @@ impl Gh {
         self.app
             .core
             .store
-            .record_pushed_branches(
-                thread,
-                "acme/web",
-                &[PushedBranch {
-                    branch: branch.to_owned(),
-                    head_sha: sha.map(str::to_owned),
-                    old_sha: "0".repeat(40),
-                    new_sha: sha.map_or_else(|| "0".repeat(40), str::to_owned),
-                    approval_id: None,
-                }],
-                chrono::Utc::now(),
-            )
+            .record_pushed_branches(thread, "acme/web", &[pushed(branch, sha)], chrono::Utc::now())
+            .await
+            .unwrap();
+    }
+
+    /// A new user linked as `octo` with a thread on `acme/web`, which
+    /// watches `nanode/fix` at its first commit: the token, the thread and
+    /// the commit.
+    async fn thread_on_fix(&self, octo: &UserInfo) -> (String, Uuid, String) {
+        let (_, token) = self.app.user().await;
+        self.link(&token, octo).await;
+        let thread = self.thread_on_web(&token).await;
+        let head = self
+            .fake
+            .commit("acme", "web", "nanode/fix", &[("a.txt", "a\n")], "A")
+            .unwrap();
+        self.watch(thread, "nanode/fix", Some(&head)).await;
+        (token, thread, head)
+    }
+
+    /// A run of `nanode/fix` at `head` whose job `test` fails with `boom`.
+    async fn fail_ci(&self, head: &str) {
+        self.fake
+            .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
+            .unwrap();
+        self.fake
+            .run_ci_at("acme", "web", "nanode/fix", head)
             .await
             .unwrap();
     }
@@ -357,6 +329,17 @@ impl Gh {
             left == 0
         })
         .await;
+    }
+}
+
+/// A push that left `branch` at `sha`, or deleted it.
+fn pushed(branch: &str, sha: Option<&str>) -> PushedBranch {
+    PushedBranch {
+        branch: branch.to_owned(),
+        head_sha: sha.map(str::to_owned),
+        old_sha: "0".repeat(40),
+        new_sha: sha.map_or_else(|| "0".repeat(40), str::to_owned),
+        approval_id: None,
     }
 }
 
@@ -413,20 +396,6 @@ impl Page {
     }
 }
 
-async fn eventually<F, Fut>(what: &str, mut check: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let ok = tokio::time::timeout(WAIT, async {
-        while !check().await {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    assert!(ok.is_ok(), "never happened: {what}");
-}
-
 async fn linked_repos(app: &TestApp, user: Uuid) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT full_name FROM github_installation_repos WHERE user_id = $1 ORDER BY full_name",
@@ -442,7 +411,9 @@ async fn linked_repos(app: &TestApp, user: Uuid) -> Vec<String> {
 #[tokio::test]
 async fn linking_links_exactly_the_pushable_repositories_once_the_client_sends_the_code() {
     let db = need_db!();
-    let logs = Logs::global();
+    // Every level of everything: more text only makes the check that no
+    // secret was logged stricter.
+    let logs = capture_log_of("trace");
     let gh = Gh::start(db).await;
     // The user can push to acme/web, only read acme/api, and has no role
     // on other/site, whose installation they therefore cannot reach.
@@ -786,17 +757,13 @@ async fn linking_again_replaces_the_set_and_hostile_names_are_escaped() {
 /// `pr.open` on `acme/web` from the daemon: the error code, empty when it
 /// succeeded.
 async fn pr_open(d: &mut DaemonConn, id: u64) -> String {
-    d.send_raw(
-        &json!({ "t": "req", "id": id, "key": format!("pr-{id}"), "method": "pr.open",
-            "params": { "repo": "acme/web", "head": "nanode/x", "base": "main", "title": "t", "body": "" } })
-        .to_string(),
-    )
-    .await;
     let res = d
-        .until(|m| match m {
-            ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
-            _ => None,
-        })
+        .request_json(
+            id,
+            &format!("pr-{id}"),
+            "pr.open",
+            json!({ "repo": "acme/web", "head": "nanode/x", "base": "main", "title": "t", "body": "" }),
+        )
         .await;
     res.error.map(|e| e.code.as_str().to_owned()).unwrap_or_default()
 }
@@ -1125,15 +1092,7 @@ async fn a_watch_holds_the_repository_name_as_github_spells_it() {
     gh.link(&token, &octo).await;
     let thread = gh.thread_on_web(&token).await;
     let store = &gh.app.core.store;
-    let push = |sha: Option<&str>| {
-        [PushedBranch {
-            branch: "nanode/a".to_owned(),
-            head_sha: sha.map(str::to_owned),
-            old_sha: "0".repeat(40),
-            new_sha: sha.map_or_else(|| "0".repeat(40), str::to_owned),
-            approval_id: None,
-        }]
-    };
+    let push = |sha: Option<&str>| [pushed("nanode/a", sha)];
     let (one, two) = (
         "1111111111111111111111111111111111111111",
         "2222222222222222222222222222222222222222",
@@ -1180,15 +1139,7 @@ async fn a_watch_moves_only_in_the_order_github_answered_the_pushes() {
     gh.link(&token, &octo).await;
     let thread = gh.thread_on_web(&token).await;
     let store = &gh.app.core.store;
-    let push = |sha: Option<&str>| {
-        [PushedBranch {
-            branch: "nanode/a".to_owned(),
-            head_sha: sha.map(str::to_owned),
-            old_sha: "0".repeat(40),
-            new_sha: sha.map_or_else(|| "0".repeat(40), str::to_owned),
-            approval_id: None,
-        }]
-    };
+    let push = |sha: Option<&str>| [pushed("nanode/a", sha)];
     let (older, newer) = (
         "1111111111111111111111111111111111111111",
         "2222222222222222222222222222222222222222",
@@ -1263,17 +1214,13 @@ async fn pushes_and_pull_requests_make_watches_that_follow_and_drop() {
     .await;
 
     // pr.open sets the pull request on the watch.
-    d.send_raw(
-        &json!({ "t": "req", "id": 1, "key": "pr-1", "method": "pr.open",
-            "params": { "repo": "acme/web", "head": "nanode/fix", "base": "main", "title": "Fix", "body": "" } })
-        .to_string(),
-    )
-    .await;
     let res = d
-        .until(|m| match m {
-            ControlToDaemon::Res(r) if r.id == 1 => Some(r.clone()),
-            _ => None,
-        })
+        .request_json(
+            1,
+            "pr-1",
+            "pr.open",
+            json!({ "repo": "acme/web", "head": "nanode/fix", "base": "main", "title": "Fix", "body": "" }),
+        )
         .await;
     assert!(res.ok, "{:?}", res.error);
     let watches = gh.watches(thread).await;
@@ -1482,13 +1429,7 @@ async fn a_failing_run_on_the_watched_head_triggers_the_thread() {
 
     // Third failure triggers; the fourth is the notice and wakes nothing.
     for _ in 0..2 {
-        gh.fake
-            .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
-            .unwrap();
-        gh.fake
-            .run_ci_at("acme", "web", "nanode/fix", &head)
-            .await
-            .unwrap();
+        gh.fail_ci(&head).await;
         gh.settled().await;
     }
     let events = gh.ci_events(thread).await;
@@ -1510,13 +1451,7 @@ async fn a_failing_run_on_the_watched_head_triggers_the_thread() {
     // A user message resets the count: the next failure triggers.
     gh.app.message(&token, thread, "m-1", "look at CI").await;
     assert_eq!(gh.watches(thread).await[0].4, 0);
-    gh.fake
-        .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
-        .unwrap();
-    gh.fake
-        .run_ci_at("acme", "web", "nanode/fix", &head)
-        .await
-        .unwrap();
+    gh.fail_ci(&head).await;
     gh.settled().await;
     assert_eq!(gh.ci_events(thread).await.len(), 5);
     assert_eq!(gh.watches(thread).await[0].4, 1);
@@ -1531,13 +1466,7 @@ async fn a_failing_run_on_the_watched_head_triggers_the_thread() {
     // A user who can no longer push gets nothing.
     gh.fake.set_role("acme", "web", octo.id, Some("triage")).unwrap();
     tokio::time::sleep(ACCESS_TTL + Duration::from_millis(100)).await;
-    gh.fake
-        .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
-        .unwrap();
-    gh.fake
-        .run_ci_at("acme", "web", "nanode/fix", &head)
-        .await
-        .unwrap();
+    gh.fail_ci(&head).await;
     gh.settled().await;
     assert_eq!(gh.ci_events(thread).await.len(), 5);
     gh.fake.shutdown().await;
@@ -1568,13 +1497,7 @@ async fn a_passing_run_between_failures_does_not_lift_the_limit() {
             )
             .unwrap();
         gh.watch(thread, "nanode/fix", Some(&head)).await;
-        gh.fake
-            .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
-            .unwrap();
-        gh.fake
-            .run_ci_at("acme", "web", "nanode/fix", &head)
-            .await
-            .unwrap();
+        gh.fail_ci(&head).await;
         gh.fake
             .run_ci_at("acme", "web", "nanode/fix", &head)
             .await
@@ -1594,13 +1517,7 @@ async fn a_passing_run_between_failures_does_not_lift_the_limit() {
     // A message from the user starts the count again.
     gh.app.message(&token, thread, "m-1", "look at CI").await;
     let head = gh.fake.branch_head("acme", "web", "nanode/fix").unwrap();
-    gh.fake
-        .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
-        .unwrap();
-    gh.fake
-        .run_ci_at("acme", "web", "nanode/fix", &head)
-        .await
-        .unwrap();
+    gh.fail_ci(&head).await;
     gh.settled().await;
     assert_eq!(gh.ci_events(thread).await.len(), 5);
     gh.fake.shutdown().await;
@@ -1612,15 +1529,7 @@ async fn a_passing_run_between_failures_does_not_lift_the_limit() {
 async fn a_long_log_is_quoted_from_its_end() {
     let db = need_db!();
     let gh = Gh::start(db).await;
-    let octo = gh.octo("octo");
-    let (_, token) = gh.app.user().await;
-    gh.link(&token, &octo).await;
-    let thread = gh.thread_on_web(&token).await;
-    let head = gh
-        .fake
-        .commit("acme", "web", "nanode/fix", &[("a.txt", "a\n")], "A")
-        .unwrap();
-    gh.watch(thread, "nanode/fix", Some(&head)).await;
+    let (_, thread, head) = gh.thread_on_fix(&gh.octo("octo")).await;
     let mut log = Vec::new();
     while log.len() < 3 * 1024 * 1024 {
         log.extend_from_slice(b"compiling a crate of the dependency tree, one line of many\n");
@@ -1650,15 +1559,7 @@ async fn a_long_log_is_quoted_from_its_end() {
 async fn an_archived_thread_is_not_woken_by_ci() {
     let db = need_db!();
     let gh = Gh::start(db).await;
-    let octo = gh.octo("octo");
-    let (_, token) = gh.app.user().await;
-    gh.link(&token, &octo).await;
-    let thread = gh.thread_on_web(&token).await;
-    let head = gh
-        .fake
-        .commit("acme", "web", "nanode/fix", &[("a.txt", "a\n")], "A")
-        .unwrap();
-    gh.watch(thread, "nanode/fix", Some(&head)).await;
+    let (token, thread, head) = gh.thread_on_fix(&gh.octo("octo")).await;
     let (s, body) = gh
         .app
         .patch(
@@ -1670,13 +1571,7 @@ async fn an_archived_thread_is_not_woken_by_ci() {
     assert_eq!(s, 200, "{body}");
     // Five failures: neither the triggers nor the notice.
     for _ in 0..5 {
-        gh.fake
-            .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
-            .unwrap();
-        gh.fake
-            .run_ci_at("acme", "web", "nanode/fix", &head)
-            .await
-            .unwrap();
+        gh.fail_ci(&head).await;
     }
     gh.settled().await;
     assert!(gh.ci_events(thread).await.is_empty());
@@ -1692,13 +1587,7 @@ async fn an_archived_thread_is_not_woken_by_ci() {
         )
         .await;
     assert_eq!(s, 200);
-    gh.fake
-        .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
-        .unwrap();
-    gh.fake
-        .run_ci_at("acme", "web", "nanode/fix", &head)
-        .await
-        .unwrap();
+    gh.fail_ci(&head).await;
     gh.settled().await;
     assert_eq!(gh.ci_events(thread).await.len(), 1);
 
@@ -1738,13 +1627,7 @@ async fn a_thread_of_an_account_being_deleted_is_not_woken_by_ci() {
         .execute(&gh.app.db.pool)
         .await
         .unwrap();
-    gh.fake
-        .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
-        .unwrap();
-    gh.fake
-        .run_ci_at("acme", "web", "nanode/fix", &head)
-        .await
-        .unwrap();
+    gh.fail_ci(&head).await;
     gh.settled().await;
     assert!(gh.ci_events(thread).await.is_empty(), "nothing written");
     // The deletion's own tick may have moved it to `deleting`; it never woke.
@@ -1763,15 +1646,7 @@ async fn a_thread_of_an_account_being_deleted_is_not_woken_by_ci() {
 async fn a_forks_pull_request_and_a_run_started_by_hand_wake_nothing() {
     let db = need_db!();
     let gh = Gh::start(db).await;
-    let octo = gh.octo("octo");
-    let (_, token) = gh.app.user().await;
-    gh.link(&token, &octo).await;
-    let thread = gh.thread_on_web(&token).await;
-    let head = gh
-        .fake
-        .commit("acme", "web", "nanode/fix", &[("a.txt", "a\n")], "A")
-        .unwrap();
-    gh.watch(thread, "nanode/fix", Some(&head)).await;
+    let (_, thread, head) = gh.thread_on_fix(&gh.octo("octo")).await;
 
     // A stranger's fork with a branch of the same name at the same commit,
     // and a run started by hand on the thread's own branch.
@@ -1814,25 +1689,11 @@ async fn a_forks_pull_request_and_a_run_started_by_hand_wake_nothing() {
 async fn two_copies_of_a_failing_run_trigger_once_and_the_tick_finishes_left_work() {
     let db = need_db!();
     let gh = Gh::start(db).await;
-    let octo = gh.octo("octo");
-    let (_, token) = gh.app.user().await;
-    gh.link(&token, &octo).await;
-    let thread = gh.thread_on_web(&token).await;
-    let head = gh
-        .fake
-        .commit("acme", "web", "nanode/fix", &[("a.txt", "a\n")], "A")
-        .unwrap();
-    gh.watch(thread, "nanode/fix", Some(&head)).await;
+    let (token, thread, head) = gh.thread_on_fix(&gh.octo("octo")).await;
 
     // The fake's own delivery goes nowhere; the test sends its payload.
     gh.fake.set_webhook(gh.info.id, "http://127.0.0.1:9/", SECRET);
-    gh.fake
-        .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
-        .unwrap();
-    gh.fake
-        .run_ci_at("acme", "web", "nanode/fix", &head)
-        .await
-        .unwrap();
+    gh.fail_ci(&head).await;
     let body = gh.fake.deliveries()[0].payload.to_string().into_bytes();
     let (a, b) = tokio::join!(
         gh.deliver_signed("race-1", "workflow_run", &body),
@@ -1900,13 +1761,7 @@ async fn a_trigger_waits_in_the_queue_like_a_message() {
         .commit("acme", "web", "nanode/fix", &[("a.txt", "a\n")], "A")
         .unwrap();
     gh.watch(thread, "nanode/fix", Some(&head)).await;
-    gh.fake
-        .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
-        .unwrap();
-    gh.fake
-        .run_ci_at("acme", "web", "nanode/fix", &head)
-        .await
-        .unwrap();
+    gh.fail_ci(&head).await;
     gh.settled().await;
     assert_eq!(gh.ci_events(thread).await.len(), 1);
     eventually("the triggered thread waits for a slot", || async {
@@ -2002,14 +1857,7 @@ async fn deleting_the_user_removes_every_row_linking_made() {
     // The thread is kept, `deleting`, until the reaper deletes it; its
     // watches go with it.
     assert_eq!(gh.app.state(thread).await, "deleting");
-    let ok = tokio::time::timeout(WAIT, async {
-        while gh.app.core.store.thread(thread).await.unwrap().is_some() {
-            gh.app.core.tick().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    assert!(ok.is_ok(), "the reaper never deleted the thread");
+    gh.app.reaped(thread).await;
     let watches: i64 = sqlx::query_scalar("SELECT count(*) FROM thread_watches WHERE thread_id = $1")
         .bind(thread)
         .fetch_one(pool)

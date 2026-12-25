@@ -5,7 +5,6 @@
 
 mod common;
 
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -15,14 +14,12 @@ use nanode_control::Tunables;
 use nanode_proto::client::{ClientOp, ServerMsg, Subscribe, ThreadPatch};
 use nanode_proto::common::{ArtifactKind, ControlHolder, DesktopInfo};
 use nanode_proto::daemon::{
-    ArtifactBegin, ArtifactCommit, ArtifactLink, ControlCall, ControlToDaemon, DaemonCall, DaemonRequest,
-    DaemonToControl, Response, Status,
+    ArtifactBegin, ArtifactCommit, ArtifactLink, ControlCall, ControlToDaemon, DaemonCall, DaemonToControl,
+    Response, Status,
 };
+use reqwest::Method;
 use serde_json::{Value, json};
 use uuid::Uuid;
-
-/// The engine's own code for "going away".
-const GOING_AWAY: u16 = 1001;
 
 fn tune(t: &mut Tunables) {
     t.min_idle_to_warm_secs = 0;
@@ -37,44 +34,12 @@ async fn start(db: TestDb) -> TestApp {
     TestApp::start_with(db, tune).await
 }
 
-/// Wait until `check` holds.
-async fn eventually<F, Fut>(what: &str, mut check: F)
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = bool>,
-{
-    let ok = tokio::time::timeout(WAIT, async {
-        loop {
-            if check().await {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    assert!(ok.is_ok(), "never happened: {what}");
-}
-
-async fn row(app: &TestApp, thread: Uuid) -> nanode_control::store::ThreadRow {
-    app.core.store.thread(thread).await.unwrap().expect("thread row")
-}
-
 static NEXT_ID: AtomicU64 = AtomicU64::new(100);
 
 /// A daemon request under `key`; waits for its answer.
 async fn req(d: &mut DaemonConn, key: &str, call: DaemonCall) -> Response {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    d.send(&DaemonToControl::Req(DaemonRequest {
-        id,
-        key: key.to_owned(),
-        call,
-    }))
-    .await;
-    d.until(|m| match m {
-        ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
-        _ => None,
-    })
-    .await
+    d.request(id, key, call).await
 }
 
 fn begin(kind: ArtifactKind, bytes: u64) -> DaemonCall {
@@ -727,13 +692,7 @@ async fn answer_start_with(d: &mut DaemonConn, result: Value) {
             _ => None,
         })
         .await;
-    d.send(&DaemonToControl::Res(Response {
-        id,
-        ok: true,
-        result: Some(result),
-        error: None,
-    }))
-    .await;
+    d.answer(id, result).await;
 }
 
 fn live_view_path(thread: Uuid) -> String {
@@ -742,18 +701,7 @@ fn live_view_path(thread: Uuid) -> String {
 
 /// Ask for a live view while the daemon answers `desktop.start`.
 async fn live_view(app: &TestApp, token: &str, thread: Uuid, d: &mut DaemonConn) -> (u16, Value) {
-    let asked = {
-        let (http, url, token) = (
-            app.http.clone(),
-            app.url(&live_view_path(thread)),
-            token.to_owned(),
-        );
-        tokio::spawn(async move {
-            let r = http.post(url).bearer_auth(token).send().await.expect("request");
-            let status = r.status().as_u16();
-            (status, r.json::<Value>().await.unwrap_or(Value::Null))
-        })
-    };
+    let asked = app.later(Method::POST, token, &live_view_path(thread));
     answer_start(d, 6080).await;
     asked.await.unwrap()
 }
@@ -768,14 +716,6 @@ fn revoked(app: &TestApp) -> Vec<String> {
     app.provider.with(|s| s.revoked.clone())
 }
 
-async fn next_input(d: &mut DaemonConn) -> i64 {
-    d.until(|m| match m {
-        ControlToDaemon::Input(i) => Some(i.seq),
-        _ => None,
-    })
-    .await
-}
-
 #[tokio::test]
 async fn a_live_view_starts_the_desktop_once_signs_a_url_and_is_revoked_when_it_stops() {
     let db = need_db!();
@@ -788,7 +728,7 @@ async fn a_live_view_starts_the_desktop_once_signs_a_url_and_is_revoked_when_it_
         .execute(&app.db.pool)
         .await
         .unwrap();
-    let used = row(&app, thread).await.last_used_at;
+    let used = app.row(thread).await.last_used_at;
 
     let asked = Utc::now();
     let (status, body) = live_view(&app, &token, thread, &mut d).await;
@@ -812,7 +752,7 @@ async fn a_live_view_starts_the_desktop_once_signs_a_url_and_is_revoked_when_it_
         "desktop.start was asked once: {more:?}"
     );
     assert!(
-        row(&app, thread).await.last_used_at > used,
+        app.row(thread).await.last_used_at > used,
         "a live-view request is a use"
     );
     let mentions: i64 = sqlx::query_scalar(
@@ -865,10 +805,10 @@ async fn live_views_are_revoked_on_pause_and_on_delete_and_keep_nothing_awake() 
     app.intervals(&token, 60, 3600).await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let mark = next_input(&mut d).await;
+    let mark = d.next_input().await;
     d.send(&desktop_status(false, ControlHolder::Agent, mark)).await;
     eventually("the input is delivered", || async {
-        row(&app, thread).await.delivered_input_seq == mark
+        app.row(thread).await.delivered_input_seq == mark
     })
     .await;
 
@@ -935,16 +875,7 @@ async fn live_view_refusals() {
     );
 
     // The daemon cannot start a desktop.
-    let asked = {
-        let (http, url, token) = (app.http.clone(), app.url(&live_view_path(thread)), token.clone());
-        tokio::spawn(async move {
-            let r = http.post(url).bearer_auth(token).send().await.expect("request");
-            (
-                r.status().as_u16(),
-                r.json::<Value>().await.unwrap_or(Value::Null),
-            )
-        })
-    };
+    let asked = app.later(Method::POST, &token, &live_view_path(thread));
     let id = d
         .until(|m| match m {
             ControlToDaemon::Req(r) if matches!(r.call, ControlCall::DesktopStart(_)) => Some(r.id),
@@ -975,16 +906,7 @@ async fn live_view_refusals() {
         "/web-0123456789abcdef/x/",
         "/web-0123456789abc.ef/",
     ] {
-        let asked = {
-            let (http, url, token) = (app.http.clone(), app.url(&live_view_path(thread)), token.clone());
-            tokio::spawn(async move {
-                let r = http.post(url).bearer_auth(token).send().await.expect("request");
-                (
-                    r.status().as_u16(),
-                    r.json::<Value>().await.unwrap_or(Value::Null),
-                )
-            })
-        };
+        let asked = app.later(Method::POST, &token, &live_view_path(thread));
         answer_start_with(
             &mut d,
             json!({ "display": ":1", "web_port": 6080, "web_path": bad }),
@@ -1002,16 +924,7 @@ async fn live_view_refusals() {
     // A system port, or one the provider reserves for its own agents:
     // `internal`, and the provider is not asked.
     for port in [22, 80, 1023, 2280] {
-        let asked = {
-            let (http, url, token) = (app.http.clone(), app.url(&live_view_path(thread)), token.clone());
-            tokio::spawn(async move {
-                let r = http.post(url).bearer_auth(token).send().await.expect("request");
-                (
-                    r.status().as_u16(),
-                    r.json::<Value>().await.unwrap_or(Value::Null),
-                )
-            })
-        };
+        let asked = app.later(Method::POST, &token, &live_view_path(thread));
         answer_start(&mut d, port).await;
         let (status, body) = asked.await.unwrap();
         assert_eq!(
@@ -1032,21 +945,6 @@ async fn live_view_refusals() {
     assert!(app.provider.with(|s| s.exposed.is_empty()));
 }
 
-/// Ask for a live view in the background; the daemon's side is the
-/// caller's.
-fn ask_live_view(app: &TestApp, token: &str, thread: Uuid) -> tokio::task::JoinHandle<(u16, Value)> {
-    let (http, url, token) = (
-        app.http.clone(),
-        app.url(&live_view_path(thread)),
-        token.to_owned(),
-    );
-    tokio::spawn(async move {
-        let r = http.post(url).bearer_auth(token).send().await.expect("request");
-        let status = r.status().as_u16();
-        (status, r.json::<Value>().await.unwrap_or(Value::Null))
-    })
-}
-
 #[tokio::test]
 async fn a_desktop_that_stops_while_its_live_view_is_made_has_it_revoked() {
     let db = need_db!();
@@ -1059,7 +957,7 @@ async fn a_desktop_that_stops_while_its_live_view_is_made_has_it_revoked() {
         // The daemon starts the desktop; while the provider exposes its
         // port, the desktop stops.
         let gate = app.provider.expose_gate.lock().await;
-        let asked = ask_live_view(&app, &token, thread);
+        let asked = app.later(Method::POST, &token, &live_view_path(thread));
         answer_start(&mut d, 6080).await;
         let calls = n as u32 + 1;
         eventually("the port is being exposed", || async {
@@ -1179,7 +1077,7 @@ async fn a_live_view_nobody_waits_for_is_still_remembered_and_then_revoked() {
     // The provider has made the URL but not yet answered when the client
     // goes away.
     let gate = app.provider.expose_gate.lock().await;
-    let asked = ask_live_view(&app, &token, thread);
+    let asked = app.later(Method::POST, &token, &live_view_path(thread));
     answer_start(&mut d, 6080).await;
     eventually("the port is being exposed", || async {
         app.provider.with(|s| s.expose_calls) == 1
@@ -1207,14 +1105,7 @@ async fn a_daemon_that_disconnects_leaves_no_desktop_running_in_caught_up() {
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     // A subscriber keeps the thread in the hub.
-    let mut c = ClientConn::open(&app, &token).await;
-    c.send(&ClientOp::Subscribe(Subscribe {
-        thread_id: thread,
-        after_seq: Some(0),
-    }))
-    .await;
-    c.until(|m| matches!(m, ServerMsg::CaughtUp(_)).then_some(()))
-        .await;
+    let _subscriber = subscriber(&app, &token, thread).await;
     d.send(&desktop_status(true, ControlHolder::User, 0)).await;
     eventually("the desktop runs", || async {
         app.core.hub.desktop(thread).running
@@ -1226,20 +1117,8 @@ async fn a_daemon_that_disconnects_leaves_no_desktop_running_in_caught_up() {
         app.core.hub.daemon(thread).is_none()
     })
     .await;
-    let mut late = ClientConn::open(&app, &token).await;
-    late.send(&ClientOp::Subscribe(Subscribe {
-        thread_id: thread,
-        after_seq: None,
-    }))
-    .await;
-    let desktop = late
-        .until(|m| match m {
-            ServerMsg::CaughtUp(cu) => Some(cu.desktop.clone()),
-            _ => None,
-        })
-        .await;
     assert_eq!(
-        desktop,
+        caught_up_desktop(&app, &token, thread).await,
         DesktopInfo {
             running: false,
             control: ControlHolder::Agent,
@@ -1262,24 +1141,42 @@ async fn answer_control(d: &mut DaemonConn) -> ControlHolder {
     holder
 }
 
+/// A client that has caught up with the thread.
+async fn subscriber(app: &TestApp, token: &str, thread: Uuid) -> ClientConn {
+    let mut c = ClientConn::open(app, token).await;
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: Some(0),
+    }))
+    .await;
+    c.until(|m| matches!(m, ServerMsg::CaughtUp(_)).then_some(()))
+        .await;
+    c
+}
+
+/// The desktop as a client that subscribes now is told of it.
+async fn caught_up_desktop(app: &TestApp, token: &str, thread: Uuid) -> DesktopInfo {
+    let mut c = ClientConn::open(app, token).await;
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: None,
+    }))
+    .await;
+    c.until(|m| match m {
+        ServerMsg::CaughtUp(cu) => Some(cu.desktop.clone()),
+        _ => None,
+    })
+    .await
+}
+
 /// Take control as the user while the daemon answers.
 async fn take_control(app: &TestApp, token: &str, thread: Uuid, d: &mut DaemonConn) {
     let path = format!("/v1/threads/{thread}/desktop/control");
-    let asked = {
-        let (http, url, token) = (app.http.clone(), app.url(&path), token.to_owned());
-        tokio::spawn(async move {
-            let r = http
-                .post(url)
-                .bearer_auth(token)
-                .json(&json!({ "holder": "user" }))
-                .send()
-                .await
-                .expect("request");
-            r.status().as_u16()
-        })
-    };
+    let body = json!({ "holder": "user" });
+    let request = app.http.post(app.url(&path)).bearer_auth(token).json(&body);
+    let asked = tokio::spawn(fetch(request));
     assert_eq!(answer_control(d).await, ControlHolder::User);
-    assert_eq!(asked.await.unwrap(), 204);
+    assert_eq!(asked.await.unwrap().0, 204);
 }
 
 #[tokio::test]
@@ -1339,14 +1236,7 @@ async fn control_reaches_the_daemon_and_the_state_reaches_clients() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let mut c = ClientConn::open(&app, &token).await;
-    c.send(&ClientOp::Subscribe(Subscribe {
-        thread_id: thread,
-        after_seq: Some(0),
-    }))
-    .await;
-    c.until(|m| matches!(m, ServerMsg::CaughtUp(_)).then_some(()))
-        .await;
+    let mut c = subscriber(&app, &token, thread).await;
 
     // With no live view open, the user cannot take control; the daemon is
     // not asked.
@@ -1364,31 +1254,7 @@ async fn control_reaches_the_daemon_and_the_state_reaches_clients() {
 
     let (status, body) = live_view(&app, &token, thread, &mut d).await;
     assert_eq!(status, 200, "{body}");
-    let asked = {
-        let (http, url, token) = (app.http.clone(), app.url(&path), token.clone());
-        tokio::spawn(async move {
-            let r = http
-                .post(url)
-                .bearer_auth(token)
-                .json(&json!({ "holder": "user" }))
-                .send()
-                .await
-                .expect("request");
-            r.status().as_u16()
-        })
-    };
-    let (id, holder) = d
-        .until(|m| match m {
-            ControlToDaemon::Req(r) => match &r.call {
-                ControlCall::DesktopControl(p) => Some((r.id, p.holder.clone())),
-                _ => None,
-            },
-            _ => None,
-        })
-        .await;
-    assert_eq!(holder, ControlHolder::User);
-    d.send(&DaemonToControl::Res(Response::done(id))).await;
-    assert_eq!(asked.await.unwrap(), 204);
+    take_control(&app, &token, thread, &mut d).await;
 
     // The daemon reports the change; subscribers see it, and a late one
     // catches up with it.
@@ -1408,20 +1274,8 @@ async fn control_reaches_the_daemon_and_the_state_reaches_clients() {
         })
         .await;
     assert_eq!(got, "desktop.state");
-    let mut late = ClientConn::open(&app, &token).await;
-    late.send(&ClientOp::Subscribe(Subscribe {
-        thread_id: thread,
-        after_seq: None,
-    }))
-    .await;
-    let desktop = late
-        .until(|m| match m {
-            ServerMsg::CaughtUp(cu) => Some(cu.desktop.clone()),
-            _ => None,
-        })
-        .await;
     assert_eq!(
-        desktop,
+        caught_up_desktop(&app, &token, thread).await,
         DesktopInfo {
             running: true,
             control: ControlHolder::User,
@@ -1450,7 +1304,7 @@ async fn a_keepalive_moves_the_idle_clock_only_while_the_user_drives_the_desktop
 
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let mark = next_input(&mut d).await;
+    let mark = d.next_input().await;
     d.send(&desktop_status(false, ControlHolder::Agent, mark)).await;
     let mut c = ClientConn::open(&app, &token).await;
 
@@ -1485,10 +1339,10 @@ async fn a_keepalive_moves_the_idle_clock_only_while_the_user_drives_the_desktop
         .execute(&app.db.pool)
         .await
         .unwrap();
-    let before = row(&app, thread).await;
+    let before = app.row(thread).await;
     let (status, body) = app.post(&token, &keepalive(thread), json!({})).await;
     assert_eq!(status, 204, "{body}");
-    let after = row(&app, thread).await;
+    let after = app.row(thread).await;
     assert!(after.last_used_at > before.last_used_at + chrono::Duration::minutes(59));
     assert!(after.rev > before.rev);
     let pauses_at = after.to_api().pauses_at.expect("an idle thread pauses");

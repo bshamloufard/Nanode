@@ -11,6 +11,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::WAIT;
 
+/// The close code of a machine or a service that goes away.
+pub const GOING_AWAY: u16 = 1001;
+
 pub(super) type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(super) async fn ws_connect(url: &str, token: Option<&str>) -> Ws {

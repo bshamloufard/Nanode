@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use common::*;
 use nanode_control::terminals::INPUT_QUEUE_FRAMES;
+use nanode_fakes::wait::eventually_ok;
 use nanode_proto::client::{
     ClientOp, ErrorMsg, MAX_TERMINAL_INPUT_BYTES, ServerMsg, TermAttached, TermClosed, TermDetach, TermOpen,
     TermResize,
 };
-use nanode_proto::common::ErrorInfo;
-use nanode_proto::daemon::{ControlCall, ControlToDaemon, DaemonToControl, Response, Welcome};
+use nanode_proto::daemon::{ControlCall, ControlToDaemon, DaemonToControl, Welcome};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -123,14 +123,10 @@ async fn detach_req(d: &mut DaemonConn) -> u32 {
 }
 
 async fn answer_open(d: &mut DaemonConn, id: u64, terminal_id: &str, number: u32) {
-    d.send(&DaemonToControl::Res(Response {
+    d.answer(
         id,
-        ok: true,
-        result: Some(
-            json!({ "terminal_id": terminal_id, "number": number, "cols": 80, "rows": 24, "created": true }),
-        ),
-        error: None,
-    }))
+        json!({ "terminal_id": terminal_id, "number": number, "cols": 80, "rows": 24, "created": true }),
+    )
     .await;
 }
 
@@ -247,13 +243,11 @@ async fn reconnect(app: &TestApp, welcome: &Welcome, boot_id: Uuid) -> (DaemonCo
 
 /// The relay's dropped-frame count, once it reaches `at_least`.
 async fn dropped_reaches(app: &TestApp, at_least: u64) {
-    for _ in 0..100 {
-        if app.core.terminals.dropped_frames() >= at_least {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("dropped frames stayed at {}", app.core.terminals.dropped_frames());
+    eventually_ok("frames are dropped", WAIT, async || {
+        let dropped = app.core.terminals.dropped_frames();
+        if dropped >= at_least { Ok(()) } else { Err(dropped) }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -418,8 +412,7 @@ async fn open_on_a_cold_thread_wakes_it_and_counts_as_use() {
     let mut c = ClientConn::open(&app, &token).await;
     term_open(&mut c, thread, Some("agent"), "r-1").await;
     let boot = app.provider.boot(1).await;
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token)).await.unwrap();
-    d.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+    let (mut d, _) = DaemonConn::booted(&app, &boot).await;
     d.send(&DaemonToControl::Status(status(None, 0))).await;
     let (id, terminal_id) = open_req(&mut d).await;
     assert_eq!(terminal_id.as_deref(), Some("agent"));
@@ -478,8 +471,7 @@ async fn an_open_without_waking_leaves_a_sleeping_thread_asleep() {
     term_open(&mut c, thread, Some("agent"), "r-2").await;
     let boot = app.provider.boot(1).await;
     term_open_no_wake(&mut c, thread, "r-3").await;
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token)).await.unwrap();
-    d.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+    let (mut d, _) = DaemonConn::booted(&app, &boot).await;
     d.send(&DaemonToControl::Status(status(None, 0))).await;
     for number in 1..=2 {
         let (id, _) = open_req(&mut d).await;
@@ -563,8 +555,7 @@ async fn an_open_waits_on_notices_not_by_asking_the_database_again_and_again() {
     // And a daemon that connects is found at once.
     term_open(&mut c, thread, None, "r-2").await;
     let boot = app.provider.boot(1).await;
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token)).await.unwrap();
-    d.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+    let (mut d, _) = DaemonConn::booted(&app, &boot).await;
     d.send(&DaemonToControl::Status(status(None, 0))).await;
     let (id, _) = open_req(&mut d).await;
     answer_open(&mut d, id, "t-1", 1).await;
@@ -589,8 +580,7 @@ async fn with_no_daemon_after_the_wait_it_is_unavailable() {
     // The place it held is free again: the socket can still attach 8.
     let (mut d, _) = {
         let boot = app.provider.boot(1).await;
-        let mut d = DaemonConn::connect(&app, Some(&boot.boot_token)).await.unwrap();
-        let w = d.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+        let (mut d, w) = DaemonConn::booted(&app, &boot).await;
         d.send(&DaemonToControl::Status(status(None, 0))).await;
         (d, w)
     };
@@ -700,12 +690,10 @@ async fn an_open_answered_after_the_socket_closed_is_detached() {
     term_open(&mut c, thread, None, "r-1").await;
     let (id, _) = open_req(&mut d).await;
     c.close().await;
-    for _ in 0..100 {
-        if app.core.hub.user_socket_count(user) == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    eventually("the client's socket is gone", async || {
+        app.core.hub.user_socket_count(user) == 0
+    })
+    .await;
     answer_open(&mut d, id, "u1", 5).await;
     assert_eq!(detach_req(&mut d).await, 5);
     // Output for it goes nowhere.
@@ -724,14 +712,11 @@ async fn a_socket_that_closes_while_the_thread_wakes_opens_nothing() {
     term_open(&mut c, thread, None, "r-1").await;
     let boot = app.provider.boot(1).await;
     c.close().await;
-    for _ in 0..100 {
-        if app.core.hub.user_socket_count(user) == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token)).await.unwrap();
-    d.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+    eventually("the client's socket is gone", async || {
+        app.core.hub.user_socket_count(user) == 0
+    })
+    .await;
+    let (mut d, _) = DaemonConn::booted(&app, &boot).await;
     d.send(&DaemonToControl::Status(status(None, 0))).await;
     app.wait_state(thread, "active").await;
     daemon_quiet(&mut d).await;
@@ -777,11 +762,7 @@ async fn a_reconnect_before_the_answer_retries_a_named_terminal_only() {
     // The daemon's refusal reaches the client with its code.
     term_open(&mut c, thread, Some("u9"), "r-3").await;
     let (id, _) = open_req(&mut d3).await;
-    d3.send(&DaemonToControl::Res(Response::failure(
-        id,
-        ErrorInfo::new("terminal_not_found", "No such terminal."),
-    )))
-    .await;
+    d3.refuse(id, "terminal_not_found", "No such terminal.").await;
     let e = error(&mut c).await;
     assert_eq!(
         (e.code.as_str(), e.reference.as_deref()),

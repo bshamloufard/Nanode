@@ -13,7 +13,7 @@ use std::time::Duration;
 use common::*;
 use nanode_control::model_accounts::{credential, key_credential};
 use nanode_control::seams::{PaidBy, UserCredential};
-use nanode_control::secrets::{KEY_BYTES, KeyRing};
+use nanode_control::secrets::KeyRing;
 use nanode_control::tokens::TokenKind;
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig};
 use nanode_fakes::openai::{ChatgptUser, FakeOpenAi, FakeOpenAiConfig, PlanLimit};
@@ -22,12 +22,6 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 const REDIRECT: &str = "http://127.0.0.1:1455/auth/callback";
-
-fn random_key() -> [u8; KEY_BYTES] {
-    let mut key = [0u8; KEY_BYTES];
-    aws_lc_rs::rand::fill(&mut key).unwrap();
-    key
-}
 
 struct World {
     app: TestApp,
@@ -199,9 +193,19 @@ impl World {
         );
     }
 
+    /// A running thread on an OpenAI model, and its daemon.
+    async fn gpt_thread(&self, token: &str) -> (Uuid, DaemonConn) {
+        let body = json!({ "id": Uuid::new_v4(), "model": "gpt-6.2-sol" });
+        let (s, body) = self.app.post(token, "/v1/threads", body).await;
+        assert_eq!(s, 201, "{body}");
+        let thread = body["id"].as_str().unwrap().parse().unwrap();
+        let (daemon, _) = self.app.running_daemon(token, thread).await;
+        (thread, daemon)
+    }
+
     /// One Responses call through the model proxy for `thread`, streamed.
     async fn respond(&self, thread: Uuid) -> reqwest::Response {
-        let row = self.app.core.store.thread(thread).await.unwrap().unwrap();
+        let row = self.app.row(thread).await;
         let proxy_token = self
             .app
             .core
@@ -609,16 +613,7 @@ async fn an_ended_sign_in_needs_signing_in_again_and_disconnect_revokes() {
         204
     );
     assert_eq!(w.account(&token, "openai").await.get("plan"), None);
-    let revoked = tokio::time::timeout(WAIT, async {
-        loop {
-            if !w.openai.revoked().is_empty() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    assert!(revoked.is_ok(), "nothing was revoked");
+    eventually("the sign-in is revoked", async || !w.openai.revoked().is_empty()).await;
     // The host id stays for the next sign-in.
     let hosts: i64 = sqlx::query_scalar("SELECT count(*) FROM chatgpt_hosts WHERE user_id = $1")
         .bind(user)
@@ -864,17 +859,7 @@ async fn a_used_up_plan_goes_on_on_the_users_key_through_the_proxy() {
     let (user, token) = w.app.bare_user();
     w.sign_in(&token, &ChatgptUser::plus("maya@example.com")).await;
     let key = w.openai_key(&token).await;
-    let (s, body) = w
-        .app
-        .post(
-            &token,
-            "/v1/threads",
-            json!({ "id": Uuid::new_v4(), "model": "gpt-6.2-sol" }),
-        )
-        .await;
-    assert_eq!(s, 201, "{body}");
-    let thread: Uuid = body["id"].as_str().unwrap().parse().unwrap();
-    let (_daemon, _) = w.app.running_daemon(&token, thread).await;
+    let (thread, _daemon) = w.gpt_thread(&token).await;
 
     // On the plan.
     let r = w.respond(thread).await;
@@ -963,17 +948,7 @@ async fn a_plan_used_up_mid_answer_passes_through_and_is_marked() {
     let (_, token) = w.app.bare_user();
     w.sign_in(&token, &ChatgptUser::plus("maya@example.com")).await;
     w.openai_key(&token).await;
-    let (s, body) = w
-        .app
-        .post(
-            &token,
-            "/v1/threads",
-            json!({ "id": Uuid::new_v4(), "model": "gpt-6.2-sol" }),
-        )
-        .await;
-    assert_eq!(s, 201, "{body}");
-    let thread: Uuid = body["id"].as_str().unwrap().parse().unwrap();
-    let (_daemon, _) = w.app.running_daemon(&token, thread).await;
+    let (thread, _daemon) = w.gpt_thread(&token).await;
 
     w.openai.set_plan_limit(PlanLimit::MidStream);
     let r = w.respond(thread).await;

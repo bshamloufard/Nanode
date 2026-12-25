@@ -10,15 +10,14 @@ use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKe
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use common::*;
-use nanode_control::config::{ApnsConfig, Config};
+use nanode_control::config::ApnsConfig;
 use nanode_control::push::live::LiveTimings;
 use nanode_control::push::{ApnsSettings, Pusher, apns::ApnsSender};
 use nanode_control::store::LastLook;
-use nanode_control::{Deps, ProviderHandle};
 use nanode_fakes::apns::{Answer, ApnsPush, FakeApns, FakeApnsConfig};
 use nanode_proto::Secret;
 use nanode_proto::client::{LIVE_NEWS_SEAL_CONTEXT, LiveNews, LivePhase, LiveThread};
-use nanode_proto::daemon::{ControlToDaemon, DaemonToControl};
+use nanode_proto::daemon::DaemonToControl;
 use nanode_proto::events::ItemDetail;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -49,68 +48,6 @@ fn fast_settings(fake: &FakeApns) -> ApnsSettings {
     }
 }
 
-/// The whole service with `push` as its sender, as `TestApp::start` builds
-/// it otherwise.
-async fn start_with_pusher(
-    db: TestDb,
-    push: Option<Arc<dyn Pusher>>,
-    configure: impl FnOnce(&mut Config),
-) -> TestApp {
-    let jwks = Jwks::start().await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let mut config = Config::for_tests();
-    config.public_base_url = format!("http://{addr}").parse().expect("url");
-    config.auth.issuer = jwks.issuer.clone();
-    config.auth.jwks_url = jwks.url.clone();
-    config.tick_interval = Duration::from_secs(3600);
-    config.cron_shared_secret = Some(Secret::new(CRON_SECRET.to_owned()));
-    configure(&mut config);
-    let provider = StubProvider::new();
-    let github = Arc::new(MemGitHub::default());
-    let capsules = ScriptedCapsules::new(db.pool.clone());
-    let objects = Arc::new(nanode_control::objects::memory::MemoryStore::new());
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("client");
-    let service = nanode_control::build(
-        config,
-        Deps {
-            pool: Some(db.pool.clone()),
-            provider: Some(ProviderHandle {
-                name: "stub".to_owned(),
-                provider: provider.clone(),
-            }),
-            github: Some(github.clone()),
-            http: Some(http.clone()),
-            tunables: Some(fast_tunables()),
-            capsules: Some(capsules.clone()),
-            objects: Some(objects.clone()),
-            push,
-            ..Deps::default()
-        },
-    )
-    .await
-    .expect("build");
-    let core = service.core.clone();
-    tokio::spawn(async move {
-        let _ = service.serve(listener).await;
-    });
-    TestApp {
-        db,
-        jwks,
-        addr,
-        core,
-        provider,
-        github,
-        capsules,
-        objects,
-        http,
-    }
-}
-
 struct World {
     app: TestApp,
     apns: FakeApns,
@@ -131,21 +68,15 @@ impl World {
         let sender: Arc<dyn Pusher> = Arc::new(ApnsSender::new(settings).expect("sender"));
         // The configuration too: the device routes read the topics from it.
         let config = apns_config(&apns);
-        let app = start_with_pusher(db, Some(sender), move |c| c.apns = Some(config)).await;
+        let app = TestApp::start_with_push(db, move |c| c.apns = Some(config), sender).await;
         Self { app, apns }
     }
 
     async fn put_device(&self, token: &str, device: Uuid, body: Value) -> u16 {
-        let r = self
-            .app
-            .http
-            .put(self.app.url(&format!("/v1/devices/{device}")))
-            .bearer_auth(token)
-            .json(&body)
-            .send()
+        self.app
+            .put(token, &format!("/v1/devices/{device}"), body)
             .await
-            .expect("request");
-        r.status().as_u16()
+            .0
     }
 
     /// Register a device; returns its id.
@@ -188,21 +119,6 @@ fn tok(n: u8) -> String {
     format!("{n:02x}").repeat(32)
 }
 
-/// A daemon in a turn: `turn.started` sent as event `n`.
-async fn open_turn(app: &TestApp, thread: Uuid, d: &mut DaemonConn, n: i64) -> Uuid {
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
-    let turn = Uuid::new_v4();
-    d.event(turn_started(n, turn, &[input])).await.unwrap();
-    turn
-}
-
 /// A daemon request; waits for its answer.
 async fn request(d: &mut DaemonConn, id: u64, method: &str, params: Value) -> Value {
     d.send_raw(
@@ -211,12 +127,7 @@ async fn request(d: &mut DaemonConn, id: u64, method: &str, params: Value) -> Va
         .to_string(),
     )
     .await;
-    let res = d
-        .until(|m| match m {
-            ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
-            _ => None,
-        })
-        .await;
+    let res = d.response(id).await;
     assert!(res.ok, "{method}: {:?}", res.error);
     res.result.unwrap_or(Value::Null)
 }
@@ -415,7 +326,7 @@ async fn a_user_has_at_most_ten_devices() {
 #[tokio::test]
 async fn with_push_off_any_bundle_id_is_accepted() {
     let db = need_db!();
-    let app = start_with_pusher(db, None, |_| {}).await;
+    let app = TestApp::start(db).await;
     let (_, token) = app.user().await;
     let r = app
         .http
@@ -438,7 +349,7 @@ async fn each_reason_pushes_once_to_each_device() {
         .await
         .expect("fake apns");
     let config = apns_config(&apns);
-    let app = start_with_pusher(db, None, move |c| c.apns = Some(config)).await;
+    let app = TestApp::start_full(db, |_| {}, move |c| c.apns = Some(config), None).await;
     let w = World { app, apns };
     let (_, token) = w.app.user().await;
     let phone = w.device(&token, &tok(1), "production").await;
@@ -446,7 +357,7 @@ async fn each_reason_pushes_once_to_each_device() {
     let thread = w.app.thread_with_repo(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
 
-    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    let turn = w.app.open_turn(&mut d, thread, 1).await;
     approval(&mut d, 1).await;
     request(
         &mut d,
@@ -527,13 +438,13 @@ async fn a_flag_that_is_off_sends_nothing_for_its_reason() {
     assert_eq!(status, 200, "{body}");
     let thread = w.app.thread(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
-    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    let turn = w.app.open_turn(&mut d, thread, 1).await;
     d.event(turn_completed(2, turn)).await.unwrap();
     // The next turn asks for approval: that flag is still on. One job runs
     // at a time, so once it is pushed the turn's job is done. A turn needs
     // an input of its own, so the user writes again first.
     w.app.message(&token, thread, "m-2", "more").await;
-    let turn = open_turn(&w.app, thread, &mut d, 3).await;
+    let turn = w.app.open_turn(&mut d, thread, 3).await;
     approval(&mut d, 1).await;
     let pushes = w.pushes(1).await;
     assert_eq!(pushes.len(), 1, "{pushes:#?}");
@@ -567,19 +478,13 @@ async fn presence_decides_per_device() {
     )
     .await;
     drop(gone_socket);
-    let deadline = Instant::now() + WAIT;
-    while w
-        .app
-        .core
-        .hub
-        .devices_on_screen(w.app.user_of(&token).await, thread)
-        != [watching]
-    {
-        assert!(Instant::now() < deadline, "the closed socket is forgotten");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let user = w.app.user_of(&token).await;
+    eventually("the closed socket is forgotten", async || {
+        w.app.core.hub.devices_on_screen(user, thread) == [watching]
+    })
+    .await;
 
-    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    let turn = w.app.open_turn(&mut d, thread, 1).await;
     d.event(turn_completed(2, turn)).await.unwrap();
     let pushes = w.pushes(4).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -929,9 +834,9 @@ async fn server_errors_are_retried_then_dropped_without_touching_the_thread() {
 
     // Always unavailable: the first try and two retries, then dropped.
     w.apns.answer(&tok(1), Answer::error(503, "ServiceUnavailable"));
-    let before = w.app.core.store.thread(thread).await.unwrap().unwrap();
+    let before = w.app.row(thread).await;
     approval(&mut d, 2).await;
-    let after_request = w.app.core.store.thread(thread).await.unwrap().unwrap();
+    let after_request = w.app.row(thread).await;
     w.pushes(5).await;
     w.apns.answer(&tok(1), Answer::error(429, "TooManyRequests"));
     approval(&mut d, 3).await;
@@ -942,7 +847,7 @@ async fn server_errors_are_retried_then_dropped_without_touching_the_thread() {
 
     // The thread holds only what the requests appended; the device keeps
     // its token.
-    let after = w.app.core.store.thread(thread).await.unwrap().unwrap();
+    let after = w.app.row(thread).await;
     assert_eq!(after_request.last_seq, before.last_seq + 1);
     assert_eq!(after.last_seq, after_request.last_seq + 1);
     assert_eq!(after.state, "active");
@@ -969,7 +874,7 @@ async fn a_fake_that_never_answers_slows_no_commit_and_no_shutdown() {
     for id in 1..=5 {
         approval(&mut d, id).await;
     }
-    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    let turn = w.app.open_turn(&mut d, thread, 1).await;
     d.event(turn_completed(2, turn)).await.unwrap();
     let took = started.elapsed();
     assert!(took < Duration::from_secs(2), "commits took {took:?}");
@@ -1136,11 +1041,7 @@ impl World {
 
     /// Wait until the user has no activity left.
     async fn no_activity(&self, user: Uuid) {
-        let deadline = Instant::now() + WAIT;
-        while self.activities(user).await > 0 {
-            assert!(Instant::now() < deadline, "the activity is still there");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        eventually("the activity is gone", async || self.activities(user).await == 0).await;
     }
 }
 
@@ -1195,7 +1096,7 @@ async fn a_live_activity_is_told_what_the_agent_is_at() {
     let (_, first) = w.news(|_| true).await;
     assert_eq!((first.thread_id, &first.phase), (thread, &LivePhase::Starting));
 
-    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    let turn = w.app.open_turn(&mut d, thread, 1).await;
     let (_, t) = w.news(|t| t.phase == LivePhase::Working).await;
     assert!(t.now.is_none() && t.last.is_none());
 
@@ -1256,13 +1157,12 @@ async fn a_live_activity_is_told_what_the_agent_is_at() {
         )
         .await;
     assert_eq!(status, 204, "{body}");
-    let deadline = Instant::now() + WAIT;
-    while !w.apns.pushes()[before..].iter().any(|p| {
-        p.push_type.as_deref() == Some("liveactivity") && opened(p).threads[0].phase == LivePhase::Working
-    }) {
-        assert!(Instant::now() < deadline, "the answer was not told");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    eventually("the answer is told", async || {
+        w.apns.pushes()[before..].iter().any(|p| {
+            p.push_type.as_deref() == Some("liveactivity") && opened(p).threads[0].phase == LivePhase::Working
+        })
+    })
+    .await;
 
     d.event(call(5, "item.completed", turn, "c2", "git push", Some("ok")))
         .await;
@@ -1308,7 +1208,7 @@ async fn what_happens_while_the_news_is_read_alerts_when_it_is_first_told() {
     let (_, token) = w.app.user().await;
     let thread = w.app.thread_with_repo(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
-    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    let turn = w.app.open_turn(&mut d, thread, 1).await;
     w.activity(&token, Uuid::new_v4(), &tok(9)).await;
     w.news(|t| t.phase == LivePhase::Working).await;
 
@@ -1378,7 +1278,7 @@ async fn steps_that_come_fast_are_told_together() {
     let (_, token) = w.app.user().await;
     let thread = w.app.thread_with_repo(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
-    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    let turn = w.app.open_turn(&mut d, thread, 1).await;
     w.activity(&token, Uuid::new_v4(), &tok(9)).await;
     w.news(|t| t.phase == LivePhase::Working).await;
     let began = Instant::now();
@@ -1404,7 +1304,7 @@ async fn an_activity_that_is_gone_is_forgotten_and_its_question_pushed() {
     let phone = w.device(&token, &tok(1), "production").await;
     let thread = w.app.thread_with_repo(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
-    open_turn(&w.app, thread, &mut d, 1).await;
+    w.app.open_turn(&mut d, thread, 1).await;
     w.activity(&token, phone, &tok(9)).await;
     w.news(|t| t.phase == LivePhase::Working).await;
     w.apns.answer(&tok(9), Answer::error(410, "Unregistered"));
@@ -1451,7 +1351,7 @@ async fn an_activity_comes_down_once_the_user_has_seen_the_end() {
     let (user, token) = w.app.user().await;
     let thread = w.app.thread_with_repo(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
-    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    let turn = w.app.open_turn(&mut d, thread, 1).await;
     w.activity(&token, Uuid::new_v4(), &tok(9)).await;
     w.news(|t| t.phase == LivePhase::Working).await;
     // The thread is open in the app, which reads on as it comes.
@@ -1473,7 +1373,7 @@ async fn an_activity_hears_from_the_service_while_nothing_changes_and_after_a_re
     let (_, token) = w.app.user().await;
     let thread = w.app.thread_with_repo(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
-    open_turn(&w.app, thread, &mut d, 1).await;
+    w.app.open_turn(&mut d, thread, 1).await;
     w.activity(&token, Uuid::new_v4(), &tok(9)).await;
     let pushes = w.pushes(4).await;
     assert_eq!(pushes.last().unwrap().priority.as_deref(), Some("5"));
@@ -1557,7 +1457,7 @@ async fn activity_routes_check_what_they_are_given() {
 #[tokio::test]
 async fn with_push_off_an_activity_is_refused() {
     let db = need_db!();
-    let app = start_with_pusher(db, None, |_| {}).await;
+    let app = TestApp::start(db).await;
     let (_, token) = app.user().await;
     let r = app
         .http
@@ -1577,7 +1477,7 @@ async fn an_activity_says_what_the_agent_waits_for_and_why_a_turn_failed() {
     let (_, token) = w.app.user().await;
     let thread = w.app.thread_with_repo(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
-    let turn = open_turn(&w.app, thread, &mut d, 1).await;
+    let turn = w.app.open_turn(&mut d, thread, 1).await;
     w.activity(&token, Uuid::new_v4(), &tok(9)).await;
     let task =
         json!({ "task_id": "t1", "title": "the checks", "command": "gh pr checks --watch", "notify": true });
@@ -1650,7 +1550,7 @@ async fn a_refused_activity_is_tried_less_and_less_often() {
     let (user, token) = w.app.user().await;
     let thread = w.app.thread_with_repo(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
-    open_turn(&w.app, thread, &mut d, 1).await;
+    w.app.open_turn(&mut d, thread, 1).await;
     w.apns.answer(&tok(9), Answer::error(403, "TopicDisallowed"));
     let shown = Instant::now();
     w.activity(&token, Uuid::new_v4(), &tok(9)).await;

@@ -157,3 +157,16 @@ pub async fn rows_holding(pool: &PgPool, needle: &str) -> Vec<(String, i64)> {
     }
     out
 }
+
+/// The messages of the thread's notices with `code`, in order.
+pub async fn notices(pool: &PgPool, thread: Uuid, code: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT data->>'message' FROM events
+         WHERE thread_id = $1 AND type = 'notice' AND data->>'code' = $2 ORDER BY seq",
+    )
+    .bind(thread)
+    .bind(code)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}

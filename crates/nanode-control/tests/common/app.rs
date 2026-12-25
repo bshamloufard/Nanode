@@ -7,18 +7,22 @@ use std::time::Duration;
 use nanode_control::config::Config;
 use nanode_control::objects::ObjectStore;
 use nanode_control::objects::memory::MemoryStore;
+use nanode_control::push::Pusher;
 use nanode_control::seams::GitHubApi;
-use nanode_control::store::{FoundInstallation, FoundLink, FoundRepo};
+use nanode_control::store::{FoundInstallation, FoundLink, FoundRepo, ThreadRow};
 use nanode_control::{Core, Deps, ProviderHandle, Tunables};
+use nanode_fakes::wait::eventually_ok;
 use nanode_proto::Secret;
 use nanode_proto::daemon::{DaemonToControl, Welcome};
+use reqwest::{Method, RequestBuilder};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::{
     DEFAULT_INSTALLATION, DaemonConn, Jwks, MemGitHub, ScriptedCapsules, StubProvider, TestDb, WAIT,
-    github_id, hello, login_of, status,
+    eventually, github_id, login_of, status, turn_started,
 };
 
 /// The Anthropic key [`TestApp::user`] connects, a dummy. A test that calls
@@ -42,6 +46,17 @@ pub struct TestApp {
 
 /// What [`TestApp::start_wrapping_objects`] puts around the bucket.
 type WrapObjects<'a> = Box<dyn FnOnce(Arc<MemoryStore>) -> Arc<dyn ObjectStore> + 'a>;
+
+/// What a test puts in the place of the usual stand-ins.
+#[derive(Default)]
+struct Around<'a> {
+    /// In place of the test database's own pool.
+    pool: Option<PgPool>,
+    /// The control plane's own GitHub client instead of [`MemGitHub`].
+    real_github: bool,
+    wrap: Option<WrapObjects<'a>>,
+    push: Option<Arc<dyn Pusher>>,
+}
 
 /// The cron endpoints' bearer in tests.
 pub const CRON_SECRET: &str = "nanode-dummy-cron";
@@ -86,16 +101,25 @@ impl TestApp {
         configure: impl FnOnce(&mut Config),
         pool: Option<PgPool>,
     ) -> Self {
-        Self::start_inner(db, tune, configure, pool, true, None, None).await
+        let around = Around {
+            pool,
+            ..Around::default()
+        };
+        Self::start_inner(db, tune, configure, around).await
     }
 
-    /// Like [`TestApp::start_with`], with `push` as the push sender.
+    /// With `push` as the push sender, and the configuration changed by
+    /// `configure`.
     pub async fn start_with_push(
         db: TestDb,
-        tune: impl FnOnce(&mut Tunables),
-        push: Arc<dyn nanode_control::push::Pusher>,
+        configure: impl FnOnce(&mut Config),
+        push: Arc<dyn Pusher>,
     ) -> Self {
-        Self::start_inner(db, tune, |_| {}, None, true, None, Some(push)).await
+        let around = Around {
+            push: Some(push),
+            ..Around::default()
+        };
+        Self::start_inner(db, |_| {}, configure, around).await
     }
 
     /// Like [`TestApp::start_full`], with the control plane's bucket the one
@@ -107,7 +131,11 @@ impl TestApp {
         configure: impl FnOnce(&mut Config),
         wrap: impl FnOnce(Arc<MemoryStore>) -> Arc<dyn ObjectStore>,
     ) -> Self {
-        Self::start_inner(db, tune, configure, None, true, Some(Box::new(wrap)), None).await
+        let around = Around {
+            wrap: Some(Box::new(wrap)),
+            ..Around::default()
+        };
+        Self::start_inner(db, tune, configure, around).await
     }
 
     /// With the real GitHub client, which `configure` points at a fake
@@ -118,17 +146,18 @@ impl TestApp {
         tune: impl FnOnce(&mut Tunables),
         configure: impl FnOnce(&mut Config),
     ) -> Self {
-        Self::start_inner(db, tune, configure, None, false, None, None).await
+        let around = Around {
+            real_github: true,
+            ..Around::default()
+        };
+        Self::start_inner(db, tune, configure, around).await
     }
 
     async fn start_inner(
         db: TestDb,
         tune: impl FnOnce(&mut Tunables),
         configure: impl FnOnce(&mut Config),
-        pool: Option<PgPool>,
-        mem_github: bool,
-        wrap: Option<WrapObjects<'_>>,
-        push: Option<Arc<dyn nanode_control::push::Pusher>>,
+        around: Around<'_>,
     ) -> Self {
         let jwks = Jwks::start().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -157,20 +186,20 @@ impl TestApp {
         let service = nanode_control::build(
             config,
             Deps {
-                pool: Some(pool.unwrap_or_else(|| db.pool.clone())),
+                pool: Some(around.pool.unwrap_or_else(|| db.pool.clone())),
                 provider: Some(ProviderHandle {
                     name: "stub".to_owned(),
                     provider: provider.clone(),
                 }),
-                github: mem_github.then(|| github.clone() as Arc<dyn GitHubApi>),
+                github: (!around.real_github).then(|| github.clone() as Arc<dyn GitHubApi>),
                 http: Some(http.clone()),
                 tunables: Some(tunables),
                 capsules: Some(capsules.clone()),
-                objects: Some(match wrap {
+                objects: Some(match around.wrap {
                     Some(wrap) => wrap(objects.clone()),
                     None => objects.clone(),
                 }),
-                push,
+                push: around.push,
                 ..Deps::default()
             },
         )
@@ -257,42 +286,32 @@ impl TestApp {
             .unwrap();
     }
 
+    pub async fn get(&self, token: &str, path: &str) -> (u16, Value) {
+        fetch(self.http.get(self.url(path)).bearer_auth(token)).await
+    }
+
+    /// A request without a body, made while the test goes on (to answer it as
+    /// the daemon).
+    pub fn later(&self, method: Method, token: &str, path: &str) -> JoinHandle<(u16, Value)> {
+        tokio::spawn(fetch(
+            self.http.request(method, self.url(path)).bearer_auth(token),
+        ))
+    }
+
     pub async fn post(&self, token: &str, path: &str, body: Value) -> (u16, Value) {
-        let r = self
-            .http
-            .post(self.url(path))
-            .bearer_auth(token)
-            .json(&body)
-            .send()
-            .await
-            .expect("request");
-        let status = r.status().as_u16();
-        (status, r.json().await.unwrap_or(Value::Null))
+        fetch(self.http.post(self.url(path)).bearer_auth(token).json(&body)).await
+    }
+
+    pub async fn put(&self, token: &str, path: &str, body: Value) -> (u16, Value) {
+        fetch(self.http.put(self.url(path)).bearer_auth(token).json(&body)).await
     }
 
     pub async fn patch(&self, token: &str, path: &str, body: Value) -> (u16, Value) {
-        let r = self
-            .http
-            .patch(self.url(path))
-            .bearer_auth(token)
-            .json(&body)
-            .send()
-            .await
-            .expect("request");
-        let status = r.status().as_u16();
-        (status, r.json().await.unwrap_or(Value::Null))
+        fetch(self.http.patch(self.url(path)).bearer_auth(token).json(&body)).await
     }
 
     pub async fn delete(&self, token: &str, path: &str) -> (u16, Value) {
-        let r = self
-            .http
-            .delete(self.url(path))
-            .bearer_auth(token)
-            .send()
-            .await
-            .expect("request");
-        let status = r.status().as_u16();
-        (status, r.json().await.unwrap_or(Value::Null))
+        fetch(self.http.delete(self.url(path)).bearer_auth(token)).await
     }
 
     /// `POST /internal/cron/{what}` with `bearer` (none when `None`).
@@ -301,9 +320,7 @@ impl TestApp {
         if let Some(b) = bearer {
             req = req.bearer_auth(b);
         }
-        let r = req.send().await.expect("request");
-        let status = r.status().as_u16();
-        (status, r.json().await.unwrap_or(Value::Null))
+        fetch(req).await
     }
 
     /// Set the token's user's two sleep intervals.
@@ -327,18 +344,6 @@ impl TestApp {
         .fetch_all(&self.db.pool)
         .await
         .unwrap()
-    }
-
-    pub async fn get(&self, token: &str, path: &str) -> (u16, Value) {
-        let r = self
-            .http
-            .get(self.url(path))
-            .bearer_auth(token)
-            .send()
-            .await
-            .expect("request");
-        let status = r.status().as_u16();
-        (status, r.json().await.unwrap_or(Value::Null))
     }
 
     /// Create a thread (no message), returning its id.
@@ -429,39 +434,41 @@ impl TestApp {
         body["seq"].as_i64().expect("seq")
     }
 
+    /// The thread as stored; it exists.
+    pub async fn row(&self, thread: Uuid) -> ThreadRow {
+        self.core.store.thread(thread).await.unwrap().expect("thread row")
+    }
+
     /// The thread's state as stored.
     pub async fn state(&self, thread: Uuid) -> String {
-        self.core.store.thread(thread).await.unwrap().unwrap().state
+        self.row(thread).await.state
+    }
+
+    /// Wait until the service has seen the thread's daemon connection end: a
+    /// test's side closing it is not enough for the service to know.
+    pub async fn wait_daemon_gone(&self, thread: Uuid) {
+        eventually(&format!("the service sees {thread}'s daemon go"), async || {
+            self.core.hub.daemon(thread).is_none()
+        })
+        .await;
     }
 
     /// Wait until the thread is in `state`.
-    /// Until the service has seen the thread's daemon connection end: a
-    /// test's side closing it is not enough for the service to know.
-    pub async fn wait_daemon_gone(&self, thread: Uuid) {
-        let gone = tokio::time::timeout(WAIT, async {
-            while self.core.hub.daemon(thread).is_some() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+    pub async fn wait_state(&self, thread: Uuid, state: &str) {
+        eventually_ok(&format!("{thread} is {state}"), WAIT, async || {
+            let now = self.state(thread).await;
+            if now == state { Ok(()) } else { Err(now) }
         })
         .await;
-        assert!(gone.is_ok(), "the service still has {thread}'s daemon");
     }
 
-    pub async fn wait_state(&self, thread: Uuid, state: &str) {
-        let ok = tokio::time::timeout(WAIT, async {
-            loop {
-                if self.state(thread).await == state {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+    /// Tick until the reaper has deleted the thread's row.
+    pub async fn reaped(&self, thread: Uuid) {
+        eventually(&format!("the reaper deletes {thread}"), async || {
+            self.core.tick().await.unwrap();
+            self.core.store.thread(thread).await.unwrap().is_none()
         })
         .await;
-        assert!(
-            ok.is_ok(),
-            "thread never reached {state}; it is {}",
-            self.state(thread).await
-        );
     }
 
     /// Every event type of the thread, in seq order.
@@ -480,12 +487,24 @@ impl TestApp {
         self.message(token, thread, &format!("m-{}", Uuid::new_v4().simple()), "hello")
             .await;
         let boot = self.provider.boot(boots + 1).await;
-        let mut d = DaemonConn::connect(self, Some(&boot.boot_token))
-            .await
-            .expect("daemon accepted");
-        let welcome = d.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+        let (mut d, welcome) = DaemonConn::booted(self, &boot).await;
         d.send(&DaemonToControl::Status(status(None, 0))).await;
         self.wait_state(thread, "active").await;
         (d, welcome)
     }
+    /// `turn.started` as the daemon's event `n`, for the thread's newest
+    /// input; returns the turn.
+    pub async fn open_turn(&self, d: &mut DaemonConn, thread: Uuid, n: i64) -> Uuid {
+        let input = self.row(thread).await.last_input_seq;
+        let turn = Uuid::now_v7();
+        d.event(turn_started(n, turn, &[input])).await.expect("appended");
+        turn
+    }
+}
+
+/// Send `request`: the status, and the body when it is JSON.
+pub async fn fetch(request: RequestBuilder) -> (u16, Value) {
+    let r = request.send().await.expect("request");
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
 }

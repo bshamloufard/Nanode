@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use nanode_proto::common::{ControlHolder, DesktopInfo};
+use nanode_proto::common::{ControlHolder, DesktopInfo, ErrorInfo};
 use nanode_proto::daemon::{
     CapsuleCommit, ControlCall, ControlToDaemon, DaemonCall, DaemonEvent, DaemonRequest, DaemonToControl,
     HarnessInfo, HarnessStatus, Hello, Response, StartKind, Status, Welcome,
 };
+use nanode_sandbox::BootFile;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -93,6 +94,11 @@ pub fn item(n: i64, event_type: &str, turn: Uuid, id: &str, text: &str) -> Daemo
     )
 }
 
+/// The code of a refused request; `None` when it was done.
+pub fn error_code(res: &Response) -> Option<String> {
+    res.error.as_ref().map(|e| e.code.as_str().to_owned())
+}
+
 impl DaemonConn {
     /// Open `/v1/daemon/ws`. `Err` is the close code when the server
     /// refuses before `hello`.
@@ -153,6 +159,16 @@ impl DaemonConn {
         }
     }
 
+    /// Connect with a boot file's token and say hello, as the daemon of a
+    /// machine that starts afresh does.
+    pub async fn booted(app: &TestApp, boot: &BootFile) -> (Self, Welcome) {
+        let mut daemon = Self::connect(app, Some(&boot.boot_token))
+            .await
+            .expect("daemon accepted");
+        let welcome = daemon.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+        (daemon, welcome)
+    }
+
     pub async fn hello(&mut self, h: Hello) -> Welcome {
         self.send(&DaemonToControl::Hello(h)).await;
         match self.recv().await {
@@ -171,6 +187,77 @@ impl DaemonConn {
         }
     }
 
+    /// The next input delivered: its `seq`.
+    pub async fn next_input(&mut self) -> i64 {
+        self.until(|m| match m {
+            ControlToDaemon::Input(i) => Some(i.seq),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Send the request `call` and wait for its answer.
+    pub async fn request(&mut self, id: u64, key: &str, call: DaemonCall) -> Response {
+        self.send(&DaemonToControl::Req(DaemonRequest {
+            id,
+            key: key.to_owned(),
+            call,
+        }))
+        .await;
+        self.response(id).await
+    }
+
+    /// [`DaemonConn::request`] with the params as JSON, which may say what
+    /// the wire types cannot.
+    pub async fn request_json(&mut self, id: u64, key: &str, method: &str, params: Value) -> Response {
+        let request = json!({ "t": "req", "id": id, "key": key, "method": method, "params": params });
+        self.send_raw(&request.to_string()).await;
+        self.response(id).await
+    }
+
+    /// Wait for the answer to request `id`.
+    pub async fn response(&mut self, id: u64) -> Response {
+        self.until(|m| match m {
+            ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    /// The next request made of the daemon: its id and what it asks.
+    pub async fn next_call(&mut self) -> (u64, ControlCall) {
+        self.until(|m| match m {
+            ControlToDaemon::Req(r) => Some((r.id, r.call.clone())),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Nothing is asked of the daemon for a while.
+    pub async fn no_call(&mut self) {
+        let mut seen = self.drain(Duration::from_millis(200)).await;
+        seen.retain(|m| matches!(m, ControlToDaemon::Req(_)));
+        assert!(seen.is_empty(), "{seen:?}");
+    }
+
+    /// Answer request `id` with `result`.
+    pub async fn answer(&mut self, id: u64, result: Value) {
+        self.send(&DaemonToControl::Res(Response {
+            id,
+            ok: true,
+            result: Some(result),
+            error: None,
+        }))
+        .await;
+    }
+
+    /// Refuse request `id`.
+    pub async fn refuse(&mut self, id: u64, code: &str, message: &str) {
+        let error = ErrorInfo::new(code, message);
+        self.send(&DaemonToControl::Res(Response::failure(id, error)))
+            .await;
+    }
+
     /// Wait for `capsule.write` and answer it. With `commit`, commit the
     /// fixture manifest (input mark `mark`) first, as a daemon writing a
     /// capsule does; without, answer that the capsule failed. Returns the
@@ -183,45 +270,22 @@ impl DaemonConn {
             })
             .await;
         if !commit {
-            self.send(&DaemonToControl::Res(Response {
-                id,
-                ok: false,
-                result: None,
-                error: Some(nanode_proto::common::ErrorInfo::new(
-                    nanode_proto::codes::UNAVAILABLE,
-                    "scripted capsule failure",
-                )),
-            }))
-            .await;
+            self.refuse(id, nanode_proto::codes::UNAVAILABLE, "scripted capsule failure")
+                .await;
             return None;
         }
         let n = self.commit_capsule(thread, mark).await;
-        self.send(&DaemonToControl::Res(Response {
-            id,
-            ok: true,
-            result: Some(json!({ "capsule_n": n, "skipped": false })),
-            error: None,
-        }))
-        .await;
+        self.answer(id, json!({ "capsule_n": n, "skipped": false })).await;
         Some(n)
     }
 
     /// `capsule.commit` of the fixture manifest; returns the `n` assigned.
     pub async fn commit_capsule(&mut self, thread: Uuid, mark: i64) -> i64 {
         let req_id = 9000 + u64::from(Uuid::new_v4().as_u128() as u16);
-        self.send(&DaemonToControl::Req(DaemonRequest {
-            id: req_id,
-            key: format!("cap-{req_id}-commit"),
-            call: DaemonCall::CapsuleCommit(CapsuleCommit {
-                manifest: manifest(thread, None, mark),
-            }),
-        }))
-        .await;
+        let manifest = manifest(thread, None, mark);
+        let commit = DaemonCall::CapsuleCommit(CapsuleCommit { manifest });
         let res = self
-            .until(|m| match m {
-                ControlToDaemon::Res(r) if r.id == req_id => Some(r.clone()),
-                _ => None,
-            })
+            .request(req_id, &format!("cap-{req_id}-commit"), commit)
             .await;
         assert!(res.ok, "capsule.commit refused: {:?}", res.error);
         res.result.as_ref().unwrap()["capsule_n"]
@@ -242,9 +306,7 @@ impl DaemonConn {
         })
         .await
     }
-}
 
-impl DaemonConn {
     pub async fn send_binary(&mut self, bytes: Vec<u8>) {
         self.ws.send(Message::binary(bytes)).await.expect("send");
     }

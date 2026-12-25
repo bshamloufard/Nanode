@@ -18,13 +18,13 @@ use nanode_control::config::SignInAdminConfig;
 use nanode_control::objects::memory::MemoryStore;
 use nanode_control::objects::{ByteStream, ListPage, ObjectError, ObjectInfo, ObjectStore};
 use nanode_control::seams::{GateError, ProxyBackend};
-use nanode_control::secrets::{KEY_BYTES, KeyRing};
+use nanode_control::secrets::KeyRing;
 use nanode_control::store::{FoundInstallation, FoundLink, FoundRepo};
 use nanode_control::tokens::{Claims, TokenKind};
 use nanode_proto::Empty;
 use nanode_proto::Secret;
 use nanode_proto::client::{Auth, ClientOp, Ping, ServerMsg, close};
-use nanode_proto::daemon::{ControlToDaemon, DaemonCall, DaemonRequest, DaemonToControl};
+use nanode_proto::daemon::DaemonCall;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -161,12 +161,6 @@ fn secret_key() -> String {
     format!("sb_secret_{}", Uuid::new_v4().simple())
 }
 
-fn random_key() -> [u8; KEY_BYTES] {
-    let mut key = [0u8; KEY_BYTES];
-    aws_lc_rs::rand::fill(&mut key).unwrap();
-    key
-}
-
 /// The service with the admin key (when `admin_url`), a secrets key, and
 /// `tune`.
 async fn start(
@@ -205,15 +199,9 @@ fn configure(admin_url: Option<(String, String)>) -> impl FnOnce(&mut nanode_con
 }
 
 async fn put_secret(app: &TestApp, token: &str, name: &str, value: &str) {
-    let r = app
-        .http
-        .put(app.url(&format!("/v1/secrets/{name}")))
-        .bearer_auth(token)
-        .json(&json!({ "value": value }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 204, "{:?}", r.text().await);
+    let path = format!("/v1/secrets/{name}");
+    let (status, body) = app.put(token, &path, json!({ "value": value })).await;
+    assert_eq!(status, 204, "{body}");
 }
 
 /// A model account, a Claude plan, a ChatGPT host and a pending sign-in for
@@ -241,16 +229,9 @@ async fn put_model_rows(app: &TestApp, user: Uuid) {
 
 async fn put_device(app: &TestApp, token: &str) -> Uuid {
     let device = Uuid::new_v4();
-    let r = app
-        .http
-        .put(app.url(&format!("/v1/devices/{device}")))
-        .bearer_auth(token)
-        .json(&json!({ "apns_token": "ab".repeat(32), "environment": "sandbox", "bundle_id": nanode_fakes::apns::DEFAULT_TOPIC }))
-        .send()
-        .await
-        .unwrap();
-    let status = r.status().as_u16();
-    assert!(status == 200 || status == 204, "{status} {:?}", r.text().await);
+    let body = json!({ "apns_token": "ab".repeat(32), "environment": "sandbox", "bundle_id": nanode_fakes::apns::DEFAULT_TOPIC });
+    let (status, body) = app.put(token, &format!("/v1/devices/{device}"), body).await;
+    assert!(status == 200 || status == 204, "{status} {body}");
     device
 }
 
@@ -517,7 +498,7 @@ async fn while_deleting_no_machine_gets_a_secret_or_a_credential_or_wakes() {
     let thread = app.thread_with_repo(&token).await;
     let cold = app.thread(&token).await;
     let (mut daemon, _) = app.running_daemon(&token, thread).await;
-    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let generation = app.row(thread).await.generation;
     // The row alone, as when a secret or a link was written beside the
     // request: the rows are there, the thread still runs.
     sqlx::query("INSERT INTO account_deletions (user_id) VALUES ($1)")
@@ -526,19 +507,7 @@ async fn while_deleting_no_machine_gets_a_secret_or_a_credential_or_wakes() {
         .await
         .unwrap();
 
-    daemon
-        .send(&DaemonToControl::Req(DaemonRequest {
-            id: 1,
-            key: "k-1".to_owned(),
-            call: DaemonCall::SecretsList(Empty {}),
-        }))
-        .await;
-    let res = daemon
-        .until(|m| match m {
-            ControlToDaemon::Res(r) if r.id == 1 => Some(r.clone()),
-            _ => None,
-        })
-        .await;
+    let res = daemon.request(1, "k-1", DaemonCall::SecretsList(Empty {})).await;
     assert!(res.ok, "{:?}", res.error);
     assert_eq!(res.result.unwrap()["secrets"], json!([]), "no secret");
 
@@ -628,7 +597,7 @@ async fn a_user_deleted_in_the_dashboard_is_deleted_as_an_account() {
     let cold = app.thread(&token).await;
     let others = app.thread(&other_token).await;
     let (mut daemon, _) = app.running_daemon(&token, running).await;
-    let generation = app.core.store.thread(running).await.unwrap().unwrap().generation;
+    let generation = app.row(running).await.generation;
     let mut socket = ClientConn::open(&app, &token).await;
     app.objects
         .insert(&format!("capsules/{user}/{cold}/blobs/b1"), "y");
@@ -649,13 +618,7 @@ async fn a_user_deleted_in_the_dashboard_is_deleted_as_an_account() {
         "the deletion is recorded"
     );
     for thread in [running, cold] {
-        let t = app
-            .core
-            .store
-            .thread(thread)
-            .await
-            .unwrap()
-            .expect("the thread is kept for the reaper");
+        let t = app.row(thread).await;
         assert_eq!(t.state, "deleting");
         let (seq, kind, data): (i64, String, Value) = sqlx::query_as(
             "SELECT seq, type, data FROM events WHERE thread_id = $1 ORDER BY seq DESC LIMIT 1",
@@ -668,7 +631,7 @@ async fn a_user_deleted_in_the_dashboard_is_deleted_as_an_account() {
         assert_eq!(kind, "thread.state");
         assert_eq!(data, json!({ "state": "deleting", "reason": "deleted" }));
     }
-    let moved = app.core.store.thread(running).await.unwrap().unwrap();
+    let moved = app.row(running).await;
     assert!(
         moved.generation > generation,
         "no daemon token of the old generation is accepted"
@@ -913,13 +876,10 @@ async fn a_refused_admin_key_is_not_tried_again_every_tick() {
     let app = start(db, Some((url, secret_key())), |_| {}).await;
     let (user, token) = app.user().await;
     assert_eq!(app.delete(&token, "/v1/me").await.0, 202);
-    let ok = tokio::time::timeout(WAIT, async {
-        while admin.calls() == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    eventually("the request's pass reaches the sign-in user", async || {
+        admin.calls() > 0
     })
     .await;
-    assert!(ok.is_ok(), "the request's pass never reached the sign-in user");
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut due = None;
     for _ in 0..5 {

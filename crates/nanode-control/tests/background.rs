@@ -10,11 +10,10 @@ use std::time::Duration;
 
 use common::*;
 use nanode_proto::client::{ClientOp, ServerMsg, Subscribe, ThreadPatch};
-use nanode_proto::common::{ErrorInfo, TaskInfo, TaskState};
+use nanode_proto::common::{TaskInfo, TaskState};
 use nanode_proto::daemon::{ControlCall, ControlToDaemon, DaemonToControl, Input, InputKind, Response};
 use nanode_proto::events::TriggerSource;
 use serde_json::{Value, json};
-use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 /// A fixture of `nanode-proto`.
@@ -23,59 +22,11 @@ fn fixture(path: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(&file).expect("fixture")).expect("fixture json")
 }
 
-/// A request in the background, so the test can answer for the daemon.
-fn later(app: &TestApp, token: &str, method: reqwest::Method, path: &str) -> JoinHandle<(u16, Value)> {
-    let (http, url, token) = (app.http.clone(), app.url(path), token.to_owned());
-    tokio::spawn(async move {
-        let r = http.request(method, url).bearer_auth(token).send().await.unwrap();
-        let status = r.status().as_u16();
-        (status, r.json().await.unwrap_or(Value::Null))
-    })
-}
-
-/// The next control request, with its id.
-async fn next_call(d: &mut DaemonConn) -> (u64, ControlCall) {
-    d.until(|m| match m {
-        ControlToDaemon::Req(r) => Some((r.id, r.call.clone())),
-        _ => None,
-    })
-    .await
-}
-
-async fn answer(d: &mut DaemonConn, id: u64, result: Value) {
-    d.send(&DaemonToControl::Res(Response {
-        id,
-        ok: true,
-        result: Some(result),
-        error: None,
-    }))
-    .await;
-}
-
-/// No control request reaches the daemon for a while.
-async fn no_call(d: &mut DaemonConn) {
-    let calls: Vec<_> = d
-        .drain(Duration::from_millis(200))
-        .await
-        .into_iter()
-        .filter(|m| matches!(m, ControlToDaemon::Req(_)))
-        .collect();
-    assert!(calls.is_empty(), "{calls:?}");
-}
-
-/// A daemon request and its answer.
-async fn request(d: &mut DaemonConn, id: u64, key: &str, method: &str, params: Value) -> Response {
-    d.send_raw(&json!({ "t": "req", "id": id, "key": key, "method": method, "params": params }).to_string())
-        .await;
-    d.until(|m| match m {
-        ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
-        _ => None,
-    })
-    .await
-}
-
-fn error_code(res: &Response) -> Option<String> {
-    res.error.as_ref().map(|e| e.code.as_str().to_owned())
+/// Wait until everything sent before is taken: messages are taken in order,
+/// so once the daemon's event `n` is acknowledged they have been.
+async fn synced(d: &mut DaemonConn, n: i64) {
+    let notice = json!({ "level": "info", "code": "x", "message": "m" });
+    assert!(d.event(ev(n, "notice", None, notice)).await.is_some());
 }
 
 fn started_id(res: &Response) -> Uuid {
@@ -85,25 +36,6 @@ fn started_id(res: &Response) -> Uuid {
         .unwrap()
         .parse()
         .unwrap()
-}
-
-/// Open a turn for the thread's newest input, as event `n`.
-async fn open_turn(app: &TestApp, d: &mut DaemonConn, thread: Uuid, n: i64) -> Uuid {
-    let seq = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
-    let turn = Uuid::now_v7();
-    assert!(d.event(turn_started(n, turn, &[seq])).await.is_some());
-    turn
-}
-
-async fn row(app: &TestApp, thread: Uuid) -> nanode_control::store::ThreadRow {
-    app.core.store.thread(thread).await.unwrap().expect("thread row")
 }
 
 /// The thread's events of one type, `(turn_id, data)` in seq order.
@@ -144,7 +76,7 @@ async fn task_events_are_taken_with_or_without_a_turn() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let used = row(&app, thread).await.last_used_at;
+    let used = app.row(thread).await.last_used_at;
 
     let started = fixture("events/task.started__no_item.json")["data"].clone();
     assert!(
@@ -152,7 +84,7 @@ async fn task_events_are_taken_with_or_without_a_turn() {
             .await
             .is_some()
     );
-    let turn = open_turn(&app, &mut d, thread, 2).await;
+    let turn = app.open_turn(&mut d, thread, 2).await;
     let with_turn = fixture("events/task.started.json")["data"].clone();
     assert!(
         d.event(ev(3, "task.started", Some(turn), with_turn.clone()))
@@ -188,15 +120,12 @@ async fn task_events_are_taken_with_or_without_a_turn() {
         ]
     );
     // Not a use of the thread, and nothing to push.
-    assert_eq!(row(&app, thread).await.last_used_at, used);
+    assert_eq!(app.row(thread).await.last_used_at, used);
     assert!(pushes.pushes().is_empty(), "{:?}", pushes.pushes());
 
     // The turn's end does push, so the log is live.
     assert!(d.event(turn_completed(6, turn)).await.is_some());
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while pushes.pushes().is_empty() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    eventually("the turn's end is pushed", async || !pushes.pushes().is_empty()).await;
     let kinds: Vec<_> = pushes.pushes().into_iter().map(|(_, t, k)| (t, k)).collect();
     assert_eq!(kinds, vec![("turn.completed".to_owned(), "turn_done")]);
 
@@ -230,34 +159,14 @@ async fn status_tasks_reach_caught_up_and_go_with_the_machine() {
     let mut s = status(None, 0);
     s.tasks = task_list();
     d.send(&DaemonToControl::Status(s)).await;
-    // Messages are taken in order: once this event is acknowledged the
-    // status before it has been.
-    assert!(
-        d.event(ev(
-            1,
-            "notice",
-            None,
-            json!({ "level": "info", "code": "x", "message": "m" })
-        ))
-        .await
-        .is_some()
-    );
+    synced(&mut d, 1).await;
     assert_eq!(caught_up(&app, &token, thread).await.tasks, task_list());
 
     // A later status replaces the list.
     let mut s = status(None, 0);
     s.tasks = task_list().into_iter().take(1).collect();
     d.send(&DaemonToControl::Status(s)).await;
-    assert!(
-        d.event(ev(
-            2,
-            "notice",
-            None,
-            json!({ "level": "info", "code": "x", "message": "m" })
-        ))
-        .await
-        .is_some()
-    );
+    synced(&mut d, 2).await;
     assert_eq!(caught_up(&app, &token, thread).await.tasks.len(), 1);
 
     // The machine goes away: no task is known to run.
@@ -276,26 +185,25 @@ async fn task_routes_are_forwarded() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let used = row(&app, thread).await.last_used_at;
+    let used = app.row(thread).await.last_used_at;
     let base = format!("/v1/threads/{thread}/tasks");
 
     let list = fixture("daemon/to_control/res__task.list.json")["result"].clone();
-    let call = later(&app, &token, reqwest::Method::GET, &base);
-    let (id, c) = next_call(&mut d).await;
+    let call = app.later(reqwest::Method::GET, &token, &base);
+    let (id, c) = d.next_call().await;
     assert!(matches!(c, ControlCall::TaskList(_)), "{c:?}");
-    answer(&mut d, id, list.clone()).await;
+    d.answer(id, list.clone()).await;
     assert_eq!(call.await.unwrap(), (200, list));
 
     // A read: the limit is clamped before it goes; the answer gains the
     // task's id.
     let read = fixture("daemon/to_control/res__task.read.json")["result"].clone();
-    let call = later(
-        &app,
-        &token,
+    let call = app.later(
         reqwest::Method::GET,
+        &token,
         &format!("{base}/task_1/output?offset=10&limit=99999999"),
     );
-    let (id, c) = next_call(&mut d).await;
+    let (id, c) = d.next_call().await;
     match c {
         ControlCall::TaskRead(r) => {
             assert_eq!(r.task_id, "task_1");
@@ -304,38 +212,28 @@ async fn task_routes_are_forwarded() {
         }
         other => panic!("expected task.read, got {other:?}"),
     }
-    answer(&mut d, id, read.clone()).await;
+    d.answer(id, read.clone()).await;
     let mut expected = read.clone();
     expected["task_id"] = json!("task_1");
     assert_eq!(call.await.unwrap(), (200, expected));
     // With no query: the last 64 KiB.
-    let call = later(
-        &app,
-        &token,
-        reqwest::Method::GET,
-        &format!("{base}/task_1/output"),
-    );
-    let (id, c) = next_call(&mut d).await;
+    let call = app.later(reqwest::Method::GET, &token, &format!("{base}/task_1/output"));
+    let (id, c) = d.next_call().await;
     assert!(
         matches!(&c, ControlCall::TaskRead(r) if r.offset.is_none() && r.limit == Some(64 * 1024)),
         "{c:?}"
     );
-    answer(&mut d, id, read).await;
+    d.answer(id, read).await;
     assert_eq!(call.await.unwrap().0, 200);
 
     let stopped = fixture("daemon/to_control/res__task.stop.json")["result"].clone();
-    let call = later(
-        &app,
-        &token,
-        reqwest::Method::POST,
-        &format!("{base}/task_2/stop"),
-    );
-    let (id, c) = next_call(&mut d).await;
+    let call = app.later(reqwest::Method::POST, &token, &format!("{base}/task_2/stop"));
+    let (id, c) = d.next_call().await;
     assert!(
         matches!(&c, ControlCall::TaskStop(s) if s.task_id == "task_2"),
         "{c:?}"
     );
-    answer(&mut d, id, stopped.clone()).await;
+    d.answer(id, stopped.clone()).await;
     assert_eq!(call.await.unwrap(), (200, stopped));
 
     // A task the machine does not know.
@@ -343,27 +241,18 @@ async fn task_routes_are_forwarded() {
         (reqwest::Method::GET, format!("{base}/task_9/output")),
         (reqwest::Method::POST, format!("{base}/task_9/stop")),
     ] {
-        let call = later(&app, &token, method, &path);
-        let (id, _) = next_call(&mut d).await;
-        d.send(&DaemonToControl::Res(Response::failure(
-            id,
-            ErrorInfo::new("not_found", "No such task."),
-        )))
-        .await;
+        let call = app.later(method, &token, &path);
+        let (id, _) = d.next_call().await;
+        d.refuse(id, "not_found", "No such task.").await;
         let (status, body) = call.await.unwrap();
         assert_eq!(status, 404, "{body}");
         assert_eq!(body["error"]["code"], "not_found");
     }
 
     // An answer of the wrong shape is not passed on.
-    let call = later(
-        &app,
-        &token,
-        reqwest::Method::GET,
-        &format!("{base}/task_1/output"),
-    );
-    let (id, _) = next_call(&mut d).await;
-    answer(&mut d, id, json!({ "text": 5 })).await;
+    let call = app.later(reqwest::Method::GET, &token, &format!("{base}/task_1/output"));
+    let (id, _) = d.next_call().await;
+    d.answer(id, json!({ "text": 5 })).await;
     assert_eq!(call.await.unwrap().0, 503);
 
     // A daemon from before background tasks does not know the methods.
@@ -372,20 +261,16 @@ async fn task_routes_are_forwarded() {
         (reqwest::Method::GET, format!("{base}/task_1/output")),
         (reqwest::Method::POST, format!("{base}/task_1/stop")),
     ] {
-        let call = later(&app, &token, method, &path);
-        let (id, _) = next_call(&mut d).await;
-        d.send(&DaemonToControl::Res(Response::failure(
-            id,
-            ErrorInfo::new("unknown_method", "No such method."),
-        )))
-        .await;
+        let call = app.later(method, &token, &path);
+        let (id, _) = d.next_call().await;
+        d.refuse(id, "unknown_method", "No such method.").await;
         let (status, body) = call.await.unwrap();
         assert_eq!(status, 503, "{path}: {body}");
         assert_eq!(body["error"]["code"], "unavailable");
     }
 
     // None of it moved the idle clock.
-    assert_eq!(row(&app, thread).await.last_used_at, used);
+    assert_eq!(app.row(thread).await.last_used_at, used);
 }
 
 /// `caught_up` at `seq` agrees with the task events up to `seq`, before
@@ -457,16 +342,7 @@ async fn caught_up_tasks_follow_the_task_events() {
     let mut s = status(None, 0);
     s.tasks = task_list();
     d.send(&DaemonToControl::Status(s)).await;
-    assert!(
-        d.event(ev(
-            3,
-            "notice",
-            None,
-            json!({ "level": "info", "code": "x", "message": "m" })
-        ))
-        .await
-        .is_some()
-    );
+    synced(&mut d, 3).await;
     assert_eq!(caught_up(&app, &token, thread).await.tasks, task_list());
 }
 
@@ -502,16 +378,7 @@ async fn status_tasks_are_capped() {
         })
         .collect();
     d.send(&DaemonToControl::Status(s)).await;
-    assert!(
-        d.event(ev(
-            1,
-            "notice",
-            None,
-            json!({ "level": "info", "code": "x", "message": "m" })
-        ))
-        .await
-        .is_some()
-    );
+    synced(&mut d, 1).await;
     let tasks = caught_up(&app, &token, thread).await.tasks;
     let ids: Vec<String> = tasks.iter().map(|t| t.task_id.clone()).collect();
     let expected: Vec<String> = (0..8).chain(18..50).map(|i| format!("t-{i}")).collect();
@@ -544,14 +411,14 @@ async fn task_routes_are_refused_before_the_daemon() {
         ]
     };
     for (method, path) in routes(cold) {
-        let (status, body) = later(&app, &token, method, &path).await.unwrap();
+        let (status, body) = app.later(method, &token, &path).await.unwrap();
         assert_eq!(status, 409, "{path}: {body}");
         assert_eq!(body["error"]["code"], "thread_not_active");
     }
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     for (method, path) in routes(thread) {
-        let (status, body) = later(&app, &other, method, &path).await.unwrap();
+        let (status, body) = app.later(method, &other, &path).await.unwrap();
         assert_eq!(status, 404, "{path}: {body}");
         assert_eq!(body["error"]["code"], "thread_not_found");
     }
@@ -575,7 +442,7 @@ async fn task_routes_are_refused_before_the_daemon() {
             format!("/v1/threads/{thread}/tasks/%C3%A9/stop"),
         ),
     ] {
-        let (status, body) = later(&app, &token, method, &path).await.unwrap();
+        let (status, body) = app.later(method, &token, &path).await.unwrap();
         assert_eq!(status, 404, "{path}: {body}");
         assert_eq!(body["error"]["code"], "not_found");
     }
@@ -586,7 +453,7 @@ async fn task_routes_are_refused_before_the_daemon() {
         )
         .await;
     assert_eq!(status, 400, "{body}");
-    no_call(&mut d).await;
+    d.no_call().await;
 }
 
 // ---- Subagents ----------------------------------------------------------------
@@ -600,7 +467,7 @@ async fn an_item_with_agent_id_round_trips() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let turn = open_turn(&app, &mut d, thread, 1).await;
+    let turn = app.open_turn(&mut d, thread, 1).await;
 
     let parent = fixture("events/item.completed__tool_call_agent.json")["data"].clone();
     let child = fixture("events/item.completed__tool_call_subagent_child.json")["data"].clone();
@@ -682,7 +549,7 @@ async fn thread_start_starts_a_thread() {
         .await;
     assert_eq!(status, 200, "{body}");
     let (mut d, _) = app.running_daemon(&token, parent).await;
-    let turn = open_turn(&app, &mut d, parent, 1).await;
+    let turn = app.open_turn(&mut d, parent, 1).await;
     let mut c = ClientConn::open(&app, &token).await;
     c.send(&ClientOp::Subscribe(Subscribe {
         thread_id: parent,
@@ -691,16 +558,16 @@ async fn thread_start_starts_a_thread() {
     .await;
     c.until(|m| matches!(m, ServerMsg::CaughtUp(_)).then_some(()))
         .await;
-    let parent_row = row(&app, parent).await;
+    let parent_row = app.row(parent).await;
 
-    let res = request(
-        &mut d,
-        1,
-        "k-start-1",
-        "thread.start",
-        start_params("Date library\nupgrade"),
-    )
-    .await;
+    let res = d
+        .request_json(
+            1,
+            "k-start-1",
+            "thread.start",
+            start_params("Date library\nupgrade"),
+        )
+        .await;
     let child = started_id(&res);
     assert_eq!(child.get_version_num(), 7, "a UUIDv7");
 
@@ -711,13 +578,13 @@ async fn thread_start_starts_a_thread() {
     assert_eq!(t["repo"], serde_json::to_value(parent_row.repo()).unwrap());
     assert_eq!(t["repo"]["base_branch"], "main");
     assert_eq!(t["model"], parent_row.chosen_model());
-    let child_row = row(&app, child).await;
+    let child_row = app.row(child).await;
     assert!(child_row.spawned);
-    assert!(!row(&app, parent).await.spawned);
+    assert!(!app.row(parent).await.spawned);
     assert_eq!(child_row.user_id, user);
     assert_eq!(child_row.effort, parent_row.effort);
     assert_eq!(child_row.spawn_count, 0);
-    assert_eq!(row(&app, parent).await.spawn_count, 1);
+    assert_eq!(app.row(parent).await.spawn_count, 1);
 
     let created = events_of(&app, child, "thread.created").await;
     assert_eq!(created[0].1["parent_thread_id"], json!(parent));
@@ -772,11 +639,7 @@ async fn thread_start_starts_a_thread() {
         }
     }
     // Woken as a trigger wakes a thread.
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while row(&app, child).await.state == "cold" && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_ne!(row(&app, child).await.state, "cold");
+    eventually("the child is woken", async || app.state(child).await != "cold").await;
     let woken: Vec<String> = sqlx::query_scalar(
         "SELECT data->>'reason' FROM events WHERE thread_id = $1 AND type = 'thread.state' ORDER BY seq",
     )
@@ -787,7 +650,9 @@ async fn thread_start_starts_a_thread() {
     assert_eq!(woken.first().map(String::as_str), Some("trigger"), "{woken:?}");
 
     // The same key again: the same thread, nothing made twice.
-    let again = request(&mut d, 2, "k-start-1", "thread.start", start_params("Other")).await;
+    let again = d
+        .request_json(2, "k-start-1", "thread.start", start_params("Other"))
+        .await;
     assert_eq!(started_id(&again), child);
     let children: i64 = sqlx::query_scalar("SELECT count(*) FROM threads WHERE parent_thread_id = $1")
         .bind(parent)
@@ -795,7 +660,7 @@ async fn thread_start_starts_a_thread() {
         .await
         .unwrap();
     assert_eq!(children, 1);
-    assert_eq!(row(&app, parent).await.spawn_count, 1);
+    assert_eq!(app.row(parent).await.spawn_count, 1);
     assert_eq!(events_of(&app, parent, "thread.spawned").await.len(), 1);
 }
 
@@ -808,10 +673,12 @@ async fn a_started_thread_runs_its_trigger() {
     let (_, token) = app.user().await;
     let parent = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
-    open_turn(&app, &mut d, parent, 1).await;
-    let res = request(&mut d, 1, "k-run", "thread.start", start_params("Child")).await;
+    app.open_turn(&mut d, parent, 1).await;
+    let res = d
+        .request_json(1, "k-run", "thread.start", start_params("Child"))
+        .await;
     let child = started_id(&res);
-    assert_eq!(row(&app, child).await.repo, None, "a parent with no repository");
+    assert_eq!(app.row(child).await.repo, None, "a parent with no repository");
 
     let mut cd = child_daemon(&app, child).await;
     let input = first_input(&mut cd).await;
@@ -829,7 +696,9 @@ async fn a_started_thread_runs_its_trigger() {
         .until(|m| matches!(m, ControlToDaemon::Input(i) if i.seq == msg).then_some(()))
         .await;
     assert!(cd.event(turn_started(3, turn, &[msg])).await.is_some());
-    let res = request(&mut cd, 1, "k-nested", "thread.start", start_params("Grandchild")).await;
+    let res = cd
+        .request_json(1, "k-nested", "thread.start", start_params("Grandchild"))
+        .await;
     assert_eq!(error_code(&res).as_deref(), Some("invalid_request"), "{res:?}");
     let grandchildren: i64 = sqlx::query_scalar("SELECT count(*) FROM threads WHERE parent_thread_id = $1")
         .bind(child)
@@ -854,10 +723,7 @@ async fn child_daemon(app: &TestApp, child: Uuid) -> DaemonConn {
     })
     .await
     .expect("the started thread's machine boots");
-    let mut cd = DaemonConn::connect(app, Some(&boot.boot_token))
-        .await
-        .expect("daemon accepted");
-    cd.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+    let (mut cd, _) = DaemonConn::booted(app, &boot).await;
     cd.send(&DaemonToControl::Status(status(None, 0))).await;
     cd
 }
@@ -882,8 +748,11 @@ async fn an_orphaned_started_thread_still_cannot_start_threads() {
     let (_, token) = app.user().await;
     let parent = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
-    open_turn(&app, &mut d, parent, 1).await;
-    let child = started_id(&request(&mut d, 1, "k-1", "thread.start", start_params("Child")).await);
+    app.open_turn(&mut d, parent, 1).await;
+    let child = started_id(
+        &d.request_json(1, "k-1", "thread.start", start_params("Child"))
+            .await,
+    );
     let mut cd = child_daemon(&app, child).await;
     let input = first_input(&mut cd).await;
     assert!(
@@ -905,7 +774,7 @@ async fn an_orphaned_started_thread_still_cannot_start_threads() {
             _ => None,
         })
         .await;
-    let orphan = row(&app, child).await;
+    let orphan = app.row(child).await;
     assert_eq!(patch.rev, orphan.rev, "the patch is the row as it is");
     assert_eq!(orphan.parent_thread_id, None);
     assert!(orphan.spawned, "kept when the link goes");
@@ -914,9 +783,11 @@ async fn an_orphaned_started_thread_still_cannot_start_threads() {
         "the parent is deleted"
     );
 
-    let res = request(&mut cd, 1, "k-orphan", "thread.start", start_params("Grandchild")).await;
+    let res = cd
+        .request_json(1, "k-orphan", "thread.start", start_params("Grandchild"))
+        .await;
     assert_eq!(error_code(&res).as_deref(), Some("invalid_request"), "{res:?}");
-    assert_eq!(row(&app, child).await.spawn_count, 0);
+    assert_eq!(app.row(child).await.spawn_count, 0);
     let (status, body) = app
         .post(
             &token,
@@ -937,8 +808,8 @@ async fn concurrent_thread_starts_respect_the_limit() {
     let (_, token) = app.user().await;
     let parent = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
-    open_turn(&app, &mut d, parent, 1).await;
-    started_id(&request(&mut d, 1, "k-1", "thread.start", start_params("A")).await);
+    app.open_turn(&mut d, parent, 1).await;
+    started_id(&d.request_json(1, "k-1", "thread.start", start_params("A")).await);
     for (id, key) in [(10, "k-a"), (11, "k-b")] {
         d.send_raw(
             &json!({ "t": "req", "id": id, "key": key, "method": "thread.start", "params": start_params(key) })
@@ -962,7 +833,7 @@ async fn concurrent_thread_starts_respect_the_limit() {
         .filter(|r| error_code(r).as_deref() == Some("quota_exceeded"))
         .count();
     assert_eq!((ok, over), (1, 1), "{answers:?}");
-    assert_eq!(row(&app, parent).await.spawn_count, 2);
+    assert_eq!(app.row(parent).await.spawn_count, 2);
     let children: i64 = sqlx::query_scalar("SELECT count(*) FROM threads WHERE parent_thread_id = $1")
         .bind(parent)
         .fetch_one(&app.db.pool)
@@ -982,7 +853,7 @@ async fn thread_start_while_the_turn_completes() {
     let (_, token) = app.user().await;
     let parent = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
-    let turn = open_turn(&app, &mut d, parent, 1).await;
+    let turn = app.open_turn(&mut d, parent, 1).await;
     d.send_raw(
         &json!({ "t": "req", "id": 7, "key": "k-race", "method": "thread.start", "params": start_params("R") })
             .to_string(),
@@ -1024,7 +895,7 @@ async fn thread_start_while_the_turn_completes() {
     } else {
         assert_eq!(error_code(&res).as_deref(), Some("invalid_request"), "{res:?}");
         assert!(spawned.is_empty());
-        assert_eq!(row(&app, parent).await.spawn_count, 0);
+        assert_eq!(app.row(parent).await.spawn_count, 0);
     }
 }
 
@@ -1035,16 +906,16 @@ async fn thread_start_is_refused_without_an_open_turn_or_past_the_limit() {
     let (_, token) = app.user().await;
     let parent = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
-    let res = request(&mut d, 1, "k-1", "thread.start", start_params("A")).await;
+    let res = d.request_json(1, "k-1", "thread.start", start_params("A")).await;
     assert_eq!(error_code(&res).as_deref(), Some("invalid_request"), "{res:?}");
     // The refusal is the key's answer for good.
-    open_turn(&app, &mut d, parent, 1).await;
-    let res = request(&mut d, 2, "k-1", "thread.start", start_params("A")).await;
+    app.open_turn(&mut d, parent, 1).await;
+    let res = d.request_json(2, "k-1", "thread.start", start_params("A")).await;
     assert_eq!(error_code(&res).as_deref(), Some("invalid_request"), "{res:?}");
 
-    started_id(&request(&mut d, 3, "k-2", "thread.start", start_params("B")).await);
-    started_id(&request(&mut d, 4, "k-3", "thread.start", start_params("C")).await);
-    let res = request(&mut d, 5, "k-4", "thread.start", start_params("D")).await;
+    started_id(&d.request_json(3, "k-2", "thread.start", start_params("B")).await);
+    started_id(&d.request_json(4, "k-3", "thread.start", start_params("C")).await);
+    let res = d.request_json(5, "k-4", "thread.start", start_params("D")).await;
     assert_eq!(error_code(&res).as_deref(), Some("quota_exceeded"), "{res:?}");
     assert!(
         res.error.as_ref().unwrap().message.contains("must write"),
@@ -1052,9 +923,9 @@ async fn thread_start_is_refused_without_an_open_turn_or_past_the_limit() {
     );
     // After the user writes, it may start threads again.
     app.message(&token, parent, "m-again", "carry on").await;
-    assert_eq!(row(&app, parent).await.spawn_count, 0);
-    started_id(&request(&mut d, 6, "k-5", "thread.start", start_params("E")).await);
-    assert_eq!(row(&app, parent).await.spawn_count, 1);
+    assert_eq!(app.row(parent).await.spawn_count, 0);
+    started_id(&d.request_json(6, "k-5", "thread.start", start_params("E")).await);
+    assert_eq!(app.row(parent).await.spawn_count, 1);
 }
 
 #[tokio::test]
@@ -1064,19 +935,19 @@ async fn thread_start_checks_its_params_and_the_repository() {
     let (_, token) = app.user().await;
     let parent = app.thread_with_repo(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
-    open_turn(&app, &mut d, parent, 1).await;
+    app.open_turn(&mut d, parent, 1).await;
 
     // Another base branch.
-    let res = request(
-        &mut d,
-        1,
-        "k-branch",
-        "thread.start",
-        json!({ "title": "On a branch", "prompt": PROMPT, "base_branch": "release/2.0" }),
-    )
-    .await;
+    let res = d
+        .request_json(
+            1,
+            "k-branch",
+            "thread.start",
+            json!({ "title": "On a branch", "prompt": PROMPT, "base_branch": "release/2.0" }),
+        )
+        .await;
     let child = started_id(&res);
-    let repo = row(&app, child).await.repo().unwrap();
+    let repo = app.row(child).await.repo().unwrap();
     assert_eq!((repo.owner.as_str(), repo.name.as_str()), ("acme", "web"));
     assert_eq!(repo.base_branch.as_deref(), Some("release/2.0"));
     assert_eq!(
@@ -1108,7 +979,7 @@ async fn thread_start_checks_its_params_and_the_repository() {
             json!({ "title": "t", "prompt": "\u{200b}\u{202e}\r" }),
         ),
     ] {
-        let res = request(&mut d, 2, key, "thread.start", params).await;
+        let res = d.request_json(2, key, "thread.start", params).await;
         assert_eq!(
             error_code(&res).as_deref(),
             Some("invalid_request"),
@@ -1116,28 +987,26 @@ async fn thread_start_checks_its_params_and_the_repository() {
         );
     }
     // Exactly 32 KiB is taken; a title is made from the prompt when empty.
-    let res = request(
-        &mut d,
-        3,
-        "k-max",
-        "thread.start",
-        json!({ "title": " ", "prompt": format!("First line\n{}", "y".repeat(32 * 1024 - 11)) }),
-    )
-    .await;
-    assert_eq!(row(&app, started_id(&res)).await.title, "First line");
+    let res = d
+        .request_json(
+            3,
+            "k-max",
+            "thread.start",
+            json!({ "title": " ", "prompt": format!("First line\n{}", "y".repeat(32 * 1024 - 11)) }),
+        )
+        .await;
+    assert_eq!(app.row(started_id(&res)).await.title, "First line");
 
     // What another thread's agent wrote reaches this one without hidden
     // characters; line feeds and tabs stay.
-    let res = request(
-        &mut d,
-        5,
+    let res = d.request_json(5,
         "k-clean",
         "thread.start",
         json!({ "title": "Bad\u{202e}name\u{200b}", "prompt": "Do\u{202e} this\u{200b}\r\n\tnow\u{1b}[0m" }),
     )
     .await;
     let clean = started_id(&res);
-    assert_eq!(row(&app, clean).await.title, "Badname");
+    assert_eq!(app.row(clean).await.title, "Badname");
     let text = events_of(&app, clean, "trigger.received").await[0].1["text"]
         .as_str()
         .unwrap()
@@ -1147,7 +1016,9 @@ async fn thread_start_checks_its_params_and_the_repository() {
     // The user can no longer use the repository.
     let none: &[&str] = &[];
     app.link_repos(&token, &[(DEFAULT_INSTALLATION, none)]).await;
-    let res = request(&mut d, 4, "k-unlinked", "thread.start", start_params("Gone")).await;
+    let res = d
+        .request_json(4, "k-unlinked", "thread.start", start_params("Gone"))
+        .await;
     assert_eq!(
         error_code(&res).as_deref(),
         Some("repo_not_accessible"),
@@ -1162,17 +1033,17 @@ async fn a_parent_without_a_repository_takes_no_base_branch() {
     let (_, token) = app.user().await;
     let parent = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
-    open_turn(&app, &mut d, parent, 1).await;
-    let res = request(
-        &mut d,
-        1,
-        "k-1",
-        "thread.start",
-        json!({ "title": "t", "prompt": PROMPT, "base_branch": "main" }),
-    )
-    .await;
+    app.open_turn(&mut d, parent, 1).await;
+    let res = d
+        .request_json(
+            1,
+            "k-1",
+            "thread.start",
+            json!({ "title": "t", "prompt": PROMPT, "base_branch": "main" }),
+        )
+        .await;
     assert_eq!(error_code(&res).as_deref(), Some("invalid_request"), "{res:?}");
-    let child = started_id(&request(&mut d, 2, "k-2", "thread.start", start_params("t")).await);
+    let child = started_id(&d.request_json(2, "k-2", "thread.start", start_params("t")).await);
     let (_, t) = app.get(&token, &format!("/v1/threads/{child}")).await;
     assert_eq!(t.get("repo"), None, "{t}");
 }
@@ -1192,9 +1063,9 @@ async fn a_started_thread_drops_an_effort_its_model_no_longer_takes() {
         .await
         .unwrap();
     let (mut d, _) = app.running_daemon(&token, parent).await;
-    open_turn(&app, &mut d, parent, 1).await;
-    let child = started_id(&request(&mut d, 1, "k-1", "thread.start", start_params("t")).await);
-    let child = row(&app, child).await;
+    app.open_turn(&mut d, parent, 1).await;
+    let child = started_id(&d.request_json(1, "k-1", "thread.start", start_params("t")).await);
+    let child = app.row(child).await;
     assert_eq!(child.model, app.core.config.default_model);
     assert_eq!(child.effort, None);
 }
@@ -1212,15 +1083,13 @@ async fn a_started_thread_waits_for_a_slot() {
     assert_eq!(status, 200, "{body}");
     let parent = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
-    open_turn(&app, &mut d, parent, 1).await;
-    let child = started_id(&request(&mut d, 1, "k-1", "thread.start", start_params("t")).await);
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while row(&app, child).await.waiting_for_slot_at.is_none() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let child_row = row(&app, child).await;
-    assert!(child_row.waiting_for_slot_at.is_some());
-    assert_eq!(child_row.state, "cold");
+    app.open_turn(&mut d, parent, 1).await;
+    let child = started_id(&d.request_json(1, "k-1", "thread.start", start_params("t")).await);
+    eventually("the child waits for a slot", async || {
+        app.row(child).await.waiting_for_slot_at.is_some()
+    })
+    .await;
+    assert_eq!(app.state(child).await, "cold");
 }
 
 // ---- parent_thread_id over REST -------------------------------------------------
@@ -1249,7 +1118,7 @@ async fn create_thread_takes_a_parent() {
     // parent, no counter.
     assert_eq!(events_of(&app, child, "message.user").await.len(), 1);
     assert!(events_of(&app, parent, "thread.spawned").await.is_empty());
-    assert_eq!(row(&app, parent).await.spawn_count, 0);
+    assert_eq!(app.row(parent).await.spawn_count, 0);
     // A thread without one says nothing of it.
     let (_, p) = app.get(&token, &format!("/v1/threads/{parent}")).await;
     assert_eq!(p.get("parent_thread_id"), None, "{p}");
@@ -1286,7 +1155,7 @@ async fn create_thread_takes_a_parent() {
     assert_eq!(body["error"]["code"], "invalid_request");
     // A parent that went, or changed hands, after the check: the row's
     // trigger leaves no link, and nothing is created.
-    let user = row(&app, parent).await.user_id;
+    let user = app.row(parent).await.user_id;
     for gone in [app.thread(&other).await, Uuid::new_v4()] {
         let id = Uuid::new_v4();
         let outcome = app
@@ -1357,19 +1226,15 @@ async fn a_deleted_parent_leaves_its_children() {
         .execute(&app.db.pool)
         .await
         .unwrap();
-    let before = row(&app, child).await;
+    let before = app.row(child).await;
     let rev = before.rev;
     let (status, _) = app.delete(&token, &format!("/v1/threads/{parent}")).await;
     assert_eq!(status, 202);
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while app.core.store.thread(parent).await.unwrap().is_some() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        app.core.store.thread(parent).await.unwrap().is_none(),
-        "the parent is deleted"
-    );
-    let orphan = row(&app, child).await;
+    eventually("the parent is deleted", async || {
+        app.core.store.thread(parent).await.unwrap().is_none()
+    })
+    .await;
+    let orphan = app.row(child).await;
     assert_eq!(orphan.parent_thread_id, None);
     assert_eq!(orphan.rev, rev + 1);
     assert_eq!(orphan.next_model.as_deref(), Some("claude-next"));
