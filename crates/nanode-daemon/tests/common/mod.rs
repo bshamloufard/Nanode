@@ -18,10 +18,12 @@ mod setup;
 mod wait;
 
 #[allow(unused_imports)]
+pub(crate) use self::harness::pi_or_skip;
+#[allow(unused_imports)]
 pub use self::{
     control_plane::{Cp, NextWelcome},
     events::{rebuild, unique},
-    harness::{ROOT_AGENT, pi, repo_root},
+    harness::{AS_NOBODY, ROOT_AGENT, agent_user, nobody, pi, repo_root},
     model::{MODEL, ModelRequest, OTHER_MODEL, Reply, default_reply, last_user_text},
     processes::{
         Process, agent_groups, command_line, environ, is_agent, is_task, kill_sessions, pi_pids, process,

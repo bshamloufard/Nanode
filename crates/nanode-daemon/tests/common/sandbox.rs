@@ -68,6 +68,12 @@ impl Sandbox {
         std::fs::rename(&tmp, &self.boot).expect("rename");
     }
 
+    /// Makes the workspace, open to every user, before the daemon does.
+    pub fn make_open_workspace(&self) {
+        std::fs::create_dir_all(&self.workspace).expect("workspace");
+        std::fs::set_permissions(&self.workspace, std::fs::Permissions::from_mode(0o777)).expect("mode");
+    }
+
     pub fn socket(&self) -> PathBuf {
         self.home.join("run/daemon.sock")
     }

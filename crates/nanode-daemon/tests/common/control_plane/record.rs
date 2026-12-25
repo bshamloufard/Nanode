@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use nanode_proto::daemon::{DaemonDelta, DaemonEvent, DaemonRequest, Hello, Response as Res, Status};
+use nanode_proto::daemon::{
+    DaemonDelta, DaemonEvent, DaemonRequest, HarnessStatus, Hello, Response as Res, Status,
+};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -136,6 +138,22 @@ impl Cp {
     pub async fn wait_status(&self, pred: impl Fn(&Status) -> bool) -> Status {
         self.wait("a status", |cp| cp.statuses().into_iter().rev().find(|s| pred(s)))
             .await
+    }
+
+    /// Waits until a status says the harness runs.
+    pub async fn wait_running(&self) {
+        self.wait_status(|s| s.harness == HarnessStatus::Running).await;
+    }
+
+    /// [`Cp::wait_running`], for the daemon on this connection.
+    pub async fn wait_running_on(&self, connection: usize) {
+        self.wait(&format!("the harness to run on connection {connection}"), |cp| {
+            cp.statuses_on(connection)
+                .iter()
+                .any(|s| s.harness == HarnessStatus::Running)
+                .then_some(())
+        })
+        .await;
     }
 
     pub async fn wait_request(&self, method: &str, nth: usize) -> DaemonRequest {

@@ -9,22 +9,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{Cp, NextWelcome, ROOT_AGENT, Sandbox, Setup, local_call};
+use common::{Cp, NextWelcome, ROOT_AGENT, Sandbox, Setup, local_call, pi_or_skip};
 use nanode_proto::MessageMode;
 use nanode_proto::capsule::OmittedReason;
 use nanode_proto::daemon::{
     CapsuleWriteReason, CapsuleWriteResult, ControlCall, HarnessStatus, Shutdown, StartKind,
 };
 use serde_json::{Value, json};
-
-macro_rules! pi_or_skip {
-    ($name:expr) => {
-        match common::pi($name) {
-            Some(pi) => pi,
-            None => return,
-        }
-    };
-}
 
 /// `git <args>` in `dir`, as the test process, ignoring its own config.
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -264,12 +255,7 @@ async fn a_capsule_restores_at_another_path_and_pi_resumes_the_conversation() {
 
     // Pi resumes the conversation: the next model call carries the first.
     let conn = s.cp.connections();
-    s.cp.wait("the harness running", |cp| {
-        cp.statuses_on(conn)
-            .into_iter()
-            .find(|st| st.harness == HarnessStatus::Running)
-    })
-    .await;
+    s.cp.wait_running_on(conn).await;
     s.cp.input(2, MessageMode::Queue, "What is the word?");
     completed_turn(&s.cp, 2).await;
     let calls = s.cp.model_requests();
@@ -557,15 +543,10 @@ async fn a_corrupt_blob_fails_the_restore_and_holds_the_harness() {
 async fn as_root_the_capsule_is_written_and_restored_as_the_agent_user() {
     let name = "as_root_the_capsule_is_written_and_restored_as_the_agent_user";
     let pi = pi_or_skip!(name);
-    if !nix::unistd::Uid::effective().is_root() {
-        eprintln!("SKIPPED {name}: the test process is not root");
-        return;
-    }
-    let Ok(Some(nobody)) = nix::unistd::User::from_name("nobody") else {
-        eprintln!("SKIPPED {name}: there is no user nobody");
+    let Some(nobody) = common::nobody(name) else {
         return;
     };
-    let agent = [("NANODE_AGENT_USER", "nobody")];
+    let agent = [common::AS_NOBODY];
     let s = Setup::start(pi.clone(), true, &agent).await;
     let repo = s.sb.workspace.join("r");
     s.cp.input(
@@ -604,12 +585,7 @@ async fn as_root_the_capsule_is_written_and_restored_as_the_agent_user() {
         uid
     );
     let conn = s.cp.connections();
-    s.cp.wait("the harness running", |cp| {
-        cp.statuses_on(conn)
-            .into_iter()
-            .find(|st| st.harness == HarnessStatus::Running)
-    })
-    .await;
+    s.cp.wait_running_on(conn).await;
 }
 
 /// The paths of these files are over 20 MiB together: more than one line of
@@ -619,16 +595,10 @@ async fn a_repository_with_very_many_untracked_files_is_captured() {
     const FILES: usize = 6_000;
     let name = "a_repository_with_very_many_untracked_files_is_captured";
     let pi = pi_or_skip!(name);
-    if !nix::unistd::Uid::effective().is_root() {
-        eprintln!("SKIPPED {name}: the test process is not root");
+    if common::nobody(name).is_none() {
         return;
     }
-    if !matches!(nix::unistd::User::from_name("nobody"), Ok(Some(_))) {
-        eprintln!("SKIPPED {name}: there is no user nobody");
-        return;
-    }
-    let s = Setup::start(pi, true, &[("NANODE_AGENT_USER", "nobody")]).await;
-    s.cp.wait_status(|s| s.harness == HarnessStatus::Running).await;
+    let s = Setup::start(pi, true, &[common::AS_NOBODY]).await;
     // Fourteen directories of 250 characters: a path of about 3,500.
     let deep = (0..14).fold(s.sb.workspace.join("r/many"), |dir, _| dir.join("d".repeat(250)));
     std::fs::create_dir_all(&deep).expect("directories");

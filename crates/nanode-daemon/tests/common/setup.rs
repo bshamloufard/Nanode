@@ -23,16 +23,21 @@ pub struct Setup {
 impl Setup {
     /// Starts it all and waits until `status` says the harness runs.
     pub async fn start(pi_bin: PathBuf, repo: bool, extra_env: &[(&str, &str)]) -> Self {
-        let mut sb = Sandbox::new(pi_bin);
+        let sb = Sandbox::new(pi_bin);
         let cp = Cp::start(&sb.git_root).await;
         if repo {
             make_repo(&sb.git_root, "o", "r");
             cp.set_repo("o", "r", "main");
         }
+        Self::launch(sb, cp, extra_env).await
+    }
+
+    /// Starts the first daemon of a sandbox and a control plane made ready
+    /// before it, and waits until `status` says the harness runs.
+    pub async fn launch(mut sb: Sandbox, cp: Cp, extra_env: &[(&str, &str)]) -> Self {
         sb.write_boot(&cp, "tok-boot-1");
         let daemon = sb.spawn(extra_env);
-        cp.wait_status(|s| s.harness == nanode_proto::daemon::HarnessStatus::Running)
-            .await;
+        cp.wait_running().await;
         Setup { cp, sb, daemon }
     }
 

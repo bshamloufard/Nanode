@@ -6,21 +6,12 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Cp, NextWelcome, ROOT_AGENT, Reply, Setup, environ, rebuild, unique, wait_pi};
+use common::{Cp, NextWelcome, ROOT_AGENT, Reply, Setup, environ, pi_or_skip, rebuild, unique, wait_pi};
 use nanode_proto::daemon::{DaemonCall, HarnessStatus};
 use nanode_proto::{ApprovalDecision, MessageMode};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
-
-macro_rules! pi_or_skip {
-    ($name:expr) => {
-        match common::pi($name) {
-            Some(pi) => pi,
-            None => return,
-        }
-    };
-}
 
 fn item(e: &nanode_proto::daemon::DaemonEvent) -> &Value {
     &e.data["item"]
@@ -986,7 +977,7 @@ async fn the_input_mark_survives_sigkill_of_the_daemon() {
     assert_eq!(hello.last_input_seq, 2);
     assert_eq!(hello.start, nanode_proto::daemon::StartKind::Restarted);
     // A redelivered input below the mark is ignored.
-    s.cp.wait_status(|st| st.harness == HarnessStatus::Running).await;
+    s.cp.wait_running().await;
     let before = s.cp.events().len();
     s.cp.input(2, MessageMode::Queue, "BASH:sleep 30");
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1037,12 +1028,7 @@ fn fates(cp: &Cp) -> std::collections::BTreeMap<i64, Vec<&'static str>> {
 async fn restart(s: &mut Setup, env: &[(&str, &str)]) {
     let conn = s.cp.connections() + 1;
     s.daemon = s.sb.spawn(env);
-    s.cp.wait("Pi running under the restarted daemon", |cp| {
-        cp.statuses_on(conn)
-            .into_iter()
-            .find(|st| st.harness == HarnessStatus::Running)
-    })
-    .await;
+    s.cp.wait_running_on(conn).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1285,16 +1271,12 @@ async fn a_harness_a_killed_daemon_left_running_is_ended_by_the_next() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pi_and_its_tools_run_as_the_agent_user() {
-    let pi = pi_or_skip!("pi_and_its_tools_run_as_the_agent_user");
-    if !nix::unistd::Uid::effective().is_root() {
-        eprintln!("SKIPPED pi_and_its_tools_run_as_the_agent_user: the test process is not root");
-        return;
-    }
-    let Ok(Some(nobody)) = nix::unistd::User::from_name("nobody") else {
-        eprintln!("SKIPPED pi_and_its_tools_run_as_the_agent_user: there is no user nobody");
+    let name = "pi_and_its_tools_run_as_the_agent_user";
+    let pi = pi_or_skip!(name);
+    let Some(nobody) = common::nobody(name) else {
         return;
     };
-    let s = Setup::start(pi, true, &[("NANODE_AGENT_USER", "nobody")]).await;
+    let s = Setup::start(pi, true, &[common::AS_NOBODY]).await;
     let pi_pid = wait_pi(s.daemon.pid, &[]).await;
     let status = std::fs::read_to_string(format!("/proc/{pi_pid}/status")).expect("status");
     let uid_line = status.lines().find(|l| l.starts_with("Uid:")).expect("Uid");
@@ -1348,17 +1330,11 @@ async fn pi_and_its_tools_run_as_the_agent_user() {
 async fn links_the_agent_plants_where_the_daemon_writes_reach_nothing_of_roots() {
     let name = "links_the_agent_plants_where_the_daemon_writes_reach_nothing_of_roots";
     let pi = pi_or_skip!(name);
-    if !nix::unistd::Uid::effective().is_root() {
-        eprintln!("SKIPPED {name}: the test process is not root");
-        return;
-    }
-    let Ok(Some(nobody)) = nix::unistd::User::from_name("nobody") else {
-        eprintln!("SKIPPED {name}: there is no user nobody");
+    let Some(nobody) = common::nobody(name) else {
         return;
     };
-    let agent = [("NANODE_AGENT_USER", "nobody")];
+    let agent = [common::AS_NOBODY];
     let mut s = Setup::start(pi, false, &agent).await;
-    s.cp.wait_status(|st| st.harness == HarnessStatus::Running).await;
     s.daemon.kill().await;
 
     // What the agent user could do between two starts of the daemon: put
@@ -1394,12 +1370,7 @@ async fn links_the_agent_plants_where_the_daemon_writes_reach_nothing_of_roots()
     let before = s.cp.connections();
     s.daemon = s.sb.spawn(&agent);
     // Pi runs again only once the set-up is done.
-    s.cp.wait("Pi running under the restarted daemon", |cp| {
-        cp.statuses_on(before + 1)
-            .into_iter()
-            .find(|st| st.harness == HarnessStatus::Running)
-    })
-    .await;
+    s.cp.wait_running_on(before + 1).await;
 
     for victim in targets.iter().chain(std::iter::once(&root_dir)) {
         let meta = std::fs::metadata(victim).expect("victim");
@@ -1446,6 +1417,21 @@ async fn a_failed_model_call_fails_the_turn_with_the_code_of_its_status() {
     assert_eq!(done.data["error"]["code"], "budget_exceeded");
 }
 
+/// Starts a daemon that refuses to run the agent; what its notice says.
+async fn refused_start(pi: std::path::PathBuf, env: &[(&str, &str)]) -> (Setup, String) {
+    let mut sb = common::Sandbox::new(pi);
+    let cp = Cp::start(&sb.git_root).await;
+    sb.write_boot(&cp, "tok-boot-1");
+    let daemon = sb.spawn(env);
+    let notice = cp
+        .wait_event("notice", |e| e.data["code"] == "harness_unavailable")
+        .await;
+    cp.wait_status(|st| st.harness == HarnessStatus::Unavailable)
+        .await;
+    let message = notice.data["message"].as_str().expect("message").to_owned();
+    (Setup { cp, sb, daemon }, message)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_root_daemon_with_no_agent_user_does_not_run_pi_as_root() {
     let pi = pi_or_skip!("a_root_daemon_with_no_agent_user_does_not_run_pi_as_root");
@@ -1455,21 +1441,12 @@ async fn a_root_daemon_with_no_agent_user_does_not_run_pi_as_root() {
         );
         return;
     }
-    let mut sb = common::Sandbox::new(pi);
-    let cp = Cp::start(&sb.git_root).await;
-    sb.write_boot(&cp, "tok-boot-1");
-    let daemon = sb.spawn(&[]);
-    let notice = cp
-        .wait_event("notice", |e| e.data["code"] == "harness_unavailable")
-        .await;
-    let message = notice.data["message"].as_str().expect("message");
+    let (s, message) = refused_start(pi, &[]).await;
     assert!(message.contains("NANODE_ALLOW_ROOT_AGENT"), "{message}");
-    cp.wait_status(|st| st.harness == HarnessStatus::Unavailable)
-        .await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(common::pi_pids(daemon.pid).is_empty(), "Pi was started");
+    assert!(common::pi_pids(s.daemon.pid).is_empty(), "Pi was started");
     assert!(
-        !sb.home.join("pi-agent").exists(),
+        !s.sb.home.join("pi-agent").exists(),
         "nothing is set up for an agent that will not run"
     );
 }
@@ -1481,25 +1458,16 @@ async fn a_root_daemon_with_no_agent_user_does_not_run_pi_as_root() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_firewall_setting_keeps_the_agent_from_running() {
     let pi = pi_or_skip!("an_unknown_firewall_setting_keeps_the_agent_from_running");
-    let mut sb = common::Sandbox::new(pi);
-    let cp = Cp::start(&sb.git_root).await;
-    sb.write_boot(&cp, "tok-boot-1");
-    let daemon = sb.spawn(&[ROOT_AGENT, ("NANODE_FIREWALL", "metadta")]);
-    let notice = cp
-        .wait_event("notice", |e| e.data["code"] == "harness_unavailable")
-        .await;
-    let message = notice.data["message"].as_str().expect("message");
+    let (s, message) = refused_start(pi, &[ROOT_AGENT, ("NANODE_FIREWALL", "metadta")]).await;
     assert!(
         message.contains("firewall") && message.contains("NANODE_FIREWALL"),
         "{message}"
     );
-    cp.wait_status(|st| st.harness == HarnessStatus::Unavailable)
-        .await;
-    cp.input(1, MessageMode::Queue, "say hello");
+    s.cp.input(1, MessageMode::Queue, "say hello");
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(common::pi_pids(daemon.pid).is_empty(), "Pi was started");
+    assert!(common::pi_pids(s.daemon.pid).is_empty(), "Pi was started");
     assert!(
-        !sb.home.join("pi-agent").exists(),
+        !s.sb.home.join("pi-agent").exists(),
         "nothing is set up for an agent that will not run"
     );
 }
@@ -1512,23 +1480,15 @@ async fn an_unknown_firewall_setting_keeps_the_agent_from_running() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreadable_closed_ports_setting_keeps_the_agent_from_running() {
     let pi = pi_or_skip!("an_unreadable_closed_ports_setting_keeps_the_agent_from_running");
-    let mut sb = common::Sandbox::new(pi);
-    let cp = Cp::start(&sb.git_root).await;
-    sb.write_boot(&cp, "tok-boot-1");
-    let daemon = sb.spawn(&[ROOT_AGENT, ("NANODE_FIREWALL_CLOSED_PORTS", "2280,22222,")]);
-    let notice = cp
-        .wait_event("notice", |e| e.data["code"] == "harness_unavailable")
-        .await;
-    let message = notice.data["message"].as_str().expect("message");
+    let (s, message) =
+        refused_start(pi, &[ROOT_AGENT, ("NANODE_FIREWALL_CLOSED_PORTS", "2280,22222,")]).await;
     assert!(
         message.contains("firewall") && message.contains("NANODE_FIREWALL_CLOSED_PORTS"),
         "{message}"
     );
-    cp.wait_status(|st| st.harness == HarnessStatus::Unavailable)
-        .await;
-    cp.input(1, MessageMode::Queue, "say hello");
+    s.cp.input(1, MessageMode::Queue, "say hello");
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(common::pi_pids(daemon.pid).is_empty(), "Pi was started");
+    assert!(common::pi_pids(s.daemon.pid).is_empty(), "Pi was started");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1540,7 +1500,7 @@ async fn no_descriptor_the_daemon_inherited_reaches_pi() {
     std::fs::write(&canary, "x").expect("canary");
     sb.write_boot(&cp, "tok-boot-1");
     let daemon = sb.spawn_with(Some(&canary), &[ROOT_AGENT]);
-    cp.wait_status(|st| st.harness == HarnessStatus::Running).await;
+    cp.wait_running().await;
     let pi_pid = wait_pi(daemon.pid, &[]).await;
     for (who, pid) in [("daemon", daemon.pid), ("Pi", pi_pid)] {
         let open: Vec<std::path::PathBuf> = std::fs::read_dir(format!("/proc/{pid}/fd"))

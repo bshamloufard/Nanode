@@ -106,7 +106,7 @@ async fn start() -> (Cp, Sandbox, Daemon) {
     let cp = Cp::start(&sb.git_root).await;
     sb.write_boot(&cp, "tok-boot-1");
     let env: Vec<(&str, &str)> = if agent_uid().is_some() {
-        vec![("NANODE_AGENT_USER", "nobody")]
+        vec![common::AS_NOBODY]
     } else {
         vec![common::ROOT_AGENT]
     };
@@ -785,7 +785,7 @@ async fn a_pause_is_answered_only_once_the_desktop_is_gone() {
     };
     let browser = browser.display().to_string();
     let mut env: Vec<(&str, &str)> = if agent_uid().is_some() {
-        vec![("NANODE_AGENT_USER", "nobody")]
+        vec![common::AS_NOBODY]
     } else {
         vec![common::ROOT_AGENT]
     };

@@ -9,7 +9,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{ROOT_AGENT, Reply, Setup, local_call, running, unique};
+use common::{ROOT_AGENT, Reply, Setup, local_call, pi_or_skip, running, unique};
 use nanode_proto::ErrorInfo;
 use nanode_proto::MessageMode;
 use nanode_proto::daemon::{DaemonCall, DaemonEvent};
@@ -17,15 +17,6 @@ use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::time::Instant;
-
-macro_rules! pi_or_skip {
-    ($name:expr) => {
-        match common::pi($name) {
-            Some(pi) => pi,
-            None => return,
-        }
-    };
-}
 
 const FRESH: &str = "[Nanode: you are a subagent]";
 const FORK: &str = "[Nanode: you are a fork]";
@@ -789,17 +780,6 @@ async fn start_thread_can_be_aborted_and_a_late_answer_is_not_asked_again() {
     assert_eq!(asked, 2, "one request for each call");
 }
 
-/// The agent user's settings when the tests run as root: `nobody`.
-fn as_nobody() -> Option<Vec<(&'static str, &'static str)>> {
-    if !nix::unistd::Uid::effective().is_root() {
-        return None;
-    }
-    match nix::unistd::User::from_name("nobody") {
-        Ok(Some(_)) => Some(vec![("NANODE_AGENT_USER", "nobody")]),
-        _ => None,
-    }
-}
-
 /// Asks each method on the daemon's socket, as any process of the agent
 /// user could, and prints `method=ok`, `method=<code>` (`:not-main` when it
 /// was refused for not being the main agent's harness).
@@ -847,24 +827,19 @@ async fn only_the_main_agents_harness_may_use_its_socket_methods() {
     use std::os::unix::fs::PermissionsExt;
     let test = "only_the_main_agents_harness_may_use_its_socket_methods";
     let pi = pi_or_skip!(test);
-    let Some(env) = as_nobody() else {
-        eprintln!("SKIPPED {test}: needs root and a user nobody (the check needs an agent user of its own)");
+    // The check needs an agent user of its own.
+    if common::nobody(test).is_none() {
         return;
-    };
-    let mut sb = common::Sandbox::new(pi);
+    }
+    let sb = common::Sandbox::new(pi);
     let cp = common::Cp::start(&sb.git_root).await;
-    sb.write_boot(&cp, "tok-boot-1");
-    std::fs::create_dir_all(&sb.workspace).expect("workspace");
-    std::fs::set_permissions(&sb.workspace, std::fs::Permissions::from_mode(0o777)).expect("mode");
+    sb.make_open_workspace();
     let probe_dir = tempfile::tempdir().expect("tmp");
     std::fs::set_permissions(probe_dir.path(), std::fs::Permissions::from_mode(0o755)).expect("mode");
     let probe = probe_dir.path().join("probe.js");
     std::fs::write(&probe, PROBE).expect("probe");
     std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o644)).expect("mode");
-    let daemon = sb.spawn(&env);
-    cp.wait_status(|s| s.harness == nanode_proto::daemon::HarnessStatus::Running)
-        .await;
-    let s = Setup { cp, sb, daemon };
+    let s = Setup::launch(sb, cp, &[common::AS_NOBODY]).await;
     let helper = format!(
         "printf 'protocol=http\\nhost={}\\n\\n' | {} git-credential --socket {} get | grep -c '^password='",
         s.cp.addr,
@@ -946,13 +921,8 @@ async fn only_the_main_agents_harness_may_use_its_socket_methods() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_daemon_ends_what_an_earlier_ones_subagents_left() {
     let pi = pi_or_skip!("a_new_daemon_ends_what_an_earlier_ones_subagents_left");
-    let mut sb = common::Sandbox::new(pi);
-    let cp = common::Cp::start(&sb.git_root).await;
-    sb.write_boot(&cp, "tok-boot-1");
-    let mut daemon = sb.spawn(&[ROOT_AGENT]);
-    cp.wait_status(|s| s.harness == nanode_proto::daemon::HarnessStatus::Running)
-        .await;
-    cp.set_script(|body| {
+    let mut s = Setup::start(pi, false, &[ROOT_AGENT]).await;
+    s.cp.set_script(|body| {
         if is_fresh(body) {
             return tool("bash", json!({"command": "setsid sleep 4172071 & sleep 4172072"}));
         }
@@ -961,18 +931,18 @@ async fn a_new_daemon_ends_what_an_earlier_ones_subagents_left() {
             _ => say("Main done."),
         }
     });
-    cp.input(1, MessageMode::Queue, "go");
-    cp.wait("the child's sleeps", |_| {
+    s.cp.input(1, MessageMode::Queue, "go");
+    s.cp.wait("the child's sleeps", |_| {
         (!running("sleep 4172071").is_empty() && !running("sleep 4172072").is_empty()).then_some(())
     })
     .await;
     // Another process asks for a subagent with the running call's id: the
     // call made its one request already.
-    let call = cp
-        .wait_event("item.started", |e| e.data["item"]["tool"] == "run_subagent")
-        .await;
+    let call =
+        s.cp.wait_event("item.started", |e| e.data["item"]["tool"] == "run_subagent")
+            .await;
     let answer = local_call(
-        &sb.socket(),
+        &s.sb.socket(),
         "agent.run",
         json!({"item_id": call.data["item"]["id"], "title": "x", "prompt": "y"}),
     )
@@ -985,20 +955,20 @@ async fn a_new_daemon_ends_what_an_earlier_ones_subagents_left() {
         "{answer}"
     );
 
-    let agents_dir = sb.home.join("pi-agents");
+    let agents_dir = s.sb.home.join("pi-agents");
     std::fs::write(agents_dir.join("stray.jsonl"), "{}\n").expect("stray");
     // Killed outright: what its subagent started outlives it.
-    kill(Pid::from_raw(daemon.pid), Signal::SIGKILL).expect("kill");
-    let _ = daemon.child.wait().await;
+    kill(Pid::from_raw(s.daemon.pid), Signal::SIGKILL).expect("kill");
+    let _ = s.daemon.child.wait().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!running("sleep 4172071").is_empty(), "left running");
-    let before = cp.connections();
-    daemon = sb.spawn(&[ROOT_AGENT]);
-    cp.wait("the second daemon", |cp| {
+    let before = s.cp.connections();
+    s.daemon = s.sb.spawn(&[ROOT_AGENT]);
+    s.cp.wait("the second daemon", |cp| {
         (cp.connections() > before).then_some(())
     })
     .await;
-    let agent_dir = format!("PI_CODING_AGENT_DIR={}", sb.home.join("pi-agent").display());
+    let agent_dir = format!("PI_CODING_AGENT_DIR={}", s.sb.home.join("pi-agent").display());
     let children = || {
         common::processes()
             .into_iter()
@@ -1008,7 +978,7 @@ async fn a_new_daemon_ends_what_an_earlier_ones_subagents_left() {
             })
             .count()
     };
-    cp.wait("the leftovers to be ended", |_| {
+    s.cp.wait("the leftovers to be ended", |_| {
         (running("sleep 417207").is_empty() && children() == 0).then_some(())
     })
     .await;
@@ -1018,5 +988,4 @@ async fn a_new_daemon_ends_what_an_earlier_ones_subagents_left() {
         .map(|e| e.file_name())
         .collect();
     assert!(left.is_empty(), "{left:?}");
-    drop(daemon);
 }

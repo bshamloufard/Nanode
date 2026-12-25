@@ -9,24 +9,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use common::Setup;
+use common::{AS_NOBODY, Setup};
 use nanode_proto::Empty;
 use nanode_proto::daemon::{ControlCall, FsRead};
 use serde_json::{Value, json};
 
-const AGENT: (&str, &str) = ("NANODE_AGENT_USER", "nobody");
-
 /// The Pi binary, when the test can run as root with `nobody`.
-fn ready(name: &str) -> Option<std::path::PathBuf> {
-    let pi = common::pi(name)?;
-    if !nix::unistd::Uid::effective().is_root() {
-        eprintln!("SKIPPED {name}: the test process is not root");
-        return None;
-    }
-    if !matches!(nix::unistd::User::from_name("nobody"), Ok(Some(_))) {
-        eprintln!("SKIPPED {name}: there is no user nobody");
-        return None;
-    }
+fn ready(test: &str) -> Option<std::path::PathBuf> {
+    let pi = common::pi(test)?;
+    common::nobody(test)?;
     Some(pi)
 }
 
@@ -94,7 +85,7 @@ fn git_ok(dir: &Path, args: &[&str]) {
 async fn files_are_read_as_the_agent_inside_the_workspace_only() {
     let name = "files_are_read_as_the_agent_inside_the_workspace_only";
     let Some(pi) = ready(name) else { return };
-    let s = Setup::start(pi, true, &[AGENT]).await;
+    let s = Setup::start(pi, true, &[AS_NOBODY]).await;
     let ws = &s.sb.workspace;
     let outside = s.sb.tmp.path().join("outside");
     std::fs::create_dir_all(&outside).expect("dir");
@@ -229,7 +220,7 @@ async fn files_are_read_as_the_agent_inside_the_workspace_only() {
 async fn the_diff_holds_edits_and_new_files_of_each_repository_and_runs_no_program() {
     let name = "the_diff_holds_edits_and_new_files_of_each_repository_and_runs_no_program";
     let Some(pi) = ready(name) else { return };
-    let s = Setup::start(pi, true, &[AGENT]).await;
+    let s = Setup::start(pi, true, &[AS_NOBODY]).await;
     let ws = &s.sb.workspace;
     let repo = ws.join("r");
     let base = String::from_utf8_lossy(&git(&repo, &["rev-parse", "HEAD"]).stdout)

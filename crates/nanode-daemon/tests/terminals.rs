@@ -19,34 +19,9 @@ use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-/// Pi and the agent user's settings, or a skip.
-macro_rules! pi_or_skip {
-    ($name:expr) => {
-        match (common::pi($name), agent_user()) {
-            (Some(pi), Some(env)) => (pi, env),
-            (Some(_), None) => {
-                eprintln!(
-                    "SKIPPED {}: the tests run as root and there is no user nobody",
-                    $name
-                );
-                return;
-            }
-            (None, _) => return,
-        }
-    };
-}
-
-/// The agent user's settings: `nobody` when the tests run as root, nothing
-/// otherwise (the shell then runs as the test's own user). `None` when the
-/// tests run as root and there is no `nobody`.
-fn agent_user() -> Option<Vec<(&'static str, &'static str)>> {
-    if !nix::unistd::Uid::effective().is_root() {
-        return Some(Vec::new());
-    }
-    match nix::unistd::User::from_name("nobody") {
-        Ok(Some(_)) => Some(vec![("NANODE_AGENT_USER", "nobody")]),
-        _ => None,
-    }
+/// Pi and the agent user's settings, or `None` when the test is skipped.
+fn pi_and_user(test: &str) -> Option<(PathBuf, Vec<(&'static str, &'static str)>)> {
+    Some((common::pi(test)?, common::agent_user(test)?))
 }
 
 /// A daemon with no Pi, its terminals and their shells as the agent user.
@@ -62,18 +37,14 @@ struct Machine {
 
 impl Machine {
     async fn start(test: &str, extra: &[(&'static str, &'static str)]) -> Option<Self> {
-        let Some(mut env) = agent_user() else {
-            eprintln!("SKIPPED {test}: the tests run as root and there is no user nobody");
-            return None;
-        };
+        let mut env = common::agent_user(test)?;
         env.extend_from_slice(extra);
         let mut sb = Sandbox::new(PathBuf::from("/nonexistent/pi"));
         let cp = Cp::start(&sb.git_root).await;
         sb.write_boot(&cp, "tok-boot-1");
         // With no harness there is no set-up: the workspace is made here, as
         // set-up would make it.
-        std::fs::create_dir_all(&sb.workspace).expect("workspace");
-        std::fs::set_permissions(&sb.workspace, std::fs::Permissions::from_mode(0o777)).expect("mode");
+        sb.make_open_workspace();
         let daemon = sb.spawn(&env);
         cp.wait_status(|s| s.harness == HarnessStatus::Unavailable).await;
         let shared = sb.tmp.path().join("shared");
@@ -580,7 +551,10 @@ async fn agent_runs(cp: &Cp, seq: i64, text: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it() {
-    let (pi, env) = pi_or_skip!("the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it");
+    let Some((pi, env)) = pi_and_user("the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it")
+    else {
+        return;
+    };
     let s = Setup::start(pi, false, &env).await;
     let attach = s.cp.term_open(Some("agent"), 120, 40).await.expect("agent");
     assert!(attach.created);
@@ -653,7 +627,9 @@ async fn the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shell_is_kept_between_commands_and_shared_with_the_user() {
-    let (pi, env) = pi_or_skip!("the_shell_is_kept_between_commands_and_shared_with_the_user");
+    let Some((pi, env)) = pi_and_user("the_shell_is_kept_between_commands_and_shared_with_the_user") else {
+        return;
+    };
     let s = Setup::start(pi, false, &env).await;
     let dir = s.sb.tmp.path().join("elsewhere");
     std::fs::create_dir(&dir).expect("dir");
@@ -683,7 +659,9 @@ async fn the_shell_is_kept_between_commands_and_shared_with_the_user() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
-    let (pi, env) = pi_or_skip!("abort_and_the_timeout_stop_a_command_and_the_shell_carries_on");
+    let Some((pi, env)) = pi_and_user("abort_and_the_timeout_stop_a_command_and_the_shell_carries_on") else {
+        return;
+    };
     let s = Setup::start(pi, false, &env).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 4170021; echo not-reached");
     let turn =
@@ -739,7 +717,11 @@ async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_bash_tool_takes_a_timeout_as_pi_does_and_says_what_its_shell_keeps() {
-    let (pi, env) = pi_or_skip!("the_bash_tool_takes_a_timeout_as_pi_does_and_says_what_its_shell_keeps");
+    let Some((pi, env)) =
+        pi_and_user("the_bash_tool_takes_a_timeout_as_pi_does_and_says_what_its_shell_keeps")
+    else {
+        return;
+    };
     let s = Setup::start(pi, false, &env).await;
     // A timeout Pi refuses is refused, and the command does not run.
     for (seq, timeout, refusal) in [
@@ -788,7 +770,10 @@ async fn the_bash_tool_takes_a_timeout_as_pi_does_and_says_what_its_shell_keeps(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced() {
-    let (pi, mut env) = pi_or_skip!("a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced");
+    let Some((pi, mut env)) = pi_and_user("a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced")
+    else {
+        return;
+    };
     env.push(("NANODE_TEST_TERM_BUSY_MS", "1500"));
     let s = Setup::start(pi, false, &env).await;
     let attach = s.cp.term_open(Some("agent"), 80, 24).await.expect("agent");

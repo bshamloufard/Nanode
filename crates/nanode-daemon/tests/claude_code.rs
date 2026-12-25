@@ -7,8 +7,8 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{Cp, Daemon, ROOT_AGENT, Sandbox};
-use nanode_proto::daemon::{ClaudePlanGetResult, ClaudePlanReportStatus, DaemonCall, HarnessStatus};
+use common::{Cp, Daemon, ROOT_AGENT, Sandbox, Setup};
+use nanode_proto::daemon::{ClaudePlanGetResult, ClaudePlanReportStatus, DaemonCall};
 use nanode_proto::{Harness, MessageMode, Secret};
 use serde_json::Value;
 
@@ -42,7 +42,7 @@ fn fake_log(claude: &Path) -> Vec<Value> {
 }
 
 async fn start(user_key: bool) -> (Cp, Sandbox, Daemon, PathBuf) {
-    let mut sb = Sandbox::new(PathBuf::from("/nonexistent/pi"));
+    let sb = Sandbox::new(PathBuf::from("/nonexistent/pi"));
     let cp = Cp::start(&sb.git_root).await;
     cp.set_harness(Harness::ClaudeCode);
     cp.set_claude_plan(ClaudePlanGetResult {
@@ -52,11 +52,9 @@ async fn start(user_key: bool) -> (Cp, Sandbox, Daemon, PathBuf) {
         connected_at: Some(connected()),
     });
     let claude = fake_claude(&sb);
-    sb.write_boot(&cp, "tok-boot-1");
     let bin = claude.to_string_lossy().into_owned();
-    let daemon = sb.spawn(&[ROOT_AGENT, ("NANODE_CLAUDE_BIN", bin.as_str())]);
-    cp.wait_status(|s| s.harness == HarnessStatus::Running).await;
-    (cp, sb, daemon, claude)
+    let s = Setup::launch(sb, cp, &[ROOT_AGENT, ("NANODE_CLAUDE_BIN", &bin)]).await;
+    (s.cp, s.sb, s.daemon, claude)
 }
 
 #[tokio::test]
@@ -325,7 +323,7 @@ async fn a_key_process_that_dies_in_the_switch_leaves_the_next_input_a_turn() {
     let done = cp.wait_nth("turn.completed", 0).await;
     assert_eq!(done.data["status"], "failed", "{:?}", done.data);
     assert!(fake_log(&claude).iter().any(|e| e.get("crashed").is_some()));
-    cp.wait_status(|s| s.harness == HarnessStatus::Running).await;
+    cp.wait_running().await;
     cp.input(2, MessageMode::Queue, "hello after");
     let done = cp.wait_nth("turn.completed", 1).await;
     assert_eq!(done.data["status"], "completed", "{:?}", done.data);

@@ -7,19 +7,10 @@ mod common;
 
 use std::path::Path;
 
-use common::{Cp, ROOT_AGENT, Sandbox, Setup, environ, rebuild, unique, wait_pi};
+use common::{Cp, ROOT_AGENT, Sandbox, Setup, environ, pi_or_skip, rebuild, unique, wait_pi};
 use nanode_proto::MessageMode;
 use nanode_proto::daemon::{DaemonEvent, HarnessStatus};
 use serde_json::{Value, json};
-
-macro_rules! pi_or_skip {
-    ($name:expr) => {
-        match common::pi($name) {
-            Some(pi) => pi,
-            None => return,
-        }
-    };
-}
 
 const APP_VALUE: &str = "nanode-dummy-app-value-1";
 const NEW_APP_VALUE: &str = "nanode-dummy-app-value-2";
@@ -29,13 +20,10 @@ const SHORT_VALUE: &str = "tok-1";
 /// A daemon whose control plane answers `secrets.list` with `secrets`
 /// (or fails it), up to the harness running.
 async fn start(pi: std::path::PathBuf, secrets: Option<&[(&str, &str)]>) -> Setup {
-    let mut sb = Sandbox::new(pi);
+    let sb = Sandbox::new(pi);
     let cp = Cp::start(&sb.git_root).await;
     cp.set_secrets(secrets);
-    sb.write_boot(&cp, "tok-boot-1");
-    let daemon = sb.spawn(&[ROOT_AGENT]);
-    cp.wait_status(|s| s.harness == HarnessStatus::Running).await;
-    Setup { cp, sb, daemon }
+    Setup::launch(sb, cp, &[ROOT_AGENT]).await
 }
 
 fn env_value(pid: i32, name: &str) -> Option<String> {

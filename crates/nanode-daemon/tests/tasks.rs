@@ -10,22 +10,13 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Cp, NextWelcome, ROOT_AGENT, Reply, Sandbox, Setup, local_call, unique};
+use common::{Cp, NextWelcome, ROOT_AGENT, Reply, Sandbox, Setup, local_call, pi_or_skip, unique};
 use nanode_proto::daemon::{ControlCall, DaemonEvent, TaskRead, TaskStop};
 use nanode_proto::{MessageMode, TaskState};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::time::Instant;
-
-macro_rules! pi_or_skip {
-    ($name:expr) => {
-        match common::pi($name) {
-            Some(pi) => pi,
-            None => return,
-        }
-    };
-}
 
 const NOTICE: &str = "[Nanode notice: automated, not a message from the user]";
 
@@ -647,18 +638,6 @@ async fn a_task_the_agent_stops_gives_no_notice() {
 
 // ---- As the agent user --------------------------------------------------------
 
-/// The agent user's settings: `nobody` when the tests run as root, nothing
-/// otherwise. `None` when the tests run as root and there is no `nobody`.
-fn agent_user() -> Option<Vec<(&'static str, &'static str)>> {
-    if !nix::unistd::Uid::effective().is_root() {
-        return Some(Vec::new());
-    }
-    match nix::unistd::User::from_name("nobody") {
-        Ok(Some(_)) => Some(vec![("NANODE_AGENT_USER", "nobody")]),
-        _ => None,
-    }
-}
-
 /// The processes whose command line is exactly `args`.
 fn running(args: &str) -> Vec<i32> {
     let mut pids = common::running(args);
@@ -668,37 +647,31 @@ fn running(args: &str) -> Vec<i32> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_them_lost() {
-    use std::os::unix::fs::PermissionsExt;
     let test = "tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_them_lost";
     let pi = pi_or_skip!(test);
-    let Some(env) = agent_user() else {
-        eprintln!("SKIPPED {test}: the tests run as root and there is no user nobody");
+    let Some(env) = common::agent_user(test) else {
         return;
     };
-    let mut sb = common::Sandbox::new(pi);
+    let sb = Sandbox::new(pi);
     let cp = Cp::start(&sb.git_root).await;
-    sb.write_boot(&cp, "tok-boot-1");
-    std::fs::create_dir_all(&sb.workspace).expect("workspace");
-    std::fs::set_permissions(&sb.workspace, std::fs::Permissions::from_mode(0o777)).expect("mode");
-    let mut daemon = sb.spawn(&env);
-    cp.wait_status(|s| s.harness == nanode_proto::daemon::HarnessStatus::Running)
-        .await;
+    sb.make_open_workspace();
+    let mut s = Setup::launch(sb, cp, &env).await;
     // Only the main agent's running `task_start` call may start one.
-    cp.push_replies([
+    s.cp.push_replies([
         tool(
             "task_start",
             json!({"command": "sleep 4171021 & echo up; wait", "notify": false}),
         ),
         say("Started it."),
     ]);
-    cp.input(1, MessageMode::Queue, "start it");
-    let started = cp.wait_event("task.started", |_| true).await;
+    s.cp.input(1, MessageMode::Queue, "start it");
+    let started = s.cp.wait_event("task.started", |_| true).await;
     let task_id = started.data["task_id"].as_str().expect("id").to_owned();
     let turn = started.turn_id.expect("in the turn");
-    completed(&cp, turn).await;
-    let sleep = cp
-        .wait("the task's sleep", |_| running("sleep 4171021").first().copied())
-        .await;
+    completed(&s.cp, turn).await;
+    let sleep =
+        s.cp.wait("the task's sleep", |_| running("sleep 4171021").first().copied())
+            .await;
     if let Some(user) = nix::unistd::User::from_name("nobody").ok().flatten()
         && nix::unistd::Uid::effective().is_root()
     {
@@ -707,30 +680,30 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
     // The runtime's blocking threads end after ten idle seconds; a task
     // started from one would die with it (`--pdeathsig`).
     tokio::time::sleep(Duration::from_secs(12)).await;
-    assert!(task_ended(&cp, &task_id).is_none(), "it runs on");
+    assert!(task_ended(&s.cp, &task_id).is_none(), "it runs on");
     assert!(!running("sleep 4171021").is_empty());
 
     // Killed outright: the task's shell dies with it (as the agent user,
     // with the thread that started it), what it started does not.
-    kill(Pid::from_raw(daemon.pid), Signal::SIGKILL).expect("kill");
-    let _ = daemon.child.wait().await;
+    kill(Pid::from_raw(s.daemon.pid), Signal::SIGKILL).expect("kill");
+    let _ = s.daemon.child.wait().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         !running("sleep 4171021").is_empty(),
         "the orphan outlives the daemon"
     );
-    let before = cp.connections();
-    daemon = sb.spawn(&env);
-    cp.wait("the second daemon", |cp| {
+    let before = s.cp.connections();
+    s.daemon = s.sb.spawn(&env);
+    s.cp.wait("the second daemon", |cp| {
         (cp.connections() > before).then_some(())
     })
     .await;
-    cp.wait("the leftovers to be ended", |_| {
+    s.cp.wait("the leftovers to be ended", |_| {
         running("sleep 4171021").is_empty().then_some(())
     })
     .await;
-    let lost = cp
-        .wait("the lost task", |cp| {
+    let lost =
+        s.cp.wait("the lost task", |cp| {
             cp.events().into_iter().find(|e| {
                 e.event_type == "task.ended"
                     && e.data["task_id"] == task_id.as_str()
@@ -739,14 +712,19 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
         })
         .await;
     assert_eq!(lost.turn_id, None);
-    cp.wait_status(|s| {
+    s.cp.wait_status(|s| {
         s.tasks
             .iter()
             .any(|t| t.task_id == task_id && t.state == TaskState::Lost)
     })
     .await;
     // The agent is told at its next tool result or run.
-    let notes = local_call(&sb.socket(), "notes.take", json!({"at": "tool", "record": false})).await;
+    let notes = local_call(
+        &s.sb.socket(),
+        "notes.take",
+        json!({"at": "tool", "record": false}),
+    )
+    .await;
     let text = notes["result"]["text"].as_str().unwrap_or_default();
     assert!(
         text.starts_with(NOTICE) && text.contains(&task_id) && text.contains("is gone"),
@@ -754,17 +732,17 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
     );
 
     // A shutdown ends what runs.
-    cp.push_replies([
+    s.cp.push_replies([
         tool("task_start", json!({"command": "sleep 4171022", "notify": false})),
         say("Started it."),
     ]);
-    cp.input(2, MessageMode::Queue, "start another");
-    cp.wait("the second sleep", |_| running("sleep 4171022").first().copied())
+    s.cp.input(2, MessageMode::Queue, "start another");
+    s.cp.wait("the second sleep", |_| running("sleep 4171022").first().copied())
         .await;
-    cp.request(ControlCall::Shutdown(nanode_proto::daemon::Shutdown {
+    s.cp.request(ControlCall::Shutdown(nanode_proto::daemon::Shutdown {
         reason: "test".to_owned(),
     }));
-    let _ = tokio::time::timeout(common::DEADLINE, daemon.child.wait()).await;
+    let _ = tokio::time::timeout(common::DEADLINE, s.daemon.child.wait()).await;
     assert!(running("sleep 4171022").is_empty(), "ended by the shutdown");
 }
 
@@ -797,14 +775,10 @@ async fn a_task_ended_by_a_shutdown_is_reported_before_the_connection_closes() {
 async fn a_secret_in_a_tasks_command_does_not_leave_the_machine() {
     const VALUE: &str = "nanode-dummy-task-secret-value";
     let pi = pi_or_skip!("a_secret_in_a_tasks_command_does_not_leave_the_machine");
-    let mut sb = Sandbox::new(pi);
+    let sb = Sandbox::new(pi);
     let cp = Cp::start(&sb.git_root).await;
     cp.set_secrets(Some(&[("TASK_TOKEN", VALUE)]));
-    sb.write_boot(&cp, "tok-boot-1");
-    let daemon = sb.spawn(&[ROOT_AGENT]);
-    cp.wait_status(|s| s.harness == nanode_proto::daemon::HarnessStatus::Running)
-        .await;
-    let s = Setup { cp, sb, daemon };
+    let s = Setup::launch(sb, cp, &[ROOT_AGENT]).await;
     s.cp.push_replies([
         tool(
             "task_start",
@@ -914,7 +888,7 @@ async fn a_closed_turns_task_events_come_again_without_the_turn() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_from_a_machine_that_is_gone_is_reported_lost_and_told() {
     let pi = pi_or_skip!("a_task_from_a_machine_that_is_gone_is_reported_lost_and_told");
-    let mut sb = Sandbox::new(pi);
+    let sb = Sandbox::new(pi);
     // A capsule's `running_tasks`, as a restore leaves them in
     // `state.json`; no registry: this machine never ran it.
     let state = json!({
@@ -930,11 +904,7 @@ async fn a_task_from_a_machine_that_is_gone_is_reported_lost_and_told() {
     std::fs::create_dir_all(&sb.home).expect("home");
     std::fs::write(sb.home.join("state.json"), state.to_string()).expect("state");
     let cp = Cp::start(&sb.git_root).await;
-    sb.write_boot(&cp, "tok-boot-1");
-    let daemon = sb.spawn(&[ROOT_AGENT]);
-    cp.wait_status(|s| s.harness == nanode_proto::daemon::HarnessStatus::Running)
-        .await;
-    let s = Setup { cp, sb, daemon };
+    let s = Setup::launch(sb, cp, &[ROOT_AGENT]).await;
     let ended = s.cp.wait("its end", |cp| task_ended(cp, "t-gone22")).await;
     assert_eq!(ended.data["status"], "lost");
     assert_eq!(ended.turn_id, None);
