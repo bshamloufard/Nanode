@@ -9,7 +9,7 @@ promises is in `contracts/`, why is in `decisions/`, and process, tests and secr
 1. **One place for each fact.** A limit, colour, duration, query or variable name is written once and imported.
 2. **Pure logic apart from I/O.** What decides is a plain type with no clock, socket or database; what acts calls it.
    Copy: `nanode-daemon/src/capsule/schedule.rs` (a queue as a small generic type),
-   `nanode-cli/src/log.rs` (`ThreadLog`), `ios/App/ViewState/MachineRows.swift`.
+   `nanode-cli/src/log.rs` (`ThreadLog`), `ios/App/ViewState/Machine/MachineRows.swift`.
 3. **Fast because it does less.** Say in a comment what a trick saves and how it was measured. An unmeasured trick
    is not an optimisation.
 4. **No abstraction with one user.** The second copy is a question; the third is a shared type.
@@ -112,6 +112,8 @@ Colour is in `ios/colour.md` and motion in `ios/motion.md`; this is the summary.
 - **One component for each idea:** `EmptyState`, `GlassSheet`, `ScreenHeader`, `Toast`. A component takes values and closures and knows
   no model. Copy: `EmptyState.swift`.
 - **Views draw; they do not decide.** `Model/` turns the log into `ViewState/` values, which are pure and tested; `Screens/` shows them.
+  A subject has the same folder name in `Model/`, `ViewState/` and `AppTests/`. Nothing under the screens may use one:
+  the tests compile those folders whole and no screen. What the widget shares is the folders its target lists in `project.yml`.
 - **Motion says something is happening.** What moves every frame is read only by the view that moves; loops run in Core Animation;
   shadows come from outlines; Reduce Motion always has an answer (decision 0029).
 - **Accessibility is part of the component:** label, hint, traits and a 44 pt target. Copy: `NowRow.swift`.

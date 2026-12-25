@@ -110,15 +110,3 @@ private struct AnswerLayout: SwiftUI.Layout {
             proposal: ProposedViewSize(width: width, height: height))
     }
 }
-
-/// Whether something stands where the composer does.
-enum ComposerCover {
-    case none
-    /// Its words are back, and it takes no taps yet.
-    case going
-    case whole
-}
-
-extension EnvironmentValues {
-    @Entry var composerCover = ComposerCover.none
-}

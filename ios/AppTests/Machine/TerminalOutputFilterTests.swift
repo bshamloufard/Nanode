@@ -4,7 +4,7 @@ import Testing
 
 /// D3: no image sequence the machine prints reaches the emulator.
 @Suite("Terminal output filter")
-struct TerminalOutputFilterTests {
+nonisolated struct TerminalOutputFilterTests {
     static let esc: UInt8 = 0x1B
     static let sub: UInt8 = 0x1A
     static func b(_ s: String) -> [UInt8] { Array(s.utf8) }

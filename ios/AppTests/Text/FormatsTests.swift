@@ -3,7 +3,7 @@ import Testing
 
 /// D2: a budget is read with the user's locale and refused when ambiguous.
 @Suite("Dollars as typed")
-struct FormatsTests {
+nonisolated struct FormatsTests {
     struct Case: CustomTestStringConvertible, Sendable {
         let locale: String
         let text: String

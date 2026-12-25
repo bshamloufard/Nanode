@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 /// D5 and D7: what a link confirmation and the file viewers show.
 @Suite("Display text")
-struct DisplayTextTests {
+nonisolated struct DisplayTextTests {
     @Test func escapesBidiAndInvisibles() {
         #expect(DisplayText.visible("report\u{202E}fdp.exe") == "report[U+202E]fdp.exe")
         #expect(DisplayText.visible("a\u{2066}b\u{2069}\u{200B}c\u{FEFF}\u{061C}") == "a[U+2066]b[U+2069][U+200B]c[U+FEFF][U+061C]")

@@ -4,7 +4,7 @@ import Testing
 
 /// D1 and D6: which of the emulator's answers reach the shell, and the paste.
 @Suite("Terminal answers and paste")
-struct TerminalResponseFilterTests {
+nonisolated struct TerminalResponseFilterTests {
     static func b(_ s: String) -> [UInt8] { Array(s.utf8) }
 
     struct Case: CustomTestStringConvertible, Sendable {

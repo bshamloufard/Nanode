@@ -62,8 +62,8 @@ pass. What a part replaces goes in the same commit.
 
 - **The rig** is a chain of 168 joints. A pose is the direction at each, the
   chain's length and its middle. Twelve drawings a second, twenty-four
-  while it bends. `AppTests/line.json` has the design's own points for every
-  drawing, and the port is tested against them.
+  while it bends. `AppTests/DesignSystem/line.json` has the design's own
+  points for every drawing, and the port is tested against them.
 - **Core Animation plays it.** An act is worked out once, as paths every
   mark shares. The app does nothing per frame, and a mark that is over is
   one still path. This replaces the Metal renderer and its clock.

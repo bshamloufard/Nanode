@@ -2,7 +2,7 @@ import Foundation
 import Testing
 
 @Suite("A message's blocks")
-struct MarkdownBlocksTests {
+nonisolated struct MarkdownBlocksTests {
     @Test func everyKindOfBlock() {
         let source = """
         ## What changed
