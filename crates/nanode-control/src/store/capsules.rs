@@ -41,13 +41,14 @@ pub(crate) fn capsule_lock_keys(thread_id: Uuid) -> (i32, i32) {
 }
 
 /// A thread as the capsule service needs it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
 pub struct CapsuleThreadRow {
     /// The owner.
     pub user_id: Uuid,
     /// The latest committed capsule.
     pub capsule_n: Option<i64>,
     /// Bumped by every sweep step that marks or removes blob rows.
+    #[sqlx(rename = "capsule_sweeps")]
     pub sweeps: i64,
     /// The thread's generation.
     pub generation: i64,
@@ -65,21 +66,11 @@ impl CapsuleThreadRow {
     }
 }
 
-const THREAD_SQL: &str = "SELECT user_id, capsule_n, capsule_sweeps, generation,
+/// Reads a [`CapsuleThreadRow`].
+pub(super) const THREAD_SQL: &str = "SELECT user_id, capsule_n, capsule_sweeps, generation,
        (state IN ('active', 'pausing') OR (state = 'waking' AND restore_n IS NULL)) AS running,
        state = 'deleting' AS deleting
      FROM threads WHERE id = $1";
-
-fn thread_row(r: &sqlx::postgres::PgRow) -> StoreResult<CapsuleThreadRow> {
-    Ok(CapsuleThreadRow {
-        user_id: r.try_get("user_id")?,
-        capsule_n: r.try_get("capsule_n")?,
-        sweeps: r.try_get("capsule_sweeps")?,
-        generation: r.try_get("generation")?,
-        running: r.try_get("running")?,
-        deleting: r.try_get("deleting")?,
-    })
-}
 
 /// What a commit writes, after the service has checked it against storage.
 #[derive(Debug, Clone)]
@@ -165,11 +156,10 @@ impl Store {
 
     /// The thread's owner and latest capsule, when the thread exists.
     pub async fn capsule_thread(&self, thread_id: Uuid) -> StoreResult<Option<CapsuleThreadRow>> {
-        let row = sqlx::query(THREAD_SQL)
+        Ok(sqlx::query_as(THREAD_SQL)
             .bind(thread_id)
             .fetch_optional(&self.pool)
-            .await?;
-        row.as_ref().map(thread_row).transpose()
+            .await?)
     }
 
     /// Stored manifest `n` of the thread.
@@ -250,11 +240,10 @@ fn parse_manifest(value: serde_json::Value) -> StoreResult<Manifest> {
 impl CapsuleTx {
     /// The thread, read under the lock.
     pub async fn thread(&mut self) -> StoreResult<Option<CapsuleThreadRow>> {
-        let row = sqlx::query(THREAD_SQL)
+        Ok(sqlx::query_as(THREAD_SQL)
             .bind(self.thread_id)
             .fetch_optional(&mut *self.tx)
-            .await?;
-        row.as_ref().map(thread_row).transpose()
+            .await?)
     }
 
     /// Of `digests`, the ones a commit has recorded a stored size for

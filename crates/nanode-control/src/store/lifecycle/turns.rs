@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use nanode_proto::common::{CancelReason, ErrorInfo, ResolvedBy, TurnStatus};
-use nanode_proto::events::{InputCancelled, Notice, NoticeLevel, TurnCompleted};
+use nanode_proto::events::{InputCancelled, NoticeLevel, TurnCompleted};
 use nanode_proto::{ErrorCode, EventData};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -150,16 +150,9 @@ impl Store {
             )?;
             append_into(&mut tx, thread_id, cancelled, &mut committed).await?;
         }
-        let notice = NewEvent::control(
-            None,
-            &EventData::Notice(Notice {
-                level: NoticeLevel::Error,
-                code: ErrorCode::Unavailable,
-                message: "The sandbox did not take the thread's messages, so they were cancelled and the \
-                          thread was stopped. A new message starts it again."
-                    .to_owned(),
-            }),
-        )?;
+        let message = "The sandbox did not take the thread's messages, so they were cancelled and the \
+                       thread was stopped. A new message starts it again.";
+        let notice = NewEvent::notice(NoticeLevel::Error, ErrorCode::Unavailable, message)?;
         append_into(&mut tx, thread_id, notice, &mut committed).await?;
         sqlx::query("UPDATE threads SET delivered_input_seq = last_input_seq WHERE id = $1")
             .bind(thread_id)

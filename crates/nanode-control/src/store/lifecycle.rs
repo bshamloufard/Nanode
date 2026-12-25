@@ -134,7 +134,6 @@ pub(super) async fn cas_state(
     m: &Move<'_>,
     committed: &mut Committed,
 ) -> StoreResult<bool> {
-    let from: Vec<String> = m.from.iter().map(|s| (*s).to_owned()).collect();
     let moved = sqlx::query(
         "UPDATE threads SET state = $3, state_since = now(),
            state_deadline = CASE WHEN $5::float8 IS NULL THEN NULL
@@ -159,7 +158,7 @@ pub(super) async fn cas_state(
          WHERE id = $1 AND state = ANY($2)",
     )
     .bind(thread_id)
-    .bind(&from)
+    .bind(m.from)
     .bind(m.to.as_str())
     .bind(m.bump_generation)
     .bind(m.deadline.map(secs))

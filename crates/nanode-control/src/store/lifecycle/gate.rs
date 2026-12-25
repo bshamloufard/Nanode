@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use nanode_proto::ErrorCode;
 use nanode_proto::common::{ThreadState, ThreadStateReason};
-use nanode_proto::events::{Notice, NoticeLevel};
-use nanode_proto::{ErrorCode, EventData};
+use nanode_proto::events::NoticeLevel;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -277,14 +277,7 @@ async fn busy_notice(
         .rows_affected()
         == 1;
     if first {
-        let notice = NewEvent::control(
-            None,
-            &EventData::Notice(Notice {
-                level: NoticeLevel::Info,
-                code: ErrorCode::ProviderBusy,
-                message: message.to_owned(),
-            }),
-        )?;
+        let notice = NewEvent::notice(NoticeLevel::Info, ErrorCode::ProviderBusy, message)?;
         append_into(conn, thread_id, notice, committed).await?;
     }
     Ok(())

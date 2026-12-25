@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use nanode_proto::ErrorCode;
 use nanode_proto::common::{ThreadState, ThreadStateReason};
-use nanode_proto::events::{Notice, NoticeLevel};
-use nanode_proto::{ErrorCode, EventData};
+use nanode_proto::events::NoticeLevel;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -437,17 +437,9 @@ impl Store {
         let mut committed = Committed::none();
         let failed = Move::new(&["waking"], ThreadState::Failed, ThreadStateReason::Error).detail(detail);
         cas_state(&mut tx, thread_id, &failed, &mut committed).await?;
-        let notice = NewEvent::control(
-            None,
-            &EventData::Notice(Notice {
-                level: NoticeLevel::Error,
-                code: ErrorCode::Unavailable,
-                message:
-                    "The thread's machine could not be resumed. It is kept, with the work not yet saved; \
-                          a new message tries again."
-                        .to_owned(),
-            }),
-        )?;
+        let message = "The thread's machine could not be resumed. It is kept, with the work not yet saved; \
+                       a new message tries again.";
+        let notice = NewEvent::notice(NoticeLevel::Error, ErrorCode::Unavailable, message)?;
         append_into(&mut tx, thread_id, notice, &mut committed).await?;
         tx.commit().await?;
         Ok(Some(committed))

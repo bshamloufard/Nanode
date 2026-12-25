@@ -76,13 +76,11 @@ impl Session {
                 .await?;
             self.last_mark = Some(status.last_input_seq);
         }
-        let before = core.hub.set_machine(
-            self.thread_id,
-            status.terminals.clone(),
-            status.tasks.clone(),
-            status.desktop.clone(),
-        );
-        if before.running && !status.desktop.running {
+        let desktop_runs = status.desktop.running;
+        let before = core
+            .hub
+            .set_machine(self.thread_id, status.terminals, status.tasks, status.desktop);
+        if before.running && !desktop_runs {
             core.revoke_live_views(self.thread_id, "desktop stopped");
         }
         if self.last_activity.is_some_and(|t| t != status.last_activity_at) {

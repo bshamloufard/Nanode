@@ -630,8 +630,7 @@ async fn open_inner(core: &Core, sink: &ClientSink, user_id: Uuid, op: client::T
             r = wait_for_daemon(core, user_id, thread_id, !op.no_wake, deadline) => r?,
             () = sink.closed() => return Ok(()),
         }) else {
-            return Err(ApiError::new(
-                ErrorCode::Unavailable,
+            return Err(ApiError::unavailable(
                 "The thread's machine did not come up in time.",
             ));
         };
@@ -672,8 +671,7 @@ async fn open_inner(core: &Core, sink: &ClientSink, user_id: Uuid, op: client::T
             // first may have made one, which `caught_up.terminals` lists).
             Ok(Err(_)) if op.terminal_id.is_some() && tokio::time::Instant::now() < deadline => {}
             Ok(Err(_)) => {
-                return Err(ApiError::new(
-                    ErrorCode::Unavailable,
+                return Err(ApiError::unavailable(
                     "The connection to the thread's machine ended before the terminal opened.",
                 ));
             }
@@ -681,10 +679,7 @@ async fn open_inner(core: &Core, sink: &ClientSink, user_id: Uuid, op: client::T
             // came just before has attached.
             Err(_) if !relay.give_up(ticket.id) => return Ok(()),
             Err(_) => {
-                return Err(ApiError::new(
-                    ErrorCode::Unavailable,
-                    "The thread's machine did not answer.",
-                ));
+                return Err(ApiError::unavailable("The thread's machine did not answer."));
             }
         }
     }

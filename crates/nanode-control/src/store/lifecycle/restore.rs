@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use nanode_proto::daemon::RestoreDone;
-use nanode_proto::events::{Notice, NoticeLevel, ThreadRestored};
+use nanode_proto::events::{NoticeLevel, ThreadRestored};
 use nanode_proto::{ErrorCode, EventData};
 use uuid::Uuid;
 
@@ -25,8 +25,6 @@ pub enum RestoreFailed {
     Stale,
 }
 
-/// `active` threads to pause: no turn, nothing waiting, no restore
-/// pending, and idle or woken to write a capsule.
 /// `state, generation, restore_n, restore_fallback_n, capsule_n`.
 type RestoreRow = (String, i64, Option<i64>, Option<i64>, Option<i64>);
 
@@ -56,16 +54,9 @@ impl Store {
             .await?;
         let mut committed = Committed::none();
         if failures == Some(1) {
-            let notice = NewEvent::control(
-                None,
-                &EventData::Notice(Notice {
-                    level: NoticeLevel::Warning,
-                    code: ErrorCode::from(CAPSULE_FAILING),
-                    message: "The thread's work could not be saved. Its machine is kept, and saving is \
-                              tried again later."
-                        .to_owned(),
-                }),
-            )?;
+            let message = "The thread's work could not be saved. Its machine is kept, and saving is \
+                           tried again later.";
+            let notice = NewEvent::notice(NoticeLevel::Warning, ErrorCode::from(CAPSULE_FAILING), message)?;
             append_into(&mut tx, thread_id, notice, &mut committed).await?;
         }
         tx.commit().await?;
@@ -99,17 +90,12 @@ impl Store {
             if paths.len() > NAMED {
                 named.push_str(&format!(" and {} more", paths.len() - NAMED));
             }
-            let notice = NewEvent::control(
-                None,
-                &EventData::Notice(Notice {
-                    level: NoticeLevel::Warning,
-                    code: ErrorCode::from(CAPSULE_INCOMPLETE),
-                    message: format!(
-                        "The thread's latest capsule could not carry {named}. Its machine is kept until a \
-                         complete capsule is saved."
-                    ),
-                }),
-            )?;
+            let message = format!(
+                "The thread's latest capsule could not carry {named}. Its machine is kept until a \
+                 complete capsule is saved."
+            );
+            let notice =
+                NewEvent::notice(NoticeLevel::Warning, ErrorCode::from(CAPSULE_INCOMPLETE), message)?;
             append_into(&mut tx, thread_id, notice, &mut committed).await?;
         }
         tx.commit().await?;
@@ -186,14 +172,8 @@ impl Store {
         )?;
         append_into(&mut tx, thread_id, restored, &mut committed).await?;
         if stale || latest.is_some_and(|l| restore_n < l) {
-            let notice = NewEvent::control(
-                None,
-                &EventData::Notice(Notice {
-                    level: NoticeLevel::Warning,
-                    code: ErrorCode::RestoredOlderCapsule,
-                    message: "The thread was restored from an older capsule; later work was lost.".to_owned(),
-                }),
-            )?;
+            let message = "The thread was restored from an older capsule; later work was lost.";
+            let notice = NewEvent::notice(NoticeLevel::Warning, ErrorCode::RestoredOlderCapsule, message)?;
             append_into(&mut tx, thread_id, notice, &mut committed).await?;
         }
         tx.commit().await?;

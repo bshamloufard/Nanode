@@ -158,13 +158,18 @@ impl Store {
     /// `warm` → `archiving`, if the thread has been warm for the user's
     /// `warm_to_cold_secs` and its latest capsule is not stale.
     pub async fn begin_archive(&self, thread_id: Uuid, deadline: Duration) -> StoreResult<Option<Committed>> {
-        let mut tx = self.pool.begin().await?;
-        let sql = format!(
-            "SELECT t.id FROM threads t
-             WHERE t.id = $1 AND t.state = 'warm' AND NOT t.capsule_stale AND NOT {HELD_INCOMPLETE}
-               AND t.state_since < now() - make_interval(secs => {WARM_SECS})
-             FOR UPDATE"
+        let due = format!(
+            "t.state = 'warm' AND NOT t.capsule_stale AND NOT {HELD_INCOMPLETE}
+             AND t.state_since < now() - make_interval(secs => {WARM_SECS})"
         );
+        let m = Move::new(&["warm"], ThreadState::Archiving, ThreadStateReason::Aged).deadline(deadline);
+        self.move_if(thread_id, &due, &m).await
+    }
+
+    /// Make `m` if the thread, `t` in the SQL condition `terms`, meets them.
+    async fn move_if(&self, thread_id: Uuid, terms: &str, m: &Move<'_>) -> StoreResult<Option<Committed>> {
+        let mut tx = self.pool.begin().await?;
+        let sql = format!("SELECT t.id FROM threads t WHERE t.id = $1 AND {terms} FOR UPDATE");
         let found: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(thread_id)
             .fetch_optional(&mut *tx)
@@ -173,8 +178,7 @@ impl Store {
             return Ok(None);
         }
         let mut committed = Committed::none();
-        let m = Move::new(&["warm"], ThreadState::Archiving, ThreadStateReason::Aged).deadline(deadline);
-        cas_state(&mut tx, thread_id, &m, &mut committed).await?;
+        cas_state(&mut tx, thread_id, m, &mut committed).await?;
         tx.commit().await?;
         Ok(Some(committed))
     }
@@ -200,22 +204,10 @@ impl Store {
         thread_id: Uuid,
         deadline: Duration,
     ) -> StoreResult<Option<Committed>> {
-        let mut tx = self.pool.begin().await?;
-        let sql = format!("SELECT t.id FROM threads t WHERE t.id = $1 AND {ROOM_GIVER} FOR UPDATE");
-        let found: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .bind(thread_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if found.is_none() {
-            return Ok(None);
-        }
-        let mut committed = Committed::none();
         let m = Move::new(&["warm"], ThreadState::Archiving, ThreadStateReason::MakeRoom)
             .deadline(deadline)
             .detail("Shut down to free a machine for another thread.");
-        cas_state(&mut tx, thread_id, &m, &mut committed).await?;
-        tx.commit().await?;
-        Ok(Some(committed))
+        self.move_if(thread_id, ROOM_GIVER, &m).await
     }
 
     /// `active` threads the reaper starts pausing ([`pause_due`]).

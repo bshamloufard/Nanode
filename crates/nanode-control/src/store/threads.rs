@@ -642,6 +642,26 @@ impl Store {
         Ok(())
     }
 
+    /// A user used their `active` thread's machine (a live view, the
+    /// desktop, a terminal): the idle clock starts again. With no turn open
+    /// that moves `pauses_at`, so `rev` too, and the row is returned for a
+    /// `thread.patch`; `None` otherwise. Nothing is done for a thread that
+    /// is not the user's or not `active`.
+    pub async fn touch_used(&self, user_id: Uuid, thread_id: Uuid) -> StoreResult<Option<ThreadRow>> {
+        let sql = format!(
+            "UPDATE threads SET last_used_at = now(),
+               rev = rev + CASE WHEN open_turn_id IS NULL THEN 1 ELSE 0 END
+             WHERE id = $1 AND user_id = $2 AND state = 'active'
+             RETURNING {THREAD_COLS}"
+        );
+        let row: Option<ThreadRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.filter(|t| t.open_turn_id.is_none()))
+    }
+
     /// Move `last_daemon_output_at` (activity for the turn limits).
     pub async fn touch_daemon_output(&self, thread_id: Uuid) -> StoreResult<()> {
         sqlx::query("UPDATE threads SET last_daemon_output_at = now() WHERE id = $1")

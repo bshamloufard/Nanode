@@ -21,8 +21,7 @@ async fn sleep_for(d: Option<Duration>) {
 impl Core {
     /// One reaper pass (data-model.md, The reaper). Safe to run
     /// concurrently with itself and with everything else: each step starts
-    /// with a compare-and-swap or a claim in the database. When nothing is
-    /// due it is one query.
+    /// with a compare-and-swap or a claim in the database.
     pub async fn tick(&self) -> StoreResult<DueThreads> {
         // Accounts waiting to try their deletion again are not work now;
         // the soonest try keeps an idle timer from sleeping past it.
