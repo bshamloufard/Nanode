@@ -83,7 +83,6 @@ pub struct Permission {
     /// As Nanode names it ([`tool_name`]).
     pub tool: String,
     pub input: Value,
-    pub tool_use_id: String,
     /// Asked by a subagent (`agent_id`).
     pub child: bool,
 }
@@ -334,7 +333,6 @@ impl Translator {
                         request_id,
                         tool: tool_name(request["tool_name"].as_str().unwrap_or("")).to_owned(),
                         input: request.get("input").cloned().unwrap_or_else(|| json!({})),
-                        tool_use_id: request["tool_use_id"].as_str().unwrap_or("").to_owned(),
                         child: request.get("agent_id").is_some_and(|a| !a.is_null()),
                     }));
                 } else {

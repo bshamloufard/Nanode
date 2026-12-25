@@ -18,16 +18,17 @@ use tokio::sync::oneshot;
 
 use super::inputs::Cmd;
 use super::launch::agent_home;
-use super::requests::Purpose;
+use super::requests::{Purpose, read_result};
 use super::{Core, Internal};
 use crate::claude::{self, BeforeRun, Heard, Permission, RunEnd, Translator, Why};
 use crate::harness::{Process, Running};
+use crate::usage;
 
 /// What a subagent gets from the tools that are the main agent's alone.
 const NOT_FOR_CHILD: &str = "Not available to a subagent: report back to the main agent.";
 
 /// The tools a Claude Code subagent may not use: the main agent's alone,
-/// as under Pi (`extensions/nanode/index.ts`, `refusedToChild`).
+/// as under Pi (`extensions/nanode/child.ts`, `refusedToChild`).
 fn refused_to_child(tool: &str) -> bool {
     matches!(
         tool,
@@ -104,14 +105,7 @@ impl Core {
     /// into the redactor and into the environment of `claude` alone.
     pub(super) fn on_plan_answer(&mut self, outcome: Result<Value, ErrorInfo>) {
         self.claude.asking = false;
-        let answer = outcome.and_then(|v| {
-            serde_json::from_value::<ClaudePlanGetResult>(v).map_err(|e| {
-                ErrorInfo::new(
-                    codes::INTERNAL,
-                    format!("a malformed claude_plan.get result: {e}"),
-                )
-            })
-        });
+        let answer = outcome.and_then(|v| read_result::<ClaudePlanGetResult>("claude_plan.get", v));
         let answer = match answer {
             Ok(answer) => {
                 // Kept like a secret, for good: not one of the daemon's
@@ -322,11 +316,7 @@ impl Core {
             }
             Heard::ChildUsage(used) => {
                 if let Some(turn) = self.turn.as_mut() {
-                    turn.usage.input_tokens += used.input_tokens;
-                    turn.usage.output_tokens += used.output_tokens;
-                    turn.usage.cache_read_tokens += used.cache_read_tokens;
-                    turn.usage.cache_write_tokens += used.cache_write_tokens;
-                    turn.usage.model_calls += used.model_calls;
+                    usage::add(&mut turn.usage, &used);
                 }
             }
             Heard::Permission(p) => self.on_permission(p),
@@ -506,8 +496,7 @@ impl Core {
                 // What ran in the run so far is over; the turn stays open.
                 self.cancel_approvals();
                 self.end_children("the harness switched credentials");
-                let outs = self.items.close_all(&self.redactor);
-                self.emit_outs(outs);
+                self.close_items();
                 self.restart_claude(Some(why));
             }
             RunEnd::Finish(failure) => {
@@ -578,15 +567,10 @@ impl Core {
     /// An abort while the run is between processes (a switch to the key)
     /// or waits for its tasks: nothing runs that could end it, so it ends
     /// here.
-    pub(super) fn abort_claude_between(&mut self) -> bool {
-        if self.turn.is_none() {
-            return false;
-        }
-        if self.claude.switching.is_some() && self.pi.is_none() {
+    pub(super) fn abort_claude_between(&mut self) {
+        if self.turn.is_some() && self.claude.switching.is_some() && self.pi.is_none() {
             self.claude.switching = None;
             self.on_settled(true);
-            return true;
         }
-        false
     }
 }

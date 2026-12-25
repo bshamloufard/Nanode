@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use chrono::Utc;
 use nanode_proto::daemon::{
-    Capability, ControlToDaemon, DaemonToControl, HarnessStatus, RestoreDone, Welcome,
+    Capability, ControlToDaemon, DaemonToControl, HarnessStatus, RestoreDone, Status, Welcome,
 };
 use nanode_proto::{CancelReason, Secret};
 use url::Url;
@@ -16,9 +16,9 @@ use super::approvals::Waiter;
 use super::inputs::Waiting;
 use super::{Core, Msg};
 use crate::items::Items;
-use crate::messages::{self, HelloState};
+use crate::messages::HelloState;
+use crate::secrets;
 use crate::uplink::Uplink;
-use crate::{harness, secrets};
 
 /// What the last `status` said, to send one on every change.
 pub(super) type StatusState = (
@@ -44,18 +44,13 @@ impl Core {
                 // Saying hello again, the machine runs: after a pause it
                 // was resumed, so the desktop may start again.
                 self.desktop.release();
-                let claude = self.is_claude();
                 let _ = reply.send(HelloState {
-                    harness: if claude {
+                    harness: if self.is_claude() {
                         nanode_proto::Harness::ClaudeCode
                     } else {
                         nanode_proto::Harness::Pi
                     },
-                    harness_version: if claude {
-                        harness::version(&self.settings.claude_bin)
-                    } else {
-                        self.harness_version.clone()
-                    },
+                    harness_version: self.harness_version(),
                     last_input_seq: self.mark.mark(),
                     next_event_n: self.outbox.next_n(),
                     turn_id: self.visible_turn(),
@@ -287,18 +282,17 @@ impl Core {
         }
         self.last_status = Some(now_state.clone());
         self.last_status_at = Instant::now();
-        let (turn, mark, harness, dirty, desktop, terminals, _) = now_state;
-        let tasks = self.tasks.list();
-        self.send(messages::status(
-            turn,
-            mark,
-            self.last_activity,
-            harness,
-            dirty,
-            desktop,
+        let (turn_id, last_input_seq, harness, dirty, desktop, terminals, _) = now_state;
+        self.send(DaemonToControl::Status(Status {
+            turn_id,
+            last_input_seq,
+            last_activity_at: self.last_activity,
             terminals,
-            tasks,
-        ));
+            tasks: self.tasks.list(),
+            desktop,
+            dirty,
+            harness,
+        }));
     }
 
     /// The open turn as the control plane knows it.

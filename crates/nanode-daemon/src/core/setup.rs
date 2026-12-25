@@ -11,6 +11,7 @@ use nanode_proto::events::NoticeLevel;
 use tokio::sync::mpsc;
 
 use super::capsules::RestoreOutcome;
+use super::events::note_unsaved;
 use super::turn::first_line;
 use super::{Core, Internal};
 use crate::gitsetup::{self, GitContext};
@@ -35,9 +36,7 @@ impl Core {
                 // left files behind. This one is recorded before it writes
                 // anything.
                 let clear = self.mark.restoring_n().is_some();
-                if let Err(e) = self.mark.begin_restore(restore.manifest.n.unwrap_or(0)) {
-                    tracing::error!(error = %e, "cannot write state.json");
-                }
+                note_unsaved(self.mark.begin_restore(restore.manifest.n.unwrap_or(0)));
                 Some((restore, ctx, self.http.clone(), clear))
             }
             _ => None,

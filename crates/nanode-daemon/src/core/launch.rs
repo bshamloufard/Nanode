@@ -36,7 +36,7 @@ impl Core {
         env
     }
 
-    /// Phase 6: a terminal's environment, the harness's without Pi's own
+    /// A terminal's environment: the harness's without Pi's own
     /// variables and without the user's secrets. The terminals add the
     /// secrets themselves, afresh for each new shell, so one that was
     /// deleted does not linger here.
@@ -179,7 +179,16 @@ impl Core {
         self.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
     }
 
-    /// Whether Pi's binary is there; when it is not, says so once and
+    /// The version of the harness the thread runs.
+    pub(super) fn harness_version(&self) -> String {
+        if self.is_claude() {
+            harness::version(&self.settings.claude_bin)
+        } else {
+            self.pi_version.clone()
+        }
+    }
+
+    /// Whether the harness's binary is there; when it is not, says so once and
     /// marks the harness unavailable.
     pub(super) fn harness_installed(&mut self) -> bool {
         let program = if self.is_claude() {

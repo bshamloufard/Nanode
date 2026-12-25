@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use super::wording::{notice_section, shown};
 use super::{Report, Task, Tasks, Why, duration_ms, forget, remove_logs};
-use crate::sync::lock;
+use crate::sync::{lock, sleep_until};
 use crate::term::procs::{self, Target};
 use crate::users::Runner;
 
@@ -214,19 +214,7 @@ impl Tasks {
         let mut kill_at: Option<Instant> = None;
         let deadline = timeout.map(|t| Instant::now() + t);
         let status = loop {
-            let timer = if why.is_none() { deadline } else { None };
-            let timer = async move {
-                match timer {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            };
-            let killer = async move {
-                match kill_at {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            };
+            let timeout = deadline.filter(|_| why.is_none());
             tokio::select! {
                 read = reader.read(&mut buf), if !eof => match read {
                     Ok(0) | Err(_) => eof = true,
@@ -247,13 +235,13 @@ impl Tasks {
                         kill_at = Some(Instant::now() + grace);
                     }
                 }
-                () = timer => {
+                () = sleep_until(timeout) => {
                     tracing::info!(task_id = %id, "a background task ran past its timeout");
                     why = Some(Why::Timeout);
                     procs::signal(Target::task(pid, mark.clone()), Signal::SIGTERM).await;
                     kill_at = Some(Instant::now() + grace);
                 }
-                () = killer => {
+                () = sleep_until(kill_at) => {
                     procs::end(Target::task(pid, mark.clone())).await;
                     kill_at = None;
                 }

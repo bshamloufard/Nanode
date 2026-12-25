@@ -139,7 +139,7 @@ enum Internal {
         request: (u64, u64),
         repair: bool,
     },
-    /// Phase 6 (terminals): a terminal opened or closed.
+    /// A terminal opened or closed.
     Terminal(crate::term::Report),
     /// A background task started or ended (`tasks.rs`).
     Task(crate::tasks::Report),
@@ -208,12 +208,12 @@ struct Inbox {
 struct Core {
     settings: Settings,
     runner: Runner,
-    /// The machine's one desktop (phase 5 seam; `desktop.rs`). The
+    /// The machine's one desktop (`desktop.rs`). The
     /// `desktop.*` requests and the screen tools share it.
     desktop: crate::desktop::Desktop,
     /// The browser, pixel and recording tools (`tools.rs`).
     tools: crate::tools::Tools,
-    /// The terminals (phase 6; `term.rs`).
+    /// The terminals (`term.rs`).
     terms: crate::term::Terminals,
     /// The background tasks (`tasks.rs`).
     tasks: crate::tasks::Tasks,
@@ -236,7 +236,7 @@ struct Core {
     hold_aborted: bool,
     boot_id: Uuid,
     timing: Timing,
-    harness_version: String,
+    pi_version: String,
     stop: watch::Sender<bool>,
     target: watch::Sender<Target>,
     forwarder: std::net::SocketAddr,
@@ -258,7 +258,7 @@ struct Core {
     git_token: Option<Secret>,
     git_token_until: Option<chrono::DateTime<Utc>>,
     redactor: Redactor,
-    /// The user's secrets (phase 6, `secrets.rs`).
+    /// The user's secrets (`secrets.rs`).
     secrets: Secrets,
     secrets_asking: Asking,
     /// The harness was to start before the first `secrets.list` answer.

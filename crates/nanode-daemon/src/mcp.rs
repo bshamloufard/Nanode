@@ -1,6 +1,6 @@
 //! Nanode's tools for Claude Code: an MCP server over HTTP on `127.0.0.1`,
 //! served by the daemon itself (harness-claude-code.md, Nanode's tools).
-//! Like Pi's extension (`extensions/nanode/index.ts`) it declares the tools
+//! Like Pi's extension (`extensions/nanode`) it declares the tools
 //! and forwards each call to the daemon's socket; the logic lives there.
 //!
 //! Only the running main `claude` may call it. Each `claude` process gets a

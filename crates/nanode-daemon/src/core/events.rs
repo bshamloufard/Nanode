@@ -98,9 +98,7 @@ impl Core {
     /// Records inputs as settled in `state.json`, with the fates that are
     /// not yet acknowledged, before an event that says so is sent.
     fn settle(&mut self, seqs: &[i64], outcomes: Vec<(u64, Outcome)>) {
-        if let Err(e) = self.mark.settle(seqs, outcomes) {
-            tracing::error!(error = %e, "cannot write state.json");
-        }
+        note_unsaved(self.mark.settle(seqs, outcomes));
     }
 
     /// Settles the inputs `outcome` names and emits the event that carries
@@ -157,9 +155,7 @@ impl Core {
         if tags.is_empty() {
             return;
         }
-        if let Err(e) = self.mark.acknowledge(tags) {
-            tracing::error!(error = %e, "cannot write state.json");
-        }
+        note_unsaved(self.mark.acknowledge(tags));
     }
 
     /// Sends again, without a turn, the kept fates whose events are gone
@@ -184,6 +180,14 @@ impl Core {
                 reason,
             },
         );
+    }
+}
+
+/// Logs a write of `state.json` that failed: the daemon goes on with what it
+/// holds in memory.
+pub(super) fn note_unsaved(written: std::io::Result<()>) {
+    if let Err(e) = written {
+        tracing::error!(error = %e, "cannot write state.json");
     }
 }
 

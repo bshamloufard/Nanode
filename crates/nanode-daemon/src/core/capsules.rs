@@ -9,8 +9,9 @@ use nanode_proto::daemon::{CapsuleWriteResult, DaemonToControl, HarnessStatus, R
 use nanode_proto::events::NoticeLevel;
 use nanode_proto::{ErrorInfo, codes};
 
+use super::events::note_unsaved;
 use super::{Core, Internal};
-use crate::{capsule, gitsetup, harness};
+use crate::{capsule, gitsetup, messages};
 
 /// A restore's result, with what of its manifest the core takes over.
 pub(super) struct RestoreOutcome {
@@ -60,11 +61,7 @@ impl Core {
                 limit: capsule::git::COMMAND_LIMIT,
             },
             thread_id,
-            harness_version: if claude {
-                harness::version(&self.settings.claude_bin)
-            } else {
-                self.harness_version.clone()
-            },
+            harness_version: self.harness_version(),
             redactor: self.redactor.clone(),
             file_cap,
             total_cap,
@@ -175,12 +172,7 @@ impl Core {
             if conn != self.conn_gen {
                 continue;
             }
-            let res = match &answer {
-                Ok(result) => Response::success(id, result).unwrap_or_else(|e| {
-                    Response::failure(id, ErrorInfo::new(codes::INTERNAL, e.to_string()))
-                }),
-                Err(e) => Response::failure(id, e.clone()),
-            };
+            let res = messages::answer(id, answer.clone());
             self.send(DaemonToControl::Res(res));
         }
         if self.shutdown_requested {
@@ -197,15 +189,13 @@ impl Core {
         self.restoring = false;
         let done = match outcome.result {
             Ok(restored) => {
-                if let Err(e) = self.mark.restore(
+                note_unsaved(self.mark.restore(
                     outcome.n,
                     outcome.last_input_seq,
                     &outcome.consumed_input_seqs,
                     &outcome.env.installed.steps,
                     &outcome.running_tasks,
-                ) {
-                    tracing::error!(error = %e, "cannot write state.json");
-                }
+                ));
                 // What the capsule's machine ran is gone with it.
                 self.adopt_gone_tasks();
                 self.capsule_last = Some(capsule::Last {

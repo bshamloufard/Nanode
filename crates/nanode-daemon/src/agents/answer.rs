@@ -7,6 +7,7 @@ use nanode_proto::HarnessUsage;
 use serde_json::Value;
 
 use super::{Limits, Why};
+use crate::usage;
 
 /// The most of a failed model call's message quoted.
 const ERROR_CHARS: usize = 2000;
@@ -44,16 +45,8 @@ impl Reading {
         match r.get("type").and_then(Value::as_str).unwrap_or("") {
             "message_end" if r.pointer("/message/role").and_then(Value::as_str) == Some("assistant") => {
                 let m = &r["message"];
-                let usage = &m["usage"];
-                let mut used = HarnessUsage {
-                    input_tokens: usage["input"].as_u64().unwrap_or(0),
-                    output_tokens: usage["output"].as_u64().unwrap_or(0),
-                    cache_read_tokens: usage["cacheRead"].as_u64().unwrap_or(0),
-                    cache_write_tokens: usage["cacheWrite"].as_u64().unwrap_or(0),
-                    model_calls: 0,
-                };
-                used.model_calls = u64::from(crate::items::is_model_call(m, &used));
-                add(&mut self.usage, &used);
+                let used = usage::of_message(m);
+                usage::add(&mut self.usage, &used);
                 let text = m["content"]
                     .as_array()
                     .map(|parts| {
@@ -81,15 +74,6 @@ impl Reading {
             _ => Seen::Other,
         }
     }
-}
-
-/// Adds `b` to `a`.
-pub(super) fn add(a: &mut HarnessUsage, b: &HarnessUsage) {
-    a.input_tokens += b.input_tokens;
-    a.output_tokens += b.output_tokens;
-    a.cache_read_tokens += b.cache_read_tokens;
-    a.cache_write_tokens += b.cache_write_tokens;
-    a.model_calls += b.model_calls;
 }
 
 /// The main agent's result: the child's final message, cut to the cap, or

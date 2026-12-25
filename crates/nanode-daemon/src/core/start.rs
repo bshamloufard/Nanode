@@ -108,7 +108,6 @@ pub(super) fn assemble(
     if let Some(ms) = settings.test.request_timeout_ms {
         timing.request_timeout = Duration::from_millis(ms);
     }
-    // ---- Phase 6: terminals -------------------------------------------
     // The user's secrets, read afresh each time a terminal is made, so a
     // deleted secret is in no shell opened afterwards.
     let secrets = Secrets::default();
@@ -164,7 +163,6 @@ pub(super) fn assemble(
     if let Some(ms) = settings.test.status_ms {
         timing.status = Duration::from_millis(ms);
     }
-    // ---- end of phase 6 ------------------------------------------------
     let outbox = Outbox::with_limits(
         settings
             .test
@@ -173,7 +171,7 @@ pub(super) fn assemble(
         crate::outbox::MAX_BYTES,
     );
     let mut core = Core {
-        harness_version: harness::version(&settings.pi_bin),
+        pi_version: harness::version(&settings.pi_bin),
         mark: InputMark::load(&settings.home),
         capsules: Schedule::default(),
         capsule_last: Some(capsule::Last::load(&settings.home.join("capsule"))),

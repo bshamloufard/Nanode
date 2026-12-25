@@ -400,18 +400,3 @@ fn a_subagents_tool_calls_carry_its_id_and_ids_of_their_own() {
     assert_eq!(closed.status, ToolStatus::Error);
     assert_eq!(closed.agent_id.as_deref(), Some(agent.as_str()));
 }
-
-#[test]
-fn an_abort_pi_records_itself_is_not_a_model_call() {
-    let none = HarnessUsage::default();
-    let some = HarnessUsage {
-        input_tokens: 12,
-        ..HarnessUsage::default()
-    };
-    // Pi's own message for a run aborted while a tool ran.
-    assert!(!is_model_call(&json!({"stopReason": "aborted"}), &none));
-    // A call aborted while it streamed, a failed call, a normal one.
-    assert!(is_model_call(&json!({"stopReason": "aborted"}), &some));
-    assert!(is_model_call(&json!({"stopReason": "error"}), &none));
-    assert!(is_model_call(&json!({"stopReason": "stop"}), &some));
-}

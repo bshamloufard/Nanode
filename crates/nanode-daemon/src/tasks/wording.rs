@@ -55,25 +55,15 @@ pub(super) fn notice_section(task: &Task, end: TaskEndStatus) -> String {
             }
         }
     );
-    let lines = last_lines(&task.tail, NOTICE_LINES, NOTICE_BYTES);
-    if lines.is_empty() {
-        if task.produced == 0 && task.info.state != TaskState::Lost {
-            text.push_str("\nIt printed nothing.");
-        }
-    } else {
-        text.push_str("\nLast lines of its output:\n");
-        text.push_str(&lines);
-        if !lines.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str("(end of output)");
+    if !quote_end(&mut text, task) && task.produced == 0 && task.info.state != TaskState::Lost {
+        text.push_str("\nIt printed nothing.");
     }
     text.push_str(&format!("\nFull log: {}", task.log.display()));
     text
 }
 
 /// What `task_stop` answers.
-pub(super) fn describe_end(task: &Task, stopped_here: bool) -> String {
+pub(super) fn describe_end(task: &Task) -> String {
     let now = Utc::now();
     let mut text = format!(
         "Task {} (`{}`) {}.",
@@ -81,18 +71,10 @@ pub(super) fn describe_end(task: &Task, stopped_here: bool) -> String {
         shown(&task.info.command, 200),
         state_phrase(task, now)
     );
-    if stopped_here && task.info.state == TaskState::Exited {
+    if task.info.state == TaskState::Exited {
         text.push_str(" It had already ended by itself.");
     }
-    let lines = last_lines(&task.tail, NOTICE_LINES, NOTICE_BYTES);
-    if !lines.is_empty() {
-        text.push_str("\nLast lines of its output:\n");
-        text.push_str(&lines);
-        if !lines.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str("(end of output)");
-    }
+    quote_end(&mut text, task);
     if task.elsewhere {
         text.push_str(" Its output is gone.");
     } else {
@@ -101,11 +83,11 @@ pub(super) fn describe_end(task: &Task, stopped_here: bool) -> String {
     text
 }
 
-/// "running for 1m 2s", "exited with code 0 after 3s", and so on.
 /// How a task that ran on a machine that is gone ended.
 pub(super) const GONE_ELSEWHERE: &str =
     "is no longer running: the machine it ran on was replaced while this thread slept";
 
+/// "is running, for 1m 2s so far", "exited with code 0 after 3s", and so on.
 pub(super) fn state_phrase(task: &Task, now: DateTime<Utc>) -> String {
     if task.elsewhere {
         return GONE_ELSEWHERE.to_owned();
@@ -129,6 +111,21 @@ pub(super) fn state_phrase(task: &Task, now: DateTime<Utc>) -> String {
         TaskState::Lost => "is gone: the machine or Nanode's daemon restarted while it ran".to_owned(),
         _ => format!("ended after {ran}"),
     }
+}
+
+/// Adds the last lines `task` printed to `text`; false when there are none.
+fn quote_end(text: &mut String, task: &Task) -> bool {
+    let lines = last_lines(&task.tail, NOTICE_LINES, NOTICE_BYTES);
+    if lines.is_empty() {
+        return false;
+    }
+    text.push_str("\nLast lines of its output:\n");
+    text.push_str(&lines);
+    if !lines.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str("(end of output)");
+    true
 }
 
 /// The last `lines` lines of `tail`, at most `bytes` of them.

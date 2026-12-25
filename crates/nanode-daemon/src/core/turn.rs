@@ -9,7 +9,7 @@ use nanode_proto::daemon::{HarnessStatus, InputKind};
 use nanode_proto::events::{
     ContextCompacted, EventData, NoticeLevel, TurnCompleted, TurnStarted, TurnTrigger,
 };
-use nanode_proto::{ErrorInfo, HarnessUsage, TurnStatus, codes};
+use nanode_proto::{AbortReason, ErrorInfo, HarnessUsage, TurnStatus, codes};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -18,6 +18,7 @@ use super::inputs::Cmd;
 use crate::harness::Output;
 use crate::items::Items;
 use crate::state::Outcome;
+use crate::usage;
 
 #[derive(Debug)]
 pub(super) struct Turn {
@@ -266,19 +267,7 @@ impl Core {
         let Some(turn) = self.turn.as_mut() else {
             return;
         };
-        let usage = &message["usage"];
-        let used = HarnessUsage {
-            input_tokens: usage["input"].as_u64().unwrap_or(0),
-            output_tokens: usage["output"].as_u64().unwrap_or(0),
-            cache_read_tokens: usage["cacheRead"].as_u64().unwrap_or(0),
-            cache_write_tokens: usage["cacheWrite"].as_u64().unwrap_or(0),
-            model_calls: 0,
-        };
-        turn.usage.input_tokens += used.input_tokens;
-        turn.usage.output_tokens += used.output_tokens;
-        turn.usage.cache_read_tokens += used.cache_read_tokens;
-        turn.usage.cache_write_tokens += used.cache_write_tokens;
-        turn.usage.model_calls += u64::from(crate::items::is_model_call(message, &used));
+        usage::add(&mut turn.usage, &usage::of_message(message));
         turn.last_error = (message["stopReason"].as_str() == Some("error")).then(|| {
             message["errorMessage"]
                 .as_str()
@@ -326,8 +315,7 @@ impl Core {
         self.aborting = false;
         self.cancel_approvals();
         self.end_children("the turn ended");
-        let outs = self.items.close_all(&self.redactor);
-        self.emit_outs(outs);
+        self.close_items();
         let by = self.run_abort.take();
         let fate = self.started_fate();
         let mut turn = self.turn.take();
@@ -352,15 +340,7 @@ impl Core {
         } else {
             (TurnStatus::Completed, None, None)
         };
-        let data = EventData::TurnCompleted(TurnCompleted {
-            status,
-            error,
-            aborted_by,
-            usage: None,
-            harness_usage: Some(turn.usage.clone()),
-            duration_ms: turn.started.elapsed().as_millis() as u64,
-        });
-        self.emit(Some(turn.id), data);
+        self.emit_completed(&turn, status, error, aborted_by);
         // Inputs that started this run and were never seen in the session
         // have their fate recorded by `turn.started`.
         let recorded: Vec<i64> = self
@@ -376,6 +356,30 @@ impl Core {
         // The end of every turn writes a capsule.
         self.changes += 1;
         self.ask_write(None, false);
+    }
+
+    /// Closes the open turn's items still open.
+    pub(super) fn close_items(&mut self) {
+        let outs = self.items.close_all(&self.redactor);
+        self.emit_outs(outs);
+    }
+
+    fn emit_completed(
+        &mut self,
+        turn: &Turn,
+        status: TurnStatus,
+        error: Option<ErrorInfo>,
+        aborted_by: Option<AbortReason>,
+    ) {
+        let data = EventData::TurnCompleted(TurnCompleted {
+            status,
+            error,
+            aborted_by,
+            usage: None,
+            harness_usage: Some(turn.usage.clone()),
+            duration_ms: turn.started.elapsed().as_millis() as u64,
+        });
+        self.emit(Some(turn.id), data);
     }
 
     fn on_pi_exit(&mut self, how: &str) {
@@ -408,23 +412,15 @@ impl Core {
             return;
         }
         self.end_children("the harness exited");
-        let outs = self.items.close_all(&self.redactor);
-        self.emit_outs(outs);
+        self.close_items();
         let fate = self.started_fate();
         if let Some(mut turn) = self.turn.take() {
             self.add_children_usage(&mut turn);
-            let data = EventData::TurnCompleted(TurnCompleted {
-                status: TurnStatus::Failed,
-                error: Some(ErrorInfo::new(
-                    codes::HARNESS_CRASHED,
-                    format!("the harness exited during the turn: {how}"),
-                )),
-                aborted_by: None,
-                usage: None,
-                harness_usage: Some(turn.usage.clone()),
-                duration_ms: turn.started.elapsed().as_millis() as u64,
-            });
-            self.emit(Some(turn.id), data);
+            let error = ErrorInfo::new(
+                codes::HARNESS_CRASHED,
+                format!("the harness exited during the turn: {how}"),
+            );
+            self.emit_completed(&turn, TurnStatus::Failed, Some(error), None);
         }
         self.run_abort = None;
         self.pending_starts.clear();

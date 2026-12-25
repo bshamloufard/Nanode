@@ -564,7 +564,7 @@ impl Tasks {
                 let info = self.stop(id, Some(TaskStoppedBy::Agent)).await?;
                 let text = {
                     let mut st = lock(&self.inner.state);
-                    let text = st.task(id).map(|t| describe_end(t, true)).unwrap_or_default();
+                    let text = st.task(id).map(describe_end).unwrap_or_default();
                     // Its end is in this answer: no notice says it again.
                     if let Some(task) = st.task_mut(id)
                         && task.notice.take().is_some()

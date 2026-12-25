@@ -1,5 +1,5 @@
 //! The tools as Claude Code sees them: the names, the words and the schemas
-//! Pi's extension declares (`extensions/nanode/index.ts`).
+//! Pi's extension declares (`extensions/nanode`).
 
 use serde_json::{Value, json};
 

@@ -6,8 +6,10 @@ use nanode_proto::events::EventData;
 use serde_json::Value;
 
 use super::Core;
+use super::events::note_unsaved;
 use super::turn::Turn;
 use crate::items::Items;
+use crate::usage;
 
 impl Core {
     /// A background task started or ended: its event, in the open turn when
@@ -39,9 +41,7 @@ impl Core {
                 started_at: t.started_at,
             })
             .collect();
-        if let Err(e) = self.mark.set_running_tasks(running) {
-            tracing::error!(error = %e, "cannot write state.json");
-        }
+        note_unsaved(self.mark.set_running_tasks(running));
     }
 
     /// The tasks `state.json` lists as running that the registry does not
@@ -106,12 +106,7 @@ impl Core {
     /// as it closes (not when each child's end is reported, which can come
     /// after an aborted turn closed).
     pub(super) fn add_children_usage(&self, turn: &mut Turn) {
-        let used = self.agents.take_usage(turn.id);
-        turn.usage.input_tokens += used.input_tokens;
-        turn.usage.output_tokens += used.output_tokens;
-        turn.usage.cache_read_tokens += used.cache_read_tokens;
-        turn.usage.cache_write_tokens += used.cache_write_tokens;
-        turn.usage.model_calls += used.model_calls;
+        usage::add(&mut turn.usage, &self.agents.take_usage(turn.id));
     }
 
     /// The run is over (it ended, or its harness exited): no tool call of

@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use nanode_proto::DeltaKind;
 use nanode_proto::daemon::DaemonDelta;
 use nanode_proto::events::{
     EventData, Item, ItemDetail, ItemEvent, TextItem, ToolCall, ToolOutput, ToolStatus,
@@ -16,7 +17,6 @@ use nanode_proto::text::{
     STREAM_WINDOW_BYTES, TOOL_OUTPUT_HEAD_BYTES, TOOL_OUTPUT_TAIL_BYTES, char_len, cut_strings, cut_to_bytes,
     keep_tail, tail_bytes,
 };
-use nanode_proto::{DeltaKind, HarnessUsage};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -429,19 +429,6 @@ impl Items {
             }
         }
     }
-}
-
-/// Whether an assistant message (`message_end`) was a model call, for the
-/// usage's `model_calls`. Pi also ends a run that failed or was aborted
-/// outside a model call (an abort while a tool runs) with an assistant
-/// message of its own: stop reason `aborted` and no usage, which no call
-/// made.
-pub fn is_model_call(message: &Value, used: &HarnessUsage) -> bool {
-    let empty = used.input_tokens == 0
-        && used.output_tokens == 0
-        && used.cache_read_tokens == 0
-        && used.cache_write_tokens == 0;
-    !(empty && message["stopReason"].as_str() == Some("aborted"))
 }
 
 /// `raw` when it is a valid item id (1 to 64 ASCII characters), else a

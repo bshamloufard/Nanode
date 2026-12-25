@@ -149,13 +149,8 @@ fn a_recorded_run_becomes_the_engines_records() {
     assert_eq!(tool["args"]["command"], "echo hi");
     let Heard::Permission(p) = &outs[11] else { panic!() };
     assert_eq!(
-        (
-            p.request_id.as_str(),
-            p.tool.as_str(),
-            p.tool_use_id.as_str(),
-            p.child
-        ),
-        ("perm-1", "Bash", "toolu_1", false)
+        (p.request_id.as_str(), p.tool.as_str(), p.child),
+        ("perm-1", "Bash", false)
     );
     let Heard::Record(done) = &outs[12] else { panic!() };
     assert_eq!(done["toolName"], "Bash");

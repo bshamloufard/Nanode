@@ -5,10 +5,12 @@
 use std::time::Instant;
 
 use nanode_proto::daemon::{
-    ApprovalCancel, ApprovalRequestResult, DaemonCall, DaemonRequest, DaemonToControl, PrOpenResult, Response,
+    ApprovalCancel, ApprovalRequestResult, DaemonCall, DaemonRequest, DaemonToControl, PrOpenResult,
+    Response, ThreadStartResult,
 };
 use nanode_proto::events::NoticeLevel;
 use nanode_proto::{ApprovalDecision, ErrorInfo, codes};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -123,24 +125,18 @@ impl Core {
     pub(super) fn finish_request(&mut self, request: PendingRequest, outcome: Result<Value, ErrorInfo>) {
         match request.purpose {
             Purpose::PrOpen(reply) => {
-                let result = outcome.and_then(|v| {
-                    serde_json::from_value::<PrOpenResult>(v)
-                        .map(|r| json!({"url": r.url, "number": r.number}))
-                        .map_err(|e| {
-                            ErrorInfo::new(codes::INTERNAL, format!("a malformed pr.open result: {e}"))
-                        })
-                });
+                let result = outcome
+                    .and_then(|v| read_result::<PrOpenResult>("pr.open", v))
+                    .map(|r| json!({"url": r.url, "number": r.number}));
                 let _ = reply.send(result);
             }
             Purpose::Approval => {
                 let Some(i) = self.approvals.iter().position(|a| a.key == request.key) else {
                     return;
                 };
-                let id = outcome.and_then(|v| {
-                    serde_json::from_value::<ApprovalRequestResult>(v)
-                        .map(|r| r.approval_id)
-                        .map_err(|e| ErrorInfo::new(codes::INTERNAL, e.to_string()))
-                });
+                let id = outcome
+                    .and_then(|v| read_result::<ApprovalRequestResult>("approval.request", v))
+                    .map(|r| r.approval_id);
                 match id {
                     Ok(id) if matches!(self.approvals[i].waiter, Waiter::Gone) => {
                         self.approvals.remove(i);
@@ -171,14 +167,10 @@ impl Core {
                 }
             }
             Purpose::ThreadStart(reply) => {
-                let result = outcome.and_then(|v| {
-                    serde_json::from_value::<nanode_proto::daemon::ThreadStartResult>(v)
-                        .map(|r| r.thread_id)
-                        .map_err(|e| {
-                            ErrorInfo::new(codes::INTERNAL, format!("a malformed thread.start result: {e}"))
-                        })
-                });
-                let _ = reply.send(result.map(|id| json!({"thread_id": id})));
+                let result = outcome
+                    .and_then(|v| read_result::<ThreadStartResult>("thread.start", v))
+                    .map(|r| json!({"thread_id": r.thread_id}));
+                let _ = reply.send(result);
             }
         }
     }
@@ -235,6 +227,12 @@ impl Core {
             self.start_pi();
         }
     }
+}
+
+/// Reads the result of the request `method`.
+pub(super) fn read_result<T: DeserializeOwned>(method: &str, value: Value) -> Result<T, ErrorInfo> {
+    serde_json::from_value(value)
+        .map_err(|e| ErrorInfo::new(codes::INTERNAL, format!("a malformed {method} result: {e}")))
 }
 
 /// Removes the requests whose deadline has passed, in the order they were

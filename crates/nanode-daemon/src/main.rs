@@ -1,5 +1,5 @@
 //! `nanoded`, the daemon that runs inside every sandbox
-//! (`docs/specs/p1-daemon.md`). It reads and deletes its boot file, scrubs
+//! (`docs/architecture.md`, `docs/contracts/daemon-protocol.md`). It reads and deletes its boot file, scrubs
 //! its environment, keeps a single instance per `NANODE_HOME`, dials the
 //! control plane and stays connected, and drives Pi for the agent.
 
@@ -36,6 +36,7 @@ mod tasks;
 mod term;
 mod tools;
 mod uplink;
+mod usage;
 mod users;
 mod workspace;
 

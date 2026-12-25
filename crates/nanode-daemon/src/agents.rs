@@ -57,11 +57,12 @@ use crate::harness::Launch;
 use crate::socket;
 use crate::sync::lock;
 use crate::term::procs::{self, Target};
+use crate::usage;
 use crate::users::Runner;
-use answer::{add, answer};
+use answer::answer;
 use child::{
-    CONTEXT_VAR, FORK_PREAMBLE, FRESH_PREAMBLE, ID_VAR, RemoveOnDrop, Session, check_fork_file, child_args,
-    remove_session, short_id, spawn,
+    CONTEXT_VAR, Ends, FORK_PREAMBLE, FRESH_PREAMBLE, ID_VAR, RemoveOnDrop, Session, check_fork_file,
+    child_args, remove_session, short_id, spawn,
 };
 
 mod answer;
@@ -348,10 +349,10 @@ impl Agents {
     }
 
     fn add_usage(&self, turn: Uuid, used: &HarnessUsage) {
-        if let Some((id, usage)) = lock(&self.inner.state).usage.as_mut()
+        if let Some((id, total)) = lock(&self.inner.state).usage.as_mut()
             && *id == turn
         {
-            add(usage, used);
+            usage::add(total, used);
         }
     }
 
@@ -507,7 +508,7 @@ impl Agents {
         tracing::info!(agent_id = %agent_id, pid = ?spawned.pid, fork, "subagent started");
         let started = Instant::now();
         let (reading, why, status) = self
-            .pump(&agent_id, turn, &mark, spawned, stop, gone, cancel)
+            .pump(&agent_id, turn, &mark, spawned, Ends { stop, gone, cancel })
             .await;
         drop(permit);
         // Its session file goes with it: the fork's copy (above), a fresh

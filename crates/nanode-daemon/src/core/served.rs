@@ -11,6 +11,7 @@ use nanode_proto::daemon::{
 use nanode_proto::{ErrorInfo, codes};
 
 use super::{Core, Internal};
+use crate::messages::answer;
 use crate::secrets;
 
 /// How long `desktop.start` waits for the browser a bare screen gets
@@ -71,7 +72,7 @@ impl Core {
                 self.on_desktop_request(req);
                 return;
             }
-            // Phase 6: files and diffs, as the agent user, off the loop.
+            // Files and diffs, as the agent user, off the loop.
             ControlCall::FsRead(_) | ControlCall::GitDiff(_) => {
                 crate::workspace::serve(self.capsule_ctx(), req, self.link.clone());
                 return;
@@ -126,9 +127,7 @@ impl Core {
                                     web_port: started.web_port,
                                     web_path: started.web_path.expose().to_owned(),
                                 };
-                                Response::success(id, &result).unwrap_or_else(|e| {
-                                    Response::failure(id, ErrorInfo::new(codes::INTERNAL, e.to_string()))
-                                })
+                                answer(id, Ok(result))
                             }
                             Err(e) => Response::failure(id, failure(e)),
                         },
@@ -173,14 +172,6 @@ impl Core {
         let link = self.link.clone();
         let id = req.id;
         tokio::spawn(async move {
-            fn answer<T: serde::Serialize>(id: u64, result: Result<T, ErrorInfo>) -> Response {
-                match result {
-                    Ok(value) => Response::success(id, &value).unwrap_or_else(|e| {
-                        Response::failure(id, ErrorInfo::new(codes::INTERNAL, e.to_string()))
-                    }),
-                    Err(e) => Response::failure(id, e),
-                }
-            }
             let res = match req.call {
                 ControlCall::TaskList(_) => {
                     answer(id, Ok(nanode_proto::client::TaskList { tasks: tasks.list() }))

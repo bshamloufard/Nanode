@@ -145,7 +145,7 @@ impl Core {
     /// dialogs (a dialog left open keeps the run from stopping), clears
     /// its queues (cancelling what they held), then aborts.
     pub(super) fn abort_run(&mut self, by: Option<AbortReason>, reason: CancelReason) {
-        let running = self.turn.is_some() || !self.pending_starts.is_empty() || self.prompt_in_flight();
+        let running = self.run_open();
         if running && self.pi.is_none() && self.is_claude() {
             if self.run_abort.is_none() {
                 self.run_abort = by;
@@ -165,6 +165,11 @@ impl Core {
         self.agents.turn_ended();
         self.cmd_queue.push_back(Cmd::ClearQueue(reason));
         self.cmd_queue.push_back(Cmd::Abort);
+    }
+
+    /// The harness has a run, or was given a prompt that may start one.
+    fn run_open(&self) -> bool {
+        self.turn.is_some() || !self.pending_starts.is_empty() || self.prompt_in_flight()
     }
 
     pub(super) fn prompt_in_flight(&self) -> bool {
@@ -417,7 +422,7 @@ impl Core {
             return;
         }
         self.full_aborted = true;
-        let running = self.turn.is_some() || !self.pending_starts.is_empty() || self.prompt_in_flight();
+        let running = self.run_open();
         if !running || self.pi.is_none() {
             return;
         }

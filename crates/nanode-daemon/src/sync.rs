@@ -1,13 +1,23 @@
-//! What tasks share: locks, and a bound on what one makes for another.
+//! What tasks share: locks, a timer that may not be set, and a bound on what
+//! one makes for another.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 /// Locks `mutex`, poisoned or not. A panic while a lock is held is a bug of
 /// its own; it must not also take down everyone who needs the lock later.
 pub fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sleeps until `at`; for ever when there is no such time.
+pub async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// A bound, in bytes, on what waits in a queue that is not bounded itself.

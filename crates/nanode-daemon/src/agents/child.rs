@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::answer::{Reading, Seen};
 use super::{Agents, Report, Why, raised};
 use crate::harness::Launch;
+use crate::sync::sleep_until;
 use crate::term::procs::{self, Target};
 use crate::users::Runner;
 
@@ -63,17 +64,19 @@ impl Agents {
     /// Reads a child's records until it exits, ends it when asked, at its
     /// timeout, or when it lingers after it settled, then ends what it
     /// left. Returns what was read, why it was ended, and how it exited.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn pump(
         &self,
         agent_id: &str,
         turn: Uuid,
         mark: &str,
         spawned: Spawned,
-        mut stop: watch::Receiver<Option<Why>>,
-        mut gone: watch::Receiver<bool>,
-        mut cancel: watch::Receiver<bool>,
+        ends: Ends,
     ) -> (Reading, Option<Why>, Option<String>) {
+        let Ends {
+            mut stop,
+            mut gone,
+            mut cancel,
+        } = ends;
         let Spawned {
             mut child,
             stdout,
@@ -82,13 +85,18 @@ impl Agents {
         let limits = &self.inner.limits;
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::new();
-        let mut reading = Reading::default();
+        let mut records = Records {
+            agents: self,
+            agent_id,
+            turn,
+            reading: Reading::default(),
+            active_at: None,
+        };
         let mut eof = false;
         let mut why: Option<Why> = None;
         let mut ending = false;
         let mut kill_at: Option<Instant> = None;
         let mut settled_at: Option<Instant> = None;
-        let mut last_activity: Option<Instant> = None;
         let deadline = Instant::now() + limits.timeout;
         let target = Target::task(pid, mark.to_owned());
         let status = loop {
@@ -98,9 +106,9 @@ impl Agents {
                     match read {
                         Ok(0) | Err(_) => eof = true,
                         Ok(_) if buf.ends_with(b"\n") => {
-                            self.line(&buf, agent_id, turn, &mut reading, &mut last_activity);
+                            records.line(&buf);
                             buf.clear();
-                            if reading.settled && settled_at.is_none() {
+                            if records.reading.settled && settled_at.is_none() {
                                 settled_at = Some(Instant::now());
                             }
                         }
@@ -156,7 +164,7 @@ impl Agents {
             match tokio::time::timeout_at(drain_until, reader.read_until(b'\n', &mut buf)).await {
                 Ok(Ok(n)) if n > 0 => {
                     if buf.ends_with(b"\n") {
-                        self.line(&buf, agent_id, turn, &mut reading, &mut last_activity);
+                        records.line(&buf);
                         buf.clear();
                     }
                 }
@@ -164,20 +172,35 @@ impl Agents {
             }
         }
         if !buf.is_empty() {
-            self.line(&buf, agent_id, turn, &mut reading, &mut last_activity);
+            records.line(&buf);
         }
-        (reading, why, status)
+        (records.reading, why, status)
     }
+}
 
-    /// One line of a child's output.
-    fn line(
-        &self,
-        line: &[u8],
-        agent_id: &str,
-        turn: Uuid,
-        reading: &mut Reading,
-        last_activity: &mut Option<Instant>,
-    ) {
+/// What asks a child to end before it is done.
+pub(super) struct Ends {
+    /// Somebody ends it, and why.
+    pub(super) stop: watch::Receiver<Option<Why>>,
+    /// The caller gave up.
+    pub(super) gone: watch::Receiver<bool>,
+    /// The turn ended.
+    pub(super) cancel: watch::Receiver<bool>,
+}
+
+/// A child's records as they come.
+struct Records<'a> {
+    agents: &'a Agents,
+    agent_id: &'a str,
+    turn: Uuid,
+    reading: Reading,
+    /// When its activity was last reported.
+    active_at: Option<Instant>,
+}
+
+impl Records<'_> {
+    /// Takes in one line of the child's output.
+    fn line(&mut self, line: &[u8]) {
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
@@ -187,22 +210,22 @@ impl Agents {
             Ok(record) => record,
             // serde_json's message names a position, never content.
             Err(e) => {
-                tracing::warn!(agent_id, error = %e, "a line from a subagent is not JSON");
+                tracing::warn!(agent_id = self.agent_id, error = %e, "a line from a subagent is not JSON");
                 return;
             }
         };
-        match reading.record(&record) {
-            Seen::Tool => self.report(Report::Tool {
-                turn,
-                agent_id: agent_id.to_owned(),
+        match self.reading.record(&record) {
+            Seen::Tool => self.agents.report(Report::Tool {
+                turn: self.turn,
+                agent_id: self.agent_id.to_owned(),
                 record,
             }),
-            Seen::Usage(used) => self.add_usage(turn, &used),
+            Seen::Usage(used) => self.agents.add_usage(self.turn, &used),
             Seen::Other => {}
         }
-        if last_activity.is_none_or(|at| at.elapsed() >= ACTIVITY_EVERY) {
-            *last_activity = Some(Instant::now());
-            self.report(Report::Activity);
+        if self.active_at.is_none_or(|at| at.elapsed() >= ACTIVITY_EVERY) {
+            self.active_at = Some(Instant::now());
+            self.agents.report(Report::Activity);
         }
     }
 }
@@ -368,13 +391,6 @@ pub(super) fn spawn(
         });
     }
     Ok(Spawned { child, stdout, pid })
-}
-
-async fn sleep_until(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
 }
 
 /// Eight random lower-case base32 characters.
