@@ -155,6 +155,17 @@ impl Cloud {
             .expect("a manifest")
     }
 
+    /// The size of all that is stored.
+    pub(super) fn stored_bytes(&self) -> usize {
+        self.store
+            .lock()
+            .expect("lock")
+            .blobs
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
     fn puts(&self) -> usize {
         self.store.lock().expect("lock").puts.len()
     }

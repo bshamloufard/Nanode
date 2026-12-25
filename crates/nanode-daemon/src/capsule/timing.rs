@@ -1,8 +1,9 @@
 //! How long a capsule takes: of a workspace nothing changed in, of one
 //! where a few files changed, and its restore; and how long the git commands
-//! of one repository take. An ignored test that prints its numbers:
+//! of one repository take; and what a turn costs by the length of the
+//! session log. Ignored tests that print their numbers:
 //!
-//! `cargo test --release -p nanode-daemon capsule::timing -- --ignored --nocapture`
+//! `cargo test --release -p nanode-daemon capsule::timing -- --ignored --nocapture --test-threads 1`
 //!
 //! Git, the archives and the transfers are real. What a sandbox waits for
 //! elsewhere is stood in for by a fixed wait, so that runs compare: the
@@ -12,6 +13,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use super::agentop::{Input, Op, Output};
+use super::session::pack_session;
 use super::tests::{Cloud, World};
 use super::{Last, capture};
 
@@ -26,6 +29,16 @@ const LISTINGS: [(&str, &str); 3] = [("dpkg-query", "0.05"), ("npm", "0.4"), ("p
 
 /// Each kind is timed this many times; the median is printed.
 const ROUNDS: usize = 5;
+
+const MIB: usize = 1024 * 1024;
+
+/// The lengths of session log timed, at the start: each round adds a
+/// [`TURN`]. A thread whose agent takes screenshots reaches tens of MiB.
+const SESSION_SIZES: [usize; 4] = [MIB, 5 * MIB, 20 * MIB, 60 * MIB];
+
+/// What one turn adds to a session log: a modest one, with a few files read
+/// and some screenshots.
+const TURN: usize = MIB / 2;
 
 fn script(path: &Path, text: &str) {
     std::fs::write(path, format!("#!/bin/sh\n{text}\n")).expect("script");
@@ -161,4 +174,164 @@ async fn a_capsule_unchanged_changed_and_restored() {
         restored.push(started.elapsed());
     }
     println!("capsule: restored in {:.0} ms", median(restored));
+}
+
+/// Session log lines like a harness's: half of the bytes are screenshots in
+/// base64, each there twice, as Claude Code writes them, and half are code
+/// and what tools printed. They compress about four to one, as real ones do.
+struct Lines {
+    seed: u64,
+    code: Vec<&'static str>,
+}
+
+impl Lines {
+    fn new() -> Self {
+        let code = [
+            include_str!("build.rs"),
+            include_str!("capture.rs"),
+            include_str!("../redact.rs"),
+        ];
+        Self {
+            seed: 0x9e37_79b9_7f4a_7c15,
+            code: code.iter().flat_map(|file| file.lines()).collect(),
+        }
+    }
+
+    /// Xorshift: the same log every run.
+    fn random(&mut self) -> usize {
+        self.seed ^= self.seed << 13;
+        self.seed ^= self.seed >> 7;
+        self.seed ^= self.seed << 17;
+        (self.seed >> 8) as usize
+    }
+
+    fn image(&mut self) -> String {
+        const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        (0..60_000)
+            .map(|_| char::from(DIGITS[self.random() % 64]))
+            .collect()
+    }
+
+    fn output(&mut self) -> String {
+        let from = self.random() % (self.code.len() - 40);
+        let lines: Vec<String> = self.code[from..from + 40]
+            .iter()
+            .map(|line| format!("{:6}\t{line}", self.seed % 1000))
+            .collect();
+        lines.join("\n")
+    }
+
+    /// Appends lines to `log` until it is `len` long or a little more.
+    fn grow(&mut self, log: &mut String, len: usize) {
+        let mut images = 0;
+        let mut text = 0;
+        while log.len() < len {
+            let before = log.len();
+            let id = self.random();
+            if images <= text {
+                let image = self.image();
+                let line =
+                    serde_json::json!({"type": "message", "id": id, "content": image, "result": image});
+                log.push_str(&format!("{line}\n"));
+                images += log.len() - before;
+            } else {
+                let line = serde_json::json!({"type": "message", "id": id, "content": self.output()});
+                log.push_str(&format!("{line}\n"));
+                text += log.len() - before;
+            }
+        }
+    }
+}
+
+/// A turn's cost by the length of the log: the read; the scan for secrets
+/// and a hash of the result; the packing, which is a scan and then the
+/// compression; and a whole write of a workspace with nothing else in it,
+/// with what it uploads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "prints timings; run it by name, in release"]
+async fn a_turn_by_the_length_of_the_session() {
+    let mut world = World::new();
+    let bin = world.root.join("bin");
+    std::fs::create_dir(&bin).expect("bin");
+    for (name, _) in LISTINGS {
+        script(&bin.join(name), "exit 1");
+    }
+    let path = world.ctx.git.env.iter_mut().find(|(name, _)| name == "PATH");
+    let (_, path) = path.expect("PATH");
+    *path = format!("{}:{path}", bin.display());
+    let secrets: Vec<(String, String)> = (0..10)
+        .map(|i| (format!("S{i}"), format!("nanode-dummy-{i}-value-of-a-secret")))
+        .collect();
+    let named = secrets
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()));
+    world.ctx.redactor.add_secrets(named);
+    let thread = world.ctx.thread_id;
+    let file = world.ctx.sessions_dir.join(format!("2026-01-01_{thread}.jsonl"));
+
+    println!("session   ratio   read ms   scan ms   pack ms   write ms   uploaded KiB");
+    for size in std::iter::once(0).chain(SESSION_SIZES) {
+        let cloud = Cloud::start().await;
+        cloud.store.lock().expect("lock").wait = STORE_WAIT;
+        let mut lines = Lines::new();
+        let mut log = format!("{{\"type\":\"session\",\"version\":3,\"id\":\"{thread}\",\"cwd\":\"/w\"}}\n");
+        lines.grow(&mut log, size);
+        std::fs::write(&file, &log).expect("session");
+        let (written, mut last) = world.write(Last::default(), &cloud).await;
+        written.expect("the first capsule");
+
+        let (mut reads, mut scans) = (Vec::new(), Vec::new());
+        let (mut packs, mut writes) = (Vec::new(), Vec::new());
+        let mut uploaded = Vec::new();
+        let mut ratio = 0.0;
+        for round in 0..ROUNDS {
+            let longer = if size == 0 { 0 } else { log.len() + TURN };
+            lines.grow(&mut log, longer);
+            log.push_str(&format!("{{\"round\":{round}}}\n"));
+            std::fs::write(&file, &log).expect("session");
+
+            let started = Instant::now();
+            let find = Op::ReadSession {
+                dir: world.ctx.sessions_dir.clone(),
+                id: thread.to_string(),
+                max_bytes: u64::MAX - 1,
+            };
+            let read = world
+                .ctx
+                .git
+                .op(find, Input::None, Output::Bytes(u64::MAX - 1))
+                .await;
+            let read = read.expect("read").bytes;
+            reads.push(started.elapsed());
+
+            let started = Instant::now();
+            let text = world.ctx.redactor.text(&String::from_utf8_lossy(&read));
+            std::hint::black_box(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()));
+            scans.push(started.elapsed());
+
+            let out = world.root.join("packed");
+            let started = Instant::now();
+            let packed = pack_session("s.jsonl", &read, u64::MAX, &world.ctx.redactor, &out).expect("packed");
+            packs.push(started.elapsed());
+            ratio = read.len() as f64 / packed.archive.bytes as f64;
+
+            let stored = cloud.stored_bytes();
+            let started = Instant::now();
+            let (written, now) = world.write(last, &cloud).await;
+            writes.push(started.elapsed());
+            written.expect("a capsule");
+            uploaded.push(cloud.stored_bytes() - stored);
+            last = now;
+        }
+        uploaded.sort_unstable();
+        println!(
+            "{:>4} MiB  {ratio:>5.1}  {:>8.1}  {:>8.1}  {:>8.1}  {:>9.1}  {:>13}",
+            size / MIB,
+            median(reads),
+            median(scans),
+            median(packs),
+            median(writes),
+            uploaded[ROUNDS / 2] / 1024,
+        );
+    }
 }
