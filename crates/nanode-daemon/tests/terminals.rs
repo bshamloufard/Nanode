@@ -1,9 +1,9 @@
-//! Terminals and the shared shell (`docs/specs/p6-terminals.md`): the real
-//! `nanoded` against the in-test control plane, and, for the shared shell,
-//! the real Pi (skipped with a message when `harness/node_modules` is
-//! absent). Run as root, the agent, and so every shell, runs as `nobody`
-//! (skipped with a message when there is none): no shell here runs as
-//! root.
+//! Terminals and the shared shell (daemon-protocol.md, Terminals;
+//! harness-pi.md, The shared shell): the real `nanoded` against the in-test
+//! control plane, and, for the shared shell, the real Pi (skipped with a
+//! message when `harness/node_modules` is absent). Run as root, the agent,
+//! and so every shell, runs as `nobody` (skipped with a message when there
+//! is none): no shell here runs as root.
 
 mod common;
 

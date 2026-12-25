@@ -1,4 +1,4 @@
-//! The desktop with the real programs (`docs/specs/p5-desktop.md`): the
+//! The desktop with the real programs (daemon-protocol.md, The desktop): the
 //! real `nanoded` against the in-test control plane, Xvfb, openbox, x11vnc
 //! and the web bridge, and a VNC viewer of the test's own speaking RFB over
 //! the bridge's WebSocket. Each test is skipped, with a message, when a

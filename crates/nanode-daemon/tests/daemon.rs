@@ -395,7 +395,7 @@ async fn the_run_directory_is_traversable_and_its_token_files_private() {
             .mode()
             & 0o777
     };
-    // The agent user will reach `daemon.sock` here in phase 1.
+    // The agent user reaches `daemon.sock` here.
     let dir = mode(e.home.join("run"));
     assert_eq!(dir & 0o111, 0o111, "run/ is traversable: {dir:o}");
     assert_eq!(dir & 0o044, 0, "run/ cannot be listed by others: {dir:o}");
