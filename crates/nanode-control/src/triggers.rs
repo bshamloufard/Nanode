@@ -275,10 +275,9 @@ async fn one_thread(
         .commit(thread_id, move |store| async move {
             let trigger = EventData::TriggerReceived(trigger);
             let notice = EventData::Notice(limit_notice());
-            let (step, committed) = store
+            store
                 .apply_ci_failure(&watch, &tid, &trigger, &notice, &delivery)
-                .await?;
-            Ok(((step, committed.clone()), committed))
+                .await
         })
         .await?;
     match step {

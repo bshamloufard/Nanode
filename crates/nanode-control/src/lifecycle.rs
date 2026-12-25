@@ -53,13 +53,10 @@ impl Core {
     ) -> StoreResult<()> {
         let error = ErrorInfo::new(code, message);
         self.commit(thread_id, move |store| async move {
-            let c = store
-                .close_turn(thread_id, turn_id, error)
-                .await?
-                .unwrap_or_default();
-            Ok(((), c))
+            store.close_turn(thread_id, turn_id, error).await
         })
-        .await
+        .await?;
+        Ok(())
     }
 
     /// Make `m` for the thread (at `generation`, when given) and publish
@@ -70,11 +67,12 @@ impl Core {
         generation: Option<i64>,
         m: Move<'static>,
     ) -> StoreResult<bool> {
-        self.commit(thread_id, move |store| async move {
-            let c = store.transition(thread_id, generation, &m).await?;
-            Ok((c.is_some(), c.unwrap_or_default()))
-        })
-        .await
+        let moved = self
+            .commit(thread_id, move |store| async move {
+                store.transition(thread_id, generation, &m).await
+            })
+            .await?;
+        Ok(moved.is_some())
     }
 
     /// After a move into `warm` or `cold`: wake the thread if inputs came

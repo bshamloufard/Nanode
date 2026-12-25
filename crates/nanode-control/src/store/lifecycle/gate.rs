@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::wake::WakeWay;
 use super::{Move, cas_state, secs};
 use crate::store::events::append_into;
-use crate::store::{Committed, NewEvent, Store, StoreResult, THREAD_COLS};
+use crate::store::{Commits, Committed, NewEvent, Store, StoreResult, THREAD_COLS};
 
 /// Why a thread was queued instead of moving into `waking`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +38,14 @@ pub enum CapacityWait {
     /// A user's input waited through `capacity_wait` of such answers: the
     /// thread is `failed`, any paused machine kept.
     Failed(Box<Committed>),
+}
+
+impl Commits for CapacityWait {
+    fn committed(&self) -> Option<&Committed> {
+        match self {
+            Self::Waiting(committed) | Self::Failed(committed) => Some(committed),
+        }
+    }
 }
 
 /// The timings of the provider's backoff after `Capacity`.

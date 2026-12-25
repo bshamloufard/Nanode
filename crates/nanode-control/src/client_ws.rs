@@ -476,7 +476,7 @@ impl Conn {
                     if let Some(t) = store.thread(thread_id).await? {
                         hub.seed_published(thread_id, t.last_seq);
                     }
-                    Ok(((), crate::store::Committed::none()))
+                    Ok(crate::store::Committed::none())
                 })
                 .await?;
             }

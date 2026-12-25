@@ -7,10 +7,10 @@ use nanode_proto::events::{TriggerReceived, TriggerSource};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::RequestCtx;
-use crate::seams::{RepoAccess, RepoName};
+use super::{Request, RequestError, RequestResult, github_failed};
+use crate::seams::RepoName;
 use crate::store::{
-    Committed, NewThread, SpawnOutcome, SpawnedThread, StoreError, StoreResult, StoredResponse, ThreadRow,
+    NewThread, SpawnOutcome, SpawnedThread, StoreError, StoreResult, ThreadRow, may_start_thread, not_running,
 };
 
 /// The longest `thread.start` prompt, in bytes.
@@ -72,85 +72,56 @@ fn spawn_trigger_id(parent_id: Uuid, key: &str) -> String {
     format!("thread:{parent_id}:{}", &digest[..32])
 }
 
-impl RequestCtx {
+/// What of the request can be refused without reading anything. `prompt` is
+/// `t.prompt` as [`clean_prompt`] leaves it.
+fn check(t: &ThreadStart, prompt: &str) -> Result<(), &'static str> {
+    if t.prompt.len() > MAX_SPAWN_PROMPT_BYTES {
+        return Err("prompt is at most 32 KiB.");
+    }
+    if prompt.trim().is_empty() {
+        return Err("prompt must not be empty.");
+    }
+    let printable = |id: &str| is_valid_opaque_id(id) && !id.chars().any(|c| c.is_ascii_control());
+    if !t.item_id.as_deref().is_none_or(printable) {
+        return Err("item_id must be 1 to 64 printable ASCII characters.");
+    }
+    if !t.base_branch.as_deref().is_none_or(crate::api::branch_name_ok) {
+        return Err("base_branch is not a branch name.");
+    }
+    Ok(())
+}
+
+impl Request {
     /// `thread.start` (daemon-protocol.md, Starting a thread): a new thread
     /// for the same user, repository, model and effort, whose first input
     /// is a trigger with source `thread`. What needs no lock is checked
     /// first, then GitHub is asked whether the user may still use the
     /// repository; the rest is checked and written in one transaction
     /// ([`crate::store::Store::spawn_thread`]).
-    pub(super) async fn thread_start(&self, key: &str, t: ThreadStart) -> StoreResult<StoredResponse> {
-        const METHOD: &str = "thread.start";
-        let invalid = |message: &str| (ErrorCode::InvalidRequest, message.to_owned());
+    pub(super) async fn thread_start(&self, t: ThreadStart) -> RequestResult {
         let prompt = clean_prompt(&t.prompt);
-        let checked = if t.prompt.len() > MAX_SPAWN_PROMPT_BYTES {
-            Err(invalid("prompt is at most 32 KiB."))
-        } else if prompt.trim().is_empty() {
-            Err(invalid("prompt must not be empty."))
-        } else if t
-            .item_id
-            .as_deref()
-            .is_some_and(|i| !is_valid_opaque_id(i) || i.chars().any(|c| c.is_ascii_control()))
-        {
-            Err(invalid("item_id must be 1 to 64 printable ASCII characters."))
-        } else if t
-            .base_branch
-            .as_deref()
-            .is_some_and(|b| !crate::api::branch_name_ok(b))
-        {
-            Err(invalid("base_branch is not a branch name."))
-        } else {
-            Ok(())
-        };
-        if let Err((code, message)) = checked {
-            return self.refuse(key, METHOD, code, message).await;
-        }
-        let Some(parent) = self
+        check(&t, &prompt).map_err(|message| RequestError::refused(ErrorCode::InvalidRequest, message))?;
+        let parent = self
             .core
             .store
             .thread(self.thread_id)
             .await?
             .filter(|p| p.generation == self.generation)
-        else {
-            return self
-                .refuse(
-                    key,
-                    METHOD,
-                    ErrorCode::ThreadNotRunning,
-                    "The thread is not running at this connection's generation.",
-                )
-                .await;
-        };
+            .ok_or_else(|| RequestError::Refused(not_running()))?;
         // The same refusals as under the lock, before GitHub is asked.
         let limit = self.core.tunables.thread_spawn_limit;
-        let early = if parent.open_turn_id.is_none() {
-            Some(invalid("A thread can be started only while a turn is open."))
-        } else if parent.spawned || parent.parent_thread_id.is_some() {
-            Some(invalid("A thread started by an agent cannot start threads."))
-        } else if parent.spawn_count >= limit {
-            Some((ErrorCode::QuotaExceeded, crate::store::spawn_limit_message(limit)))
-        } else {
-            None
-        };
-        if let Some((code, message)) = early {
-            return self.refuse(key, METHOD, code, message).await;
-        }
+        let started = parent.spawned || parent.parent_thread_id.is_some();
+        may_start_thread(parent.open_turn_id, started, parent.spawn_count, limit)
+            .map_err(RequestError::Refused)?;
         let repo = match parent.repo() {
             None if t.base_branch.is_some() => {
-                return self
-                    .refuse(
-                        key,
-                        METHOD,
-                        ErrorCode::InvalidRequest,
-                        "base_branch needs a repository, and this thread has none.",
-                    )
-                    .await;
+                return Err(RequestError::refused(
+                    ErrorCode::InvalidRequest,
+                    "base_branch needs a repository, and this thread has none.",
+                ));
             }
             None => None,
-            Some(repo) => match self.repo_for_spawn(key, repo, t.base_branch.clone()).await? {
-                Ok(repo) => Some(repo),
-                Err(refused) => return Ok(refused),
-            },
+            Some(repo) => Some(self.repo_for_spawn(repo, t.base_branch).await?),
         };
         let (model, effort) = self.spawn_model(&parent).await?;
         let harness = self.core.config.harness(&model);
@@ -175,7 +146,7 @@ impl RequestCtx {
                 harness,
             },
             trigger: TriggerReceived {
-                trigger_id: spawn_trigger_id(parent.id, key),
+                trigger_id: spawn_trigger_id(parent.id, &self.key),
                 source: TriggerSource::Thread,
                 text: spawn_text(&parent_title, &prompt),
                 summary: format!("Started by \"{parent_title}\""),
@@ -186,34 +157,7 @@ impl RequestCtx {
             limit,
         };
         let child_id = spawn.new.id;
-        let (core, parent_id, key) = (self.core.clone(), self.thread_id, key.to_owned());
-        // Its own task, as `Core::commit` runs a commit: a request that goes
-        // away cannot leave the new thread's events unpublished. The new
-        // thread's lock is held from before its row exists until its events
-        // are published, so nothing of it can be published before them;
-        // nothing else knows the thread yet, so taking it before the
-        // parent's cannot deadlock.
-        let outcome = tokio::spawn(async move {
-            let child_lock = core.thread_lock(child_id);
-            let _child = child_lock.lock_owned().await;
-            let outcome = core
-                .commit(parent_id, move |store| async move {
-                    let outcome = store.spawn_thread(parent_id, &key, &spawn).await?;
-                    let parent = match &outcome {
-                        SpawnOutcome::Started { parent, .. } => Committed::clone(parent),
-                        SpawnOutcome::Answered(_) => Committed::none(),
-                    };
-                    Ok((outcome, parent))
-                })
-                .await?;
-            if let SpawnOutcome::Started { child, .. } = &outcome {
-                core.publish(child_id, child);
-            }
-            Ok::<_, StoreError>(outcome)
-        })
-        .await
-        .map_err(|e| StoreError::Corrupt(format!("thread.start task: {e}")))??;
-        match outcome {
+        match self.spawn(spawn).await? {
             SpawnOutcome::Started { answer, child, .. } => {
                 tracing::info!(thread_id = %self.thread_id, new_thread_id = %child_id, "thread.start: thread started");
                 if let Some(thread) = &child.thread {
@@ -225,55 +169,50 @@ impl RequestCtx {
         }
     }
 
+    /// Make the thread and publish both threads' events. In its own task, as
+    /// `Core::commit` runs a commit: a request that goes away cannot leave
+    /// the new thread's events unpublished. The new thread's lock is held
+    /// from before its row exists until its events are published, so nothing
+    /// of it can be published before them; nothing else knows the thread yet,
+    /// so taking it before the parent's cannot deadlock.
+    async fn spawn(&self, spawn: SpawnedThread) -> StoreResult<SpawnOutcome> {
+        let (core, parent_id, key) = (self.core.clone(), self.thread_id, self.key.clone());
+        let child_id = spawn.new.id;
+        tokio::spawn(async move {
+            let _child = core.thread_lock(child_id).lock_owned().await;
+            let outcome = core
+                .commit(parent_id, move |store| async move {
+                    store.spawn_thread(parent_id, &key, &spawn).await
+                })
+                .await?;
+            if let SpawnOutcome::Started { child, .. } = &outcome {
+                core.publish(child_id, child);
+            }
+            Ok(outcome)
+        })
+        .await
+        .map_err(|e| StoreError::Corrupt(format!("thread.start task: {e}")))?
+    }
+
     /// The repository of a thread started from this one: the user must
     /// still have it linked and be able to push to it, as when a client
-    /// creates a thread. `Err` holds the stored refusal.
+    /// creates a thread.
     async fn repo_for_spawn(
         &self,
-        key: &str,
         mut repo: RepoRef,
         base_branch: Option<String>,
-    ) -> StoreResult<Result<RepoRef, StoredResponse>> {
-        const METHOD: &str = "thread.start";
-        let name = RepoName {
-            owner: repo.owner.clone(),
-            name: repo.name.clone(),
-        };
-        let refused = match crate::github::access::repo_access(&self.core, self.user_id, &name).await? {
-            RepoAccess::Allowed { .. } => None,
-            RepoAccess::Refused => Some((
-                ErrorCode::RepoNotAccessible,
-                "The repository is not one the user has linked, or their GitHub account can no longer push to it.",
-            )),
-            RepoAccess::GitHubFailed => {
-                tracing::warn!(thread_id = %self.thread_id, "thread.start: the access check could not ask GitHub");
-                Some((ErrorCode::GithubError, "GitHub did not answer as expected."))
-            }
-        };
-        if let Some((code, message)) = refused {
-            return Ok(Err(self.refuse(key, METHOD, code, message).await?));
-        }
-        if let Some(branch) = base_branch {
-            repo.base_branch = Some(branch);
+    ) -> Result<RepoRef, RequestError> {
+        let name = RepoName::from(&repo);
+        self.may_use_repo(&name).await?;
+        if base_branch.is_some() {
+            repo.base_branch = base_branch;
         } else if repo.base_branch.is_none() {
             // A stored repository always has one; should it not, ask GitHub
             // as `POST /v1/threads` does.
-            match self.core.github.default_branch(&name).await {
-                Ok(branch) => repo.base_branch = Some(branch),
-                Err(_) => {
-                    let refused = self
-                        .refuse(
-                            key,
-                            METHOD,
-                            ErrorCode::GithubError,
-                            "GitHub did not answer as expected.",
-                        )
-                        .await?;
-                    return Ok(Err(refused));
-                }
-            }
+            let branch = self.core.github.default_branch(&name).await;
+            repo.base_branch = Some(branch.map_err(|_| github_failed())?);
         }
-        Ok(Ok(repo))
+        Ok(repo)
     }
 
     /// The model and effort of a thread started from `parent`: the ones it
@@ -283,8 +222,6 @@ impl RequestCtx {
     async fn spawn_model(&self, parent: &ThreadRow) -> StoreResult<(String, Option<String>)> {
         let model = parent.chosen_model();
         let effort = parent.chosen_effort();
-        // The model and its effort, while both are still allowed; else the
-        // user's default model at its default effort.
         if self.core.config.model_provider(model).is_some()
             && effort.is_none_or(|e| crate::models::accepts_effort(model, e))
         {

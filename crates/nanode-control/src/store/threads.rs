@@ -8,7 +8,9 @@ use uuid::Uuid;
 
 use super::events::append_into;
 use super::requests::StoredResponse;
-use super::{Committed, NewEvent, Store, StoreError, StoreResult, THREAD_COLS, ThreadRow};
+use super::{
+    Commits, Committed, NewEvent, Store, StoreError, StoreResult, THREAD_COLS, ThreadRow, not_running,
+};
 
 /// A thread to create.
 #[derive(Debug, Clone)]
@@ -56,6 +58,15 @@ pub enum CreateOutcome {
     ParentNotFound,
 }
 
+impl Commits for CreateOutcome {
+    fn committed(&self) -> Option<&Committed> {
+        match self {
+            Self::Created(committed) => Some(committed),
+            _ => None,
+        }
+    }
+}
+
 /// What sending a message did.
 #[derive(Debug)]
 // Returned once per call and consumed at once; boxing buys nothing.
@@ -77,6 +88,15 @@ pub enum MessageOutcome {
     NotFound,
     /// The thread is being deleted.
     Deleting,
+}
+
+impl Commits for MessageOutcome {
+    fn committed(&self) -> Option<&Committed> {
+        match self {
+            Self::Appended { committed, .. } => Some(committed),
+            Self::Repeat { .. } | Self::NotFound | Self::Deleting => None,
+        }
+    }
 }
 
 fn message_event(client_msg_id: &str, text: &str, mode: &MessageMode) -> StoreResult<NewEvent> {
@@ -121,7 +141,6 @@ async fn insert_message(
     Ok((inserted == 1).then_some(seq))
 }
 
-/// Insert the thread's row; `false` when its id is taken.
 /// What [`insert_thread`] did.
 enum Inserted {
     /// The id is taken; nothing was written.
@@ -136,7 +155,7 @@ enum Inserted {
 
 async fn insert_thread(conn: &mut PgConnection, new: &NewThread) -> StoreResult<Inserted> {
     let repo = match &new.repo {
-        Some(r) => Some(serde_json::to_value(r).map_err(|e| StoreError::Corrupt(e.to_string()))?),
+        Some(r) => Some(serde_json::to_value(r)?),
         None => None,
     };
     let row: Option<Option<Uuid>> = sqlx::query_scalar(
@@ -211,6 +230,16 @@ pub enum SpawnOutcome {
     Answered(StoredResponse),
 }
 
+impl Commits for SpawnOutcome {
+    fn committed(&self) -> Option<&Committed> {
+        match self {
+            // The caller publishes the new thread's own.
+            Self::Started { parent, .. } => Some(parent),
+            Self::Answered(_) => None,
+        }
+    }
+}
+
 impl Store {
     /// Start a thread for the daemon request `key` of `parent_id`, in one
     /// transaction: the new thread's row, `thread.created` and first input;
@@ -232,7 +261,7 @@ impl Store {
         // takes them; a deletion of the account starts under the same lock.
         super::lifecycle::lock_user(&mut tx, new.user_id).await?;
         let turn = if super::accounts::account_deleting_in(&mut tx, new.user_id).await? {
-            Err(refusal(
+            Err(ErrorInfo::new(
                 ErrorCode::InvalidRequest,
                 "The user's account is being deleted.",
             ))
@@ -248,10 +277,17 @@ impl Store {
         };
         let turn = match turn {
             Ok(turn) => turn,
-            Err(answer) => {
-                let (answer, _) =
-                    super::requests::finish(self, tx, parent_id, key, METHOD, answer, Committed::none())
-                        .await?;
+            Err(error) => {
+                let (answer, _) = super::requests::finish(
+                    self,
+                    tx,
+                    parent_id,
+                    key,
+                    METHOD,
+                    error.into(),
+                    Committed::none(),
+                )
+                .await?;
                 return Ok(SpawnOutcome::Answered(answer));
             }
         };
@@ -314,57 +350,51 @@ impl Store {
 /// `spawned` and `spawn_count`.
 type ParentRow = (String, i64, Option<Uuid>, Option<Uuid>, bool, i32);
 
-fn refusal(code: ErrorCode, message: &str) -> StoredResponse {
-    StoredResponse::Err {
-        error: ErrorInfo::new(code, message),
+/// The parent's open turn when it may start a thread now, else the
+/// refusal: it must run at the connection's generation, and
+/// [`may_start_thread`].
+fn parent_may_spawn(row: Option<ParentRow>, spawn: &SpawnedThread) -> Result<Uuid, ErrorInfo> {
+    let Some((state, generation, open_turn, parent, spawned, count)) = row else {
+        return Err(ErrorInfo::new(ErrorCode::ThreadNotRunning, "No such thread."));
+    };
+    if generation != spawn.generation || !ThreadState::from(state.as_str()).admits_daemon() {
+        return Err(not_running());
     }
+    may_start_thread(open_turn, spawned || parent.is_some(), count, spawn.limit)
 }
 
-/// The parent's open turn when it may start a thread now, else the
-/// refusal: it must run at the connection's generation, have a turn open,
-/// have no parent itself and be under the limit.
-fn parent_may_spawn(row: Option<ParentRow>, spawn: &SpawnedThread) -> Result<Uuid, StoredResponse> {
-    let Some((state, generation, open_turn, parent, spawned, count)) = row else {
-        return Err(refusal(ErrorCode::ThreadNotRunning, "No such thread."));
-    };
-    let running = matches!(
-        ThreadState::from(state.as_str()),
-        ThreadState::Active | ThreadState::Pausing | ThreadState::Waking
-    );
-    if generation != spawn.generation || !running {
-        return Err(refusal(
-            ErrorCode::ThreadNotRunning,
-            "The thread is not running at this connection's generation.",
-        ));
-    }
+/// The open turn of a thread whose agent may start another, else the refusal:
+/// it must have a turn open, not have been started by an agent itself
+/// (`started`: `spawned` stays when the parent is deleted and the link goes),
+/// and have started fewer than `limit` since the user last wrote.
+pub(crate) fn may_start_thread(
+    open_turn: Option<Uuid>,
+    started: bool,
+    count: i32,
+    limit: i32,
+) -> Result<Uuid, ErrorInfo> {
     let Some(turn) = open_turn else {
-        return Err(refusal(
+        return Err(ErrorInfo::new(
             ErrorCode::InvalidRequest,
             "A thread can be started only while a turn is open.",
         ));
     };
-    // `spawned` stays when the parent is deleted and the link goes.
-    if spawned || parent.is_some() {
-        return Err(refusal(
+    if started {
+        return Err(ErrorInfo::new(
             ErrorCode::InvalidRequest,
             "A thread started by an agent cannot start threads.",
         ));
     }
-    if count >= spawn.limit {
-        return Err(refusal(
+    if count >= limit {
+        return Err(ErrorInfo::new(
             ErrorCode::QuotaExceeded,
-            &spawn_limit_message(spawn.limit),
+            format!(
+                "This thread has started {limit} threads since the user last wrote to it. The user must \
+                 write to it before it can start more."
+            ),
         ));
     }
     Ok(turn)
-}
-
-/// What `thread.start` answers past the limit.
-pub fn spawn_limit_message(limit: i32) -> String {
-    format!(
-        "This thread has started {limit} threads since the user last wrote to it. The user must write to \
-         it before it can start more."
-    )
 }
 
 impl Store {

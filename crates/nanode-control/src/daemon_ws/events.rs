@@ -10,7 +10,7 @@ use nanode_proto::events::{DaemonEventVerdict, check_daemon_event};
 use serde_json::Value;
 
 use super::{Close, Session, Sink, TOUCH_EVERY, send};
-use crate::store::{Committed, DaemonAppend, NewEvent, StoreError, StoreResult};
+use crate::store::{Committed, DaemonAppend, NewEvent, StoreResult};
 
 /// Whether the thread's row alone says if the event may be appended
 /// ([`crate::store::Store::append_in_open_turn`]): a type that the daemon may
@@ -29,10 +29,8 @@ fn row_decides(event: &NewEvent, data: &EventData) -> bool {
 }
 
 /// An event's `data` as stored.
-fn to_value(data: EventData) -> StoreResult<Value> {
-    data.to_parts()
-        .map(|(_, value)| value)
-        .map_err(|e| StoreError::Corrupt(e.to_string()))
+fn to_value(data: &EventData) -> StoreResult<Value> {
+    Ok(data.to_parts()?.1)
 }
 
 /// What a committed daemon event comes to.
@@ -149,7 +147,7 @@ impl Session {
         }
         let generation = self.generation;
         let mut event = NewEvent::daemon(self.boot_id, event);
-        let outcome = core
+        let (verdict, _) = core
             .commit(thread_id, move |store| async move {
                 if row_decides(&event, &data) {
                     match store.append_in_open_turn(thread_id, generation, event).await? {
@@ -205,7 +203,7 @@ impl Session {
                         EventData::TurnCompleted(mut done) => {
                             if let Some(turn) = turn_id {
                                 done.usage = Some(store.turn_usage(thread_id, turn).await?.to_turn_usage());
-                                event.data = to_value(EventData::TurnCompleted(done))?;
+                                event.data = to_value(&EventData::TurnCompleted(done))?;
                             }
                         }
                         // An input keeps its first outcome; a repeat is
@@ -225,7 +223,7 @@ impl Session {
                             if !done.is_empty() {
                                 c.input_seqs.retain(|s| !done.contains(s));
                                 closed = c.input_seqs.is_empty();
-                                event.data = to_value(EventData::InputCancelled(c))?;
+                                event.data = to_value(&EventData::InputCancelled(c))?;
                             }
                         }
                         _ => {}
@@ -245,7 +243,7 @@ impl Session {
                 }
             })
             .await?;
-        match outcome {
+        match verdict {
             Verdict::Ack(seq) => {
                 self.acked = n;
                 // Its channels end with the exit code.

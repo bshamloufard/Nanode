@@ -13,9 +13,7 @@ use uuid::Uuid;
 use super::secs;
 use crate::store::approvals::cancel_turn;
 use crate::store::events::append_into;
-use crate::store::{
-    Committed, LedgerTotals, NewEvent, Store, StoreError, StoreResult, THREAD_COLS, ThreadRow,
-};
+use crate::store::{Committed, LedgerTotals, NewEvent, Store, StoreResult, THREAD_COLS, ThreadRow};
 
 /// An `active` thread `t` whose daemon has left an input untaken for `$1`
 /// seconds: no turn that serves an input is open, an input waits above the
@@ -109,15 +107,15 @@ impl Store {
     /// turn get an outcome (`input.cancelled`, reason `no_events`, written
     /// by the control plane), the mark passes them so they wake nothing, a
     /// turn open that serves no input is closed, and a `notice` says so.
-    /// The caller then stops the thread (pause, then `failed`). Returns what
-    /// was committed and the newest input's `seq`; `None` when the thread no
+    /// The caller then stops the thread (pause, then `failed`). Returns the
+    /// newest input's `seq` and what was committed; `None` when the thread no
     /// longer qualifies.
     pub async fn give_up_inputs(
         &self,
         thread_id: Uuid,
         generation: i64,
         limit: Duration,
-    ) -> StoreResult<Option<(Committed, i64)>> {
+    ) -> StoreResult<Option<(i64, Committed)>> {
         let mut tx = self.pool.begin().await?;
         let sql = format!(
             "SELECT t.open_turn_id, t.delivered_input_seq, t.last_input_seq FROM threads t
@@ -168,7 +166,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(Some((committed, last)))
+        Ok(Some((last, committed)))
     }
 
     /// Close the open turn `turn_id` on the daemon's behalf (events.md,
@@ -201,7 +199,7 @@ impl Store {
         abort: &nanode_proto::daemon::Abort,
         delivered: bool,
     ) -> StoreResult<()> {
-        let value = serde_json::to_value(abort).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        let value = serde_json::to_value(abort)?;
         sqlx::query(
             "UPDATE threads SET pending_abort = $3,
                abort_requested_at = CASE WHEN $4 THEN COALESCE(abort_requested_at, now())

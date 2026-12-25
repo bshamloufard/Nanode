@@ -24,10 +24,10 @@ impl Core {
         let deadline = self.tunables.archiving_deadline;
         let begun = self
             .commit(thread_id, move |store| async move {
-                let c = store.begin_archive(thread_id, deadline).await?;
-                Ok((c.is_some(), c.unwrap_or_default()))
+                store.begin_archive(thread_id, deadline).await
             })
-            .await?;
+            .await?
+            .is_some();
         if begun {
             self.drive_archive(thread_id, ThreadStateReason::Aged).await?;
         }
@@ -56,10 +56,10 @@ impl Core {
         let deadline = self.tunables.archiving_deadline;
         let begun = self
             .commit(thread_id, move |store| async move {
-                let c = store.begin_archive_for_room(thread_id, deadline).await?;
-                Ok((c.is_some(), c.unwrap_or_default()))
+                store.begin_archive_for_room(thread_id, deadline).await
             })
-            .await?;
+            .await?
+            .is_some();
         if begun {
             tracing::info!(%thread_id, %user_id, "the provider is full; archiving a paused thread to make room");
             self.drive_archive(thread_id, ThreadStateReason::MakeRoom).await?;
@@ -127,7 +127,7 @@ impl Core {
                     // Not stale and no timer: the machine waits for a later
                     // capsule, which use of the thread writes.
                     tracing::warn!(%thread_id, capsule_n, ?paths, "latest capsule incomplete; nothing destroyed");
-                    self.commit_events(thread_id, move |store| async move {
+                    self.commit(thread_id, move |store| async move {
                         store.capsule_incomplete(thread_id, capsule_n, &paths).await
                     })
                     .await?;

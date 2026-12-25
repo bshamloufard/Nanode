@@ -54,18 +54,18 @@ pub use lifecycle::{
 };
 pub use live::LiveActivity;
 pub use model_accounts::{AccountUpdate, ChatgptSignInRow, ModelAccountRow, NewModelAccount};
-pub use requests::{LinkedArtifact, StoredResponse};
+pub use requests::{LinkedArtifact, StoredResponse, not_running};
 pub use sandboxes::{SandboxRow, SessionCheck};
 pub use secrets::{PutSecretOutcome, SealedSecret, SecretRow};
 pub use settings::SettingsRow;
-pub use threads::{
-    CreateOutcome, MessageOutcome, NewThread, SpawnOutcome, SpawnedThread, spawn_limit_message,
-};
+pub(crate) use threads::may_start_thread;
+pub use threads::{CreateOutcome, MessageOutcome, NewThread, SpawnOutcome, SpawnedThread};
 pub use usage::{BudgetState, LedgerTotals};
 pub use watches::{CiStep, MAX_WATCHES, WatchKey};
 pub use webhooks::{CiRun, CiWork, DeliveryAction, Recorded};
 
 use crate::config::Config;
+use crate::seams::RepoName;
 
 /// A database failure. Callers answer `unavailable` or `internal`.
 #[derive(Debug, thiserror::Error)]
@@ -76,6 +76,12 @@ pub enum StoreError {
     /// A stored value could not be read back.
     #[error("stored value: {0}")]
     Corrupt(String),
+}
+
+impl From<serde_json::Error> for StoreError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Corrupt(e.to_string())
+    }
 }
 
 /// Result of a store call.
@@ -111,6 +117,40 @@ impl Committed {
     fn push(&mut self, event: Event, thread: ThreadRow) {
         self.events.push(event);
         self.thread = Some(thread);
+    }
+}
+
+/// What a store call answers, holding what it committed:
+/// [`crate::core::Core::commit`] publishes that before it hands the answer on.
+pub trait Commits {
+    /// What was committed, if anything.
+    fn committed(&self) -> Option<&Committed>;
+}
+
+impl Commits for Committed {
+    fn committed(&self) -> Option<&Committed> {
+        Some(self)
+    }
+}
+
+impl<T: Commits> Commits for Option<T> {
+    fn committed(&self) -> Option<&Committed> {
+        self.as_ref().and_then(T::committed)
+    }
+}
+
+impl<T> Commits for (T, Committed) {
+    fn committed(&self) -> Option<&Committed> {
+        Some(&self.1)
+    }
+}
+
+impl Commits for DecideOutcome {
+    fn committed(&self) -> Option<&Committed> {
+        match self {
+            Self::Resolved(committed) => Some(committed),
+            Self::Same | Self::Conflict | Self::NotFound => None,
+        }
     }
 }
 
@@ -325,6 +365,15 @@ pub struct ThreadRow {
     pub idle_to_warm_secs: i32,
     /// Its user's `warm_to_cold_secs`, as the reaper reads it.
     pub warm_to_cold_secs: i32,
+}
+
+impl From<&RepoRef> for RepoName {
+    fn from(repo: &RepoRef) -> Self {
+        Self {
+            owner: repo.owner.clone(),
+            name: repo.name.clone(),
+        }
+    }
 }
 
 fn unsigned(v: i64) -> u64 {

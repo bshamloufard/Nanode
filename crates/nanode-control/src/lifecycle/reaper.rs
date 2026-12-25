@@ -6,10 +6,9 @@ use std::time::Duration;
 use chrono::Utc;
 use nanode_proto::common::{AbortReason, ThreadState, ThreadStateReason};
 use nanode_proto::daemon::close;
-use uuid::Uuid;
 
 use crate::core::Core;
-use crate::store::{Committed, DueThreads, StoreResult, ThreadRow, WakeStep, WakeWay};
+use crate::store::{DueThreads, StoreResult, ThreadRow};
 
 /// Sleep for `d`, or forever when `None`.
 async fn sleep_for(d: Option<Duration>) {
@@ -165,16 +164,11 @@ impl Core {
         let thread_id = thread.id;
         match thread.state() {
             ThreadState::Waking => {
-                let step = WakeStep {
-                    committed: Committed::none(),
-                    generation: thread.generation,
-                    sandbox_id: Uuid::nil(),
-                    key: String::new(),
-                    attempts: thread.wake_attempts,
-                    way: WakeWay::Fresh,
-                };
                 let detail = "the daemon did not connect in time".to_owned();
-                if let Some(next) = self.next_attempt(thread_id, &step, detail).await? {
+                let next = self
+                    .next_attempt(thread_id, thread.generation, thread.wake_attempts, detail)
+                    .await?;
+                if let Some(next) = next {
                     // A daemon of the old generation that connected but never
                     // got its harness running holds a stale token now.
                     self.hub.close_daemon(thread_id, close::STALE_GENERATION);

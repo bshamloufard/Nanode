@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::core::Core;
 use crate::hub::DaemonCmd;
-use crate::store::{Committed, Move, PauseAsk, RestoreFailed, StoreResult, ThreadRow, WakeStep, WakeWay};
+use crate::store::{Move, PauseAsk, RestoreFailed, StoreResult, ThreadRow};
 
 impl Core {
     /// Move the thread to `failed` from one of `from`: its open turn closed
@@ -37,10 +37,10 @@ impl Core {
         }
         let moved = self
             .commit(thread_id, move |store| async move {
-                let c = store.fail_thread(thread_id, from, Some(detail)).await?;
-                Ok((c.is_some(), c.unwrap_or_default()))
+                store.fail_thread(thread_id, from, Some(detail)).await
             })
-            .await?;
+            .await?
+            .is_some();
         if moved {
             tracing::warn!(%thread_id, "thread failed");
             self.hub.close_daemon(thread_id, close::STALE_GENERATION);
@@ -84,20 +84,13 @@ impl Core {
         }
         let detail = "daemon lost".to_owned();
         let step = if state == ThreadState::Waking {
-            let current = WakeStep {
-                committed: Committed::none(),
-                generation: thread.generation,
-                sandbox_id: Uuid::nil(),
-                key: String::new(),
-                attempts: thread.wake_attempts,
-                way: WakeWay::Fresh,
-            };
-            self.next_attempt(thread_id, &current, detail).await?
+            self.next_attempt(thread_id, generation, thread.wake_attempts, detail)
+                .await?
         } else {
             let deadline = self.tunables.waking_deadline;
             let (provider, size) = (self.provider.name.clone(), self.config.sandbox_size.clone());
             self.commit(thread_id, move |store| async move {
-                let step = store
+                store
                     .redrive_lost(
                         thread_id,
                         generation,
@@ -106,9 +99,7 @@ impl Core {
                         deadline,
                         (&provider, &size),
                     )
-                    .await?;
-                let c = step.as_ref().map(|s| s.committed.clone()).unwrap_or_default();
-                Ok((step, c))
+                    .await
             })
             .await?
         };
@@ -166,20 +157,18 @@ impl Core {
         let hub = self.hub.clone();
         let given_up = self
             .commit(thread_id, move |store| async move {
-                match store.give_up_inputs(thread_id, generation, limit).await? {
-                    Some((c, last)) => {
-                        let abort = Abort {
-                            reason: AbortReason::NoEvents,
-                            through_input_seq: last,
-                        };
-                        hub.to_daemon(thread_id, DaemonCmd::Abort(abort));
-                        Ok((true, c))
-                    }
-                    None => Ok((false, Committed::none())),
+                let given_up = store.give_up_inputs(thread_id, generation, limit).await?;
+                if let Some((last, _)) = &given_up {
+                    let abort = Abort {
+                        reason: AbortReason::NoEvents,
+                        through_input_seq: *last,
+                    };
+                    hub.to_daemon(thread_id, DaemonCmd::Abort(abort));
                 }
+                Ok(given_up)
             })
             .await?;
-        if !given_up {
+        if given_up.is_none() {
             return Ok(());
         }
         tracing::warn!(%thread_id, "the daemon left inputs untaken; stopping the thread");

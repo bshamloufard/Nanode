@@ -168,14 +168,10 @@ pub(super) async fn create_thread(
     let has_message = new.message.is_some();
     let thread_id = new.id;
     let outcome = core
-        .commit(thread_id, move |store| async move {
-            let outcome = store.create_thread(&new).await?;
-            let committed = match &outcome {
-                CreateOutcome::Created(c) => c.clone(),
-                _ => Default::default(),
-            };
-            Ok((outcome, committed))
-        })
+        .commit(
+            thread_id,
+            move |store| async move { store.create_thread(&new).await },
+        )
         .await?;
     match outcome {
         CreateOutcome::Created(committed) => {

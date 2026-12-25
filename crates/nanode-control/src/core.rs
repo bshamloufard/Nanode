@@ -12,7 +12,7 @@ use crate::auth::Verifier;
 use crate::config::Config;
 use crate::hub::Hub;
 use crate::seams::{GitHubApi, InFlight};
-use crate::store::{Committed, Store, StoreError, StoreResult};
+use crate::store::{Commits, Committed, Store, StoreError, StoreResult};
 use crate::tokens::TokenSigner;
 use crate::tunables::Tunables;
 
@@ -204,33 +204,22 @@ impl Core {
     /// order and a caller that goes away cannot leave a commit unpublished.
     pub async fn commit<T, F, Fut>(&self, thread_id: Uuid, work: F) -> StoreResult<T>
     where
-        T: Send + 'static,
+        T: Commits + Send + 'static,
         F: FnOnce(Store) -> Fut + Send + 'static,
-        Fut: Future<Output = StoreResult<(T, Committed)>> + Send + 'static,
+        Fut: Future<Output = StoreResult<T>> + Send + 'static,
     {
         let lock = self.thread_lock(thread_id);
         let core = self.clone();
         tokio::spawn(async move {
             let _held = lock.lock_owned().await;
-            let (value, committed) = work(core.store.clone()).await?;
-            core.publish(thread_id, &committed);
-            Ok(value)
+            let outcome = work(core.store.clone()).await?;
+            if let Some(committed) = outcome.committed() {
+                core.publish(thread_id, committed);
+            }
+            Ok(outcome)
         })
         .await
         .map_err(|e| StoreError::Corrupt(format!("commit task: {e}")))?
-    }
-
-    /// Like [`Core::commit`] for work that returns only what it committed.
-    pub async fn commit_events<F, Fut>(&self, thread_id: Uuid, work: F) -> StoreResult<()>
-    where
-        F: FnOnce(Store) -> Fut + Send + 'static,
-        Fut: Future<Output = StoreResult<Committed>> + Send + 'static,
-    {
-        self.commit(
-            thread_id,
-            move |store| async move { Ok(((), work(store).await?)) },
-        )
-        .await
     }
 
     /// Fan out committed events and the changed thread. Only for callers

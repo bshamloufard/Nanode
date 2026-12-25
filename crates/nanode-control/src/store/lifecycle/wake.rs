@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::gate::{Candidate, WaitWhy, enqueue, lock_all_slots, reuses_machine, wait_reason};
 use super::{Move, cas_state, lock_user, secs};
 use crate::store::events::append_into;
-use crate::store::{Committed, NewEvent, Store, StoreError, StoreResult};
+use crate::store::{Commits, Committed, NewEvent, Store, StoreError, StoreResult};
 
 /// What an attempt to move a thread into `waking` did.
 #[derive(Debug)]
@@ -34,6 +34,16 @@ pub enum WakeBegin {
     /// `archiving` or `deleting` (the step in flight wakes it when it ends),
     /// gone, or its user's account is being deleted.
     NotNow,
+}
+
+impl Commits for WakeBegin {
+    fn committed(&self) -> Option<&Committed> {
+        match self {
+            Self::Woken(step) => step.committed(),
+            Self::Waiting { committed, .. } => Some(committed),
+            Self::Awake | Self::NotNow => None,
+        }
+    }
 }
 
 /// How a generation gets its machine.
@@ -64,6 +74,12 @@ pub struct WakeStep {
     pub way: WakeWay,
 }
 
+impl Commits for WakeStep {
+    fn committed(&self) -> Option<&Committed> {
+        Some(&self.committed)
+    }
+}
+
 /// What a failed resume of a paused machine holding unsaved work leads to.
 #[derive(Debug)]
 pub enum ResumeRetry {
@@ -72,6 +88,15 @@ pub enum ResumeRetry {
     /// The attempts are used up: the caller fails the thread, keeping the
     /// machine.
     Exhausted,
+}
+
+impl Commits for ResumeRetry {
+    fn committed(&self) -> Option<&Committed> {
+        match self {
+            Self::Later(committed) => Some(committed),
+            Self::Exhausted => None,
+        }
+    }
 }
 
 /// Bump the generation, set the waking deadline, choose the capsule to

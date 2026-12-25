@@ -9,8 +9,7 @@ use uuid::Uuid;
 
 use crate::core::Core;
 use crate::store::{
-    CapacityTimes, CapacityWait, Committed, ResumeRetry, StoreResult, ThreadRow, WaitWhy, WakeBegin,
-    WakeStep, WakeWay,
+    CapacityTimes, CapacityWait, ResumeRetry, StoreResult, ThreadRow, WaitWhy, WakeBegin, WakeStep, WakeWay,
 };
 use crate::tokens::TokenKind;
 
@@ -93,15 +92,9 @@ impl Core {
         let max_sandboxes = self.config.max_sandboxes;
         let begin = self
             .commit(thread_id, move |store| async move {
-                let begin = store
+                store
                     .begin_wake(thread_id, reason, deadline, (&provider, &size), max_sandboxes)
-                    .await?;
-                let committed = match &begin {
-                    WakeBegin::Woken(step) => step.committed.clone(),
-                    WakeBegin::Waiting { committed, .. } => committed.clone(),
-                    _ => Committed::none(),
-                };
-                Ok((begin, committed))
+                    .await
             })
             .await?;
         if matches!(begin, WakeBegin::Waiting { .. }) {
@@ -141,7 +134,10 @@ impl Core {
                 }
                 Attempt::Failed(detail) => {
                     tracing::warn!(%thread_id, generation = step.generation, %detail, "wake attempt failed");
-                    match self.next_attempt(thread_id, &step, detail).await? {
+                    match self
+                        .next_attempt(thread_id, step.generation, step.attempts, detail)
+                        .await?
+                    {
                         Some(next) => step = next,
                         None => return Ok(()),
                     }
@@ -150,23 +146,24 @@ impl Core {
         }
     }
 
-    /// After a failed attempt at `step`: a new generation (restoring the
+    /// After failed attempt number `attempts`, at `generation`: a new one (restoring the
     /// latest capsule), or `failed` when the attempts are used up. `None`
     /// when there is nothing more to do.
     pub(super) async fn next_attempt(
         &self,
         thread_id: Uuid,
-        step: &WakeStep,
+        generation: i64,
+        attempts: i32,
         detail: String,
     ) -> StoreResult<Option<WakeStep>> {
-        if step.attempts >= self.tunables.max_wake_attempts {
+        if attempts >= self.tunables.max_wake_attempts {
             self.fail(thread_id, &["waking"], detail).await?;
             return Ok(None);
         }
         self.store
             .redrive_waking(
                 thread_id,
-                step.generation,
+                generation,
                 self.tunables.waking_deadline,
                 &self.provider.name,
                 &self.config.sandbox_size,
@@ -192,12 +189,7 @@ impl Core {
         };
         let wait = self
             .commit(thread_id, move |store| async move {
-                let wait = store.capacity_wait(thread_id, generation, way, times).await?;
-                let c = match &wait {
-                    Some(CapacityWait::Waiting(c) | CapacityWait::Failed(c)) => (**c).clone(),
-                    None => Committed::none(),
-                };
-                Ok((wait, c))
+                store.capacity_wait(thread_id, generation, way, times).await
             })
             .await?;
         match wait {
@@ -236,14 +228,9 @@ impl Core {
         let why = detail.clone();
         let retry = self
             .commit(thread_id, move |store| async move {
-                let retry = store
+                store
                     .resume_failed(thread_id, generation, max, backoff, why)
-                    .await?;
-                let c = match &retry {
-                    Some(ResumeRetry::Later(c)) => (**c).clone(),
-                    _ => Committed::none(),
-                };
-                Ok((retry, c))
+                    .await
             })
             .await?;
         match retry {
@@ -270,8 +257,7 @@ impl Core {
     ) -> StoreResult<()> {
         let failed = self
             .commit(thread_id, move |store| async move {
-                let c = store.fail_keeping_machine(thread_id, generation, detail).await?;
-                Ok((c.clone(), c.unwrap_or_default()))
+                store.fail_keeping_machine(thread_id, generation, detail).await
             })
             .await?;
         if let Some(c) = failed {

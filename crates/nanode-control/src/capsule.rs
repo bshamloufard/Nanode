@@ -238,7 +238,7 @@ pub async fn commit_and_publish(
             }
         })
         .await?;
-    outcome.map(|capsule_n| CapsuleCommitResult { capsule_n })
+    outcome.0.map(|capsule_n| CapsuleCommitResult { capsule_n })
 }
 
 /// The real service over this database and bucket.

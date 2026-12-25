@@ -16,10 +16,10 @@ impl Core {
         let deadline = self.tunables.archiving_deadline;
         let moved = self
             .commit(thread_id, move |store| async move {
-                let c = store.begin_delete(thread_id, deadline).await?;
-                Ok((c.is_some(), c.unwrap_or_default()))
+                store.begin_delete(thread_id, deadline).await
             })
-            .await?;
+            .await?
+            .is_some();
         if moved {
             self.delete_soon(thread_id);
         }

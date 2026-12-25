@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use nanode_proto::common::{ArtifactKind, ErrorInfo};
+use nanode_proto::common::ArtifactKind;
 use nanode_proto::events::ArtifactCreated;
 use nanode_proto::{ErrorCode, EventData};
 use sqlx::{PgConnection, Row as _};
@@ -21,7 +21,7 @@ use super::capsules::to_i64;
 use super::events::{NewEvent, append_into};
 use super::requests::finish;
 use super::usage::{held_bytes, lock_thread_owner, record_storage};
-use super::{Committed, Store, StoreResult, StoredResponse, THREAD_COLS, ThreadRow};
+use super::{Committed, Store, StoreResult, StoredResponse, THREAD_COLS, ThreadRow, not_running};
 use crate::objects::artifact_key;
 
 /// What `artifact.begin` records.
@@ -116,21 +116,6 @@ async fn running_at(conn: &mut PgConnection, thread_id: Uuid, generation: i64) -
     Ok(running.unwrap_or(false))
 }
 
-fn refusal(code: ErrorCode, message: &str) -> StoredResponse {
-    StoredResponse::Err {
-        error: ErrorInfo::new(code, message),
-    }
-}
-
-/// The refusal of a request from a daemon whose thread is not running at
-/// its generation.
-fn not_running() -> StoredResponse {
-    refusal(
-        ErrorCode::ThreadNotRunning,
-        "The thread is not running at this connection's generation.",
-    )
-}
-
 impl Store {
     /// `artifact.begin`: under the thread's row lock, check the thread runs
     /// at `generation` and the thread's artifacts stay within `thread_cap`
@@ -147,7 +132,7 @@ impl Store {
     ) -> StoreResult<StoredResponse> {
         let mut tx = self.pool.begin().await?;
         let response = if !running_at(&mut tx, thread_id, generation).await? {
-            not_running()
+            not_running().into()
         } else {
             // Pending and committed bytes not yet deleted or expired.
             let held: i64 = sqlx::query_scalar(
@@ -160,7 +145,7 @@ impl Store {
             .await?;
             let wanted = u64::try_from(held).unwrap_or(0).saturating_add(new.bytes);
             if wanted > thread_cap {
-                refusal(
+                StoredResponse::refused(
                     ErrorCode::QuotaExceeded,
                     "The thread's stored artifacts would be over their limit.",
                 )
@@ -219,7 +204,7 @@ impl Store {
         // taken before any of the thread's.
         let metered = lock_thread_owner(&mut tx, thread_id).await?;
         if !running_at(&mut tx, thread_id, generation).await? {
-            return finish(self, tx, thread_id, key, METHOD, not_running(), committed).await;
+            return finish(self, tx, thread_id, key, METHOD, not_running().into(), committed).await;
         }
         let row = sqlx::query(
             "SELECT kind, title, mime, bytes, duration_ms, pending, stored,
@@ -232,11 +217,13 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row.filter(|r| r.try_get::<bool, _>("stored").unwrap_or(false)) else {
-            let response = refusal(ErrorCode::ArtifactNotFound, "No such artifact in this thread.");
+            let response =
+                StoredResponse::refused(ErrorCode::ArtifactNotFound, "No such artifact in this thread.");
             return finish(self, tx, thread_id, key, METHOD, response, committed).await;
         };
         if !row.try_get::<bool, _>("pending")? {
-            let response = refusal(ErrorCode::InvalidRequest, "The artifact is already committed.");
+            let response =
+                StoredResponse::refused(ErrorCode::InvalidRequest, "The artifact is already committed.");
             return finish(self, tx, thread_id, key, METHOD, response, committed).await;
         }
         let kind: String = row.try_get("kind")?;

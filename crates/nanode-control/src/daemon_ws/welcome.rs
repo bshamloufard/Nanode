@@ -246,8 +246,7 @@ impl Session {
         let (thread_id, generation) = (self.thread_id, self.generation);
         let activated = core
             .commit(thread_id, move |store| async move {
-                let c = store.activate(thread_id, generation).await?;
-                Ok((c.clone(), c.unwrap_or_default()))
+                store.activate(thread_id, generation).await
             })
             .await?;
         self.active = true;
@@ -283,11 +282,10 @@ impl Session {
         let mark = done.last_input_seq;
         let restored = core
             .commit(thread_id, move |store| async move {
-                let c = store.restore_done(thread_id, generation, &done).await?;
-                Ok((c.is_some(), c.unwrap_or_default()))
+                store.restore_done(thread_id, generation, &done).await
             })
             .await?;
-        if !restored {
+        if restored.is_none() {
             return Err(Close(close::STALE_GENERATION, "stale generation"));
         }
         tracing::info!(%thread_id, mark, "capsule restored");
@@ -316,7 +314,7 @@ impl Session {
                 summary: "Last run interrupted".to_owned(),
                 reference: Map::new(),
             });
-            core.commit_events(thread_id, move |store| async move {
+            core.commit(thread_id, move |store| async move {
                 store
                     .append_control(thread_id, &[NewEvent::control(None, &data)?])
                     .await

@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::core::Core;
 use crate::hub::DaemonCmd;
-use crate::store::{Committed, Move, PauseAsk, PauseRule, StoreResult, ThreadRow};
+use crate::store::{Move, PauseAsk, PauseRule, StoreResult, ThreadRow};
 
 /// The close code that tells a daemon its machine is being paused.
 pub(super) const GOING_AWAY: u16 = 1001;
@@ -72,18 +72,18 @@ impl Core {
         let deadline = self.tunables.pausing_deadline;
         let hub = self.hub.clone();
         let rule = self.pause_rule();
-        self.commit(thread_id, move |store| async move {
-            match store.begin_pause(thread_id, deadline, &rule, ask).await? {
-                Some((reason, c)) => {
+        let begun = self
+            .commit(thread_id, move |store| async move {
+                let begun = store.begin_pause(thread_id, deadline, &rule, ask).await?;
+                if begun.is_some() {
                     // Under the thread's lock: every input published after
                     // this is held.
                     hub.to_daemon(thread_id, DaemonCmd::HoldInputs);
-                    Ok((Some(reason), c))
                 }
-                None => Ok((None, Committed::none())),
-            }
-        })
-        .await
+                Ok(begun)
+            })
+            .await?;
+        Ok(begun.map(|(reason, _)| reason))
     }
 
     /// Drive a `pausing` thread from the step the database says it is at:
@@ -249,7 +249,7 @@ impl Core {
     /// off, and a `notice` the first time (data-model.md, Archiving
     /// destroys nothing unverified).
     pub async fn capsule_failed(&self, thread_id: Uuid) -> StoreResult<()> {
-        self.commit_events(thread_id, move |store| async move {
+        self.commit(thread_id, move |store| async move {
             store.capsule_failed(thread_id).await
         })
         .await?;

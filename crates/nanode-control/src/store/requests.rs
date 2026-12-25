@@ -2,9 +2,9 @@
 //! `key`, so a resend is answered without acting again. Requests that write
 //! events store their result in the same transaction as the events.
 
-use nanode_proto::EventData;
 use nanode_proto::common::{ApprovalDecision, ArtifactKind, ErrorInfo, ResolvedBy};
 use nanode_proto::events::ArtifactCreated;
+use nanode_proto::{ErrorCode, EventData};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -32,9 +32,25 @@ pub enum StoredResponse {
 }
 
 impl StoredResponse {
-    fn to_json(&self) -> StoreResult<Value> {
-        serde_json::to_value(self).map_err(|e| StoreError::Corrupt(e.to_string()))
+    /// A refusal.
+    pub(super) fn refused(code: ErrorCode, message: impl Into<String>) -> Self {
+        ErrorInfo::new(code, message).into()
     }
+}
+
+impl From<ErrorInfo> for StoredResponse {
+    fn from(error: ErrorInfo) -> Self {
+        Self::Err { error }
+    }
+}
+
+/// The refusal of a request from a daemon whose thread is not running at its
+/// generation.
+pub fn not_running() -> ErrorInfo {
+    ErrorInfo::new(
+        ErrorCode::ThreadNotRunning,
+        "The thread is not running at this connection's generation.",
+    )
 }
 
 /// Insert the result row and commit, unless another connection stored one
@@ -76,7 +92,7 @@ pub(super) async fn insert(
     .bind(thread_id)
     .bind(key)
     .bind(method)
-    .bind(response.to_json()?)
+    .bind(serde_json::to_value(response)?)
     .execute(&mut *conn)
     .await?
     .rows_affected()
@@ -103,9 +119,7 @@ impl Store {
                 .bind(key)
                 .fetch_optional(&self.pool)
                 .await?;
-        value
-            .map(|v| serde_json::from_value(v).map_err(|e| StoreError::Corrupt(e.to_string())))
-            .transpose()
+        Ok(value.map(serde_json::from_value).transpose()?)
     }
 
     /// Store an answer that wrote nothing else. Returns the answer that is
