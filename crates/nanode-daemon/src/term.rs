@@ -29,9 +29,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use futures_util::FutureExt;
 use nanode_proto::events::TerminalClosed;
 use nanode_proto::{AGENT_TERMINAL_ID, ErrorInfo, TerminalInfo, TerminalOwner, codes};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{Notify, mpsc};
 
 use crate::sync::lock;
@@ -50,13 +51,10 @@ pub type EnvFn = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
 /// A machine has at most this many user terminals.
 pub const MAX_USER_TERMINALS: usize = 8;
 
-/// Each terminal's scrollback.
-pub const SCROLLBACK: usize = 256 * 1024;
-
 /// The most terminal output held unsent for the connection.
 pub const MAX_UNSENT: usize = 1024 * 1024;
 
-/// The most read from a terminal at once (one frame per read).
+/// The most of a terminal's output taken at once (one frame each time).
 const READ_CHUNK: usize = 16 * 1024;
 
 /// How long the `agent` terminal waits for a program the user runs in it.
@@ -393,7 +391,10 @@ impl Terminals {
             tokio::select! {
                 r = reader.read(&mut buf) => match r {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => self.output(&term, &buf[..n]).await,
+                    Ok(n) => {
+                        let n = read_ready(&mut reader, &mut buf, n);
+                        self.output(&term, &buf[..n]).await;
+                    }
                 },
                 status = child.wait(), if exit.is_none() => {
                     exit = Some(status.ok().map(code));
@@ -474,15 +475,21 @@ impl Terminals {
     /// `shutdown`: ends every terminal and everything in them, and makes
     /// no more.
     pub async fn shutdown(&self) {
-        let terms: Vec<Arc<Term>> = {
-            let mut st = lock(&self.inner.state);
-            st.stopped = true;
-            st.terms.values().cloned().collect()
-        };
-        for term in &terms {
-            self.end_terminal(term).await;
-        }
+        lock(&self.inner.state).stopped = true;
+        self.end_all().await;
     }
+}
+
+/// Fills `buf` past its first `n` bytes with what can be read without
+/// waiting: a terminal gives at most a page at a time, however much there
+/// is. An error or the end is met again by the next read.
+fn read_ready(reader: &mut (impl AsyncRead + Unpin), buf: &mut [u8], mut n: usize) -> usize {
+    while n < buf.len()
+        && let Some(Ok(more @ 1..)) = reader.read(&mut buf[n..]).now_or_never()
+    {
+        n += more;
+    }
+    n
 }
 
 #[cfg(test)]

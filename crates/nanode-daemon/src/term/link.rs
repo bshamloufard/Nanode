@@ -6,16 +6,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::Utc;
+use nanode_proto::client::{MAX_SCROLLBACK_BYTES, MAX_TERMINAL_OUTPUT_BYTES};
 use nanode_proto::daemon::{
-    ControlCall, ControlRequest, DaemonFrame, DaemonToControl, Response, TermDetach, TermOpen,
-    TermOpenResult, TermResize,
+    ControlCall, ControlRequest, DaemonFrame, DaemonFrameRef, DaemonToControl, Response, TermDetach,
+    TermOpen, TermOpenResult, TermResize,
 };
 use nanode_proto::frame::FrameKind;
-use nanode_proto::{AGENT_TERMINAL_ID, ErrorInfo, codes};
+use nanode_proto::{AGENT_TERMINAL_ID, ErrorInfo, TerminalInfo, codes, is_valid_terminal_size};
 use tokio::sync::mpsc;
 
-use super::terminal::{Term, WriteOp};
-use super::{MAX_UNSENT, Report, SCROLLBACK, Terminals};
+use super::terminal::Term;
+use super::{MAX_UNSENT, Report, State, Terminals};
 use crate::sync::{Budget, lock};
 
 /// What the connection sends for the terminals.
@@ -37,13 +38,51 @@ pub(super) struct Conn {
 }
 
 impl Conn {
-    fn numbers_of(&self, terminal: &str) -> Vec<u32> {
+    fn numbers_of(&self, terminal: &str) -> impl Iterator<Item = u32> {
         self.attaches
             .iter()
-            .filter(|(_, t)| t.as_str() == terminal)
+            .filter(move |(_, t)| t.as_str() == terminal)
             .map(|(n, _)| *n)
-            .collect()
     }
+
+    /// Sends an answer.
+    fn answer(&self, res: Response) {
+        let _ = self.out.send(LinkOut::Text(Box::new(DaemonToControl::Res(res))));
+    }
+
+    /// Sends a piece of a terminal's output, for which there is room.
+    fn output(&self, number: u32, data: &[u8]) {
+        let frame = DaemonFrameRef {
+            kind: FrameKind::Output,
+            to: number,
+            data,
+        };
+        let _ = self.out.send(LinkOut::Frame(frame.encode(), data.len()));
+    }
+}
+
+impl State {
+    /// Connection `id`, when it is still the current one.
+    fn conn(&mut self, id: u64) -> Option<&mut Conn> {
+        self.conn.as_mut().filter(|c| c.id == id)
+    }
+
+    /// The terminal connection `conn` attached `number` to.
+    fn attached(&mut self, conn: u64, number: u32) -> Option<Arc<Term>> {
+        let id = self.conn(conn)?.attaches.get(&number)?.clone();
+        self.terms.get(&id).cloned()
+    }
+}
+
+/// Refuses a size no terminal may have.
+fn check_size(cols: u16, rows: u16) -> Result<(), ErrorInfo> {
+    if is_valid_terminal_size(cols, rows) {
+        return Ok(());
+    }
+    Err(ErrorInfo::new(
+        codes::INVALID_REQUEST,
+        "cols must be 2 to 500 and rows 1 to 200",
+    ))
 }
 
 /// Whether a request is one of the terminals'.
@@ -95,32 +134,31 @@ impl Terminals {
 
     /// Sends on connection `conn` when it is still the current one.
     fn answer(&self, conn: u64, res: Response) {
-        let st = lock(&self.inner.state);
-        if let Some(c) = st.conn.as_ref().filter(|c| c.id == conn) {
-            let _ = c.out.send(LinkOut::Text(Box::new(DaemonToControl::Res(res))));
+        if let Some(c) = lock(&self.inner.state).conn(conn) {
+            c.answer(res);
+        }
+    }
+
+    /// The terminal a `term.open` asks for, and what to report when it was
+    /// made for it.
+    fn to_open(&self, p: &TermOpen) -> Result<(Arc<Term>, Option<TerminalInfo>), ErrorInfo> {
+        check_size(p.cols, p.rows)?;
+        match p.terminal_id.as_deref() {
+            None => self.create_user(p.cols, p.rows),
+            Some(AGENT_TERMINAL_ID) => self.get_or_create_agent(),
+            Some(id) => match lock(&self.inner.state).terms.get(id) {
+                Some(term) => Ok((term.clone(), None)),
+                None => Err(ErrorInfo::new(
+                    codes::TERMINAL_NOT_FOUND,
+                    format!("no terminal {id}"),
+                )),
+            },
         }
     }
 
     /// `term.open`.
     async fn open(&self, conn: u64, req: u64, p: TermOpen) {
-        if !(2..=500).contains(&p.cols) || !(1..=200).contains(&p.rows) {
-            let e = ErrorInfo::new(codes::INVALID_REQUEST, "cols must be 2 to 500 and rows 1 to 200");
-            return self.answer(conn, Response::failure(req, e));
-        }
-        let found = match p.terminal_id.as_deref() {
-            None => self.create_user(p.cols, p.rows),
-            Some(AGENT_TERMINAL_ID) => self.get_or_create_agent(),
-            Some(id) => {
-                let st = lock(&self.inner.state);
-                match st.terms.get(id) {
-                    Some(t) => Ok((t.clone(), None)),
-                    None => Err(ErrorInfo::new(
-                        codes::TERMINAL_NOT_FOUND,
-                        format!("no terminal {id}"),
-                    )),
-                }
-            }
-        };
+        let found = self.to_open(&p);
         let (term, created) = match found {
             Ok(found) => found,
             Err(e) => return self.answer(conn, Response::failure(req, e)),
@@ -130,21 +168,16 @@ impl Terminals {
             self.report(Report::Opened(info));
         }
         // The newest attach's size wins.
-        {
-            let mut data = lock(&term.data);
-            if (data.cols, data.rows) != (p.cols, p.rows) {
-                data.cols = p.cols;
-                data.rows = p.rows;
-                let _ = term.input.send(WriteOp::Resize(p.cols, p.rows));
-            }
+        let size = {
+            let data = lock(&term.data);
+            (data.cols, data.rows)
+        };
+        if size != (p.cols, p.rows) {
+            term.resize(p.cols, p.rows);
         }
         // Room for the scrollback first, then the answer and the scrollback
         // in one go, so that nothing of the terminal's comes in between.
-        let budget = lock(&self.inner.state)
-            .conn
-            .as_ref()
-            .filter(|c| c.id == conn)
-            .map(|c| c.budget.clone());
+        let budget = lock(&self.inner.state).conn(conn).map(|c| c.budget.clone());
         let Some(budget) = budget else {
             return;
         };
@@ -154,7 +187,7 @@ impl Terminals {
         // A terminal that ended meanwhile is not attached, and the answer
         // says so (daemon-protocol.md, `term.open`).
         let ended = !st.terms.get(&term.id).is_some_and(|t| Arc::ptr_eq(t, &term));
-        let Some(c) = st.conn.as_mut().filter(|c| c.id == conn) else {
+        let Some(c) = st.conn(conn) else {
             return;
         };
         if !Arc::ptr_eq(&budget, &c.budget) {
@@ -166,9 +199,7 @@ impl Terminals {
                 codes::TERMINAL_NOT_FOUND,
                 format!("terminal {} has ended", term.id),
             );
-            let res = Response::failure(req, e);
-            let _ = c.out.send(LinkOut::Text(Box::new(DaemonToControl::Res(res))));
-            return;
+            return c.answer(Response::failure(req, e));
         }
         let number = c.next_number;
         c.next_number += 1;
@@ -181,17 +212,13 @@ impl Terminals {
         };
         let res = Response::success(req, &result)
             .unwrap_or_else(|e| Response::failure(req, ErrorInfo::new(codes::INTERNAL, e.to_string())));
-        let _ = c.out.send(LinkOut::Text(Box::new(DaemonToControl::Res(res))));
+        c.answer(res);
         c.attaches.insert(number, term.id.clone());
-        let scrollback = term.scrollback();
+        let mut data = lock(&term.data);
+        let scrollback = data.scrollback.make_contiguous();
         let sent = scrollback.len();
-        for chunk in scrollback.chunks(64 * 1024) {
-            let frame = DaemonFrame {
-                kind: FrameKind::Output,
-                number,
-                data: chunk.to_vec(),
-            };
-            let _ = c.out.send(LinkOut::Frame(frame.encode(), chunk.len()));
+        for chunk in scrollback.chunks(MAX_TERMINAL_OUTPUT_BYTES) {
+            c.output(number, chunk);
         }
         if sent > reserved {
             budget.add(sent - reserved);
@@ -202,25 +229,13 @@ impl Terminals {
 
     /// `term.resize`.
     fn resize(&self, conn: u64, req: u64, p: TermResize) {
-        if !(2..=500).contains(&p.cols) || !(1..=200).contains(&p.rows) {
-            let e = ErrorInfo::new(codes::INVALID_REQUEST, "cols must be 2 to 500 and rows 1 to 200");
+        if let Err(e) = check_size(p.cols, p.rows) {
             return self.answer(conn, Response::failure(req, e));
         }
-        let term = {
-            let st = lock(&self.inner.state);
-            st.conn
-                .as_ref()
-                .filter(|c| c.id == conn)
-                .and_then(|c| c.attaches.get(&p.number))
-                .and_then(|id| st.terms.get(id))
-                .cloned()
-        };
+        let term = lock(&self.inner.state).attached(conn, p.number);
         let res = match term {
             Some(term) => {
-                let mut data = lock(&term.data);
-                data.cols = p.cols;
-                data.rows = p.rows;
-                let _ = term.input.send(WriteOp::Resize(p.cols, p.rows));
+                term.resize(p.cols, p.rows);
                 Response::done(req)
             }
             None => Response::failure(
@@ -236,13 +251,10 @@ impl Terminals {
 
     /// `term.detach`. A number already detached is no error.
     fn detach(&self, conn: u64, req: u64, p: TermDetach) {
-        {
-            let mut st = lock(&self.inner.state);
-            if let Some(c) = st.conn.as_mut().filter(|c| c.id == conn) {
-                c.attaches.remove(&p.number);
-            }
+        if let Some(c) = lock(&self.inner.state).conn(conn) {
+            c.attaches.remove(&p.number);
+            c.answer(Response::done(req));
         }
-        self.answer(conn, Response::done(req));
     }
 
     /// An input frame.
@@ -255,14 +267,7 @@ impl Terminals {
             return;
         }
         let mut st = lock(&self.inner.state);
-        let term = st
-            .conn
-            .as_ref()
-            .filter(|c| c.id == conn)
-            .and_then(|c| c.attaches.get(&frame.number))
-            .and_then(|id| st.terms.get(id))
-            .cloned();
-        let Some(term) = term else {
+        let Some(term) = st.attached(conn, frame.number) else {
             return;
         };
         if frame.data.is_empty() {
@@ -282,7 +287,7 @@ impl Terminals {
         let (budget, count) = {
             let st = lock(&self.inner.state);
             match st.conn.as_ref() {
-                Some(c) => (Some(c.budget.clone()), c.numbers_of(&term.id).len()),
+                Some(c) => (Some(c.budget.clone()), c.numbers_of(&term.id).count()),
                 None => (None, 0),
             }
         };
@@ -305,18 +310,13 @@ impl Terminals {
         {
             let mut data = lock(&term.data);
             data.scrollback.extend(bytes);
-            let over = data.scrollback.len().saturating_sub(SCROLLBACK);
+            let over = data.scrollback.len().saturating_sub(MAX_SCROLLBACK_BYTES);
             data.scrollback.drain(..over);
         }
         let mut sent = 0;
         if let Some(c) = st.conn.as_ref() {
             for number in c.numbers_of(&term.id) {
-                let frame = DaemonFrame {
-                    kind: FrameKind::Output,
-                    number,
-                    data: bytes.to_vec(),
-                };
-                let _ = c.out.send(LinkOut::Frame(frame.encode(), bytes.len()));
+                c.output(number, bytes);
                 sent += 1;
             }
             let expected = if reserved.as_ref().is_some_and(|b| Arc::ptr_eq(b, &c.budget)) {

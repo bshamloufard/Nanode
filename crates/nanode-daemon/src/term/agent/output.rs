@@ -104,29 +104,26 @@ impl Notices {
 
     pub(super) fn push(&mut self, s: &str) -> String {
         let mut out = String::with_capacity(s.len());
-        for ch in s.chars() {
+        for part in s.split_inclusive('\n') {
+            let ended = part.ends_with('\n');
             match &mut self.line {
+                // The usual line: nothing of it looks like a notice.
+                Some(line) if line.is_empty() && !part.starts_with('[') => {
+                    out.push_str(part);
+                    self.line = None;
+                }
                 Some(line) => {
-                    if ch == '\n' {
-                        if !Self::is_notice(self.from, line) {
-                            out.push_str(line);
-                            out.push('\n');
-                        }
-                        self.line = Some(String::new());
-                    } else {
-                        line.push(ch);
-                        if !could_be_notice(line) {
-                            out.push_str(line);
-                            self.line = None;
-                        }
+                    line.push_str(part);
+                    let dropped = ended && Self::is_notice(self.from, line.trim_end_matches('\n'));
+                    if !dropped && (ended || !could_be_notice(line)) {
+                        out.push_str(line);
+                        self.line = None;
                     }
                 }
-                None => {
-                    out.push(ch);
-                    if ch == '\n' {
-                        self.line = Some(String::new());
-                    }
-                }
+                None => out.push_str(part),
+            }
+            if ended {
+                self.line = Some(String::new());
             }
         }
         out

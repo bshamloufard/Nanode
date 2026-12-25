@@ -62,6 +62,13 @@ impl Term {
         }
     }
 
+    pub(super) fn resize(&self, cols: u16, rows: u16) {
+        let mut data = lock(&self.data);
+        data.cols = cols;
+        data.rows = rows;
+        let _ = self.input.send(WriteOp::Resize(cols, rows));
+    }
+
     /// Queues input; whether it was taken. Past [`MAX_QUEUED_INPUT`] not
     /// yet written to the terminal (input pasted into a program that does
     /// not read), it is dropped, and that is logged once per burst.
@@ -84,11 +91,6 @@ impl Term {
             self.queued.fetch_sub(n, Ordering::SeqCst);
         }
         true
-    }
-
-    pub(super) fn scrollback(&self) -> Vec<u8> {
-        let mut data = lock(&self.data);
-        data.scrollback.make_contiguous().to_vec()
     }
 }
 

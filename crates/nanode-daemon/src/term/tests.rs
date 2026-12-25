@@ -241,7 +241,7 @@ async fn an_open_of_a_terminal_that_ended_meanwhile_answers_terminal_not_found()
     let (term, _) = terms.create_user(80, 24).expect("u1");
     // Its prompt is in the scrollback, so an open waits for room for it.
     tokio::time::timeout(Duration::from_secs(15), async {
-        while term.scrollback().is_empty() {
+        while lock(&term.data).scrollback.is_empty() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
