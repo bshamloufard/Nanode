@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use nanode_proto::common::{ControlHolder, DesktopInfo, ErrorInfo};
@@ -15,7 +16,7 @@ use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 use super::sockets::{Ws, frame_within, read_frame, read_text, ws_connect};
-use super::{Frame, Read, TestApp, manifest};
+use super::{Frame, Read, TestApp, WAIT, manifest};
 
 /// A daemon's connection.
 pub struct DaemonConn {
@@ -104,11 +105,16 @@ impl DaemonConn {
     /// refuses before `hello`.
     pub async fn connect(app: &TestApp, token: Option<&str>) -> Result<Self, u16> {
         let mut ws = ws_connect(&app.ws_url("/v1/daemon/ws"), token).await;
-        // A refusal closes at once; an accepted connection waits for hello.
-        match tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
-            Err(_) => Ok(Self { ws }),
-            Ok(Some(Ok(Message::Close(frame)))) => Err(frame.map_or(1005, |f| u16::from(f.code))),
-            Ok(other) => panic!("unexpected frame before hello: {other:?}"),
+        // A refusal closes at once. An accepted connection waits for hello
+        // and answers a ping meanwhile, so whichever frame comes first tells.
+        ws.send(Message::Ping(Bytes::new())).await.expect("ping");
+        let first = tokio::time::timeout(WAIT, ws.next())
+            .await
+            .expect("accepted or refused in time");
+        match first {
+            Some(Ok(Message::Pong(_))) => Ok(Self { ws }),
+            Some(Ok(Message::Close(frame))) => Err(frame.map_or(1005, |f| u16::from(f.code))),
+            other => panic!("unexpected frame before hello: {other:?}"),
         }
     }
 
