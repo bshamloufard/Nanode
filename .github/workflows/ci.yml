@@ -114,6 +114,18 @@ jobs:
           sudo chmod o+rx "$HOME" "$HOME/work" "$(dirname "$GITHUB_WORKSPACE")" "$GITHUB_WORKSPACE"
           # The tests run as root in a checkout that the runner's user owns.
           sudo git config --system --add safe.directory "$GITHUB_WORKSPACE"
+      # On a new runner Chrome's first window takes up to ten seconds, and
+      # the screen tests would look before it is drawn. A window opened once
+      # brings its files into memory; a headless start does not load them all.
+      - name: Open Chrome once
+        run: |
+          timeout 60 xvfb-run -a bash -c '
+            "$NANODE_CHROMIUM_BIN" --no-sandbox --no-first-run \
+              --user-data-dir="$(mktemp -d)" about:blank >/dev/null 2>&1 &
+            timeout 50 xdotool search --sync --onlyvisible --class chrome >/dev/null
+            opened=$?
+            kill $!
+            exit $opened'
       - name: Say what machine this is
         run: |
           nproc
