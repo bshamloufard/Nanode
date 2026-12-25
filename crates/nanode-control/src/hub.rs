@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nanode_proto::Event;
-use nanode_proto::client::{Baseline, EventMsg, ServerMsg, Thread, ThreadPatch};
+use nanode_proto::client::{Baseline, EventMsgRef, ServerMsg, Thread, ThreadPatch};
 use nanode_proto::common::DeltaKind;
 use nanode_proto::events::is_input_type;
 use tokio::sync::Notify;
@@ -322,7 +322,7 @@ impl Hub {
         for event in buffer {
             if event.seq > last_sent {
                 last_sent = event.seq;
-                sub.sink.send(&ServerMsg::Event(EventMsg { event }));
+                sub.sink.send(&EventMsgRef::new(&event));
             }
         }
         let published = thread.last_seq.unwrap_or(last_sent);
@@ -391,7 +391,7 @@ impl Hub {
             // Written once, when the first subscriber wants it.
             let mut text = None;
             let mut frame = || {
-                text.get_or_insert_with(|| encode(&ServerMsg::Event(EventMsg { event: event.clone() })))
+                text.get_or_insert_with(|| encode(&EventMsgRef::new(event)))
                     .clone()
             };
             let mut caught_up_for = Vec::new();

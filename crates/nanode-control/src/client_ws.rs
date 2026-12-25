@@ -14,7 +14,7 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use nanode_proto::client::{
-    Ack, AuthOk, ClientOp, ErrorMsg, EventMsg, MAX_REPLAY_EVENTS, PresenceState, Ready, Resync, ServerMsg,
+    Ack, AuthOk, ClientOp, ErrorMsg, EventMsgRef, MAX_REPLAY_EVENTS, PresenceState, Ready, Resync, ServerMsg,
     Subscribe, TermFrame, close,
 };
 use nanode_proto::common::{MessageMode, ThreadState};
@@ -501,7 +501,7 @@ impl Conn {
                     .await?
                 {
                     last_sent = event.seq;
-                    self.sink.send(&ServerMsg::Event(EventMsg { event }));
+                    self.sink.send(&EventMsgRef::new(&event));
                 }
             }
             core.hub

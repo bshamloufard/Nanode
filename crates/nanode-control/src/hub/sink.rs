@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use axum::extract::ws::Utf8Bytes;
-use nanode_proto::client::ServerMsg;
+use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -149,8 +149,8 @@ impl ClientSink {
         self.closer.close(nanode_proto::client::close::TOO_SLOW);
     }
 
-    /// Queue a message.
-    pub fn send(&self, msg: &ServerMsg) {
+    /// Queue a server message.
+    pub fn send(&self, msg: &impl Serialize) {
         if let Some(text) = encode(msg) {
             self.send_text(text);
         }
@@ -173,7 +173,7 @@ impl ClientSink {
 }
 
 /// Serialise a server message once, for any number of sockets.
-pub fn encode(msg: &ServerMsg) -> Option<Utf8Bytes> {
+pub fn encode(msg: &impl Serialize) -> Option<Utf8Bytes> {
     match serde_json::to_string(msg) {
         Ok(s) => Some(Utf8Bytes::from(s)),
         Err(e) => {
