@@ -702,7 +702,7 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
     cp.push_replies([
         tool(
             "task_start",
-            json!({"command": "sleep 4170021 & echo up; wait", "notify": false}),
+            json!({"command": "sleep 4171021 & echo up; wait", "notify": false}),
         ),
         say("Started it."),
     ]);
@@ -712,7 +712,7 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
     let turn = started.turn_id.expect("in the turn");
     completed(&cp, turn).await;
     let sleep = cp
-        .wait("the task's sleep", |_| running("sleep 4170021").first().copied())
+        .wait("the task's sleep", |_| running("sleep 4171021").first().copied())
         .await;
     if let Some(user) = nix::unistd::User::from_name("nobody").ok().flatten()
         && nix::unistd::Uid::effective().is_root()
@@ -723,7 +723,7 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
     // started from one would die with it (`--pdeathsig`).
     tokio::time::sleep(Duration::from_secs(12)).await;
     assert!(task_ended(&cp, &task_id).is_none(), "it runs on");
-    assert!(!running("sleep 4170021").is_empty());
+    assert!(!running("sleep 4171021").is_empty());
 
     // Killed outright: the task's shell dies with it (as the agent user,
     // with the thread that started it), what it started does not.
@@ -731,7 +731,7 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
     let _ = daemon.child.wait().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        !running("sleep 4170021").is_empty(),
+        !running("sleep 4171021").is_empty(),
         "the orphan outlives the daemon"
     );
     let before = cp.connections();
@@ -741,7 +741,7 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
     })
     .await;
     cp.wait("the leftovers to be ended", |_| {
-        running("sleep 4170021").is_empty().then_some(())
+        running("sleep 4171021").is_empty().then_some(())
     })
     .await;
     let lost = cp
@@ -770,17 +770,17 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
 
     // A shutdown ends what runs.
     cp.push_replies([
-        tool("task_start", json!({"command": "sleep 4170022", "notify": false})),
+        tool("task_start", json!({"command": "sleep 4171022", "notify": false})),
         say("Started it."),
     ]);
     cp.input(2, MessageMode::Queue, "start another");
-    cp.wait("the second sleep", |_| running("sleep 4170022").first().copied())
+    cp.wait("the second sleep", |_| running("sleep 4171022").first().copied())
         .await;
     cp.request(ControlCall::Shutdown(nanode_proto::daemon::Shutdown {
         reason: "test".to_owned(),
     }));
     let _ = tokio::time::timeout(common::DEADLINE, daemon.child.wait()).await;
-    assert!(running("sleep 4170022").is_empty(), "ended by the shutdown");
+    assert!(running("sleep 4171022").is_empty(), "ended by the shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -788,7 +788,7 @@ async fn a_task_ended_by_a_shutdown_is_reported_before_the_connection_closes() {
     let pi = pi_or_skip!("a_task_ended_by_a_shutdown_is_reported_before_the_connection_closes");
     let mut s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.push_replies([
-        tool("task_start", json!({"command": "sleep 4170023", "notify": false})),
+        tool("task_start", json!({"command": "sleep 4171023", "notify": false})),
         say("Started it."),
     ]);
     s.cp.input(1, MessageMode::Queue, "start it");
