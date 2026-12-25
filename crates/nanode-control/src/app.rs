@@ -128,7 +128,7 @@ impl std::fmt::Debug for Service {
 /// An HTTP client that never follows redirects and names itself in
 /// `User-Agent` (GitHub refuses REST calls without one, with 403).
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
-    crate::model_proxy::upstream_http_client().context("building the HTTP client")
+    crate::http::upstream_client().context("building the HTTP client")
 }
 
 /// The local provider's settings. The local provider runs daemons as the

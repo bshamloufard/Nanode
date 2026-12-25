@@ -80,6 +80,7 @@ use nanode_proto::{ModelProvider, codes};
 use uuid::Uuid;
 
 use crate::config::Config;
+use crate::http::idle::IdleTimeout;
 use crate::pricing::PriceTable;
 use crate::seams::{GateError, InFlight, ModelCredential, PaidBy, ProxyBackend, ThreadGrant, UserCredential};
 use crate::tokens::{TokenKind, TokenSigner};
@@ -88,7 +89,7 @@ mod meter;
 mod plan_limit;
 mod reasoning;
 mod request;
-pub(crate) mod stream;
+mod stream;
 
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -96,7 +97,7 @@ pub(crate) mod test_support;
 mod tests;
 
 use meter::{BodyKind, CallInfo, Dialect, Meter};
-use stream::{IdleTimeout, Metered};
+use stream::Metered;
 
 /// The Anthropic route.
 pub const PATH: &str = "/v1/proxy/anthropic/v1/messages";
@@ -164,16 +165,6 @@ pub const MAX_BODY_BYTES: usize = 32 << 20;
 /// How long the provider may send nothing before the call is cut.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// How long a connection to the provider may take.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often an HTTP/2 connection with a call on it is pinged. A model may
-/// think for minutes without a byte: the pings keep a NAT or load balancer
-/// from dropping the connection, and find one that is gone long before
-/// [`IDLE_TIMEOUT`].
-const HTTP2_PING_EVERY: Duration = Duration::from_secs(20);
-/// How long a ping may go unanswered before the connection is given up.
-const HTTP2_PING_TIMEOUT: Duration = Duration::from_secs(20);
-
 /// Everything the model proxy needs.
 #[derive(Clone)]
 pub struct ModelProxyState {
@@ -192,23 +183,6 @@ pub struct ModelProxyState {
     /// Calls one thread may have in flight; more are refused with 429
     /// (`Tunables::model_calls_per_thread`).
     pub calls_per_thread: usize,
-}
-
-/// The HTTP client the proxies and the GitHub client should be given: no
-/// redirects followed, a 10-second connect deadline, no total deadline.
-pub fn upstream_http_client() -> reqwest::Result<reqwest::Client> {
-    upstream_http_client_builder().build()
-}
-
-/// The builder behind [`upstream_http_client`], for callers that add to it
-/// (tests turn off the system proxy).
-pub fn upstream_http_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .http2_keep_alive_interval(HTTP2_PING_EVERY)
-        .http2_keep_alive_timeout(HTTP2_PING_TIMEOUT)
-        .user_agent("nanode-control")
 }
 
 /// The proxy's routes, to be merged into the service's router. Paths are

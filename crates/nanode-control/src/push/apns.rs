@@ -190,7 +190,7 @@ impl std::fmt::Debug for ApnsSender {
 }
 
 fn client(base: &Url, timeout: Duration) -> reqwest::Result<reqwest::Client> {
-    let mut b = crate::model_proxy::upstream_http_client_builder()
+    let mut b = crate::http::upstream_client_builder()
         .http2_prior_knowledge()
         .timeout(timeout);
     if base.scheme() == "http" {

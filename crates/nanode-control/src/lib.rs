@@ -23,6 +23,7 @@ pub mod daemon_ws;
 pub mod desktop;
 pub mod error;
 pub mod files;
+pub mod http;
 pub mod hub;
 pub mod lifecycle;
 pub mod metering;

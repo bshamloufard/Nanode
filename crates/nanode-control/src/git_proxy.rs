@@ -44,7 +44,7 @@ use nanode_proto::codes;
 
 use crate::config::Config;
 use crate::github::{valid_owner, valid_repo_name};
-use crate::model_proxy::stream::IdleTimeout;
+use crate::http::idle::IdleTimeout;
 use crate::seams::{
     GateError, GitHubApi, GitHubError, ProxyBackend, RefUpdate, RepoAccess, RepoName, ThreadGrant,
 };

@@ -29,7 +29,7 @@ use futures_util::StreamExt as _;
 use http::HeaderMap;
 use serde_json::Value;
 
-use super::stream::IdleTimeout;
+use crate::http::idle::IdleTimeout;
 use crate::model_accounts::MAX_RESET;
 
 /// The codes and types that say the plan is used up.
