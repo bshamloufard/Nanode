@@ -1,6 +1,6 @@
 //! How long a capsule takes: of a workspace nothing changed in, of one
-//! where a few files changed, and its restore. An ignored test that prints
-//! its numbers:
+//! where a few files changed, and its restore; and how long the git commands
+//! of one repository take. An ignored test that prints its numbers:
 //!
 //! `cargo test --release -p nanode-daemon capsule::timing -- --ignored --nocapture`
 //!
@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::Last;
+use super::{Last, capture};
 use super::tests::{Cloud, World};
 
 /// How long the git remote takes to answer.
@@ -119,6 +119,17 @@ async fn a_capsule_unchanged_changed_and_restored() {
         last = now;
     }
     println!("capsule: unchanged takes {:.0} ms", median(unchanged));
+
+    // What of that is the repository's: its git commands, with no remote to
+    // wait for.
+    let mut captured = Vec::new();
+    for _ in 0..ROUNDS {
+        let started = Instant::now();
+        let web = capture::capture(&world.ctx.git, &world.ctx.workspace, "web", None, None).await;
+        captured.push(started.elapsed());
+        web.expect("captured");
+    }
+    println!("capsule: one repository's commands take {:.0} ms", median(captured));
 
     let mut changed = Vec::new();
     for round in 0..ROUNDS {
