@@ -11,6 +11,7 @@ use nanode_proto::capsule::{BlobRef, Manifest, OmittedReason, RepoPart};
 
 use super::agentop::{Input, Op, Output};
 use super::archive::{UnpackReport, UnpackRequest};
+use super::nesting::is_under;
 use super::session::{rewrite_cwd, session_from};
 use super::{Ctx, git, rebuild, transfer};
 
@@ -103,14 +104,22 @@ async fn restore_in(
     client: &reqwest::Client,
 ) -> Result<Restored, String> {
     let blobs = Downloads { dir };
-    // 1 and 2. The blobs, then the repositories, each before those inside
-    // it.
+    // 1 and 2. The blobs, and meanwhile the repositories that lie in no
+    // other: a clone asks the remote, and needs none of the blobs. Then all
+    // are filled, each before those inside it.
     let mut repos: Vec<_> = manifest.repos.iter().collect();
     repos.sort_by(|a, b| a.path.cmp(&b.path));
-    blobs.fetch(manifest, urls, client).await?;
+    let (inside, outer): (Vec<&RepoPart>, Vec<&RepoPart>) = repos
+        .iter()
+        .copied()
+        .partition(|repo| repos.iter().any(|other| is_under(&repo.path, &other.path)));
+    tokio::try_join!(blobs.fetch(manifest, urls, client), make_all(ctx, &outer))?;
     let mut warnings = Vec::new();
     for repo in repos {
-        restore_repository(ctx, repo, &blobs, &mut warnings).await?;
+        if inside.contains(&repo) {
+            make_all(ctx, &[repo]).await?;
+        }
+        fill(ctx, repo, &blobs, &mut warnings).await?;
     }
 
     // 3. The loose files, never into a repository.
@@ -199,21 +208,29 @@ impl Downloads<'_> {
     }
 }
 
-/// One repository and its untracked files (Restoring step 2).
-async fn restore_repository(
+/// Makes repositories, one after another, with no files yet (Restoring step
+/// 2.1).
+async fn make_all(ctx: &Ctx, repos: &[&RepoPart]) -> Result<(), String> {
+    let reachable = ctx.thread_repo.as_ref().map(|t| t.remote.as_str());
+    for repo in repos {
+        rebuild::make(&ctx.git, &ctx.workspace, repo, reachable)
+            .await
+            .map_err(|e| format!("restoring {}: {e}", repo.path))?;
+    }
+    Ok(())
+}
+
+/// Fills a repository that was made, its untracked files included (Restoring
+/// steps 2.2 to 2.7).
+async fn fill(
     ctx: &Ctx,
     repo: &RepoPart,
     blobs: &Downloads<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
-    let reachable = ctx.thread_repo.as_ref().map(|t| t.remote.as_str());
-    let bundle = blobs.file(&repo.bundle.blob);
-    async {
-        rebuild::make(&ctx.git, &ctx.workspace, repo, reachable).await?;
-        rebuild::fill(&ctx.git, &ctx.workspace, repo, &bundle).await
-    }
-    .await
-    .map_err(|e| format!("restoring {}: {e}", repo.path))?;
+    rebuild::fill(&ctx.git, &ctx.workspace, repo, &blobs.file(&repo.bundle.blob))
+        .await
+        .map_err(|e| format!("restoring {}: {e}", repo.path))?;
     warnings.extend(repo.warnings.iter().map(|w| format!("{}: {w}", repo.path)));
     if let Some(untracked) = &repo.untracked {
         let root = ctx.workspace.join(&repo.path);

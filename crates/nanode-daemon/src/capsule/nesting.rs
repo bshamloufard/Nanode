@@ -56,7 +56,7 @@ impl Nesting {
 }
 
 /// Whether the relative path `path` lies inside the directory `dir`.
-fn is_under(path: &str, dir: &str) -> bool {
+pub fn is_under(path: &str, dir: &str) -> bool {
     path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
 }
 

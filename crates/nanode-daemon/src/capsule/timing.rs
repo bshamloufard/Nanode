@@ -148,6 +148,10 @@ async fn a_capsule_unchanged_changed_and_restored() {
     }
     println!("capsule: changed takes {:.0} ms", median(changed));
 
+    // The remote answers late to a restore's clone as well, for which git has
+    // no setting.
+    let late = format!("case \" $* \" in *\" clone \"*) sleep {REMOTE_WAIT};; esac\nexec /usr/bin/git \"$@\"");
+    script(&world.root.join("bin/git"), &late);
     let mut restored = Vec::new();
     for _ in 0..ROUNDS {
         world.sh(".", "rm -rf ws; mkdir ws; rm -f home/pi-sessions/*");

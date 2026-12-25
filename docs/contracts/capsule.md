@@ -272,7 +272,9 @@ that has just connected (`welcome.restore`):
 1. Download every blob, up to four at a time, and verify its checksum and
    size, retrying a failed download up to three times.
 2. For each repository, with the agent's git configuration already in place
-   (daemon-protocol.md, Git):
+   (daemon-protocol.md, Git). The first of these needs no blob, so for a
+   repository inside no other it may run while step 1 does; nothing else of
+   this step starts before every blob is checked:
    1. With a `remote` and a `base_commit`:
       `git clone --no-checkout <remote> <path>`, and if `base_commit` is
       absent from the clone, `git fetch origin <base_commit>`. Without a
