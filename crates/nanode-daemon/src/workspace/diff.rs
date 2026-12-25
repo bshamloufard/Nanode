@@ -314,17 +314,13 @@ async fn base_commit(
     let branch = match own.flatten() {
         Some(branch) => Some(branch.to_owned()),
         None => {
-            let ran = git
-                .run(
-                    dir,
-                    &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
-                    env,
-                    None,
-                )
-                .await;
+            // The whole name: git shortens it to `remotes/origin/…` where a
+            // tag or a branch is called `origin/…` as well.
+            let args = ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"];
+            let ran = git.run(dir, &args, env, None).await;
             ran.ok
                 .then(|| ran.text())
-                .and_then(|b| b.strip_prefix("origin/").map(str::to_owned))
+                .and_then(|b| b.strip_prefix("refs/remotes/origin/").map(str::to_owned))
         }
     };
     if let (Some(head), Some(branch)) = (&head, branch) {

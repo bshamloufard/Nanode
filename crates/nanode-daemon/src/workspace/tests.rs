@@ -166,3 +166,36 @@ async fn index_copies_left_by_an_earlier_daemon_are_removed() {
         assert!(git_dir.join("nanode-other").exists());
     }
 }
+
+/// Without a base branch of the thread's, a diff is against the remote's
+/// default branch. A tag may have the name git shortens that branch to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_diff_finds_the_default_branch_beside_a_tag_of_the_same_name() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let repo = dir.path().join("r");
+    init_repo(&repo);
+    let git = test_git();
+    let git = async |args: &[&str]| {
+        let id = ["-c", "user.name=t", "-c", "user.email=t@nanode.test"];
+        let ran = git.run(&repo, &[&id, args].concat(), &[], None).await;
+        assert!(ran.ok, "git {args:?}: {}", ran.error());
+        ran.text()
+    };
+    git(&["commit", "--quiet", "--allow-empty", "-m", "base"]).await;
+    let base = git(&["rev-parse", "HEAD"]).await;
+    git(&["update-ref", "refs/remotes/origin/main", &base]).await;
+    git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ])
+    .await;
+    git(&["tag", "origin/main"]).await;
+    std::fs::write(repo.join("new.txt"), "new\n").expect("write");
+    git(&["add", "new.txt"]).await;
+    git(&["commit", "--quiet", "-m", "work"]).await;
+
+    let (against, diff, _) = diff_repo(&test_git(), &repo, None).await.expect("a diff");
+    assert_eq!(against, base);
+    assert!(diff.contains("+new"), "{diff}");
+}
