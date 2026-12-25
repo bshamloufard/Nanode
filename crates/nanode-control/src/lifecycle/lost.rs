@@ -26,15 +26,7 @@ impl Core {
         if !from.contains(&thread.state.as_str()) {
             return Ok(false);
         }
-        if let Some(turn) = thread.open_turn_id {
-            self.close_turn(
-                thread_id,
-                turn,
-                ErrorCode::DaemonLost,
-                "The sandbox stopped answering.",
-            )
-            .await?;
-        }
+        self.close_lost_turn(&thread).await?;
         let moved = self
             .commit(thread_id, move |store| async move {
                 store.fail_thread(thread_id, from, Some(detail)).await
@@ -49,6 +41,15 @@ impl Core {
             self.slot_freed(thread.user_id);
         }
         Ok(moved)
+    }
+
+    /// Close the turn that was open when the thread's daemon went, if any.
+    async fn close_lost_turn(&self, thread: &ThreadRow) -> StoreResult<()> {
+        let Some(turn) = thread.open_turn_id else {
+            return Ok(());
+        };
+        let why = "The sandbox stopped answering.";
+        self.close_turn(thread.id, turn, ErrorCode::DaemonLost, why).await
     }
 
     /// The daemon of a `waking`, `active` or `pausing` thread is lost (gone
@@ -73,15 +74,7 @@ impl Core {
         ) {
             return Ok(());
         }
-        if let Some(turn) = thread.open_turn_id {
-            self.close_turn(
-                thread_id,
-                turn,
-                ErrorCode::DaemonLost,
-                "The sandbox stopped answering.",
-            )
-            .await?;
-        }
+        self.close_lost_turn(&thread).await?;
         let detail = "daemon lost".to_owned();
         let step = if state == ThreadState::Waking {
             self.next_attempt(thread_id, generation, thread.wake_attempts, detail)

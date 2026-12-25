@@ -126,10 +126,7 @@ pub(super) async fn create_thread(
             if let Some(branch) = &repo.base_branch {
                 check_branch(branch)?;
             }
-            let name = RepoName {
-                owner: repo.owner.clone(),
-                name: repo.name.clone(),
-            };
+            let name = RepoName::from(&repo);
             // The App being installed on the repository is not enough: the
             // user must have linked it and still be able to push to it.
             match crate::github::access::repo_access(&core, user, &name).await? {
@@ -273,7 +270,6 @@ pub(super) async fn patch_thread(
             Some((model, effort))
         }
     };
-    // Seat (phase 3): archiving also lets the reaper archive the sandbox.
     let thread = core
         .store
         .patch_thread(

@@ -67,7 +67,7 @@ pub struct CoreInner {
     pub terminals: crate::terminals::Relay,
     /// Model calls in flight, shared with the model proxy.
     pub in_flight: InFlight,
-    /// GitHub (phase 6): the linking flow's client and the caches of the
+    /// GitHub: the linking flow's client and the caches of the
     /// check at use and of the repository list.
     pub github_state: crate::github::access::GitHubState,
     /// Model accounts: the client for providers and the routes' limits.
@@ -132,7 +132,7 @@ pub struct CoreParts {
     pub push: Arc<dyn crate::push::Pusher>,
     /// Model calls in flight.
     pub in_flight: InFlight,
-    /// GitHub (phase 6): see [`CoreInner::github_state`].
+    /// GitHub: see [`CoreInner::github_state`].
     pub github_state: crate::github::access::GitHubState,
     /// See [`CoreInner::model_accounts`].
     pub model_accounts: crate::model_accounts::ModelAccounts,

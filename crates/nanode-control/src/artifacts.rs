@@ -18,7 +18,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use nanode_proto::client::SignedUrl;
-use nanode_proto::common::ArtifactKind;
+use nanode_proto::common::{ArtifactKind, ThreadState};
 use nanode_proto::daemon::ArtifactBegin;
 use nanode_proto::{ErrorCode, Secret};
 use uuid::Uuid;
@@ -217,7 +217,7 @@ async fn artifact_url(
         .store
         .user_thread(user, thread_id)
         .await?
-        .is_some_and(|t| t.state() != nanode_proto::common::ThreadState::Deleting);
+        .is_some_and(|t| t.state() != ThreadState::Deleting);
     if !visible {
         return Err(not_found());
     }
@@ -237,7 +237,7 @@ async fn artifact_url(
         .presign_get(&row.key(), ttl, Some(download_type(&row)))
         .map_err(|e| {
             tracing::warn!(%thread_id, %artifact_id, error = %e, "signing an artifact download failed");
-            ApiError::new(ErrorCode::Unavailable, "Storage is unavailable; retry later.")
+            ApiError::unavailable("Storage is unavailable; retry later.")
         })?;
     let expires_at = now + chrono::Duration::from_std(ttl).unwrap_or_default();
     Ok(Json(SignedUrl {

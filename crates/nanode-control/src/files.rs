@@ -124,10 +124,7 @@ async fn task_stop(
 }
 
 fn unreadable() -> ApiError {
-    ApiError::new(
-        ErrorCode::Unavailable,
-        "The thread's machine answered something unreadable.",
-    )
+    ApiError::unavailable("The thread's machine answered something unreadable.")
 }
 
 /// Ask the daemon of the caller's active thread, waiting up to `wait`, and
@@ -141,16 +138,13 @@ async fn ask<T: DeserializeOwned>(
 ) -> ApiResult<Value> {
     let thread = crate::api::visible_thread(core, user, id).await?;
     if thread.state() != ThreadState::Active {
-        return Err(ApiError::new(
-            ErrorCode::ThreadNotActive,
-            "The thread is not active.",
-        ));
+        return Err(ApiError::thread_not_active());
     }
     let method = call.tag().to_owned();
     let answer = core
         .ask_daemon(id, thread.generation, call, wait)
         .await
-        .ok_or_else(|| ApiError::new(ErrorCode::Unavailable, "The thread's machine did not answer."))?;
+        .ok_or_else(|| ApiError::unavailable("The thread's machine did not answer."))?;
     answer_of::<T>(id, &method, answer)
 }
 
@@ -163,12 +157,10 @@ fn answer_of<T: DeserializeOwned>(id: Uuid, method: &str, answer: Response) -> A
             ErrorCode::PathNotFound | ErrorCode::InvalidRequest => ApiError::new(error.code, error.message),
             // `task.read`, `task.stop`: a task the machine does not know.
             ErrorCode::NotFound => no_such_task(),
-            ErrorCode::ThreadNotRunning => {
-                ApiError::new(ErrorCode::ThreadNotActive, "The thread is not active.")
-            }
+            ErrorCode::ThreadNotRunning => ApiError::thread_not_active(),
             code => {
                 tracing::info!(thread_id = %id, method, code = code.as_str(), "daemon refused");
-                ApiError::new(ErrorCode::Unavailable, "The thread's machine could not answer.")
+                ApiError::unavailable("The thread's machine could not answer.")
             }
         });
     }

@@ -25,7 +25,7 @@ mod secrets;
 mod settings;
 mod threads;
 mod usage;
-// Phase 6, GitHub: links, watches, webhook deliveries.
+// GitHub: links, watches, webhook deliveries.
 pub(crate) mod watches;
 pub(crate) mod webhooks;
 

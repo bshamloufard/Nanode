@@ -23,7 +23,6 @@ use axum::extract::State;
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
 use axum::serve::ListenerExt as _;
-use nanode_proto::ErrorCode;
 use nanode_sandbox::SandboxProvider;
 use sqlx::PgPool;
 
@@ -61,9 +60,7 @@ async fn request_timeout(
 ) -> Response {
     match tokio::time::timeout(limit, next.run(req)).await {
         Ok(response) => response,
-        Err(_) => {
-            ApiError::new(ErrorCode::Unavailable, "The request took too long; retry later.").into_response()
-        }
+        Err(_) => ApiError::unavailable("The request took too long; retry later.").into_response(),
     }
 }
 

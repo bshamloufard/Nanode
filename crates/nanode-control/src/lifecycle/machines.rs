@@ -7,7 +7,17 @@ use nanode_sandbox::{LABEL_KEY, ProviderError, SandboxRef};
 use uuid::Uuid;
 
 use crate::core::Core;
-use crate::store::StoreResult;
+use crate::store::{SandboxRow, StoreResult};
+
+impl SandboxRow {
+    /// The machine the row records, as the provider names it.
+    pub(crate) fn sandbox_ref(&self) -> SandboxRef {
+        SandboxRef {
+            provider: self.provider.clone(),
+            id: self.provider_ref.clone(),
+        }
+    }
+}
 
 impl Core {
     /// Call the provider, retrying `Transient` with exponential backoff
@@ -53,17 +63,23 @@ impl Core {
         }
     }
 
-    /// The machines carrying a sandbox key, for a row whose `create` never
-    /// returned.
-    pub(super) async fn machines_by_key(&self, key: &str) -> Option<Vec<SandboxRef>> {
+    /// Destroy the machines carrying a sandbox key, for a row whose `create`
+    /// never returned: how many there were, once all are gone. `None` when
+    /// they could not be listed or one of them stays.
+    pub(super) async fn destroy_by_key(&self, key: &str) -> Option<usize> {
         let labels = BTreeMap::from([(LABEL_KEY.to_owned(), key.to_owned())]);
-        match self.provider.provider.list(&labels).await {
-            Ok(found) => Some(found.into_iter().map(|i| i.sandbox).collect()),
+        let found = match self.provider.provider.list(&labels).await {
+            Ok(found) => found,
             Err(e) => {
                 tracing::warn!(%key, error = %e, "listing machines failed");
-                None
+                return None;
             }
+        };
+        let mut all_gone = true;
+        for machine in &found {
+            all_gone &= self.destroy_machine(&machine.sandbox).await;
         }
+        all_gone.then_some(found.len())
     }
 
     /// Destroy the thread's live sandboxes: all of them, or those of
@@ -84,23 +100,12 @@ impl Core {
             if below.is_some_and(|b| row.generation >= b) {
                 continue;
             }
-            let refs = if row.provider_ref.is_empty() {
-                match self.machines_by_key(&row.key).await {
-                    Some(found) if found.is_empty() => continue,
-                    Some(found) => found,
-                    None => continue,
-                }
+            let gone = if row.provider_ref.is_empty() {
+                self.destroy_by_key(&row.key).await.is_some_and(|found| found > 0)
             } else {
-                vec![SandboxRef {
-                    provider: row.provider.clone(),
-                    id: row.provider_ref.clone(),
-                }]
+                self.destroy_machine(&row.sandbox_ref()).await
             };
-            let mut ok = true;
-            for sandbox in refs {
-                ok &= self.destroy_machine(&sandbox).await;
-            }
-            if ok && let Err(e) = self.store.sandbox_destroyed(row.id).await {
+            if gone && let Err(e) = self.store.sandbox_destroyed(row.id).await {
                 tracing::warn!(%thread_id, error = %e, "recording a destroyed sandbox failed");
             }
         }

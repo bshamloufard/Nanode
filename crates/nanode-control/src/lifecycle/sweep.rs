@@ -114,20 +114,13 @@ impl Core {
                 }
             }
         }
-        // Rows whose create never returned (phase 1, Known gaps 7).
+        // Rows whose create never returned.
         for row in self
             .store
             .unconfirmed_sandboxes(self.tunables.waking_deadline)
             .await?
         {
-            let Some(found) = self.machines_by_key(&row.key).await else {
-                continue;
-            };
-            let mut ok = true;
-            for sandbox in found {
-                ok &= self.destroy_machine(&sandbox).await;
-            }
-            if ok {
+            if self.destroy_by_key(&row.key).await.is_some() {
                 self.store.sandbox_destroyed(row.id).await?;
                 report.rows_cleared += 1;
             }

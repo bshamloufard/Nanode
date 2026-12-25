@@ -1,12 +1,12 @@
 //! Archiving to `cold`: the capsule is verified, then the machine destroyed.
 
 use nanode_proto::common::{ThreadState, ThreadStateReason};
+use nanode_proto::daemon::close;
 use uuid::Uuid;
 
-use super::pause::GOING_AWAY;
 use crate::capsule::{CapsuleThread, VerifyOutcome};
 use crate::core::Core;
-use crate::store::{Move, StoreResult};
+use crate::store::{Move, StoreResult, ThreadRow};
 
 impl Core {
     /// Archive a thread in the background if it is due.
@@ -92,12 +92,8 @@ impl Core {
                     // for the deadline: back to `warm`, nothing destroyed,
                     // archived on a later try. An input waiting wakes it.
                     tracing::warn!(%thread_id, error = %e, "verifying the capsule failed; trying later");
-                    let m = Move::new(&["archiving"], ThreadState::Warm, ThreadStateReason::Error)
-                        .detail("Storage could not be read; archiving later.");
-                    if self.move_thread(thread_id, Some(thread.generation), m).await? {
-                        self.no_stranded(thread_id).await?;
-                    }
-                    return Ok(());
+                    let detail = "Storage could not be read; archiving later.";
+                    return self.back_to_warm(&thread, ThreadStateReason::Error, detail).await;
                 }
             };
             // Read again: what was true before the await is not trusted.
@@ -128,28 +124,34 @@ impl Core {
                         store.capsule_incomplete(thread_id, capsule_n, &paths).await
                     })
                     .await?;
-                    let m = Move::new(
-                        &["archiving"],
-                        ThreadState::Warm,
-                        ThreadStateReason::from("capsule_incomplete"),
-                    )
-                    .detail("The latest capsule is incomplete; the machine is kept.");
-                    if self.move_thread(thread_id, Some(now.generation), m).await? {
-                        self.no_stranded(thread_id).await?;
-                    }
-                    return Ok(());
+                    let reason = ThreadStateReason::from("capsule_incomplete");
+                    let detail = "The latest capsule is incomplete; the machine is kept.";
+                    return self.back_to_warm(&now, reason, detail).await;
                 }
                 other => {
                     tracing::warn!(%thread_id, outcome = ?other, "latest capsule not verified; nothing destroyed");
                     self.capsule_failed(thread_id).await?;
-                    let m = Move::new(&["archiving"], ThreadState::Warm, ThreadStateReason::CapsuleStale)
-                        .detail("The latest capsule could not be verified.");
-                    if self.move_thread(thread_id, Some(now.generation), m).await? {
-                        self.no_stranded(thread_id).await?;
-                    }
-                    return Ok(());
+                    let detail = "The latest capsule could not be verified.";
+                    return self
+                        .back_to_warm(&now, ThreadStateReason::CapsuleStale, detail)
+                        .await;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The archive stops with nothing destroyed: `warm` again, and an input
+    /// that came meanwhile wakes the thread.
+    async fn back_to_warm(
+        &self,
+        thread: &ThreadRow,
+        reason: ThreadStateReason,
+        detail: &str,
+    ) -> StoreResult<()> {
+        let m = Move::new(&["archiving"], ThreadState::Warm, reason).detail(detail);
+        if self.move_thread(thread.id, Some(thread.generation), m).await? {
+            self.no_stranded(thread.id).await?;
         }
         Ok(())
     }
@@ -163,7 +165,7 @@ impl Core {
         generation: i64,
         reason: ThreadStateReason,
     ) -> StoreResult<()> {
-        self.close_daemon_of(thread_id, generation, GOING_AWAY);
+        self.close_daemon_of(thread_id, generation, close::GOING_AWAY);
         self.destroy_sandboxes(thread_id, None).await;
         if self.machines_left(thread_id).await? {
             tracing::warn!(%thread_id, "a machine is still there; archiving again later");

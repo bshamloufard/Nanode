@@ -122,7 +122,7 @@ pub struct Tunables {
     /// margin (65 seconds). Its route's HTTP limit is
     /// [`crate::app::DIFF_REQUEST_TIMEOUT`].
     pub diff_timeout: Duration,
-    /// GitHub (phase 6): how long GitHub's yes to "may this user push to
+    /// GitHub: how long GitHub's yes to "may this user push to
     /// this repository" is kept per user and repository (5 minutes).
     pub github_access_ttl: Duration,
     /// GitHub: how long its no to the same question is kept (30 seconds),

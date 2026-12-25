@@ -4,7 +4,7 @@
 use chrono::Utc;
 use nanode_proto::common::{ThreadState, ThreadStateReason};
 use nanode_proto::daemon::close;
-use nanode_sandbox::{BootFile, ProviderError, SandboxRef, SandboxSpec, standard_labels};
+use nanode_sandbox::{BootFile, ProviderError, SandboxSpec, standard_labels};
 use uuid::Uuid;
 
 use crate::core::Core;
@@ -325,14 +325,8 @@ impl Core {
                 // The create returned, so anything it made already carries
                 // the key: clear the row now rather than let it count as a
                 // possible machine (and a slot) until the sweep.
-                if let Some(found) = self.machines_by_key(&step.key).await {
-                    let mut ok = true;
-                    for sandbox in found {
-                        ok &= self.destroy_machine(&sandbox).await;
-                    }
-                    if ok {
-                        self.store.sandbox_destroyed(step.sandbox_id).await?;
-                    }
+                if self.destroy_by_key(&step.key).await.is_some() {
+                    self.store.sandbox_destroyed(step.sandbox_id).await?;
                 }
                 return Ok(Attempt::Failed(format!("create: {e}")));
             }
@@ -403,10 +397,7 @@ impl Core {
             tracing::info!(%thread_id, generation = step.generation, "machine still running; waiting for its daemon");
             return Ok(Attempt::Started);
         }
-        let sandbox = SandboxRef {
-            provider: row.provider.clone(),
-            id: row.provider_ref.clone(),
-        };
+        let sandbox = row.sandbox_ref();
         let boot = self.boot_file(&thread, step).await?;
         let provider = self.provider.provider.clone();
         let resumed = self

@@ -55,6 +55,16 @@ impl ApiError {
         Self::new(ErrorCode::ThreadDeleting, "The thread is being deleted.")
     }
 
+    /// 409 `thread_not_active`: what was asked needs a running machine.
+    pub fn thread_not_active() -> Self {
+        Self::new(ErrorCode::ThreadNotActive, "The thread is not active.")
+    }
+
+    /// 503 `unavailable`: worth asking again later.
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unavailable, message)
+    }
+
     /// 500 `internal`. The cause goes to the log, not to the client.
     pub fn internal() -> Self {
         Self::new(ErrorCode::Internal, "Internal error.")
@@ -72,10 +82,7 @@ impl ApiError {
 impl From<crate::store::StoreError> for ApiError {
     fn from(e: crate::store::StoreError) -> Self {
         tracing::error!(error = %e, "store error");
-        Self::new(
-            ErrorCode::Unavailable,
-            "The service cannot answer now; retry later.",
-        )
+        Self::unavailable("The service cannot answer now; retry later.")
     }
 }
 

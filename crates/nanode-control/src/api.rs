@@ -150,7 +150,6 @@ pub fn router() -> Router<Core> {
         .merge(crate::secrets::routes())
         .merge(crate::model_accounts::routes())
         .merge(crate::files::routes())
-        // Phase 6, GitHub: linking, the repository list, webhooks.
         .merge(crate::github::link::routes())
         .merge(crate::webhooks::routes())
 }

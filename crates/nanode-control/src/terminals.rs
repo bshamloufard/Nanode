@@ -260,7 +260,7 @@ impl Relay {
     pub fn reserve(&self, socket: SocketId, thread_id: Uuid, req_id: &str) -> ApiResult<u64> {
         let mut inner = self.lock();
         if !inner.sockets.contains_key(&socket) {
-            return Err(ApiError::new(ErrorCode::Unavailable, "The socket is closing."));
+            return Err(ApiError::unavailable("The socket is closing."));
         }
         if inner.socket_load(socket) >= MAX_CHANNELS_PER_SOCKET {
             return Err(ApiError::new(
@@ -755,7 +755,7 @@ fn daemon_refusal(info: ErrorInfo) -> ApiError {
         ErrorCode::TerminalNotFound | ErrorCode::TerminalLimit | ErrorCode::InvalidRequest => {
             ApiError::new(info.code, info.message)
         }
-        _ => ApiError::new(ErrorCode::Unavailable, "The terminal could not be opened."),
+        _ => ApiError::unavailable("The terminal could not be opened."),
     }
 }
 

@@ -5,7 +5,7 @@
 //! test can run the whole thing on port 0 inside its own process; the binary
 //! is a thin `main`.
 //!
-//! The seams between the parts built side by side in phase 1 are in
+//! The seams between its parts are in
 //! [`seams`]; tokens in [`tokens`]; every setting in [`config`].
 
 pub mod account;

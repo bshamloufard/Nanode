@@ -1,16 +1,13 @@
 //! Pausing to `warm`: the capsule is written first, then the machine paused.
 
 use nanode_proto::common::{ThreadState, ThreadStateReason};
-use nanode_proto::daemon::{CapsuleWrite, CapsuleWriteReason, CapsuleWriteResult, ControlCall};
-use nanode_sandbox::{ProviderError, SandboxRef};
+use nanode_proto::daemon::{CapsuleWrite, CapsuleWriteReason, CapsuleWriteResult, ControlCall, close};
+use nanode_sandbox::ProviderError;
 use uuid::Uuid;
 
 use crate::core::Core;
 use crate::hub::DaemonCmd;
 use crate::store::{Move, PauseAsk, PauseRule, StoreResult, ThreadRow};
-
-/// The close code that tells a daemon its machine is being paused.
-pub(super) const GOING_AWAY: u16 = 1001;
 
 impl Core {
     /// Pause a thread in the background if it is due.
@@ -117,10 +114,7 @@ impl Core {
                     .await;
             }
             if let Some(row) = &row {
-                let sandbox = SandboxRef {
-                    provider: row.provider.clone(),
-                    id: row.provider_ref.clone(),
-                };
+                let sandbox = row.sandbox_ref();
                 let provider = self.provider.provider.clone();
                 let outcome = if provider.capabilities().pause.is_none() {
                     Err(ProviderError::Unsupported)
@@ -139,7 +133,7 @@ impl Core {
                         // does not verify, the thread is `warm` on this
                         // running machine, and its daemon reconnects when
                         // the thread wakes.
-                        self.close_daemon_of(thread_id, generation, GOING_AWAY);
+                        self.close_daemon_of(thread_id, generation, close::GOING_AWAY);
                         // The machine still runs, so the thread keeps its slot
                         // until the archive destroys it.
                         let m = Move::new(&["pausing"], ThreadState::Archiving, reason.clone())
@@ -169,7 +163,7 @@ impl Core {
                 }
             }
         }
-        self.close_daemon_of(thread_id, generation, GOING_AWAY);
+        self.close_daemon_of(thread_id, generation, close::GOING_AWAY);
         let m = Move::new(&["pausing"], ThreadState::Warm, reason);
         if self.move_thread(thread_id, Some(generation), m).await? {
             tracing::info!(%thread_id, "thread warm");
