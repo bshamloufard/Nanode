@@ -14,7 +14,7 @@
 //!   thread [`MAX_ATTACHES_PER_THREAD`] attaches, attaches being opened
 //!   included;
 //! - input waits in one queue per daemon connection of at most
-//!   [`INPUT_QUEUE_FRAMES`] frames of at most [`MAX_INPUT_BYTES`]; a
+//!   [`INPUT_QUEUE_FRAMES`] frames of at most `MAX_TERMINAL_INPUT_BYTES`; a
 //!   client whose frame does not fit is not read until it does;
 //! - output to a client goes through the socket's queue, which closes the
 //!   socket with 4408 past [`crate::hub::MAX_QUEUED_BINARY_BYTES`];
@@ -26,15 +26,16 @@
 //! reconnect, and a client attaches again.
 
 use std::collections::HashMap;
-use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use bytes::{BufMut, Bytes, BytesMut};
-use nanode_proto::client::{ServerMsg, TermAttached, TermClosed, TermFrame};
-use nanode_proto::common::{ErrorInfo, ThreadState, ThreadStateReason, is_valid_opaque_id};
-use nanode_proto::daemon::{ControlCall, DaemonFrame, TermDetach, TermOpenResult, TermResize};
+use bytes::Bytes;
+use nanode_proto::client::{MAX_TERMINAL_OUTPUT_BYTES, ServerMsg, TermAttached, TermClosed, TermFrameRef};
+use nanode_proto::common::{
+    ErrorInfo, ThreadState, ThreadStateReason, is_valid_opaque_id, is_valid_terminal_size,
+};
+use nanode_proto::daemon::{ControlCall, TermDetach, TermOpenResult, TermResize};
 use nanode_proto::frame::FrameKind;
 use nanode_proto::{ErrorCode, client};
 use tokio::sync::mpsc;
@@ -51,16 +52,9 @@ pub const MAX_CHANNELS_PER_SOCKET: usize = 8;
 /// included.
 pub const MAX_ATTACHES_PER_THREAD: usize = 16;
 
-/// The most terminal bytes in one input frame; a longer one closes the
-/// client socket with 1009.
-pub const MAX_INPUT_BYTES: usize = 64 * 1024;
-
 /// Input frames queued for one daemon connection. A client with a frame
 /// that does not fit is not read until there is room.
 pub const INPUT_QUEUE_FRAMES: usize = 16;
-
-/// Output is sent to a client in frames of at most this many bytes.
-pub const OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Output a daemon connection holds, while an attach is being answered,
 /// for numbers it has no route for yet (the daemon may send an attach's
@@ -69,12 +63,6 @@ pub const EARLY_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// `term.open` requests one daemon connection may leave unanswered.
 pub const MAX_OPENS_IN_FLIGHT: usize = 64;
-
-/// `cols` a terminal may have.
-pub const COLS: RangeInclusive<u16> = 2..=500;
-
-/// `rows` a terminal may have.
-pub const ROWS: RangeInclusive<u16> = 1..=200;
 
 /// Terminal traffic moves `last_used_at` at most this often per thread.
 const TOUCH_EVERY: Duration = Duration::from_secs(60);
@@ -272,7 +260,7 @@ impl Relay {
     pub fn reserve(&self, socket: SocketId, thread_id: Uuid, req_id: &str) -> ApiResult<u64> {
         let mut inner = self.lock();
         if !inner.sockets.contains_key(&socket) {
-            return Err(ApiError::new(ErrorCode::Unavailable, "The socket is closing."));
+            return Err(ApiError::unavailable("The socket is closing."));
         }
         if inner.socket_load(socket) >= MAX_CHANNELS_PER_SOCKET {
             return Err(ApiError::new(
@@ -497,7 +485,7 @@ impl Relay {
     }
 
     /// An output frame from the daemon on `conn`: sent to its channel with
-    /// the header rewritten, in pieces of at most [`OUTPUT_CHUNK_BYTES`].
+    /// the header rewritten, in pieces of at most [`MAX_TERMINAL_OUTPUT_BYTES`].
     pub fn output(&self, thread_id: Uuid, conn: ConnId, number: u32, data: &[u8]) -> Output {
         let mut inner = self.lock();
         let Some(link) = inner.links.get_mut(&thread_id).filter(|l| l.conn == conn) else {
@@ -510,12 +498,18 @@ impl Relay {
         let Some(terms) = inner.sockets.get(&socket) else {
             return Output::NoRoute;
         };
+        let send = |data| {
+            let frame = TermFrameRef {
+                kind: FrameKind::Output,
+                to: channel,
+                data,
+            };
+            terms.sink.send_binary(frame.encode().into());
+        };
         if data.is_empty() {
-            terms.sink.send_binary(client_frame(channel, &[]));
+            send(data);
         }
-        for piece in data.chunks(OUTPUT_CHUNK_BYTES) {
-            terms.sink.send_binary(client_frame(channel, piece));
-        }
+        data.chunks(MAX_TERMINAL_OUTPUT_BYTES).for_each(send);
         Output::Sent { touch }
     }
 
@@ -556,43 +550,9 @@ fn detach_at_daemon(inner: &mut Inner, route: &Route) {
     }
 }
 
-/// A client output frame.
-fn client_frame(channel: u16, data: &[u8]) -> Bytes {
-    let mut out = BytesMut::with_capacity(TermFrame::HEADER_LEN + data.len());
-    out.put_u8(FrameKind::Output as u8);
-    out.put_u16(channel);
-    out.put_slice(data);
-    out.freeze()
-}
-
-/// A daemon input frame.
-pub fn daemon_input_frame(number: u32, data: &[u8]) -> Bytes {
-    let mut out = BytesMut::with_capacity(DaemonFrame::HEADER_LEN + data.len());
-    out.put_u8(FrameKind::Input as u8);
-    out.put_u32(number);
-    out.put_slice(data);
-    out.freeze()
-}
-
-/// The header of a client frame: its kind byte and channel, and where its
-/// data starts. `None` for a frame shorter than the header.
-pub fn client_header(frame: &[u8]) -> Option<(u8, u16)> {
-    let (&kind, rest) = frame.split_first()?;
-    let (channel, _) = rest.split_first_chunk::<2>()?;
-    Some((kind, u16::from_be_bytes(*channel)))
-}
-
-/// The header of a daemon frame: its kind byte and number. `None` for a
-/// frame shorter than the header.
-pub fn daemon_header(frame: &[u8]) -> Option<(u8, u32)> {
-    let (&kind, rest) = frame.split_first()?;
-    let (number, _) = rest.split_first_chunk::<4>()?;
-    Some((kind, u32::from_be_bytes(*number)))
-}
-
 /// `cols` and `rows` within range, else `invalid_request`.
 pub fn check_size(cols: u16, rows: u16) -> ApiResult<()> {
-    if COLS.contains(&cols) && ROWS.contains(&rows) {
+    if is_valid_terminal_size(cols, rows) {
         Ok(())
     } else {
         Err(ApiError::invalid("cols is 2 to 500 and rows 1 to 200."))
@@ -670,8 +630,7 @@ async fn open_inner(core: &Core, sink: &ClientSink, user_id: Uuid, op: client::T
             r = wait_for_daemon(core, user_id, thread_id, !op.no_wake, deadline) => r?,
             () = sink.closed() => return Ok(()),
         }) else {
-            return Err(ApiError::new(
-                ErrorCode::Unavailable,
+            return Err(ApiError::unavailable(
                 "The thread's machine did not come up in time.",
             ));
         };
@@ -712,8 +671,7 @@ async fn open_inner(core: &Core, sink: &ClientSink, user_id: Uuid, op: client::T
             // first may have made one, which `caught_up.terminals` lists).
             Ok(Err(_)) if op.terminal_id.is_some() && tokio::time::Instant::now() < deadline => {}
             Ok(Err(_)) => {
-                return Err(ApiError::new(
-                    ErrorCode::Unavailable,
+                return Err(ApiError::unavailable(
                     "The connection to the thread's machine ended before the terminal opened.",
                 ));
             }
@@ -721,10 +679,7 @@ async fn open_inner(core: &Core, sink: &ClientSink, user_id: Uuid, op: client::T
             // came just before has attached.
             Err(_) if !relay.give_up(ticket.id) => return Ok(()),
             Err(_) => {
-                return Err(ApiError::new(
-                    ErrorCode::Unavailable,
-                    "The thread's machine did not answer.",
-                ));
+                return Err(ApiError::unavailable("The thread's machine did not answer."));
             }
         }
     }
@@ -795,7 +750,7 @@ fn daemon_refusal(info: ErrorInfo) -> ApiError {
         ErrorCode::TerminalNotFound | ErrorCode::TerminalLimit | ErrorCode::InvalidRequest => {
             ApiError::new(info.code, info.message)
         }
-        _ => ApiError::new(ErrorCode::Unavailable, "The terminal could not be opened."),
+        _ => ApiError::unavailable("The terminal could not be opened."),
     }
 }
 
@@ -908,15 +863,5 @@ mod tests {
         relay.daemon_gone(thread, 2);
         assert!(relay.link(thread).is_none());
         assert!(relay.lock().links.is_empty() && relay.lock().sockets.is_empty());
-    }
-
-    #[test]
-    fn headers() {
-        assert_eq!(client_header(&[1, 0, 7, 9]), Some((1, 7)));
-        assert_eq!(client_header(&[1, 0]), None);
-        assert_eq!(daemon_header(&[2, 0, 0, 1, 2, 9]), Some((2, 258)));
-        assert_eq!(daemon_header(&[2, 0, 0, 1]), None);
-        assert_eq!(&daemon_input_frame(258, b"x")[..], &[1, 0, 0, 1, 2, b'x']);
-        assert_eq!(&client_frame(7, b"x")[..], &[2, 0, 7, b'x']);
     }
 }

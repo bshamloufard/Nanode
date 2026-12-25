@@ -9,9 +9,10 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use nanode_control::terminals::{INPUT_QUEUE_FRAMES, MAX_INPUT_BYTES};
+use nanode_control::terminals::INPUT_QUEUE_FRAMES;
 use nanode_proto::client::{
-    ClientOp, ErrorMsg, ServerMsg, TermAttached, TermClosed, TermDetach, TermOpen, TermResize,
+    ClientOp, ErrorMsg, MAX_TERMINAL_INPUT_BYTES, ServerMsg, TermAttached, TermClosed, TermDetach, TermOpen,
+    TermResize,
 };
 use nanode_proto::common::ErrorInfo;
 use nanode_proto::daemon::{ControlCall, ControlToDaemon, DaemonToControl, Response, Welcome};
@@ -832,10 +833,11 @@ async fn an_input_frame_over_64_kib_closes_the_socket_with_1009() {
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let mut c = ClientConn::open(&app, &token).await;
     let ch = attach(&mut c, &mut d, thread, None, 1).await;
-    let full = vec![b'a'; MAX_INPUT_BYTES];
+    let full = vec![b'a'; MAX_TERMINAL_INPUT_BYTES];
     c.send_binary(input(ch, &full)).await;
     assert_eq!(daemon_binary(&mut d).await, daemon_input(1, &full));
-    c.send_binary(input(ch, &vec![b'a'; MAX_INPUT_BYTES + 1])).await;
+    c.send_binary(input(ch, &vec![b'a'; MAX_TERMINAL_INPUT_BYTES + 1]))
+        .await;
     assert_eq!(c.closed().await, 1009);
     assert_eq!(detach_req(&mut d).await, 1);
 }
@@ -866,7 +868,7 @@ async fn a_flood_while_the_daemon_stalls_is_held_back_not_buffered() {
     let sender = tokio::spawn(async move {
         for i in 0..FRAMES {
             let mut data = i.to_be_bytes().to_vec();
-            data.resize(MAX_INPUT_BYTES, b'x');
+            data.resize(MAX_TERMINAL_INPUT_BYTES, b'x');
             if !c.try_send_binary(input(ch, &data)).await {
                 panic!("socket closed at frame {i}");
             }
@@ -894,7 +896,7 @@ async fn a_flood_while_the_daemon_stalls_is_held_back_not_buffered() {
     // The daemon reads again: everything arrives, in order.
     for i in 0..FRAMES {
         let frame = daemon_binary(&mut d).await;
-        assert_eq!(frame.len(), 5 + MAX_INPUT_BYTES);
+        assert_eq!(frame.len(), 5 + MAX_TERMINAL_INPUT_BYTES);
         assert_eq!(&frame[..5], &[1, 0, 0, 0, 1]);
         assert_eq!(u32::from_be_bytes(frame[5..9].try_into().unwrap()), i);
     }

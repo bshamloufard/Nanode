@@ -701,7 +701,7 @@ async fn caught_up_waits_for_a_commit_not_yet_published() {
                 .await?;
             // In the database, not yet published.
             let _ = gate.await;
-            Ok((committed.events[0].seq, committed))
+            Ok(committed)
         })
         .await
         .unwrap()
@@ -726,7 +726,7 @@ async fn caught_up_waits_for_a_commit_not_yet_published() {
         "caught_up at {early:?} before the commit was published"
     );
     release.send(()).unwrap();
-    let last = commit.await.unwrap();
+    let last = commit.await.unwrap().events[0].seq;
     let mut seen = Vec::new();
     let caught_up = loop {
         match c.recv_skip_patches().await {
@@ -910,7 +910,7 @@ async fn a_client_that_falls_behind_is_closed_with_4408() {
         .map(|_| NewEvent::control(None, &notice).unwrap())
         .collect();
     app.core
-        .commit_events(thread, move |store| async move {
+        .commit(thread, move |store| async move {
             store.append_control(thread, &events).await
         })
         .await

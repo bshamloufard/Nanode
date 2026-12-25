@@ -312,7 +312,7 @@ fn bucket_of(ip: IpAddr) -> IpAddr {
 
 /// A user's bucket. Users are only those a valid token names, so their map
 /// has no cap but the bucket's own drop when full.
-pub fn user_limit(t: &crate::core::Tunables) -> Limit {
+pub fn user_limit(t: &crate::tunables::Tunables) -> Limit {
     Limit {
         rate: t.user_requests_per_sec,
         burst: t.user_request_burst,
@@ -321,7 +321,7 @@ pub fn user_limit(t: &crate::core::Tunables) -> Limit {
 }
 
 /// An address's bucket.
-pub fn address_limit(t: &crate::core::Tunables) -> Limit {
+pub fn address_limit(t: &crate::tunables::Tunables) -> Limit {
     Limit {
         rate: t.address_requests_per_sec,
         burst: t.address_request_burst,

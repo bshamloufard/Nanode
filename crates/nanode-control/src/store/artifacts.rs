@@ -11,17 +11,17 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use nanode_proto::common::{ArtifactKind, ErrorInfo};
+use nanode_proto::common::ArtifactKind;
 use nanode_proto::events::ArtifactCreated;
 use nanode_proto::{ErrorCode, EventData};
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
-use super::capsules::to_i64;
+use super::capsules::{CapsuleThreadRow, THREAD_SQL, to_i64};
 use super::events::{NewEvent, append_into};
 use super::requests::finish;
 use super::usage::{held_bytes, lock_thread_owner, record_storage};
-use super::{Committed, Store, StoreResult, StoredResponse, THREAD_COLS, ThreadRow};
+use super::{Committed, Store, StoreResult, StoredResponse, ThreadRow, not_running};
 use crate::objects::artifact_key;
 
 /// What `artifact.begin` records.
@@ -40,7 +40,7 @@ pub struct NewStoredArtifact {
 }
 
 /// A stored artifact's row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ArtifactRow {
     /// The artifact.
     pub id: Uuid,
@@ -84,51 +84,16 @@ impl ArtifactRow {
 const ROW_COLS: &str =
     "id, thread_id, user_id, kind, mime, bytes, stored, pending, expires_at, bytes_deleted_at, created_at";
 
-fn artifact_row(r: &sqlx::postgres::PgRow) -> StoreResult<ArtifactRow> {
-    Ok(ArtifactRow {
-        id: r.try_get("id")?,
-        thread_id: r.try_get("thread_id")?,
-        user_id: r.try_get("user_id")?,
-        kind: r.try_get("kind")?,
-        mime: r.try_get("mime")?,
-        bytes: r.try_get("bytes")?,
-        stored: r.try_get("stored")?,
-        pending: r.try_get("pending")?,
-        expires_at: r.try_get("expires_at")?,
-        bytes_deleted_at: r.try_get("bytes_deleted_at")?,
-        created_at: r.try_get("created_at")?,
-    })
-}
-
 /// Lock the thread's row and say whether a daemon of `generation` may
 /// store artifacts: the thread is at that generation and running (as for
 /// capsules: `active`, `pausing`, or `waking` with no restore pending).
 async fn running_at(conn: &mut PgConnection, thread_id: Uuid, generation: i64) -> StoreResult<bool> {
-    let running: Option<bool> = sqlx::query_scalar(
-        "SELECT generation = $2
-                AND (state IN ('active', 'pausing') OR (state = 'waking' AND restore_n IS NULL))
-         FROM threads WHERE id = $1 FOR NO KEY UPDATE",
-    )
-    .bind(thread_id)
-    .bind(generation)
-    .fetch_optional(&mut *conn)
-    .await?;
-    Ok(running.unwrap_or(false))
-}
-
-fn refusal(code: ErrorCode, message: &str) -> StoredResponse {
-    StoredResponse::Err {
-        error: ErrorInfo::new(code, message),
-    }
-}
-
-/// The refusal of a request from a daemon whose thread is not running at
-/// its generation.
-fn not_running() -> StoredResponse {
-    refusal(
-        ErrorCode::ThreadNotRunning,
-        "The thread is not running at this connection's generation.",
-    )
+    let sql = format!("{THREAD_SQL} FOR NO KEY UPDATE");
+    let thread: Option<CapsuleThreadRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(thread_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(thread.is_some_and(|t| t.takes_capsules_from(generation)))
 }
 
 impl Store {
@@ -147,7 +112,7 @@ impl Store {
     ) -> StoreResult<StoredResponse> {
         let mut tx = self.pool.begin().await?;
         let response = if !running_at(&mut tx, thread_id, generation).await? {
-            not_running()
+            not_running().into()
         } else {
             // Pending and committed bytes not yet deleted or expired.
             let held: i64 = sqlx::query_scalar(
@@ -160,7 +125,7 @@ impl Store {
             .await?;
             let wanted = u64::try_from(held).unwrap_or(0).saturating_add(new.bytes);
             if wanted > thread_cap {
-                refusal(
+                StoredResponse::refused(
                     ErrorCode::QuotaExceeded,
                     "The thread's stored artifacts would be over their limit.",
                 )
@@ -219,7 +184,7 @@ impl Store {
         // taken before any of the thread's.
         let metered = lock_thread_owner(&mut tx, thread_id).await?;
         if !running_at(&mut tx, thread_id, generation).await? {
-            return finish(self, tx, thread_id, key, METHOD, not_running(), committed).await;
+            return finish(self, tx, thread_id, key, METHOD, not_running().into(), committed).await;
         }
         let row = sqlx::query(
             "SELECT kind, title, mime, bytes, duration_ms, pending, stored,
@@ -232,11 +197,13 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row.filter(|r| r.try_get::<bool, _>("stored").unwrap_or(false)) else {
-            let response = refusal(ErrorCode::ArtifactNotFound, "No such artifact in this thread.");
+            let response =
+                StoredResponse::refused(ErrorCode::ArtifactNotFound, "No such artifact in this thread.");
             return finish(self, tx, thread_id, key, METHOD, response, committed).await;
         };
         if !row.try_get::<bool, _>("pending")? {
-            let response = refusal(ErrorCode::InvalidRequest, "The artifact is already committed.");
+            let response =
+                StoredResponse::refused(ErrorCode::InvalidRequest, "The artifact is already committed.");
             return finish(self, tx, thread_id, key, METHOD, response, committed).await;
         }
         let kind: String = row.try_get("kind")?;
@@ -281,14 +248,11 @@ impl Store {
         artifact_id: Uuid,
     ) -> StoreResult<Option<ArtifactRow>> {
         let sql = format!("SELECT {ROW_COLS} FROM artifacts WHERE id = $1 AND thread_id = $2");
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(artifact_id)
             .bind(thread_id)
             .fetch_optional(&self.pool)
-            .await?
-            .as_ref()
-            .map(artifact_row)
-            .transpose()
+            .await?)
     }
 
     /// The artifact `artifact_id` of the user's thread `thread_id`.
@@ -300,15 +264,12 @@ impl Store {
     ) -> StoreResult<Option<ArtifactRow>> {
         let sql =
             format!("SELECT {ROW_COLS} FROM artifacts WHERE id = $1 AND thread_id = $2 AND user_id = $3");
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(artifact_id)
             .bind(thread_id)
             .bind(user_id)
             .fetch_optional(&self.pool)
-            .await?
-            .as_ref()
-            .map(artifact_row)
-            .transpose()
+            .await?)
     }
 
     /// Mark up to `limit` stored artifacts past `expires_at` as having no
@@ -323,13 +284,10 @@ impl Store {
                           ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED)
              RETURNING {ROW_COLS}"
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let rows: Vec<ArtifactRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(limit)
             .fetch_all(&mut *tx)
-            .await?
-            .iter()
-            .map(artifact_row)
-            .collect::<StoreResult<Vec<_>>>()?;
+            .await?;
         note_keys(&mut tx, &rows).await?;
         // Their threads are counted again; noted with the change, so a
         // recount that fails or never runs is not forgotten.
@@ -383,14 +341,11 @@ impl Store {
                           ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED)
              RETURNING {ROW_COLS}"
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let rows: Vec<ArtifactRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(ttl.as_secs_f64())
             .bind(limit)
             .fetch_all(&mut *tx)
-            .await?
-            .iter()
-            .map(artifact_row)
-            .collect::<StoreResult<Vec<_>>>()?;
+            .await?;
         note_keys(&mut tx, &rows).await?;
         tx.commit().await?;
         Ok(rows)
@@ -421,26 +376,6 @@ impl Store {
         };
         tx.commit().await?;
         Ok(thread)
-    }
-
-    /// A user used their `active` thread's machine (a live view, the
-    /// desktop, a terminal): the idle clock starts again. With no turn open
-    /// that moves `pauses_at`, so `rev` too, and the row is returned for a
-    /// `thread.patch`; `None` otherwise. Nothing is done for a thread that
-    /// is not the user's or not `active`.
-    pub async fn touch_used(&self, user_id: Uuid, thread_id: Uuid) -> StoreResult<Option<ThreadRow>> {
-        let sql = format!(
-            "UPDATE threads SET last_used_at = now(),
-               rev = rev + CASE WHEN open_turn_id IS NULL THEN 1 ELSE 0 END
-             WHERE id = $1 AND user_id = $2 AND state = 'active'
-             RETURNING {THREAD_COLS}"
-        );
-        let row: Option<ThreadRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(thread_id)
-            .bind(user_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.filter(|t| t.open_turn_id.is_none()))
     }
 }
 

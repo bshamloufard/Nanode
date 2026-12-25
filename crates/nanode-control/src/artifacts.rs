@@ -18,7 +18,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use nanode_proto::client::SignedUrl;
-use nanode_proto::common::ArtifactKind;
+use nanode_proto::common::{ArtifactKind, ThreadState};
 use nanode_proto::daemon::ArtifactBegin;
 use nanode_proto::{ErrorCode, Secret};
 use uuid::Uuid;
@@ -26,8 +26,8 @@ use uuid::Uuid;
 use crate::api::{P, User};
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
-use crate::objects::{ObjectError, artifact_prefix};
-use crate::store::{ArtifactRow, NewStoredArtifact};
+use crate::objects::{ObjectError, artifact_prefix, delete_each, delete_prefix};
+use crate::store::{ArtifactRow, Committed, NewStoredArtifact};
 
 /// Limits and lifetimes. The contracts fix the two caps and the video's
 /// thirty days; tests shorten the rest.
@@ -217,7 +217,7 @@ async fn artifact_url(
         .store
         .user_thread(user, thread_id)
         .await?
-        .is_some_and(|t| t.state() != nanode_proto::common::ThreadState::Deleting);
+        .is_some_and(|t| t.state() != ThreadState::Deleting);
     if !visible {
         return Err(not_found());
     }
@@ -237,7 +237,7 @@ async fn artifact_url(
         .presign_get(&row.key(), ttl, Some(download_type(&row)))
         .map_err(|e| {
             tracing::warn!(%thread_id, %artifact_id, error = %e, "signing an artifact download failed");
-            ApiError::new(ErrorCode::Unavailable, "Storage is unavailable; retry later.")
+            ApiError::unavailable("Storage is unavailable; retry later.")
         })?;
     let expires_at = now + chrono::Duration::from_std(ttl).unwrap_or_default();
     Ok(Json(SignedUrl {
@@ -288,13 +288,13 @@ pub async fn sweep(core: &Core) -> ArtifactSweep {
         Ok(threads) => {
             for thread_id in threads {
                 match core.store.recount_storage(thread_id).await {
-                    Ok(thread) => core.publish(
-                        thread_id,
-                        &crate::store::Committed {
+                    Ok(thread) => {
+                        let counted = Committed {
                             thread,
-                            ..Default::default()
-                        },
-                    ),
+                            ..Committed::none()
+                        };
+                        core.publish(thread_id, &counted);
+                    }
                     Err(e) => {
                         tracing::warn!(%thread_id, error = %e, "sweep: counting stored bytes failed; the next sweep tries again")
                     }
@@ -307,10 +307,11 @@ pub async fn sweep(core: &Core) -> ArtifactSweep {
 }
 
 async fn delete_objects(core: &Core, rows: &[ArtifactRow]) {
+    let keys: Vec<String> = rows.iter().map(ArtifactRow::key).collect();
+    let deleted = delete_each(core.objects.as_ref(), &keys).await;
     let mut gone = Vec::new();
-    for row in rows {
-        let key = row.key();
-        match core.objects.delete(&key).await {
+    for ((row, key), deleted) in rows.iter().zip(keys).zip(deleted) {
+        match deleted {
             Ok(()) => gone.push(key),
             Err(e) => tracing::warn!(
                 thread_id = %row.thread_id,
@@ -336,26 +337,12 @@ pub async fn delete_all(core: &Core, user_id: Uuid, thread_id: Uuid) -> Result<(
         .artifacts_deleting(thread_id)
         .await
         .map_err(|e| ObjectError::Other(format!("marking the thread's artifacts: {e}")))?;
-    let prefix = artifact_prefix(user_id, thread_id);
-    let mut next = None;
-    loop {
-        let page = core.objects.list(&prefix, next).await?;
-        for object in &page.objects {
-            core.objects.delete(&object.key).await?;
-        }
-        next = page.next;
-        if next.is_none() {
-            break;
-        }
+    match delete_prefix(core.objects.as_ref(), &artifact_prefix(user_id, thread_id)).await? {
+        0 => Ok(()),
+        left => Err(ObjectError::Other(format!(
+            "{left} artifact objects remain under the thread's prefix"
+        ))),
     }
-    let left = core.objects.list(&prefix, None).await?;
-    if !left.objects.is_empty() {
-        return Err(ObjectError::Other(format!(
-            "{} artifact objects remain under the thread's prefix",
-            left.objects.len()
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

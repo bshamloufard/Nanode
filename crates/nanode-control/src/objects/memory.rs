@@ -32,8 +32,17 @@ struct Inner {
     page_size: usize,
     gets: HashMap<String, u32>,
     deletes: Vec<String>,
-    heads_now: usize,
-    most_heads_at_once: usize,
+    waiting: usize,
+    most_at_once: usize,
+}
+
+/// One call that waits for storage's answer, for [`MemoryStore::most_at_once`].
+struct Waiting<'a>(&'a MemoryStore);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.lock().waiting -= 1;
+    }
 }
 
 /// A bucket in memory. Cheap to share behind an `Arc`.
@@ -65,7 +74,12 @@ impl MemoryStore {
     }
 
     async fn delay(&self) {
-        let latency = self.lock().latency;
+        let (latency, _waiting) = {
+            let mut inner = self.lock();
+            inner.waiting += 1;
+            inner.most_at_once = inner.most_at_once.max(inner.waiting);
+            (inner.latency, Waiting(self))
+        };
         if !latency.is_zero() {
             tokio::time::sleep(latency).await;
         }
@@ -145,9 +159,10 @@ impl MemoryStore {
         self.lock().page_size = n.max(1);
     }
 
-    /// The most `head` calls that were waiting for their answer together.
-    pub fn most_heads_at_once(&self) -> usize {
-        self.lock().most_heads_at_once
+    /// The most calls that waited for their answer together since the last
+    /// time this was asked.
+    pub fn most_at_once(&self) -> usize {
+        std::mem::take(&mut self.lock().most_at_once)
     }
 
     /// How many times `get` was called for `key`.
@@ -164,14 +179,8 @@ impl MemoryStore {
 #[async_trait]
 impl ObjectStore for MemoryStore {
     async fn head(&self, key: &str) -> Result<Option<ObjectInfo>, ObjectError> {
-        {
-            let mut inner = self.lock();
-            inner.heads_now += 1;
-            inner.most_heads_at_once = inner.most_heads_at_once.max(inner.heads_now);
-        }
         self.delay().await;
-        let mut inner = self.lock();
-        inner.heads_now -= 1;
+        let inner = self.lock();
         if inner.fail_heads {
             return Err(ObjectError::Transient("head refused by the test".to_owned()));
         }

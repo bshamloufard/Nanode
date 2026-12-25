@@ -5,7 +5,7 @@
 //! test can run the whole thing on port 0 inside its own process; the binary
 //! is a thin `main`.
 //!
-//! The seams between the parts built side by side in phase 1 are in
+//! The seams between its parts are in
 //! [`seams`]; tokens in [`tokens`]; every setting in [`config`].
 
 pub mod account;
@@ -36,6 +36,8 @@ pub mod store;
 pub mod terminals;
 pub mod text;
 pub mod tokens;
+pub mod tunables;
+mod web_socket;
 
 // Security-boundary modules (docs/specs/p1-proxies.md).
 pub mod git_proxy;
@@ -50,4 +52,5 @@ pub mod triggers;
 pub mod webhooks;
 
 pub use app::{Deps, Service, build};
-pub use core::{Core, ProviderHandle, Tunables};
+pub use core::{Core, ProviderHandle};
+pub use tunables::Tunables;

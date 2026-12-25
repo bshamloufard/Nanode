@@ -42,6 +42,7 @@ use crate::api::{Body, P, User};
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::ops::writable_thread;
+use crate::store::ThreadRow;
 
 /// Keepalives a user may send a minute, across their threads. A client
 /// sends one about every minute for a desktop the user drives.
@@ -294,8 +295,13 @@ pub fn routes() -> Router<Core> {
         .route("/v1/threads/{id}/desktop/keepalive", post(keepalive))
 }
 
-fn not_active() -> ApiError {
-    ApiError::new(ErrorCode::ThreadNotActive, "The thread is not active.")
+/// The user's thread, which must be `active`: its machine runs.
+async fn active_thread(core: &Core, user: Uuid, id: Uuid) -> ApiResult<ThreadRow> {
+    let thread = writable_thread(core, user, id).await?;
+    if thread.state() != ThreadState::Active {
+        return Err(ApiError::thread_not_active());
+    }
+    Ok(thread)
 }
 
 fn unavailable_desktop(message: &str) -> ApiError {
@@ -303,10 +309,7 @@ fn unavailable_desktop(message: &str) -> ApiError {
 }
 
 fn no_answer() -> ApiError {
-    ApiError::new(
-        ErrorCode::Unavailable,
-        "The thread's machine did not answer; retry later.",
-    )
+    ApiError::unavailable("The thread's machine did not answer; retry later.")
 }
 
 /// The daemon's refusal as the client's error: `desktop_unavailable` as
@@ -412,10 +415,7 @@ async fn live_view(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -
 
 /// The live view, once the request is admitted.
 async fn make_live_view(core: Core, user: Uuid, id: Uuid) -> ApiResult<Json<LiveView>> {
-    let thread = writable_thread(&core, user, id).await?;
-    if thread.state() != ThreadState::Active {
-        return Err(not_active());
-    }
+    let thread = active_thread(&core, user, id).await?;
     let provider = core.provider.provider.clone();
     let Some(kind) = provider.capabilities().live_view_kind else {
         return Err(unavailable_desktop(
@@ -441,7 +441,6 @@ async fn make_live_view(core: Core, user: Uuid, id: Uuid) -> ApiResult<Json<Live
     }
     let started: Started = answer
         .result
-        .clone()
         .and_then(|r| serde_json::from_value(r).ok())
         .ok_or_else(|| {
             tracing::warn!(thread_id = %id, "desktop.start answered without a web port");
@@ -465,16 +464,12 @@ async fn make_live_view(core: Core, user: Uuid, id: Uuid) -> ApiResult<Json<Live
         .sandbox(id, generation)
         .await?
         .filter(|r| !r.provider_ref.is_empty())
-        .ok_or_else(not_active)?;
-    let sandbox = SandboxRef {
-        provider: row.provider.clone(),
-        id: row.provider_ref.clone(),
-    };
+        .ok_or_else(ApiError::thread_not_active)?;
     let exposing = Exposing {
         watch,
         thread_id: id,
         generation,
-        sandbox,
+        sandbox: row.sandbox_ref(),
         kind,
         web_port: started.web_port,
         web_path,
@@ -530,13 +525,10 @@ async fn expose_and_remember(core: &Core, e: Exposing) -> ApiResult<(LiveView, S
         .await
         .map_err(|e| match e {
             ProviderError::Unsupported => unavailable_desktop("This sandbox provider cannot show a desktop."),
-            ProviderError::NotFound => not_active(),
+            ProviderError::NotFound => ApiError::thread_not_active(),
             other => {
                 tracing::warn!(thread_id = %id, error = %other, "exposing the desktop's port failed");
-                ApiError::new(
-                    ErrorCode::Unavailable,
-                    "The sandbox provider did not answer; retry later.",
-                )
+                ApiError::unavailable("The sandbox provider did not answer; retry later.")
             }
         })?;
     let handle = exposed.handle.clone();
@@ -571,13 +563,13 @@ async fn expose_and_remember(core: &Core, e: Exposing) -> ApiResult<(LiveView, S
         core.revoke_held(id, *held, "desktop stopped").await;
         return Err(match still {
             Ok(true) => unavailable_desktop("The desktop stopped while its live view was made; ask again."),
-            Ok(false) => not_active(),
+            Ok(false) => ApiError::thread_not_active(),
             Err(e) => e.into(),
         });
     }
     let built = match still {
         Ok(true) => built.ok_or_else(ApiError::internal),
-        Ok(false) => Err(not_active()),
+        Ok(false) => Err(ApiError::thread_not_active()),
         Err(e) => Err(e.into()),
     };
     let (url, client_kind) = match built {
@@ -607,10 +599,7 @@ async fn control(
     if !matches!(body.holder, ControlHolder::User | ControlHolder::Agent) {
         return Err(ApiError::invalid("holder must be user or agent."));
     }
-    let thread = writable_thread(&core, user, id).await?;
-    if thread.state() != ThreadState::Active {
-        return Err(not_active());
-    }
+    let thread = active_thread(&core, user, id).await?;
     // The user takes the keyboard and mouse only of a desktop they can
     // see: one with a live view open (none is open while no desktop runs:
     // a stopped desktop's views are revoked).
@@ -652,10 +641,7 @@ async fn keepalive(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -
 
 /// The keepalive, once the request is admitted.
 async fn keep_alive(core: &Core, user: Uuid, id: Uuid) -> ApiResult<()> {
-    let thread = writable_thread(core, user, id).await?;
-    if thread.state() != ThreadState::Active {
-        return Err(not_active());
-    }
+    active_thread(core, user, id).await?;
     let desktop = core.hub.desktop(id);
     let driving = desktop.running && desktop.control == ControlHolder::User;
     if !driving || !core.live_views.has_open(id) {

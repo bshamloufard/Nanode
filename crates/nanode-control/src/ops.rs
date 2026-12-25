@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::hub::DaemonCmd;
-use crate::store::{DecideOutcome, MessageOutcome, ThreadRow};
+use crate::store::{Committed, DecideOutcome, MessageOutcome, ThreadRow};
 
 /// Check a message before it is stored.
 pub fn check_message(client_msg_id: &str, text: &str) -> ApiResult<()> {
@@ -68,14 +68,7 @@ pub async fn send_message(
     let (id, body) = (client_msg_id.to_owned(), text.to_owned());
     let outcome = core
         .commit(thread_id, move |store| async move {
-            let outcome = store
-                .append_message(user_id, thread_id, &id, &body, &mode)
-                .await?;
-            let committed = match &outcome {
-                MessageOutcome::Appended { committed, .. } => committed.clone(),
-                _ => Default::default(),
-            };
-            Ok((outcome, committed))
+            store.append_message(user_id, thread_id, &id, &body, &mode).await
         })
         .await?;
     match outcome {
@@ -202,10 +195,10 @@ pub async fn send_abort(core: &Core, thread: &ThreadRow, reason: AbortReason) ->
     let (thread_id, hub) = (thread.id, core.hub.clone());
     core.commit(thread_id, move |store| async move {
         let Some(now) = store.thread(thread_id).await? else {
-            return Ok(((), Default::default()));
+            return Ok(None::<Committed>);
         };
         if now.open_turn_id != Some(turn) {
-            return Ok(((), Default::default()));
+            return Ok(None::<Committed>);
         }
         let abort = Abort {
             reason,
@@ -217,7 +210,7 @@ pub async fn send_abort(core: &Core, thread: &ThreadRow, reason: AbortReason) ->
         store
             .set_pending_abort(thread_id, turn, &abort, delivered)
             .await?;
-        Ok(((), Default::default()))
+        Ok(None)
     })
     .await?;
     Ok(())
@@ -238,12 +231,7 @@ pub async fn decide(
     let d = decision.clone();
     let outcome = core
         .commit(thread_id, move |store| async move {
-            let outcome = store.decide_approval(thread_id, approval_id, &d).await?;
-            let committed = match &outcome {
-                DecideOutcome::Resolved(c) => c.clone(),
-                _ => Default::default(),
-            };
-            Ok((outcome, committed))
+            store.decide_approval(thread_id, approval_id, &d).await
         })
         .await?;
     match outcome {

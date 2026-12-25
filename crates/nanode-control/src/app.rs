@@ -23,14 +23,13 @@ use axum::extract::State;
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
 use axum::serve::ListenerExt as _;
-use nanode_proto::ErrorCode;
 use nanode_sandbox::SandboxProvider;
 use sqlx::PgPool;
 
 use crate::auth::Verifier;
 use crate::backend::StoreBackend;
 use crate::config::{Config, SandboxProviderConfig};
-use crate::core::{Core, CoreParts, ProviderHandle, Tunables};
+use crate::core::{Core, CoreParts, ProviderHandle};
 use crate::error::ApiError;
 use crate::git_proxy::GitProxyState;
 use crate::github::GitHubClient;
@@ -38,6 +37,7 @@ use crate::model_proxy::ModelProxyState;
 use crate::pricing::PriceTable;
 use crate::seams::{GitHubApi, InFlight, ProxyBackend};
 use crate::store::Store;
+use crate::tunables::Tunables;
 
 /// How long an HTTP API request may take. Not applied to the sockets or to
 /// the model proxy, whose streams run for minutes.
@@ -60,9 +60,7 @@ async fn request_timeout(
 ) -> Response {
     match tokio::time::timeout(limit, next.run(req)).await {
         Ok(response) => response,
-        Err(_) => {
-            ApiError::new(ErrorCode::Unavailable, "The request took too long; retry later.").into_response()
-        }
+        Err(_) => ApiError::unavailable("The request took too long; retry later.").into_response(),
     }
 }
 

@@ -87,7 +87,7 @@ impl StoreBackend {
         let thread_id = grant.thread_id;
         let posted = self
             .core
-            .commit_events(thread_id, move |store| async move {
+            .commit(thread_id, move |store| async move {
                 store
                     .post_budget_notice(thread_id, month, &period, &message)
                     .await
@@ -298,7 +298,7 @@ impl ProxyBackend for StoreBackend {
     ) -> Result<(), GateError> {
         let (repo, branches) = (repo.full_name(), branches.to_vec());
         self.core
-            .commit_events(thread_id, move |store| async move {
+            .commit(thread_id, move |store| async move {
                 store
                     .record_pushed_branches(thread_id, &repo, &branches, answered_at)
                     .await

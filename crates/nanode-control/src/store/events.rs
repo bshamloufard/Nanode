@@ -6,8 +6,8 @@ use std::sync::{Arc, LazyLock};
 use chrono::{DateTime, Utc};
 use nanode_proto::client::EventsPageRequest;
 use nanode_proto::daemon::DaemonEvent;
-use nanode_proto::events::is_input_type;
-use nanode_proto::{Event, EventData};
+use nanode_proto::events::{Notice, NoticeLevel, is_input_type};
+use nanode_proto::{ErrorCode, Event, EventData};
 use serde_json::Value;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
@@ -56,6 +56,12 @@ impl NewEvent {
             data,
             origin: Origin::Control,
         })
+    }
+
+    /// A `notice` of the control plane's own, outside any turn.
+    pub fn notice(level: NoticeLevel, code: ErrorCode, message: impl Into<String>) -> StoreResult<Self> {
+        let message = message.into();
+        Self::control(None, &EventData::Notice(Notice { level, code, message }))
     }
 
     /// A daemon event, as received.
