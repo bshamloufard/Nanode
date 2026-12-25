@@ -38,6 +38,13 @@ pub use self::held_text::{HELD_ITEMS_PER_THREAD, HELD_TEXT_BYTES};
 pub use self::sink::{ClientQueue, ClientSink, Closer, MAX_QUEUED_BINARY_BYTES, Outbound, encode};
 pub use self::tasks::{MAX_ENDED_TASKS, MAX_RUNNING_TASKS, MAX_TASK_TEXT_BYTES};
 
+/// Sockets one user may hold open at once.
+pub const MAX_SOCKETS_PER_USER: usize = 20;
+
+/// The user holds [`MAX_SOCKETS_PER_USER`] sockets already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooManySockets;
+
 /// Identifies one client socket for the life of the process.
 pub type SocketId = u64;
 
@@ -133,9 +140,18 @@ impl Hub {
     // ---- Client sockets -------------------------------------------------
 
     /// Register a client socket for `(user, device)`. Returns the socket it
-    /// replaces, which the caller closes with 4409.
-    pub fn register_socket(&self, device_id: Uuid, sink: &ClientSink) -> Option<ClientSink> {
+    /// replaces, which the caller closes with 4409. Refused when the user has
+    /// [`MAX_SOCKETS_PER_USER`] open: counted under the same lock, so sockets
+    /// that open at once cannot pass the limit together.
+    pub fn register_socket(
+        &self,
+        device_id: Uuid,
+        sink: &ClientSink,
+    ) -> Result<Option<ClientSink>, TooManySockets> {
         let mut inner = self.lock();
+        if inner.users.get(&sink.user_id).map_or(0, HashMap::len) >= MAX_SOCKETS_PER_USER {
+            return Err(TooManySockets);
+        }
         let old = inner
             .devices
             .insert((sink.user_id, device_id), sink.id)
@@ -145,7 +161,7 @@ impl Hub {
             .entry(sink.user_id)
             .or_default()
             .insert(sink.id, sink.clone());
-        old
+        Ok(old)
     }
 
     /// Forget a client socket and its subscriptions.
@@ -538,6 +554,26 @@ mod tests {
             "data": { "item": { "id": id, "kind": kind } }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_user_opens_a_bounded_number_of_sockets() {
+        let hub = Hub::new();
+        let user = Uuid::new_v4();
+        let open = |user| {
+            let (sink, ..) = ClientSink::new(user, 1);
+            let device = Uuid::new_v4();
+            hub.register_socket(device, &sink).map(|_| (device, sink))
+        };
+        let first = open(user).unwrap();
+        for _ in 1..MAX_SOCKETS_PER_USER {
+            open(user).unwrap();
+        }
+        assert_eq!(open(user).unwrap_err(), TooManySockets);
+        assert_eq!(hub.user_socket_count(user), MAX_SOCKETS_PER_USER);
+        open(Uuid::new_v4()).expect("another user has their own limit");
+        hub.unregister_socket(first.0, &first.1);
+        open(user).expect("one closed makes room for one");
     }
 
     /// The first to subscribe does not rely on what the hub last published:

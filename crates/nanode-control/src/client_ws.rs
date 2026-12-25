@@ -24,10 +24,7 @@ use uuid::Uuid;
 
 use crate::core::Core;
 use crate::error::ApiError;
-use crate::hub::{ClientQueue, ClientSink, Outbound};
-
-/// Sockets one user may hold open at once.
-pub const MAX_SOCKETS_PER_USER: usize = 20;
+use crate::hub::{ClientQueue, ClientSink, Outbound, TooManySockets};
 
 /// The close code for a terminal input frame over 64 KiB.
 pub const MESSAGE_TOO_BIG: u16 = 1009;
@@ -101,10 +98,6 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
             return;
         }
     }
-    if core.hub.user_socket_count(user.user_id) >= MAX_SOCKETS_PER_USER {
-        close_now(socket, close::TOO_MANY_CONNECTIONS, "too many connections").await;
-        return;
-    }
     let (sink, rx, closer) = ClientSink::new(user.user_id, core.tunables.client_queue);
     // Queued before the socket is registered: once registered it receives
     // the user's thread patches, and `ready` must come first.
@@ -114,8 +107,13 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
         device_id,
         server_time: Utc::now(),
     }));
-    if let Some(old) = core.hub.register_socket(device_id, &sink) {
-        old.close(close::REPLACED);
+    match core.hub.register_socket(device_id, &sink) {
+        Ok(Some(old)) => old.close(close::REPLACED),
+        Ok(None) => {}
+        Err(TooManySockets) => {
+            close_now(socket, close::TOO_MANY_CONNECTIONS, "too many connections").await;
+            return;
+        }
     }
     // A deletion that began after the check above closed the sockets
     // registered then; this one is closed here.
