@@ -181,7 +181,7 @@ final class AccountController {
                 if self.refused(error) { return }
                 self.state.errors[field] = self.message(for: error, field: field)
                 if let api = error as? APIError, api.code == .unknownModel {
-                    if let value = try? await api_models(self.api) { self.models = value }
+                    if let value = try? await self.api?.models() { self.models = value }
                 }
             }
             self.publish()
@@ -612,10 +612,4 @@ final class AccountController {
         onAccountGone()
         return true
     }
-}
-
-/// `api.models()` when there is a client.
-private func api_models(_ api: APIClient?) async throws -> [ModelInfo]? {
-    guard let api else { return nil }
-    return try await api.models()
 }

@@ -159,9 +159,6 @@ final class TerminalBuffer: Sendable {
         }
         waiter?.resume(returning: nil)
     }
-
-    var isEnded: Bool { state.withLock { $0.ended } }
-    var bufferedBytes: Int { state.withLock { $0.bytes } }
 }
 
 /// Calls back when the stream that holds it is let go.

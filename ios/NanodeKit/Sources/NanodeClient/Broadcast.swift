@@ -41,8 +41,6 @@ final class Broadcaster<Element: Sendable>: Sendable {
         for continuation in all { continuation.yield(value) }
     }
 
-    var subscriberCount: Int { state.withLock { $0.subscribers.count } }
-
     func finish() {
         let all = state.withLock { state in
             state.finished = true

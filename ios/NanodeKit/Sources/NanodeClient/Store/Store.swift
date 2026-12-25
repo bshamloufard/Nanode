@@ -127,7 +127,7 @@ public final class Store: @unchecked Sendable {
     }
 
     /// The schema version this build writes (`PRAGMA user_version`).
-    public static let schemaVersion: Int64 = 1
+    private static let schemaVersion: Int64 = 1
 
     private func migrate() throws {
         try locked { db in
@@ -174,7 +174,7 @@ public final class Store: @unchecked Sendable {
                     key TEXT PRIMARY KEY,
                     json TEXT NOT NULL
                 );
-                PRAGMA user_version = 1;
+                PRAGMA user_version = \(Self.schemaVersion);
                 """)
         }
     }

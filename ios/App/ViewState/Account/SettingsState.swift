@@ -57,13 +57,6 @@ nonisolated struct SettingsState: Sendable, Equatable {
         secrets = SecretsState()
         modelAccounts = ModelAccountsState()
     }
-
-    /// The default model as the first page names it, when it can run.
-    var defaultModelName: String? {
-        guard let id = values?.defaultModelID, let model = models.first(where: { $0.id == id }), model.available
-        else { return nil }
-        return model.name
-    }
 }
 
 /// `GET /v1/me`'s settings and limits, as the sheet shows them. Money is

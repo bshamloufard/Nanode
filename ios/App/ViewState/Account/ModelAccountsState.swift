@@ -10,9 +10,6 @@ nonisolated struct ModelAccountsState: Sendable, Equatable {
     /// The last read failed (the list shown, if any, is the cached one).
     var error: String?
     var chatgpt = ChatGPTSignInState()
-
-    /// How many providers the user can run: a plan or a key connected.
-    var connectedCount: Int { providers.filter { $0.plan != nil || $0.key != nil }.count }
 }
 
 /// One provider, on its page in Settings: its plan first, then the user's key,

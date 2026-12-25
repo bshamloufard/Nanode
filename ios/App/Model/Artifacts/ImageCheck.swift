@@ -9,8 +9,6 @@ import UniformTypeIdentifiers
 /// Every other format (HEIC, TIFF, GIF, WebP, …) has its own decoder; the
 /// agent's screenshots are PNG or JPEG, so nothing else is decoded.
 nonisolated enum ImageCheck {
-    static let shownTypes: Set<String> = [UTType.png.identifier, UTType.jpeg.identifier]
-
     /// The bytes' own type, when it is one that is shown.
     static func shownType(of file: URL) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
