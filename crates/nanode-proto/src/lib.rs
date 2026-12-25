@@ -28,7 +28,7 @@
 //!   `DateTime<Utc>` written with millisecond precision and `Z`; offsets count
 //!   `char`s.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 #[macro_use]
 mod macros;

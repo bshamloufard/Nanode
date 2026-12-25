@@ -7,9 +7,9 @@ use chrono::Utc;
 use common::{DaemonConn, Read, TestApp, ev, hello, item, status, turn_completed, turn_started};
 use nanode_control::backend::StoreBackend;
 use nanode_control::seams::{ModelCall, ModelUsage, ProxyBackend};
-use nanode_control::store::{NewEvent, Origin};
+use nanode_control::store::{DaemonAppend, NewEvent, Origin, Store};
 use nanode_control::tokens::TokenKind;
-use nanode_proto::daemon::{ControlToDaemon, DaemonToControl, Welcome, close};
+use nanode_proto::daemon::{ControlToDaemon, DaemonEvent, DaemonToControl, Welcome, close};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -276,6 +276,34 @@ async fn inputs_above_the_mark_are_delivered_once_per_connection() {
     d.hello(hello(boot_id, s2, 1, None)).await;
     let next = d.next_input().await;
     assert_eq!(next, s3);
+}
+
+/// As many refused events at once as the pool has connections must not wait
+/// for each other's.
+#[tokio::test]
+async fn a_refused_event_needs_no_second_connection() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user().await;
+    let thread = app.thread(&token).await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect(&app.db.url())
+        .await
+        .unwrap();
+    let event = NewEvent::daemon(
+        Uuid::new_v4(),
+        DaemonEvent {
+            n: 7,
+            ts: chrono::Utc::now(),
+            event_type: "log".to_owned(),
+            turn_id: None,
+            data: json!({}),
+        },
+    );
+    let answer = Store::new(pool).append_daemon(thread, event, false, false).await;
+    assert!(matches!(answer, Ok(DaemonAppend::Resent(None))), "{answer:?}");
 }
 
 #[tokio::test]

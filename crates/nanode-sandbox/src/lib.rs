@@ -4,6 +4,8 @@
 //! Adapters live in their own modules; nothing outside this crate names a
 //! vendor.
 
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+
 mod types;
 
 pub mod daytona;

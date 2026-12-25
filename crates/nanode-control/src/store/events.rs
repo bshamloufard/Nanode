@@ -324,7 +324,10 @@ impl Store {
         let ended_turn = event.turn_id.filter(|_| event.event_type == "turn.completed");
         let Some(turn) = ended_turn else {
             let mut conn = self.pool.acquire().await?;
-            return match append_on(&mut conn, thread_id, event, terms).await? {
+            let appended = append_on(&mut conn, thread_id, event, terms).await?;
+            // `resent` needs a connection too: never one while holding another.
+            drop(conn);
+            return match appended {
                 Ok((stored, thread)) => Ok(DaemonAppend::Appended(Committed::one(stored, thread))),
                 Err(_) => self.resent(thread_id, boot_id, n).await,
             };

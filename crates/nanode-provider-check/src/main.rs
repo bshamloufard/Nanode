@@ -3,6 +3,8 @@
 //! then `PASS`, `PASS with N points not checked` (listing them) or `FAIL`.
 //! Exits 1 when a step failed, 2 when the check could not start.
 
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;

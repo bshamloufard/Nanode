@@ -149,6 +149,15 @@ impl GitContext {
     /// Clones `repo` into `dir` with its base branch checked out, unless a
     /// repository is already there.
     pub async fn clone_repo(&self, repo: &RepoRef, workspace: &Path) -> Result<PathBuf, String> {
+        self.clone_within(CLONE_TIMEOUT, repo, workspace).await
+    }
+
+    async fn clone_within(
+        &self,
+        limit: Duration,
+        repo: &RepoRef,
+        workspace: &Path,
+    ) -> Result<PathBuf, String> {
         let dir = repo_dir(workspace, repo);
         if dir.join(".git").exists() {
             return Ok(dir);
@@ -160,7 +169,24 @@ impl GitContext {
         }
         let target = dir.to_string_lossy().into_owned();
         args.extend(["--", url.as_str(), target.as_str()]);
-        self.run(workspace, &args, CLONE_TIMEOUT).await.map(|_| dir)
+        let is_ours = !dir.exists();
+        let cloned = self.run(workspace, &args, limit).await;
+        if cloned.is_err() && is_ours {
+            // Git clears up after itself unless the limit ended it, and what
+            // is left would pass for a repository at the next start.
+            self.remove(workspace, &target).await;
+        }
+        cloned.map(|_| dir)
+    }
+
+    /// Removes the directory `target` as the agent, whose it is.
+    async fn remove(&self, workspace: &Path, target: &str) {
+        let mut rm = self.runner.command("rm", workspace);
+        rm.args(["-rf", "--", target]);
+        let removed = process::capture(&mut rm, Capture::reading(SMALL_OUTPUT, QUESTION_TIMEOUT)).await;
+        if !removed.is_ok_and(|out| out.ok()) {
+            tracing::warn!("a clone that failed could not be removed");
+        }
     }
 }
 
@@ -329,6 +355,37 @@ mod tests {
         assert_eq!(git.default_branch(dir).await.as_deref(), Some("main"));
         run(&["checkout", "--quiet", "--detach"]).await;
         assert!(git.current_branch(dir).await.is_err(), "none is checked out");
+    }
+
+    /// The next start must not take half a clone for the repository.
+    #[tokio::test]
+    async fn a_clone_ended_by_its_limit_leaves_nothing() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let config = dir.path().join("gitconfig");
+        // A remote that never answers.
+        let silent = "[protocol \"ext\"]\nallow = always\n\
+                      [url \"ext::tail -qf /dev/null \"]\ninsteadOf = https://github.com/\n";
+        std::fs::write(&config, silent).expect("config");
+        let git = GitContext {
+            runner: Runner::new(None),
+            env: vec![
+                (
+                    "GIT_CONFIG_GLOBAL".to_owned(),
+                    config.to_string_lossy().into_owned(),
+                ),
+                ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ],
+        };
+        let repo = RepoRef {
+            provider: nanode_proto::common::RepoProvider::Github,
+            owner: "acme".to_owned(),
+            name: "web".to_owned(),
+            base_branch: None,
+        };
+        let cloned = git.clone_within(Duration::from_secs(1), &repo, dir.path()).await;
+        let error = cloned.expect_err("the remote never answers");
+        assert!(error.contains("took longer than"), "{error}");
+        assert!(!dir.path().join("web").exists());
     }
 
     fn t(src: Option<&str>, dst: Option<&str>) -> PushTarget {

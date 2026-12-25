@@ -7,6 +7,8 @@
 //! and exits 0 when it would start and 1 when it would not. A normal start
 //! runs the same check first and stops with the same lines when it fails.
 
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+
 use std::process::ExitCode;
 
 use anyhow::Context as _;
