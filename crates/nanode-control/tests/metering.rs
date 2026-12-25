@@ -1424,7 +1424,7 @@ impl ProxyApp {
         });
         self.app
             .http
-            .post(self.app.url(nanode_control::model_proxy::PATH))
+            .post(self.app.url(nanode_proto::daemon::ANTHROPIC_MESSAGES_PATH))
             .bearer_auth(self.proxy_token(&row))
             .json(&body)
             .send()

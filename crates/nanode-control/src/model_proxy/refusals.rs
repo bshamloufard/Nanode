@@ -15,6 +15,23 @@ pub(super) fn refuse(status: StatusCode, code: &str, message: impl Into<String>)
     (status, [(header::CONTENT_TYPE, "application/json")], json).into_response()
 }
 
+/// [`refuse`], with how many seconds to wait before another try.
+fn refuse_for(secs: u32, status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let mut r = refuse(status, code, message);
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+    r
+}
+
+/// 401 `proxy_unauthorized`: no token, or none that verifies.
+pub(super) fn unauthorized() -> Response {
+    refuse(
+        StatusCode::UNAUTHORIZED,
+        codes::PROXY_UNAUTHORIZED,
+        "Missing, invalid or expired proxy token.",
+    )
+}
+
 pub(super) fn gate_refusal(e: &GateError) -> Response {
     match e {
         GateError::Unauthorized => refuse(
@@ -94,27 +111,61 @@ pub(super) fn account_missing(provider: &ModelProvider) -> Response {
 /// provider answers its own rate limits with the same status, which the
 /// harness retries after a pause.
 pub(super) fn too_many_calls() -> Response {
-    let mut r = refuse(
+    refuse_for(
+        1,
         StatusCode::TOO_MANY_REQUESTS,
         codes::RATE_LIMITED,
         "This thread has too many model calls in flight; retry when one ends.",
-    );
-    r.headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-    r
+    )
+}
+
+/// 429 `rate_limited`: the thread is at its `count_tokens` calls a minute.
+pub(super) fn too_many_counts() -> Response {
+    refuse_for(
+        60,
+        StatusCode::TOO_MANY_REQUESTS,
+        codes::RATE_LIMITED,
+        "This thread counts tokens too often; retry in a minute.",
+    )
+}
+
+/// 413 `payload_too_large`: the body is over `limit` bytes.
+pub(super) fn body_too_large(limit: usize) -> Response {
+    refuse(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        codes::PAYLOAD_TOO_LARGE,
+        format!("The request body is over {} MiB.", limit >> 20),
+    )
+}
+
+/// 502 `model_error`: no answer came from the provider.
+pub(super) fn unreachable() -> Response {
+    refuse(
+        StatusCode::BAD_GATEWAY,
+        codes::MODEL_ERROR,
+        "The model provider could not be reached.",
+    )
+}
+
+/// 502 `model_error`: the provider redirected the call. Redirects are never
+/// followed or handed to the sandbox.
+pub(super) fn redirected() -> Response {
+    refuse(
+        StatusCode::BAD_GATEWAY,
+        codes::MODEL_ERROR,
+        "The model provider answered with a redirect.",
+    )
 }
 
 /// 503 `unavailable` with a second's `Retry-After`: the plan's access
 /// token is refreshed at the retry.
 pub(super) fn token_lapsed() -> Response {
-    let mut r = refuse(
+    refuse_for(
+        1,
         StatusCode::SERVICE_UNAVAILABLE,
         codes::UNAVAILABLE,
         "The ChatGPT sign-in's access token lapsed; retry and it is refreshed.",
-    );
-    r.headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-    r
+    )
 }
 
 /// 502 `model_error`: OpenAI refused the call's replayed reasoning.

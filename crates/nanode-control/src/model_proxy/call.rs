@@ -11,37 +11,24 @@ use bytes::Bytes;
 use chrono::Utc;
 use http::{StatusCode, header};
 use nanode_proto::codes;
+use nanode_proto::daemon::TURN_HEADER;
 use uuid::Uuid;
 
 use super::forward::{Call, Forwarded, OffPlan, OffPlanWhy, Outgoing, forward};
-use super::gate::{call_credential, presented_token, read_body};
-use super::meter::{CallInfo, Meter};
-use super::refusals::{NoKey, account_missing, gate_refusal, plan_used_up, refuse, too_many_calls};
+use super::gate::{self, call_credential, read_body};
+use super::meter::{CallInfo, CallMeter};
+use super::refusals::{
+    NoKey, account_missing, body_too_large, gate_refusal, plan_used_up, refuse, too_many_calls,
+};
 use super::wire::{Wire, anthropic_request};
 use super::{Shared, request};
 use crate::seams::{PaidBy, UserCredential};
-use crate::tokens::TokenKind;
 
 pub(super) async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<Response, Response> {
     let s = &shared.state;
     let started_at = Utc::now();
     let (parts, body) = req.into_parts();
-
-    let unauthorized = || {
-        refuse(
-            StatusCode::UNAUTHORIZED,
-            codes::PROXY_UNAUTHORIZED,
-            "Missing, invalid or expired proxy token.",
-        )
-    };
-    let token = presented_token(&parts.headers).ok_or_else(unauthorized)?;
-    let claims = s
-        .signer
-        .verify(token, TokenKind::Proxy, Utc::now())
-        .map_err(|e| {
-            tracing::info!(reason = %e, "model proxy: token refused");
-            unauthorized()
-        })?;
+    let claims = gate::claims(s, &parts.headers)?;
     // The cap on calls in flight comes before any database work, so calls
     // past it cost nothing but this answer (data-model.md, Usage).
     let guard = s
@@ -60,11 +47,7 @@ pub(super) async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|n| n > shared.limits.max_body as u64) {
-        return Err(refuse(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            codes::PAYLOAD_TOO_LARGE,
-            format!("The request body is over {} MiB.", shared.limits.max_body >> 20),
-        ));
+        return Err(body_too_large(shared.limits.max_body));
     }
     let provider = wire.provider();
     let credential = call_credential(s, &grant, &provider).await?;
@@ -120,11 +103,11 @@ pub(super) async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<
 
     let turn_id = parts
         .headers
-        .get("x-nanode-turn")
+        .get(TURN_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| Uuid::parse_str(v.trim()).ok());
 
-    let meter = Meter::new(CallInfo {
+    let meter = CallMeter::new(CallInfo {
         backend: Arc::clone(&s.backend),
         prices: Arc::clone(&s.prices),
         guard,
@@ -135,7 +118,7 @@ pub(super) async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<
         started_at,
         request_bytes: checked.body.len(),
         max_tokens: checked.max_tokens,
-        dialect: wire.dialect(),
+        wire,
         paid_by: credential.paid_by,
         plan_stored: (credential.paid_by == PaidBy::Plan)
             .then(|| credential.stored.clone())

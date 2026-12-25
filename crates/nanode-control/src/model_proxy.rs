@@ -69,6 +69,7 @@ use axum::Router;
 use axum::extract::{Request, State};
 use axum::response::Response;
 use axum::routing::post;
+use nanode_proto::daemon::{ANTHROPIC_COUNT_TOKENS_PATH, ANTHROPIC_MESSAGES_PATH, OPENAI_RESPONSES_PATH};
 
 use crate::config::Config;
 use crate::pricing::PriceTable;
@@ -96,16 +97,8 @@ mod wire;
 pub use in_flight::{InFlight, InFlightGuard};
 use wire::Wire;
 
-/// The Anthropic route.
-pub const PATH: &str = "/v1/proxy/anthropic/v1/messages";
-/// Anthropic's token counting.
-pub const COUNT_TOKENS_PATH: &str = "/v1/proxy/anthropic/v1/messages/count_tokens";
-
 /// `count_tokens` calls a thread may make a minute.
 pub const COUNT_TOKENS_PER_MINUTE: usize = 120;
-
-/// The OpenAI route.
-pub const OPENAI_PATH: &str = "/v1/proxy/openai/v1/responses";
 
 /// Largest request body accepted.
 pub const MAX_BODY_BYTES: usize = 32 << 20;
@@ -164,9 +157,9 @@ struct Shared {
 
 pub(crate) fn router_with(state: ModelProxyState, limits: Limits) -> Router {
     Router::new()
-        .route(PATH, post(messages))
-        .route(COUNT_TOKENS_PATH, post(count_tokens))
-        .route(OPENAI_PATH, post(responses))
+        .route(ANTHROPIC_MESSAGES_PATH, post(messages))
+        .route(ANTHROPIC_COUNT_TOKENS_PATH, post(count_tokens))
+        .route(OPENAI_RESPONSES_PATH, post(responses))
         .with_state(Arc::new(Shared {
             state,
             limits,

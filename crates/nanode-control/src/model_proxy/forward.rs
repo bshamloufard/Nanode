@@ -14,8 +14,8 @@ use nanode_proto::codes;
 use uuid::Uuid;
 
 use super::call::Client;
-use super::meter::Meter;
-use super::refusals::{account_missing, reasoning_refused, refuse, token_lapsed};
+use super::meter::CallMeter;
+use super::refusals::{account_missing, reasoning_refused, redirected, refuse, token_lapsed, unreachable};
 use super::stream::Metered;
 use super::usage::BodyKind;
 use super::wire::{Wire, openai_request, response_headers};
@@ -50,7 +50,7 @@ pub(super) enum Forwarded {
 /// A plan's call that cannot go on on the plan: its meter and call, to go
 /// on on the user's key, and why.
 pub(super) struct OffPlan {
-    pub(super) meter: Meter,
+    pub(super) meter: CallMeter,
     pub(super) call: Call,
     pub(super) why: OffPlanWhy,
 }
@@ -71,8 +71,18 @@ enum Sent {
     Again(Box<Again>),
 }
 
+impl Sent {
+    fn answer(answer: Result<Response, Response>) -> Self {
+        Self::Forwarded(Forwarded::Answer(answer))
+    }
+
+    fn off_plan(meter: CallMeter, call: Call, why: OffPlanWhy) -> Self {
+        Self::Forwarded(Forwarded::OffPlan(Box::new(OffPlan { meter, call, why })))
+    }
+}
+
 struct Again {
-    meter: Meter,
+    meter: CallMeter,
     call: Call,
     /// The call's body without its encrypted reasoning.
     body: Bytes,
@@ -90,6 +100,12 @@ pub(super) struct Call {
     pub(super) client: Client,
 }
 
+impl Call {
+    fn on_plan(&self) -> bool {
+        self.credential.paid_by == PaidBy::Plan
+    }
+}
+
 /// What an error answer says about the user's credential.
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
@@ -105,7 +121,7 @@ enum Refusal {
 /// refuses is sent once more without it, metered as one call. A plan's
 /// call that cannot go on on the plan, found before anything of the answer
 /// is sent, comes back as [`Forwarded::OffPlan`].
-pub(super) async fn forward(outgoing: Outgoing, meter: Meter, call: Call) -> Forwarded {
+pub(super) async fn forward(outgoing: Outgoing, meter: CallMeter, call: Call) -> Forwarded {
     let (upstream, body) = match outgoing {
         Outgoing::Built(upstream) => (upstream, None),
         Outgoing::Responses(body) => (
@@ -142,36 +158,14 @@ pub(super) async fn forward(outgoing: Outgoing, meter: Meter, call: Call) -> For
 /// may be sent again without its encrypted reasoning.
 async fn send(
     upstream: reqwest::RequestBuilder,
-    mut meter: Meter,
+    mut meter: CallMeter,
     call: Call,
     resend: Option<&[u8]>,
 ) -> Sent {
-    let done = |answer| Sent::Forwarded(Forwarded::Answer(answer));
-    let (idle, thread_id, rewritten) = (call.idle, call.thread_id, call.rewritten);
-    let sent = tokio::time::timeout(idle, upstream.send()).await;
-    let resp = match sent {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(e)) => {
-            // The error names the provider's URL, which holds no credential.
-            tracing::warn!(%thread_id, error = %e, "model proxy: provider unreachable");
-            drop(meter);
-            return done(Err(refuse(
-                StatusCode::BAD_GATEWAY,
-                codes::MODEL_ERROR,
-                "The model provider could not be reached.",
-            )));
-        }
-        Err(_) => {
-            tracing::warn!(%thread_id, "model proxy: provider sent no answer in time");
-            drop(meter);
-            return done(Err(refuse(
-                StatusCode::GATEWAY_TIMEOUT,
-                codes::MODEL_ERROR,
-                "The model provider did not answer in time.",
-            )));
-        }
+    let resp = match reach(upstream, &call).await {
+        Ok(resp) => resp,
+        Err(refusal) => return Sent::answer(Err(refusal)),
     };
-
     let status = resp.status();
     let request_id = resp
         .headers()
@@ -179,27 +173,63 @@ async fn send(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     tracing::info!(
-        %thread_id,
+        thread_id = %call.thread_id,
         status = status.as_u16(),
         request_id = request_id.as_deref().unwrap_or(""),
-        rewritten,
+        rewritten = call.rewritten,
         paid_by = call.credential.paid_by.as_str(),
         "model proxy: provider answered"
     );
     if status.is_redirection() {
-        // Redirects are never followed or handed to the sandbox.
         meter.answered(status.as_u16(), request_id, BodyKind::None);
-        drop(meter);
-        return done(Err(refuse(
-            StatusCode::BAD_GATEWAY,
-            codes::MODEL_ERROR,
-            "The model provider answered with a redirect.",
-        )));
+        return Sent::answer(Err(redirected()));
     }
+    let kind = body_kind(&resp);
+    meter.answered(status.as_u16(), request_id, kind);
+    let may_be_ours = match status {
+        // The plan's end, or a rate limit.
+        StatusCode::TOO_MANY_REQUESTS => call.on_plan(),
+        // Refused reasoning, or another error in the call.
+        StatusCode::BAD_REQUEST => resend.is_some(),
+        // A refused credential, or something else that is not allowed.
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => call.credential.stored.is_some(),
+        _ => false,
+    };
+    if may_be_ours {
+        read_error(resp, meter, call, resend).await
+    } else {
+        stream_answer(resp, kind, meter, call, resend).await
+    }
+}
 
-    let kind = if !status.is_success() {
-        BodyKind::None
-    } else if resp
+/// The provider's answer as far as its headers, or the refusal to give when
+/// none comes.
+async fn reach(upstream: reqwest::RequestBuilder, call: &Call) -> Result<reqwest::Response, Response> {
+    let thread_id = call.thread_id;
+    match tokio::time::timeout(call.idle, upstream.send()).await {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(e)) => {
+            // The error names the provider's URL, which holds no credential.
+            tracing::warn!(%thread_id, error = %e, "model proxy: provider unreachable");
+            Err(unreachable())
+        }
+        Err(_) => {
+            tracing::warn!(%thread_id, "model proxy: provider sent no answer in time");
+            Err(refuse(
+                StatusCode::GATEWAY_TIMEOUT,
+                codes::MODEL_ERROR,
+                "The model provider did not answer in time.",
+            ))
+        }
+    }
+}
+
+/// How an answer carries usage, from its status and content type.
+fn body_kind(resp: &reqwest::Response) -> BodyKind {
+    if !resp.status().is_success() {
+        return BodyKind::None;
+    }
+    let streams = resp
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -207,87 +237,78 @@ async fn send(
             ct.trim_start()
                 .to_ascii_lowercase()
                 .starts_with("text/event-stream")
-        })
-    {
-        BodyKind::Sse
-    } else {
-        BodyKind::Json
-    };
-    meter.answered(status.as_u16(), request_id, kind);
+        });
+    if streams { BodyKind::Sse } else { BodyKind::Json }
+}
 
-    let headers = response_headers(resp.headers());
-    let upstream_headers = resp.headers().clone();
-    let plan = call.credential.paid_by == PaidBy::Plan;
-    let off_plan =
-        |meter, call, why| Sent::Forwarded(Forwarded::OffPlan(Box::new(OffPlan { meter, call, why })));
-    if plan && status == StatusCode::TOO_MANY_REQUESTS {
-        // Read, to tell the plan's end from a rate limit.
-        let body = error_body(resp, idle).await;
-        if let Some(resets_at) = plan_limit::from_answer(&upstream_headers, &body, Utc::now()) {
+/// An error answer that may mean the plan's end, refused reasoning or a
+/// refused credential: read, to tell those from one that is passed on.
+async fn read_error(resp: reqwest::Response, meter: CallMeter, call: Call, resend: Option<&[u8]>) -> Sent {
+    let thread_id = call.thread_id;
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let body = error_body(resp, call.idle).await;
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        if let Some(resets_at) = plan_limit::from_answer(&headers, &body, Utc::now()) {
             tracing::info!(%thread_id, %resets_at, "model proxy: the plan is used up");
-            return off_plan(meter, call, OffPlanWhy::UsedUp(resets_at));
+            return Sent::off_plan(meter, call, OffPlanWhy::UsedUp(resets_at));
         }
-        drop(meter);
-        return done(Ok(passed_on(status, headers, body)));
-    }
-    if status == StatusCode::BAD_REQUEST
-        && let Some(resend) = resend
-    {
-        // Read, to tell refused reasoning from other errors.
-        let body = error_body(resp, idle).await;
+    } else if status == StatusCode::BAD_REQUEST {
         if reasoning::refused_answer(&body)
-            && let Some(body) = reasoning::without(resend)
+            && let Some(body) = resend.and_then(reasoning::without)
         {
             return Sent::Again(Box::new(Again { meter, call, body }));
         }
-        drop(meter);
-        return done(Ok(passed_on(status, headers, body)));
-    }
-    if (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN)
-        && call.credential.stored.is_some()
+    } else if let Some(refusal) = credential_refused(status, &call.credential, &body)
+        && let Some(stored) = &call.credential.stored
     {
-        // Read, to tell a refused credential from other errors.
-        let body = error_body(resp, idle).await;
+        tracing::info!(%thread_id, status = status.as_u16(), ?refusal, "model proxy: the provider refused the user's credential");
+        let backend = &call.state.backend;
         let provider = call.wire.provider();
-        if let Some(refusal) = credential_refused(status, &call.credential, &body)
-            && let Some(stored) = &call.credential.stored
-        {
-            tracing::info!(%thread_id, status = status.as_u16(), ?refusal, "model proxy: the provider refused the user's credential");
-            let backend = &call.state.backend;
-            match refusal {
-                Refusal::Account => {
-                    backend.credential_refused(call.user_id, &provider, stored).await;
-                    if plan {
-                        // The plan is gone, the user's key may not be.
-                        return off_plan(meter, call, OffPlanWhy::Refused);
-                    }
-                    drop(meter);
-                    return done(Err(account_missing(&provider)));
-                }
-                Refusal::Token => {
-                    backend.credential_expired(call.user_id, &provider, stored).await;
-                    drop(meter);
-                    return done(Err(token_lapsed()));
+        return match refusal {
+            Refusal::Account => {
+                backend.credential_refused(call.user_id, &provider, stored).await;
+                if call.on_plan() {
+                    // The plan is gone, the user's key may not be.
+                    Sent::off_plan(meter, call, OffPlanWhy::Refused)
+                } else {
+                    Sent::answer(Err(account_missing(&provider)))
                 }
             }
-        }
-        drop(meter);
-        return done(Ok(passed_on(status, headers, body)));
+            Refusal::Token => {
+                backend.credential_expired(call.user_id, &provider, stored).await;
+                Sent::answer(Err(token_lapsed()))
+            }
+        };
     }
+    Sent::answer(Ok(passed_on(status, response_headers(&headers), body)))
+}
+
+/// The answer passed on as it comes, metered.
+async fn stream_answer(
+    resp: reqwest::Response,
+    kind: BodyKind,
+    mut meter: CallMeter,
+    call: Call,
+    resend: Option<&[u8]>,
+) -> Sent {
+    let (idle, thread_id) = (call.idle, call.thread_id);
+    let status = resp.status();
+    let headers = resp.headers().clone();
     let mut stream = IdleTimeout::new(resp.bytes_stream(), idle);
-    let (held, cut) = if kind == BodyKind::Sse && (plan || resend.is_some()) {
+    let (held, cut) = if kind == BodyKind::Sse && (call.on_plan() || resend.is_some()) {
         // Held back until the first event past the preamble, so a failure
         // before any output (the plan's end, or the replayed reasoning
         // refused) is caught while the call can still go on.
         let peeked = plan_limit::peek(&mut stream).await;
         if let Some(error) = &peeked.failed {
-            if plan && plan_limit::used_up(error) {
-                let resets_at = plan_limit::reset_of(error, &upstream_headers, Utc::now());
+            if call.on_plan() && plan_limit::used_up(error) {
+                let resets_at = plan_limit::reset_of(error, &headers, Utc::now());
                 for chunk in &peeked.held {
                     meter.observe(chunk);
                 }
                 tracing::info!(%thread_id, %resets_at, "model proxy: the plan is used up");
-                return off_plan(meter, call, OffPlanWhy::UsedUp(resets_at));
+                return Sent::off_plan(meter, call, OffPlanWhy::UsedUp(resets_at));
             }
             if reasoning::refused(error)
                 && let Some(body) = resend.and_then(reasoning::without)
@@ -309,8 +330,8 @@ async fn send(
     };
     let mut out = Response::new(Body::from_stream(body));
     *out.status_mut() = status;
-    *out.headers_mut() = headers;
-    done(Ok(out))
+    *out.headers_mut() = response_headers(&headers);
+    Sent::answer(Ok(out))
 }
 
 /// Whether an error answer refuses the user's credential: a 401 to an API
@@ -339,7 +360,7 @@ pub(super) async fn error_body(resp: reqwest::Response, idle: Duration) -> Bytes
 }
 
 /// An answer read whole, passed on as the provider gave it.
-fn passed_on(status: StatusCode, headers: HeaderMap, body: Bytes) -> Response {
+pub(super) fn passed_on(status: StatusCode, headers: HeaderMap, body: Bytes) -> Response {
     let mut out = Response::new(Body::from(body));
     *out.status_mut() = status;
     *out.headers_mut() = headers;

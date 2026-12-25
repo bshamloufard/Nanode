@@ -20,28 +20,18 @@
 
 use serde::Deserialize;
 
+use super::wire::Wire;
 use crate::pricing::MeteredUsage;
 
-/// Which provider's answer is read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Dialect {
-    /// Anthropic's Messages.
-    Anthropic,
-    /// OpenAI's Responses.
-    OpenAi,
-}
-
-impl Dialect {
-    /// The longest SSE line kept to read its usage. A longer one passes
-    /// through unread. Anthropic's long lines are large content blocks, never
-    /// usage. OpenAI's last event repeats the instructions, the tools and the
-    /// whole output beside the usage, so its lines may be as long as a JSON
-    /// answer: a call holds at most that much, and only while the line comes.
-    fn max_line(self) -> usize {
-        match self {
-            Self::Anthropic => MAX_CONTENT_LINE,
-            Self::OpenAi => MAX_JSON_BODY,
-        }
+/// The longest SSE line kept to read its usage. A longer one passes
+/// through unread. Anthropic's long lines are large content blocks, never
+/// usage. OpenAI's last event repeats the instructions, the tools and the
+/// whole output beside the usage, so its lines may be as long as a JSON
+/// answer: a call holds at most that much, and only while the line comes.
+fn max_line(wire: Wire) -> usize {
+    match wire {
+        Wire::Anthropic => MAX_CONTENT_LINE,
+        Wire::OpenAi => MAX_JSON_BODY,
     }
 }
 
@@ -267,7 +257,7 @@ pub(super) enum BodyKind {
 #[derive(Debug)]
 pub(super) struct UsageReader {
     kind: BodyKind,
-    dialect: Dialect,
+    wire: Wire,
     running: Running,
     line: Vec<u8>,
     skipping_line: bool,
@@ -304,14 +294,14 @@ fn tokens_of(bytes: u64) -> i64 {
 impl UsageReader {
     #[cfg(test)]
     pub(super) fn new(kind: BodyKind) -> Self {
-        Self::reading(kind, Dialect::Anthropic)
+        Self::reading(kind, Wire::Anthropic)
     }
 
-    /// A reader of `dialect`'s answers.
-    pub(super) fn reading(kind: BodyKind, dialect: Dialect) -> Self {
+    /// A reader of `wire`'s answers.
+    pub(super) fn reading(kind: BodyKind, wire: Wire) -> Self {
         Self {
             kind,
-            dialect,
+            wire,
             running: Running::default(),
             line: Vec::new(),
             skipping_line: false,
@@ -360,7 +350,7 @@ impl UsageReader {
             chunk = rest;
             if self.skipping_line {
                 self.count_unread(part.len());
-            } else if self.line.len() + part.len() > self.dialect.max_line() {
+            } else if self.line.len() + part.len() > max_line(self.wire) {
                 self.skipping_line = true;
                 self.count_unread(self.line.len() + part.len());
                 self.line = Vec::new();
@@ -381,7 +371,7 @@ impl UsageReader {
     /// Count `bytes` of a line too long to read toward an estimate: all of
     /// Anthropic's as if they were content, none of OpenAI's.
     fn count_unread(&mut self, bytes: usize) {
-        if self.dialect == Dialect::Anthropic {
+        if self.wire == Wire::Anthropic {
             self.content_bytes = self.content_bytes.saturating_add(bytes as u64);
         }
     }
@@ -392,7 +382,7 @@ impl UsageReader {
             return;
         };
         let data = data.strip_prefix(b" ").unwrap_or(data);
-        if self.dialect == Dialect::OpenAi {
+        if self.wire == Wire::OpenAi {
             self.openai_event(data);
             return;
         }
@@ -496,11 +486,11 @@ impl UsageReader {
     /// The usage seen so far, finishing a JSON body if there is one.
     pub(super) fn finish(&mut self) -> MeteredUsage {
         if self.kind == BodyKind::Json && !self.json_too_large && !self.json.is_empty() {
-            let usage = match self.dialect {
-                Dialect::Anthropic => serde_json::from_slice::<JsonBody>(&self.json)
+            let usage = match self.wire {
+                Wire::Anthropic => serde_json::from_slice::<JsonBody>(&self.json)
                     .ok()
                     .and_then(|b| b.usage),
-                Dialect::OpenAi => serde_json::from_slice::<OpenAiBody>(&self.json)
+                Wire::OpenAi => serde_json::from_slice::<OpenAiBody>(&self.json)
                     .ok()
                     .and_then(|b| b.usage)
                     .map(OpenAiUsage::into_usage),
@@ -592,7 +582,7 @@ mod tests {
 
     #[test]
     fn openai_usage_comes_from_the_last_event_less_the_cached_input() {
-        let mut r = UsageReader::reading(BodyKind::Sse, Dialect::OpenAi);
+        let mut r = UsageReader::reading(BodyKind::Sse, Wire::OpenAi);
         sse(
             &mut r,
             "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\n",
@@ -619,7 +609,7 @@ mod tests {
         );
 
         // Cut short before the last event: estimated from the bytes.
-        let mut r = UsageReader::reading(BodyKind::Sse, Dialect::OpenAi);
+        let mut r = UsageReader::reading(BodyKind::Sse, Wire::OpenAi);
         sse(
             &mut r,
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"abcdef\"}\n\n",
@@ -629,7 +619,7 @@ mod tests {
         assert_eq!((c.usage.input_tokens, c.usage.output_tokens), (10, 2));
 
         // Failed mid-stream (a plan's usage limit): what it reported, no estimate.
-        let mut r = UsageReader::reading(BodyKind::Sse, Dialect::OpenAi);
+        let mut r = UsageReader::reading(BodyKind::Sse, Wire::OpenAi);
         sse(
             &mut r,
             "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\"},\"usage\":null}}\n\n",
@@ -639,7 +629,7 @@ mod tests {
         assert_eq!(c.usage, MeteredUsage::default());
 
         // A whole JSON answer.
-        let mut r = UsageReader::reading(BodyKind::Json, Dialect::OpenAi);
+        let mut r = UsageReader::reading(BodyKind::Json, Wire::OpenAi);
         r.observe(br#"{"id":"r","usage":{"input_tokens":5,"output_tokens":2}}"#);
         assert_eq!(r.finish().input_tokens, 5);
     }
@@ -653,7 +643,7 @@ mod tests {
             "data: {{\"type\":\"response.completed\",\"response\":{{\"output\":[{{\"text\":\"{output}\"}}],\
              \"usage\":{{\"input_tokens\":100,\"output_tokens\":7}}}}}}\n\n"
         );
-        let mut r = UsageReader::reading(BodyKind::Sse, Dialect::OpenAi);
+        let mut r = UsageReader::reading(BodyKind::Sse, Wire::OpenAi);
         for chunk in last.as_bytes().chunks(16 * 1024) {
             r.observe(chunk);
         }
@@ -666,7 +656,7 @@ mod tests {
     /// long to keep adds nothing to an estimate.
     #[test]
     fn an_openai_line_too_long_to_keep_is_not_counted_as_content() {
-        let mut r = UsageReader::reading(BodyKind::Sse, Dialect::OpenAi);
+        let mut r = UsageReader::reading(BodyKind::Sse, Wire::OpenAi);
         sse(
             &mut r,
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"abcdef\"}\n\n",

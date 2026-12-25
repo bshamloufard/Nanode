@@ -1,19 +1,16 @@
 //! `count_tokens`: Anthropic's free count of a request's tokens.
 
-use axum::body::Body;
 use axum::extract::Request;
 use axum::response::Response;
-use chrono::Utc;
-use http::{HeaderValue, StatusCode, header};
+use http::StatusCode;
 use nanode_proto::{ModelProvider, codes};
 
-use super::forward::error_body;
-use super::gate::{call_credential, presented_token, read_body};
-use super::refusals::{account_missing, gate_refusal, refuse};
+use super::forward::{error_body, passed_on};
+use super::gate::{self, call_credential, read_body};
+use super::refusals::{account_missing, gate_refusal, redirected, refuse, too_many_counts, unreachable};
 use super::wire::{Wire, anthropic_request, response_headers};
 use super::{COUNT_TOKENS_PER_MINUTE, Shared, request};
 use crate::seams::PaidBy;
-use crate::tokens::TokenKind;
 
 /// The most of a `count_tokens` answer read.
 const MAX_COUNT_ANSWER: usize = 64 << 10;
@@ -24,39 +21,15 @@ const MAX_COUNT_ANSWER: usize = 64 << 10;
 pub(super) async fn handle_count(shared: &Shared, req: Request) -> Result<Response, Response> {
     let s = &shared.state;
     let (parts, body) = req.into_parts();
-    let unauthorized = || {
-        refuse(
-            StatusCode::UNAUTHORIZED,
-            codes::PROXY_UNAUTHORIZED,
-            "Missing, invalid or expired proxy token.",
-        )
-    };
-    let token = presented_token(&parts.headers).ok_or_else(unauthorized)?;
-    let claims = s
-        .signer
-        .verify(token, TokenKind::Proxy, Utc::now())
-        .map_err(|e| {
-            tracing::info!(reason = %e, "model proxy: token refused");
-            unauthorized()
-        })?;
-    if shared
+    let claims = gate::claims(s, &parts.headers)?;
+    shared
         .counts
         .admit(
             claims.thread_id,
             COUNT_TOKENS_PER_MINUTE,
             std::time::Instant::now(),
         )
-        .is_err()
-    {
-        let mut r = refuse(
-            StatusCode::TOO_MANY_REQUESTS,
-            codes::RATE_LIMITED,
-            "This thread counts tokens too often; retry in a minute.",
-        );
-        r.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
-        return Err(r);
-    }
+        .map_err(|_| too_many_counts())?;
     let grant = s.backend.authorize(&claims).await.map_err(|e| gate_refusal(&e))?;
     let provider = ModelProvider::Anthropic;
     let credential = call_credential(s, &grant, &provider).await?;
@@ -82,13 +55,6 @@ pub(super) async fn handle_count(shared: &Shared, req: Request) -> Result<Respon
         checked.body,
     );
     let thread_id = grant.thread_id;
-    let unreachable = || {
-        refuse(
-            StatusCode::BAD_GATEWAY,
-            codes::MODEL_ERROR,
-            "The model provider could not be reached.",
-        )
-    };
     let resp = match tokio::time::timeout(shared.limits.idle, upstream.send()).await {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
@@ -102,11 +68,7 @@ pub(super) async fn handle_count(shared: &Shared, req: Request) -> Result<Respon
     };
     let status = resp.status();
     if status.is_redirection() {
-        return Err(refuse(
-            StatusCode::BAD_GATEWAY,
-            codes::MODEL_ERROR,
-            "The model provider answered with a redirect.",
-        ));
+        return Err(redirected());
     }
     let headers = response_headers(resp.headers());
     let body = error_body(resp, shared.limits.idle).await;
@@ -127,8 +89,5 @@ pub(super) async fn handle_count(shared: &Shared, req: Request) -> Result<Respon
             .await;
         return Err(account_missing(&provider));
     }
-    let mut out = Response::new(Body::from(body));
-    *out.status_mut() = status;
-    *out.headers_mut() = headers;
-    Ok(out)
+    Ok(passed_on(status, headers, body))
 }

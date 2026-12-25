@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use futures_util::Stream;
 
-use super::meter::Meter;
+use super::meter::CallMeter;
 use super::usage::{BodyKind, MAX_JSON_BODY};
 use crate::http::idle::IdleTimeout;
 
@@ -22,11 +22,11 @@ use crate::http::idle::IdleTimeout;
 pub(super) struct Metered {
     /// `None` once the answer ended.
     inner: Option<IdleTimeout>,
-    meter: Meter,
+    meter: CallMeter,
 }
 
 impl Metered {
-    pub(super) fn new(inner: IdleTimeout, meter: Meter) -> Self {
+    pub(super) fn new(inner: IdleTimeout, meter: CallMeter) -> Self {
         Self {
             inner: Some(inner),
             meter,
@@ -70,7 +70,7 @@ impl Drop for Metered {
             // connection closes with `inner`.
             return;
         }
-        let meter = std::mem::replace(&mut self.meter, Meter::done());
+        let meter = std::mem::replace(&mut self.meter, CallMeter::done());
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
                 rt.spawn(read_to_end(inner, meter));
@@ -81,7 +81,7 @@ impl Drop for Metered {
 }
 
 /// Read the rest of a JSON answer nobody waits for, for its usage only.
-async fn read_to_end(mut body: IdleTimeout, mut meter: Meter) {
+async fn read_to_end(mut body: IdleTimeout, mut meter: CallMeter) {
     use futures_util::StreamExt as _;
     let mut read = 0usize;
     while let Some(chunk) = body.next().await {

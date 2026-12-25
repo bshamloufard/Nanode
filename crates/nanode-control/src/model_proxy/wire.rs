@@ -6,14 +6,15 @@ use http::{HeaderMap, HeaderName, HeaderValue, header};
 use nanode_proto::ModelProvider;
 
 use super::ModelProxyState;
-use super::usage::Dialect;
 use crate::config::{Config, trimmed};
 use crate::seams::ModelCredential;
 
 /// Which provider's API a route speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Wire {
+    /// Anthropic's Messages.
     Anthropic,
+    /// OpenAI's Responses.
     OpenAi,
 }
 
@@ -36,13 +37,6 @@ impl Wire {
         match self {
             Wire::Anthropic => "output_config",
             Wire::OpenAi => "reasoning",
-        }
-    }
-
-    pub(super) fn dialect(self) -> Dialect {
-        match self {
-            Wire::Anthropic => Dialect::Anthropic,
-            Wire::OpenAi => Dialect::OpenAi,
         }
     }
 
