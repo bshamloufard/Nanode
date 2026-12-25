@@ -19,11 +19,12 @@ use uuid::Uuid;
 
 use super::test_support::{MemBackend, client, serve};
 use super::{
-    COUNT_TOKENS_PATH, COUNT_TOKENS_PER_MINUTE, Limits, ModelProxyState, OPENAI_PATH, PATH, router_with,
+    COUNT_TOKENS_PATH, COUNT_TOKENS_PER_MINUTE, InFlight, Limits, ModelProxyState, OPENAI_PATH, PATH,
+    router_with,
 };
 use crate::config::Config;
 use crate::pricing::PriceTable;
-use crate::seams::{InFlight, ModelCall, ModelCredential, PaidBy, UserCredential};
+use crate::seams::{ModelCall, ModelCredential, PaidBy, UserCredential};
 use crate::tokens::{TokenKind, TokenSigner};
 
 const MODEL: &str = "claude-opus-5-5";
@@ -1933,32 +1934,32 @@ async fn a_used_up_plan_is_not_made_again_on_the_key_once_the_client_has_gone() 
         http: client(),
         calls_per_thread: 4,
     };
-    let client = super::Client::default();
+    let client = super::call::Client::default();
     drop(client.waiting());
     let UserCredential::Usable(credential) = user_key(PLAN_TOKEN, PaidBy::Plan) else {
         unreachable!()
     };
     let resets_at = Utc::now() + chrono::Duration::hours(1);
-    let off = super::OffPlan {
-        meter: super::Meter::done(),
-        call: super::Call {
+    let off = super::forward::OffPlan {
+        meter: super::meter::Meter::done(),
+        call: super::forward::Call {
             idle: Duration::from_secs(10),
             thread_id: backend.grant.thread_id,
             user_id: backend.grant.user_id,
             rewritten: false,
-            wire: super::Wire::OpenAi,
+            wire: super::wire::Wire::OpenAi,
             state,
             credential,
             client,
         },
-        why: super::OffPlanWhy::UsedUp(resets_at),
+        why: super::forward::OffPlanWhy::UsedUp(resets_at),
     };
-    let on_key = super::OnKey {
+    let on_key = super::call::OnKey {
         body: Bytes::from(openai_body()),
         rewritten: false,
         max_tokens: None,
     };
-    let answer = super::on_the_key(off, Some(on_key)).await;
+    let answer = super::call::on_the_key(off, Some(on_key)).await;
     assert_eq!(answer.unwrap_err().status(), 429);
     assert!(seen.lock().unwrap().is_empty(), "the key's call was not made");
     assert_eq!(

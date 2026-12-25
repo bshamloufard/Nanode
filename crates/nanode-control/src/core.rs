@@ -13,7 +13,8 @@ use uuid::Uuid;
 use crate::auth::Verifier;
 use crate::config::Config;
 use crate::hub::Hub;
-use crate::seams::{GitHubApi, InFlight};
+use crate::model_proxy::InFlight;
+use crate::seams::GitHubApi;
 use crate::store::{Committed, Store, StoreError, StoreResult};
 use crate::tokens::TokenSigner;
 

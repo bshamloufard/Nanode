@@ -33,9 +33,9 @@ use crate::core::{Core, CoreParts, ProviderHandle, Tunables};
 use crate::error::ApiError;
 use crate::git_proxy::GitProxyState;
 use crate::github::GitHubClient;
-use crate::model_proxy::ModelProxyState;
+use crate::model_proxy::{InFlight, ModelProxyState};
 use crate::pricing::PriceTable;
-use crate::seams::{GitHubApi, InFlight, ProxyBackend};
+use crate::seams::{GitHubApi, ProxyBackend};
 use crate::store::Store;
 
 /// How long an HTTP API request may take. Not applied to the sockets or to

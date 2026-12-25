@@ -6,7 +6,8 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use futures_util::Stream;
 
-use super::meter::{BodyKind, MAX_JSON_BODY, Meter};
+use super::meter::Meter;
+use super::usage::{BodyKind, MAX_JSON_BODY};
 use crate::http::idle::IdleTimeout;
 
 /// Passes the answer through while the meter reads a copy; writes the
