@@ -22,7 +22,7 @@
 mod news;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -47,6 +47,7 @@ use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::secrets::KEY_BYTES;
 use crate::store::{LiveActivity, StoreResult};
+use crate::sync::lock;
 
 /// When activities are told.
 #[derive(Debug, Clone)]
@@ -220,10 +221,6 @@ struct Pending {
 struct Inbox {
     pending: Mutex<Pending>,
     wake: tokio::sync::Notify,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Inbox {

@@ -27,6 +27,7 @@ use uuid::Uuid;
 use crate::core::Core;
 use crate::seams::{GitHubError, RepoAccess, RepoName};
 use crate::store::StoreResult;
+use crate::sync::lock;
 
 /// The linking flow's HTTP client and the caches of GitHub's answers.
 pub struct GitHubState {
@@ -53,10 +54,6 @@ struct Verdict {
     installation_id: i64,
     allowed: bool,
     at: Instant,
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl GitHubState {

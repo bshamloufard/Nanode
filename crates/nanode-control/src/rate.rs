@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::core::Core;
 use crate::error::ApiError;
+use crate::sync::lock;
 
 const WINDOW: Duration = Duration::from_secs(60);
 
@@ -53,10 +54,7 @@ impl PerMinute {
     /// another is allowed when the user made `per_minute` of them in the
     /// last minute; a refused request is not counted.
     pub fn admit(&self, user: Uuid, per_minute: usize, now: Instant) -> Result<(), Duration> {
-        let mut requests = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut requests = lock(&self.inner);
         let recent = |t: &Instant| now.saturating_duration_since(*t) < WINDOW;
         // Users with no request in the last minute are forgotten, once a
         // minute: the map holds the users of the last two minutes at most.
@@ -81,21 +79,14 @@ impl PerMinute {
 
     /// Forget the user's requests.
     pub fn forget(&self, user: Uuid) {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .by_user
-            .remove(&user);
+        lock(&self.inner).by_user.remove(&user);
     }
 
     /// How many users are remembered, and how many requests `user` has in
     /// the window (for tests).
     #[cfg(test)]
     pub(crate) fn held(&self, user: Uuid) -> (usize, usize) {
-        let requests = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let requests = lock(&self.inner);
         (
             requests.by_user.len(),
             requests.by_user.get(&user).map_or(0, VecDeque::len),
@@ -183,10 +174,7 @@ impl<K: Hash + Eq + Copy> Buckets<K> {
     /// still limited, together, until room frees.
     pub fn admit(&self, key: K, limit: Limit, now: Instant) -> Result<(), Duration> {
         let (rate, burst) = (f64::from(limit.rate.max(1)), f64::from(limit.burst.max(1)));
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock(&self.inner);
         let map = &mut *guard;
         if map
             .swept
@@ -221,20 +209,12 @@ impl<K: Hash + Eq + Copy> Buckets<K> {
 
     /// Drop `key`'s bucket: it is full again.
     pub fn forget(&self, key: &K) {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .buckets
-            .remove(key);
+        lock(&self.inner).buckets.remove(key);
     }
 
     /// How many buckets are held.
     pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .buckets
-            .len()
+        lock(&self.inner).buckets.len()
     }
 
     /// Whether no bucket is held.

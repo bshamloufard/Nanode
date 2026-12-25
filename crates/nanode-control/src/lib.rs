@@ -33,6 +33,7 @@ pub mod rate;
 pub mod seams;
 pub mod secrets;
 pub mod store;
+mod sync;
 pub mod terminals;
 pub mod text;
 pub mod tokens;

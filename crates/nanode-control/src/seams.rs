@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::sync::lock;
 use crate::tokens::Claims;
 
 /// A GitHub repository, `owner/name`.
@@ -317,7 +318,7 @@ impl InFlight {
     /// in flight: then `None`, and nothing is counted. Hold the guard until
     /// the call's ledger row is written (or has failed to be).
     pub fn try_start(&self, thread_id: Uuid, limit: usize) -> Option<InFlightGuard> {
-        let mut counts = self.lock();
+        let mut counts = lock(&self.inner.counts);
         let n = counts.entry(thread_id).or_insert(0);
         if *n >= limit {
             if *n == 0 {
@@ -334,7 +335,7 @@ impl InFlight {
 
     /// How many calls the thread has in flight.
     pub fn count(&self, thread_id: Uuid) -> usize {
-        self.lock().get(&thread_id).copied().unwrap_or(0)
+        lock(&self.inner.counts).get(&thread_id).copied().unwrap_or(0)
     }
 
     /// Wait until the thread has no call in flight, or `timeout` passes.
@@ -351,15 +352,6 @@ impl InFlight {
         };
         tokio::time::timeout(timeout, wait).await.is_ok()
     }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, usize>> {
-        // A poisoned lock only means another thread panicked mid-update of a
-        // counter; the map is still usable.
-        self.inner
-            .counts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
 }
 
 /// Held for the length of one model call.
@@ -371,11 +363,7 @@ pub struct InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let mut counts = self
-            .inner
-            .counts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut counts = lock(&self.inner.counts);
         if let Some(n) = counts.get_mut(&self.thread_id) {
             *n -= 1;
             if *n == 0 {

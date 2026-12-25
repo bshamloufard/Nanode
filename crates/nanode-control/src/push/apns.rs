@@ -39,6 +39,7 @@ use super::{Pusher, kind_of, payload};
 use crate::config::ApnsConfig;
 use crate::core::Core;
 use crate::store::{PushDevice, StoreResult};
+use crate::sync::lock;
 
 /// A provider token is reused this long. Apple refuses one older than 60
 /// minutes and one renewed within 20.
@@ -197,10 +198,6 @@ fn client(base: &Url, timeout: Duration) -> reqwest::Result<reqwest::Client> {
         b = b.no_proxy();
     }
     b.build()
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl ApnsSender {

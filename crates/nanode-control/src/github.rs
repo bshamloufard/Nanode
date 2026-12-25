@@ -47,6 +47,7 @@ use crate::seams::{
     Collaborator, GitHubApi, GitHubError, InstallationToken, Job, NewPullRequest, PullRequest, RepoMeta,
     RepoName,
 };
+use crate::sync::lock;
 
 pub mod access;
 pub mod link;
@@ -414,10 +415,7 @@ impl Inner {
     async fn token(&self, repo: &RepoName, fresh: bool) -> Result<InstallationToken, GitHubError> {
         check_name(repo)?;
         let slot = {
-            let mut map = self
-                .tokens
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut map = lock(&self.tokens);
             let key = cache_key(repo);
             if !map.contains_key(&key) {
                 map.retain(|_, slot| is_kept(slot));
@@ -573,10 +571,7 @@ impl GitHubApi for GitHubClient {
         check_name(repo)?;
         let key = cache_key(repo);
         {
-            let map = inner
-                .branches
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let map = lock(&inner.branches);
             if let Some((branch, at)) = map.get(&key)
                 && at.elapsed() < BRANCH_TTL
             {
@@ -593,10 +588,7 @@ impl GitHubApi for GitHubClient {
                     default_branch: String,
                 }
                 let branch = parse::<Repo>(&a)?.default_branch;
-                let mut map = inner
-                    .branches
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut map = lock(&inner.branches);
                 map.retain(|_, (_, at)| at.elapsed() < BRANCH_TTL);
                 map.insert(key, (branch.clone(), Instant::now()));
                 Ok(branch)

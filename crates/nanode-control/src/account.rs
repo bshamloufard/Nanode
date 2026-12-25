@@ -19,6 +19,7 @@ use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::objects::ObjectError;
 use crate::store::StoreResult;
+use crate::sync::lock;
 
 /// How long a call to Supabase Auth's admin API may take.
 const ADMIN_CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -151,7 +152,7 @@ struct PassState {
 
 impl Passes {
     fn state(&self) -> std::sync::MutexGuard<'_, PassState> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.0)
     }
 
     /// Whether to start a pass for `user` now: never beside a running one
