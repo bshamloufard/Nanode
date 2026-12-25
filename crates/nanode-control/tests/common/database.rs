@@ -5,10 +5,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nanode_control::store::Store;
+use serde_json::Value;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use url::Url;
 use uuid::Uuid;
+
+use super::TestApp;
 
 /// Skip the test when no database is configured.
 #[macro_export]
@@ -169,4 +172,14 @@ pub async fn notices(pool: &PgPool, thread: Uuid, code: &str) -> Vec<String> {
     .fetch_all(pool)
     .await
     .unwrap()
+}
+
+/// The thread's events of one type, `(turn_id, data)` in seq order.
+pub async fn events_of(app: &TestApp, thread: Uuid, ty: &str) -> Vec<(Option<Uuid>, Value)> {
+    sqlx::query_as("SELECT turn_id, data FROM events WHERE thread_id = $1 AND type = $2 ORDER BY seq")
+        .bind(thread)
+        .bind(ty)
+        .fetch_all(&app.db.pool)
+        .await
+        .unwrap()
 }
