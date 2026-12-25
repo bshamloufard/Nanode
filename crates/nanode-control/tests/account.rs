@@ -1,10 +1,9 @@
 //! Deleting an account (client-protocol.md, Deleting the account;
-//! data-model.md, Deleting an account) and the request limit
-//! (client-protocol.md, Request limit), against real Postgres.
+//! data-model.md, Deleting an account), against real Postgres.
 
 mod common;
 
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,13 +17,13 @@ use nanode_control::config::SignInAdminConfig;
 use nanode_control::objects::memory::MemoryStore;
 use nanode_control::objects::{ByteStream, ListPage, ObjectError, ObjectInfo, ObjectStore};
 use nanode_control::seams::{GateError, ProxyBackend};
-use nanode_control::secrets::{KEY_BYTES, KeyRing};
+use nanode_control::secrets::KeyRing;
 use nanode_control::store::{FoundInstallation, FoundLink, FoundRepo};
 use nanode_control::tokens::{Claims, TokenKind};
 use nanode_proto::Empty;
 use nanode_proto::Secret;
-use nanode_proto::client::{Auth, ClientOp, Ping, ServerMsg, close};
-use nanode_proto::daemon::{ControlToDaemon, DaemonCall, DaemonRequest, DaemonToControl};
+use nanode_proto::client::{Auth, ClientOp, ServerMsg, close};
+use nanode_proto::daemon::{ControlCall, DaemonCall, DaemonToControl, Response};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -161,12 +160,6 @@ fn secret_key() -> String {
     format!("sb_secret_{}", Uuid::new_v4().simple())
 }
 
-fn random_key() -> [u8; KEY_BYTES] {
-    let mut key = [0u8; KEY_BYTES];
-    aws_lc_rs::rand::fill(&mut key).unwrap();
-    key
-}
-
 /// The service with the admin key (when `admin_url`), a secrets key, and
 /// `tune`.
 async fn start(
@@ -205,15 +198,9 @@ fn configure(admin_url: Option<(String, String)>) -> impl FnOnce(&mut nanode_con
 }
 
 async fn put_secret(app: &TestApp, token: &str, name: &str, value: &str) {
-    let r = app
-        .http
-        .put(app.url(&format!("/v1/secrets/{name}")))
-        .bearer_auth(token)
-        .json(&json!({ "value": value }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 204, "{:?}", r.text().await);
+    let path = format!("/v1/secrets/{name}");
+    let (status, body) = app.put(token, &path, json!({ "value": value })).await;
+    assert_eq!(status, 204, "{body}");
 }
 
 /// A model account, a Claude plan, a ChatGPT host and a pending sign-in for
@@ -241,16 +228,9 @@ async fn put_model_rows(app: &TestApp, user: Uuid) {
 
 async fn put_device(app: &TestApp, token: &str) -> Uuid {
     let device = Uuid::new_v4();
-    let r = app
-        .http
-        .put(app.url(&format!("/v1/devices/{device}")))
-        .bearer_auth(token)
-        .json(&json!({ "apns_token": "ab".repeat(32), "environment": "sandbox", "bundle_id": nanode_fakes::apns::DEFAULT_TOPIC }))
-        .send()
-        .await
-        .unwrap();
-    let status = r.status().as_u16();
-    assert!(status == 200 || status == 204, "{status} {:?}", r.text().await);
+    let body = json!({ "apns_token": "ab".repeat(32), "environment": "sandbox", "bundle_id": nanode_fakes::apns::DEFAULT_TOPIC });
+    let (status, body) = app.put(token, &format!("/v1/devices/{device}"), body).await;
+    assert!(status == 200 || status == 204, "{status} {body}");
     device
 }
 
@@ -406,7 +386,10 @@ async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_re
         }
     }
     assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
-    // The machine's daemon is told to go.
+    // The machine's daemon is told to go, and does.
+    let (id, call) = daemon.next_call().await;
+    assert!(matches!(call, ControlCall::Shutdown(_)), "{call:?}");
+    daemon.send(&DaemonToControl::Res(Response::done(id))).await;
     let _ = daemon.closed().await;
 
     // Every other request is 409, sockets are refused with 4403, no thread
@@ -517,7 +500,7 @@ async fn while_deleting_no_machine_gets_a_secret_or_a_credential_or_wakes() {
     let thread = app.thread_with_repo(&token).await;
     let cold = app.thread(&token).await;
     let (mut daemon, _) = app.running_daemon(&token, thread).await;
-    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let generation = app.row(thread).await.generation;
     // The row alone, as when a secret or a link was written beside the
     // request: the rows are there, the thread still runs.
     sqlx::query("INSERT INTO account_deletions (user_id) VALUES ($1)")
@@ -526,19 +509,7 @@ async fn while_deleting_no_machine_gets_a_secret_or_a_credential_or_wakes() {
         .await
         .unwrap();
 
-    daemon
-        .send(&DaemonToControl::Req(DaemonRequest {
-            id: 1,
-            key: "k-1".to_owned(),
-            call: DaemonCall::SecretsList(Empty {}),
-        }))
-        .await;
-    let res = daemon
-        .until(|m| match m {
-            ControlToDaemon::Res(r) if r.id == 1 => Some(r.clone()),
-            _ => None,
-        })
-        .await;
+    let res = daemon.request(1, "k-1", DaemonCall::SecretsList(Empty {})).await;
     assert!(res.ok, "{:?}", res.error);
     assert_eq!(res.result.unwrap()["secrets"], json!([]), "no secret");
 
@@ -628,7 +599,7 @@ async fn a_user_deleted_in_the_dashboard_is_deleted_as_an_account() {
     let cold = app.thread(&token).await;
     let others = app.thread(&other_token).await;
     let (mut daemon, _) = app.running_daemon(&token, running).await;
-    let generation = app.core.store.thread(running).await.unwrap().unwrap().generation;
+    let generation = app.row(running).await.generation;
     let mut socket = ClientConn::open(&app, &token).await;
     app.objects
         .insert(&format!("capsules/{user}/{cold}/blobs/b1"), "y");
@@ -649,13 +620,7 @@ async fn a_user_deleted_in_the_dashboard_is_deleted_as_an_account() {
         "the deletion is recorded"
     );
     for thread in [running, cold] {
-        let t = app
-            .core
-            .store
-            .thread(thread)
-            .await
-            .unwrap()
-            .expect("the thread is kept for the reaper");
+        let t = app.row(thread).await;
         assert_eq!(t.state, "deleting");
         let (seq, kind, data): (i64, String, Value) = sqlx::query_as(
             "SELECT seq, type, data FROM events WHERE thread_id = $1 ORDER BY seq DESC LIMIT 1",
@@ -668,7 +633,7 @@ async fn a_user_deleted_in_the_dashboard_is_deleted_as_an_account() {
         assert_eq!(kind, "thread.state");
         assert_eq!(data, json!({ "state": "deleting", "reason": "deleted" }));
     }
-    let moved = app.core.store.thread(running).await.unwrap().unwrap();
+    let moved = app.row(running).await;
     assert!(
         moved.generation > generation,
         "no daemon token of the old generation is accepted"
@@ -913,13 +878,10 @@ async fn a_refused_admin_key_is_not_tried_again_every_tick() {
     let app = start(db, Some((url, secret_key())), |_| {}).await;
     let (user, token) = app.user().await;
     assert_eq!(app.delete(&token, "/v1/me").await.0, 202);
-    let ok = tokio::time::timeout(WAIT, async {
-        while admin.calls() == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    eventually("the request's pass reaches the sign-in user", async || {
+        admin.calls() > 0
     })
     .await;
-    assert!(ok.is_ok(), "the request's pass never reached the sign-in user");
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut due = None;
     for _ in 0..5 {
@@ -1255,138 +1217,4 @@ async fn a_socket_that_registers_while_the_deletion_starts_is_closed() {
     wait_done(&app, user).await;
     holding.commit().await.unwrap();
     assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
-}
-
-// ---- The request limit ---------------------------------------------------------
-
-#[tokio::test]
-async fn over_the_limit_is_429_with_retry_after_and_admitted_after_that_long() {
-    let db = need_db!();
-    let app = start(db, None, |t| {
-        t.user_requests_per_sec = 1;
-        t.user_request_burst = 3;
-    })
-    .await;
-    let (_, token) = app.user().await;
-    let (_, other) = app.user().await;
-    for _ in 0..3 {
-        assert_eq!(app.get(&token, "/v1/me").await.0, 200);
-    }
-    let r = app
-        .http
-        .get(app.url("/v1/me"))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 429);
-    let wait: u64 = r.headers()["retry-after"].to_str().unwrap().parse().unwrap();
-    assert_eq!(wait, 1);
-    let body: Value = r.json().await.unwrap();
-    assert_eq!(body["error"]["code"], "rate_limited");
-    // Another user is not held back.
-    assert_eq!(app.get(&other, "/v1/me").await.0, 200);
-    // Not limited this way: the health check and the cron routes.
-    for _ in 0..5 {
-        assert_eq!(app.get(&token, "/healthz").await.0, 200);
-        assert_eq!(app.cron("tick", Some(CRON_SECRET)).await.0, 202);
-    }
-    tokio::time::sleep(Duration::from_secs(wait)).await;
-    assert_eq!(app.get(&token, "/v1/me").await.0, 200);
-}
-
-#[tokio::test]
-async fn messages_on_an_open_socket_draw_from_the_users_limit() {
-    let db = need_db!();
-    let app = start(db, None, |t| {
-        t.user_requests_per_sec = 1;
-        t.user_request_burst = 3;
-    })
-    .await;
-    let (_, token) = app.user().await;
-    // The upgrade is one; two pings make three.
-    let mut socket = ClientConn::open(&app, &token).await;
-    for n in 0..2 {
-        socket.send(&ClientOp::Ping(Ping { t: Some(json!(n)) })).await;
-        assert!(matches!(socket.recv().await, ServerMsg::Pong(_)));
-    }
-    socket.send(&ClientOp::Ping(Ping { t: Some(json!(9)) })).await;
-    match socket.recv().await {
-        ServerMsg::Error(e) => assert_eq!(e.code.as_str(), "rate_limited"),
-        other => panic!("expected rate_limited, got {other:?}"),
-    }
-    // Answered, not closed: after a second the next one is done.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    socket.send(&ClientOp::Ping(Ping { t: Some(json!(10)) })).await;
-    assert!(matches!(socket.recv().await, ServerMsg::Pong(_)));
-}
-
-#[tokio::test]
-async fn with_no_trusted_proxy_a_forged_forwarded_for_does_not_dodge_the_address_limit() {
-    let db = need_db!();
-    let app = start(db, None, |t| {
-        t.address_requests_per_sec = 1;
-        t.address_request_burst = 3;
-    })
-    .await;
-    let forged = |n: u32| {
-        app.http
-            .get(app.url("/v1/me"))
-            .header("x-forwarded-for", format!("198.51.100.{n}"))
-            .send()
-    };
-    for n in 0..3 {
-        assert_eq!(forged(n).await.unwrap().status().as_u16(), 401);
-    }
-    let r = forged(3).await.unwrap();
-    assert_eq!(r.status().as_u16(), 429);
-    assert!(r.headers().contains_key("retry-after"));
-    // A wrong token counts by address too.
-    let r = app
-        .http
-        .get(app.url("/v1/me"))
-        .bearer_auth("not-a-token")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status().as_u16(), 429);
-    // What a thread's machine calls is not limited: the daemon's socket.
-    for _ in 0..5 {
-        assert_eq!(
-            DaemonConn::connect(&app, None).await.err(),
-            Some(nanode_proto::daemon::close::UNAUTHORIZED)
-        );
-    }
-}
-
-#[tokio::test]
-async fn behind_a_trusted_proxy_the_forwarded_address_is_limited() {
-    let db = need_db!();
-    let app = TestApp::start_full(
-        db,
-        |t| {
-            t.address_requests_per_sec = 1;
-            t.address_request_burst = 3;
-        },
-        |c| c.trusted_proxy_hops = 1,
-        None,
-    )
-    .await;
-    let from = |client: &str| {
-        app.http
-            .get(app.url("/v1/me"))
-            .header("x-forwarded-for", format!("203.0.113.1, {client}"))
-            .send()
-    };
-    // Each client its own bucket; the forged entry on the left is not read.
-    for n in 0..6 {
-        let client = format!("198.51.100.{n}");
-        assert_eq!(from(&client).await.unwrap().status().as_u16(), 401);
-    }
-    for _ in 0..3 {
-        assert_eq!(from("192.0.2.1").await.unwrap().status().as_u16(), 401);
-    }
-    assert_eq!(from("192.0.2.1").await.unwrap().status().as_u16(), 429);
-    let counted = AtomicUsize::new(app.core.requests.addresses.len());
-    assert!(counted.load(Ordering::SeqCst) >= 7);
 }

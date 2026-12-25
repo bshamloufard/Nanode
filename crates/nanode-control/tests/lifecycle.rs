@@ -10,17 +10,6 @@ use nanode_proto::daemon::{ControlToDaemon, DaemonToControl, close};
 use serde_json::json;
 use uuid::Uuid;
 
-/// The `thread.state` events of a thread, as `state` strings.
-async fn states(app: &TestApp, thread: Uuid) -> Vec<String> {
-    sqlx::query_scalar(
-        "SELECT data->>'state' FROM events WHERE thread_id = $1 AND type = 'thread.state' ORDER BY seq",
-    )
-    .bind(thread)
-    .fetch_all(&app.db.pool)
-    .await
-    .unwrap()
-}
-
 /// A thread created with a message is answered as starting, not as the
 /// `cold` it leaves at once: a client would say "shut down" in between.
 #[tokio::test]
@@ -38,7 +27,7 @@ async fn a_thread_created_with_a_message_is_answered_waking() {
         .await;
     assert_eq!(code, 201, "{body}");
     assert_eq!(body["state"], "waking", "{body}");
-    assert_eq!(states(&app, id).await[0], "waking");
+    assert_eq!(app.states(id).await[0], "waking");
 }
 
 #[tokio::test]
@@ -50,7 +39,7 @@ async fn a_message_wakes_a_cold_thread_and_the_daemon_makes_it_active() {
     assert_eq!(app.state(thread).await, "cold");
     let (_d, w) = app.running_daemon(&token, thread).await;
     assert_eq!(w.thread_id, thread);
-    assert_eq!(states(&app, thread).await, vec!["waking", "active"]);
+    assert_eq!(app.states(thread).await, vec!["waking", "active"]);
     let sandbox: (String, String, i64) =
         sqlx::query_as("SELECT key, provider_ref, generation FROM sandboxes WHERE thread_id = $1")
             .bind(thread)
@@ -107,8 +96,7 @@ async fn a_transient_provider_failure_is_retried() {
     // Same key each time: create is idempotent on it.
     let calls: Vec<u32> = app.provider.with(|s| s.create_calls.values().copied().collect());
     assert_eq!(calls, vec![3]);
-    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token)).await.unwrap();
-    d.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+    let (mut d, _) = DaemonConn::booted(&app, &boot).await;
     d.send(&DaemonToControl::Status(status(None, 0))).await;
     app.wait_state(thread, "active").await;
 }
@@ -145,7 +133,7 @@ async fn a_wake_that_never_gets_a_daemon_ends_failed_with_sandboxes_destroyed() 
             .await
             .unwrap();
     assert_eq!(live, 0);
-    assert_eq!(states(&app, thread).await, vec!["waking", "failed"]);
+    assert_eq!(app.states(thread).await, vec!["waking", "failed"]);
     // The boot token of a failed thread no longer opens a socket; its
     // generation is gone, so the daemon is told to stop.
     let boot = app.provider.boot(2).await;
@@ -160,7 +148,7 @@ async fn a_wake_that_never_gets_a_daemon_ends_failed_with_sandboxes_destroyed() 
     app.message(&token, thread, "m-2", "again").await;
     app.provider.boot(3).await;
     assert_eq!(
-        states(&app, thread).await,
+        app.states(thread).await,
         vec!["waking", "failed", "cold", "waking"]
     );
 }
@@ -181,15 +169,26 @@ async fn a_fatal_provider_error_fails_the_thread() {
 #[tokio::test]
 async fn no_capacity_leaves_the_thread_waiting_and_the_tick_wakes_it() {
     let db = need_db!();
-    let app = TestApp::start(db).await;
+    // Only the test ends the back-off: one that ran out by itself would let
+    // the slot given back start the queue before the states are read.
+    let app = TestApp::start_with(db, |t| {
+        t.capacity_backoff = Duration::from_secs(3600);
+        t.capacity_backoff_max = t.capacity_backoff;
+    })
+    .await;
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     app.provider.with(|s| s.capacity = true);
     app.message(&token, thread, "m-1", "hi").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     app.wait_state(thread, "cold").await;
-    assert_eq!(states(&app, thread).await, vec!["waking", "cold"]);
+    assert_eq!(app.states(thread).await, vec!["waking", "cold"]);
     app.provider.with(|s| s.capacity = false);
+    sqlx::query("UPDATE threads SET capacity_retry_at = now() - interval '1 second' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
     app.core.tick().await.unwrap();
     app.provider.boot(1).await;
     assert_eq!(app.state(thread).await, "waking");
@@ -288,7 +287,7 @@ async fn a_machine_created_for_a_superseded_wake_is_destroyed() {
     })
     .await
     .expect("the superseded machine destroyed");
-    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let generation = app.row(thread).await.generation;
     let live_keys: Vec<String> = app.provider.with(|s| {
         s.live
             .values()
@@ -343,25 +342,10 @@ async fn after_a_restart_daemons_get_the_full_interval_to_reconnect() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, w) = app.running_daemon(&token, thread).await;
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
+    let input = app.row(thread).await.last_input_seq;
     let turn = Uuid::new_v4();
     d.event(turn_started(1, turn, &[input])).await.unwrap();
-    let boot_id = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .daemon_boot_id
-        .unwrap();
+    let boot_id = app.row(thread).await.daemon_boot_id.unwrap();
     drop(d);
 
     // The control plane is down for an hour: everything it last recorded
@@ -385,7 +369,7 @@ async fn after_a_restart_daemons_get_the_full_interval_to_reconnect() {
     // The first tick of the new process neither loses the daemon nor
     // aborts the silent turn.
     app.core.tick().await.unwrap();
-    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    let t = app.row(thread).await;
     assert_eq!(t.state, "active");
     assert_eq!(t.open_turn_id, Some(turn));
     assert!(t.pending_abort.is_none());
@@ -409,32 +393,19 @@ async fn a_daemon_gone_for_too_long_closes_the_turn_and_restores_the_thread() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
-    let turn = Uuid::new_v4();
-    d.event(turn_started(1, turn, &[input])).await.unwrap();
-    d.send_raw(
-        &json!({ "t": "req", "id": 1, "key": "ap-1", "method": "approval.request",
-            "params": { "kind": "other", "summary": "May I?", "details": {} } })
-        .to_string(),
+    let turn = app.open_turn(&mut d, thread, 1).await;
+    d.request_json(
+        1,
+        "ap-1",
+        "approval.request",
+        json!({ "kind": "other", "summary": "May I?", "details": {} }),
     )
-    .await;
-    d.until(|m| match m {
-        ControlToDaemon::Res(r) if r.id == 1 => Some(()),
-        _ => None,
-    })
     .await;
     // While connected the daemon is never lost.
     tokio::time::sleep(Duration::from_millis(400)).await;
     app.core.tick().await.unwrap();
     assert_eq!(app.state(thread).await, "active");
-    let before = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let before = app.row(thread).await.generation;
     drop(d);
     // Unseen for longer than `daemon_lost_after`, and no longer connected:
     // the server sees the close a moment after the test makes it.
@@ -445,7 +416,7 @@ async fn a_daemon_gone_for_too_long_closes_the_turn_and_restores_the_thread() {
     // destroyed before the new one is made.
     app.wait_state(thread, "waking").await;
     app.provider.boot(2).await;
-    let after = app.core.store.thread(thread).await.unwrap().unwrap();
+    let after = app.row(thread).await;
     assert!(after.generation > before);
     assert_eq!(app.provider.with(|s| s.live.len()), 1);
     assert_eq!(app.provider.with(|s| s.destroyed.len()), 1);
@@ -482,16 +453,7 @@ async fn turn_limits_abort_then_declare_the_daemon_lost() {
     let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
-    let input = app
-        .core
-        .store
-        .thread(thread)
-        .await
-        .unwrap()
-        .unwrap()
-        .last_input_seq;
-    let turn = Uuid::new_v4();
-    d.event(turn_started(1, turn, &[input])).await.unwrap();
+    app.open_turn(&mut d, thread, 1).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     app.core.tick().await.unwrap();
     let abort = d

@@ -15,10 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use common::{TestApp, TestDb, WAIT};
+use common::{Blob, TestApp, TestDb, WAIT, blob, eventually, notices, write_capsule};
 use futures_util::StreamExt as _;
 use nanode_control::backend::StoreBackend;
-use nanode_control::capsule::{CapsuleLimits, CapsuleThread, Capsules, service};
+use nanode_control::capsule::{CapsuleLimits, CapsuleThread, service};
 use nanode_control::metering::{RateTable, meter_running, meter_running_to};
 use nanode_control::objects::ObjectStore;
 use nanode_control::objects::memory::MemoryStore;
@@ -26,10 +26,7 @@ use nanode_control::seams::{GateError, ModelCall, ModelUsage, PaidBy, ThreadGran
 use nanode_control::store::{DueThreads, Store};
 use nanode_control::tokens::TokenKind;
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig, script};
-use nanode_proto::capsule::{MANIFEST_SCHEMA, Manifest, Sha256Hex};
-use nanode_proto::daemon::{BlobSize, CapsuleBegin, CapsuleCommit};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -456,7 +453,7 @@ async fn a_machine_that_runs_through_the_lifecycle_is_metered() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let (status, _) = app.delete(&token, &format!("/v1/threads/{thread}")).await;
     assert_eq!(status, 202);
-    wait_gone(&app, thread).await;
+    app.reaped(thread).await;
 
     // Its machine's time is kept with no thread, and still in the total.
     let (rows, secs_total): (i64, i64) = sqlx::query_as(
@@ -479,101 +476,7 @@ async fn a_machine_that_runs_through_the_lifecycle_is_metered() {
     );
 }
 
-async fn wait_gone(app: &TestApp, thread: Uuid) {
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let left: i64 = sqlx::query_scalar("SELECT count(*) FROM threads WHERE id = $1")
-                .bind(thread)
-                .fetch_one(&app.db.pool)
-                .await
-                .unwrap();
-            if left == 0 {
-                return;
-            }
-            app.core.tick().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("thread deleted in time");
-}
-
 // ---- The storage meter ------------------------------------------------------
-
-struct Blob {
-    sha: String,
-    data: Vec<u8>,
-}
-
-fn blob(content: &str) -> Blob {
-    let data = content.as_bytes().to_vec();
-    Blob {
-        sha: hex::encode(Sha256::digest(&data)),
-        data,
-    }
-}
-
-/// A manifest whose session is `blobs[0]` and whose repositories hold the
-/// rest.
-fn manifest(thread_id: Uuid, blobs: &[&Blob]) -> Manifest {
-    let part = |b: &Blob, format: &str| json!({"blob": format!("sha256:{}", b.sha), "bytes": b.data.len(), "format": format});
-    let repos: Vec<Value> = blobs[1..]
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            json!({
-                "path": format!("repo{i}"),
-                "pushed": false,
-                "bundle": part(b, "git-bundle"),
-                "wip_index_commit": "a71b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b",
-                "wip_worktree_commit": "0d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6e5f4",
-            })
-        })
-        .collect();
-    let total: usize = blobs.iter().map(|b| b.data.len()).sum();
-    serde_json::from_value(json!({
-        "schema": MANIFEST_SCHEMA,
-        "thread_id": thread_id,
-        "created_at": "2026-12-03T01:02:03.123Z",
-        "at_seq": 5,
-        "last_input_seq": 0,
-        "daemon_version": "0.1.0",
-        "harness": {"name": "pi", "version": "1.7.0", "session": part(blobs[0], "tar+zstd"), "session_id": "s-1"},
-        "repos": repos,
-        "env": {"base_image": "nanode-base:2026-12-01", "installed": {"apt": [], "npm_global": [], "pip": [], "steps": []}},
-        "omitted": [],
-        "total_bytes": total,
-    }))
-    .expect("test manifest")
-}
-
-async fn write_capsule(caps: &Arc<dyn Capsules>, mem: &MemoryStore, thread: CapsuleThread, blobs: &[&Blob]) {
-    let begin = CapsuleBegin {
-        blobs: blobs
-            .iter()
-            .map(|b| BlobSize {
-                sha256: Sha256Hex::parse(&b.sha).unwrap(),
-                bytes: b.data.len() as u64,
-            })
-            .collect(),
-    };
-    let begun = caps.begin(thread, begin).await.unwrap();
-    for m in &begun.missing {
-        let b = blobs.iter().find(|b| b.sha == m.sha256.as_str()).unwrap();
-        mem.insert(
-            &nanode_control::objects::blob_key(thread.user_id, thread.thread_id, &b.sha),
-            b.data.clone(),
-        );
-    }
-    caps.commit(
-        thread,
-        CapsuleCommit {
-            manifest: manifest(thread.thread_id, blobs),
-        },
-    )
-    .await
-    .unwrap();
-}
 
 #[tokio::test]
 async fn storage_rows_follow_capsules_sweeps_and_deletion() {
@@ -599,8 +502,8 @@ async fn storage_rows_follow_capsules_sweeps_and_deletion() {
     );
     let len = |x: &Blob| x.data.len() as i64;
 
-    write_capsule(&caps, &mem, thread, &[&a, &b]).await;
-    write_capsule(&caps, &mem, thread, &[&c, &b]).await;
+    write_capsule(&caps, &mem, thread, 0, &[&a, &b]).await.unwrap();
+    write_capsule(&caps, &mem, thread, 0, &[&c, &b]).await.unwrap();
     // The first capsule is no longer kept; its session blob goes at the
     // sweep.
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -802,7 +705,7 @@ async fn the_usage_endpoints_sum_the_ledger() {
     // A deleted thread's spend stays in the total; it is not listed.
     let (status, _) = app.delete(&token, &format!("/v1/threads/{two}")).await;
     assert_eq!(status, 202);
-    wait_gone(&app, two).await;
+    app.reaped(two).await;
     let after = usage("").await;
     let ids: Vec<&str> = after["threads"]
         .as_array()
@@ -822,17 +725,6 @@ async fn the_usage_endpoints_sum_the_ledger() {
 }
 
 // ---- Budgets ----------------------------------------------------------------
-
-async fn notices(pool: &PgPool, thread: Uuid) -> Vec<String> {
-    sqlx::query_scalar(
-        "SELECT data->>'message' FROM events
-         WHERE thread_id = $1 AND type = 'notice' AND data->>'code' = 'budget_exceeded' ORDER BY seq",
-    )
-    .bind(thread)
-    .fetch_all(pool)
-    .await
-    .unwrap()
-}
 
 async fn set_budgets(app: &TestApp, token: &str, thread_budget: i64, monthly: i64) {
     let (status, body) = app
@@ -890,12 +782,12 @@ async fn a_thread_budget_stops_its_thread_once_and_a_raise_lets_it_run() {
         .unwrap();
     assert_eq!(check(thread).await, Err(GateError::BudgetExceeded));
     assert_eq!(check(thread).await, Err(GateError::BudgetExceeded));
-    let posted = notices(&pool, thread).await;
+    let posted = notices(&pool, thread, "budget_exceeded").await;
     assert_eq!(posted.len(), 1, "one notice per period: {posted:?}");
     assert!(posted[0].contains("$0.05"), "{}", posted[0]);
     // The budget is per thread.
     assert_eq!(check(sibling).await, Ok(()));
-    assert!(notices(&pool, sibling).await.is_empty());
+    assert!(notices(&pool, sibling, "budget_exceeded").await.is_empty());
 
     // Raised: it runs again at once, and a new budget spent is a new notice.
     set_budgets(&app, &token, 100_000, 0).await;
@@ -905,12 +797,12 @@ async fn a_thread_budget_stops_its_thread_once_and_a_raise_lets_it_run() {
         .await
         .unwrap();
     assert_eq!(check(thread).await, Err(GateError::BudgetExceeded));
-    assert_eq!(notices(&pool, thread).await.len(), 2);
+    assert_eq!(notices(&pool, thread, "budget_exceeded").await.len(), 2);
 
     // Zero means none.
     set_budgets(&app, &token, 0, 0).await;
     assert_eq!(check(thread).await, Ok(()));
-    assert_eq!(notices(&pool, thread).await.len(), 2);
+    assert_eq!(notices(&pool, thread, "budget_exceeded").await.len(), 2);
 }
 
 #[tokio::test]
@@ -952,10 +844,10 @@ async fn a_monthly_budget_counts_the_calendar_month_and_resets() {
         Err(GateError::BudgetExceeded)
     );
     assert_eq!(check(other, march).await, Err(GateError::BudgetExceeded));
-    let posted = notices(&pool, thread).await;
+    let posted = notices(&pool, thread, "budget_exceeded").await;
     assert_eq!(posted.len(), 1);
     assert!(posted[0].contains("March 2031"), "{}", posted[0]);
-    assert_eq!(notices(&pool, other).await.len(), 1);
+    assert_eq!(notices(&pool, other, "budget_exceeded").await.len(), 1);
 
     // The next month starts from nothing and may post again.
     let april = t("2031-04-01T00:00:00Z");
@@ -968,7 +860,7 @@ async fn a_monthly_budget_counts_the_calendar_month_and_resets() {
         check(thread, april + secs(1)).await,
         Err(GateError::BudgetExceeded)
     );
-    assert_eq!(notices(&pool, thread).await.len(), 2);
+    assert_eq!(notices(&pool, thread, "budget_exceeded").await.len(), 2);
 
     // Raised: runs again.
     set_budgets(&app, &token, 0, 1_000_000).await;
@@ -1159,7 +1051,7 @@ async fn thread_and_month_notices_are_each_posted_once() {
     // The thread's raised; the month's is spent too: its notice.
     set_budgets(&app, &token, 1_000_000, 100_000).await;
     assert_eq!(check().await, Err(GateError::BudgetExceeded));
-    assert_eq!(notices(&pool, thread).await.len(), 2);
+    assert_eq!(notices(&pool, thread, "budget_exceeded").await.len(), 2);
     // Back and forth between the two posts nothing more: each budget
     // remembers its own notice.
     for _ in 0..2 {
@@ -1168,7 +1060,7 @@ async fn thread_and_month_notices_are_each_posted_once() {
         set_budgets(&app, &token, 1_000_000, 100_000).await;
         assert_eq!(check().await, Err(GateError::BudgetExceeded));
     }
-    assert_eq!(notices(&pool, thread).await.len(), 2);
+    assert_eq!(notices(&pool, thread, "budget_exceeded").await.len(), 2);
 }
 
 #[tokio::test]
@@ -1213,7 +1105,7 @@ async fn a_call_refused_after_its_notice_takes_no_lock() {
         assert_eq!(refused, Err(GateError::BudgetExceeded));
     }
     holder.rollback().await.unwrap();
-    assert_eq!(notices(&pool, thread).await.len(), 1);
+    assert_eq!(notices(&pool, thread, "budget_exceeded").await.len(), 1);
 }
 
 // ---- Who a ledger row belongs to ---------------------------------------------
@@ -1415,7 +1307,7 @@ impl ProxyApp {
 
     /// Send one model call through the proxy with `steps` as its script.
     async fn call(&self, steps: &[&str], stream: bool) -> reqwest::Response {
-        let row = self.app.core.store.thread(self.thread).await.unwrap().unwrap();
+        let row = self.app.row(self.thread).await;
         let body = json!({
             "model": row.model,
             "max_tokens": 4096,
@@ -1492,13 +1384,10 @@ async fn a_stream_dropped_before_its_final_usage_is_charged_close_to_real() {
     );
     assert!(input > 0 && cost > 0);
     // The provider's stream was closed: nothing is left generating.
-    for _ in 0..100 {
-        if p.fake.open_streams() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(p.fake.open_streams(), 0, "the provider was left generating");
+    eventually("the provider stops generating", async || {
+        p.fake.open_streams() == 0
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1566,6 +1455,9 @@ async fn concurrent_calls_at_the_edge_of_a_budget_overrun_by_at_most_the_cap() {
         let resp = p.call(&["say: more"], true).await;
         assert_eq!(resp.status(), 402);
     }
-    assert_eq!(notices(&p.app.db.pool, p.thread).await.len(), 1);
+    assert_eq!(
+        notices(&p.app.db.pool, p.thread, "budget_exceeded").await.len(),
+        1
+    );
     assert_eq!(p.fake.message_calls().len(), ok);
 }

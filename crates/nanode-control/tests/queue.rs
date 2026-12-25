@@ -7,12 +7,12 @@
 mod common;
 
 use std::collections::{HashSet, VecDeque};
-use std::future::Future;
 use std::time::{Duration, Instant};
 
-use common::{ClientConn, DaemonConn, TestApp, WAIT, hello, status, turn_completed, turn_started};
+use common::{
+    ClientConn, DaemonConn, TestApp, WAIT, eventually, notices, status, turn_completed, turn_started,
+};
 use nanode_control::Tunables;
-use nanode_control::store::ThreadRow;
 use nanode_proto::client::{ServerMsg, ThreadPatch};
 use nanode_proto::daemon::{DaemonToControl, RestoreDone};
 use nanode_sandbox::BootFile;
@@ -27,24 +27,6 @@ fn tunables(t: &mut Tunables) {
 
 async fn start(db: common::TestDb) -> TestApp {
     TestApp::start_with(db, tunables).await
-}
-
-/// Wait until `check` holds.
-async fn eventually<F, Fut>(what: &str, mut check: F)
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = bool>,
-{
-    let ok = tokio::time::timeout(WAIT, async {
-        loop {
-            if check().await {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    assert!(ok.is_ok(), "never happened: {what}");
 }
 
 /// A new user with `max_active_threads` `cap`, whose idle threads pause as
@@ -67,10 +49,6 @@ async fn set_cap(app: &TestApp, token: &str, cap: u32) {
         .patch(token, "/v1/me/settings", json!({ "max_active_threads": cap }))
         .await;
     assert_eq!(status, 200, "{body}");
-}
-
-async fn row(app: &TestApp, thread: Uuid) -> ThreadRow {
-    app.core.store.thread(thread).await.unwrap().expect("thread row")
 }
 
 /// The thread of each machine started or resumed, in order.
@@ -122,30 +100,6 @@ async fn awake_all(app: &TestApp) -> i64 {
     .unwrap()
 }
 
-/// The `message` of the thread's notices with `code`, oldest first.
-async fn notice_texts(app: &TestApp, thread: Uuid, code: &str) -> Vec<String> {
-    sqlx::query_scalar(
-        "SELECT data->>'message' FROM events WHERE thread_id = $1 AND type = 'notice' AND data->>'code' = $2
-         ORDER BY seq",
-    )
-    .bind(thread)
-    .bind(code)
-    .fetch_all(&app.db.pool)
-    .await
-    .unwrap()
-}
-
-async fn notices(app: &TestApp, thread: Uuid, code: &str) -> i64 {
-    sqlx::query_scalar(
-        "SELECT count(*) FROM events WHERE thread_id = $1 AND type = 'notice' AND data->>'code' = $2",
-    )
-    .bind(thread)
-    .bind(code)
-    .fetch_one(&app.db.pool)
-    .await
-    .unwrap()
-}
-
 async fn wait_in(app: &TestApp, thread: Uuid, states: &[&str]) {
     let what = format!("{thread} in one of {states:?}");
     eventually(&what, || async {
@@ -175,10 +129,7 @@ struct Running {
 /// `active` (or already pausing, when it was woken to write a capsule).
 async fn run(app: &TestApp, boot: &BootFile) -> Running {
     let thread = boot.thread_id;
-    let mut d = DaemonConn::connect(app, Some(&boot.boot_token))
-        .await
-        .expect("daemon accepted");
-    let welcome = d.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+    let (mut d, welcome) = DaemonConn::booted(app, boot).await;
     let restored = welcome.restore.is_some();
     if let Some(r) = welcome.restore {
         d.send(&DaemonToControl::RestoreDone(RestoreDone {
@@ -195,7 +146,7 @@ async fn run(app: &TestApp, boot: &BootFile) -> Running {
     // trigger), and a status sent during a restore is not taken.
     let up = tokio::time::timeout(WAIT, async {
         loop {
-            let r = row(app, thread).await;
+            let r = app.row(thread).await;
             if matches!(r.state.as_str(), "active" | "pausing") && r.delivered_input_seq >= r.last_input_seq {
                 return;
             }
@@ -214,7 +165,7 @@ async fn run(app: &TestApp, boot: &BootFile) -> Running {
 /// wait for `warm`.
 async fn pause(app: &TestApp, r: Running, commit: bool) {
     let Running { thread, mut d, .. } = r;
-    let mark = row(app, thread).await.last_input_seq;
+    let mark = app.row(thread).await.last_input_seq;
     let core = app.core.clone();
     let pausing = tokio::spawn(async move { core.pause(thread).await });
     d.write_capsule(thread, commit, mark).await;
@@ -263,7 +214,7 @@ async fn twenty_simultaneous_wakes_run_three_at_a_time_in_queue_order() {
     assert_eq!(app.provider.total_creates(), 20);
     assert!(high_water(&app) <= 3, "high-water mark {}", high_water(&app));
     for t in threads {
-        let r = row(&app, t).await;
+        let r = app.row(t).await;
         assert_eq!((r.state.as_str(), r.waiting_for_slot_at), ("warm", None));
     }
 }
@@ -314,7 +265,7 @@ async fn every_way_into_a_machine_goes_through_the_gate() {
     let mut r = run(&app, &next_boot(&app, &mut seen).await).await;
     r.d.commit_capsule(lost, seq).await;
     r.d.event(turn_started(1, Uuid::new_v4(), &[seq])).await.unwrap();
-    let lost_generation = row(&app, lost).await.generation;
+    let lost_generation = app.row(lost).await.generation;
     // New.
     let fresh = app.thread(&token).await;
 
@@ -350,9 +301,9 @@ async fn every_way_into_a_machine_goes_through_the_gate() {
         2,
         "warm and stale resumed"
     );
-    assert!(row(&app, lost).await.generation > lost_generation);
+    assert!(app.row(lost).await.generation > lost_generation);
     assert!(
-        !row(&app, stale).await.capsule_stale,
+        !app.row(stale).await.capsule_stale,
         "the stale thread wrote a capsule"
     );
 }
@@ -529,7 +480,7 @@ async fn the_global_cap_starts_the_oldest_across_users() {
     app.message(&x_token, x3, "m-x3", "go").await;
     eventually("x3 queued", || async { queued(&app, x).await == [x2, x3] }).await;
     for t in [x2, y2, x3] {
-        assert_eq!(notices(&app, t, "provider_busy").await, 1);
+        assert_eq!(notices(&app.db.pool, t, "provider_busy").await.len(), 1);
     }
     let (_, body) = app.get(&y_token, &format!("/v1/threads/{y2}")).await;
     assert_eq!(body["waiting_for_slot"], true);
@@ -566,7 +517,7 @@ async fn the_global_cap_lets_a_younger_thread_by_when_the_older_ones_user_is_ful
     eventually("x2 queued", || async { queued(&app, x).await == [x2] }).await;
     app.message(&y_token, y2, "m-y2", "go").await;
     eventually("y2 queued", || async {
-        row(&app, y2).await.waiting_for_slot_at.is_some()
+        app.row(y2).await.waiting_for_slot_at.is_some()
     })
     .await;
     // A global slot frees; X is at its own cap, so Y's younger thread goes.
@@ -590,13 +541,13 @@ async fn capacity_then_success_waits_with_one_notice_and_backs_off() {
     app.provider.with(|s| s.capacity = true);
     app.message(&token, thread, "m-1", "go").await;
     eventually("queued after the provider's answer", || async {
-        let r = row(&app, thread).await;
+        let r = app.row(thread).await;
         r.state == "cold" && r.waiting_for_slot_at.is_some()
     })
     .await;
     assert_eq!(app.states(thread).await, ["waking", "cold"]);
-    assert_eq!(notices(&app, thread, "provider_busy").await, 1);
-    let texts = notice_texts(&app, thread, "provider_busy").await;
+    assert_eq!(notices(&app.db.pool, thread, "provider_busy").await.len(), 1);
+    let texts = notices(&app.db.pool, thread, "provider_busy").await;
     assert!(texts[0].contains("provider"), "{texts:?}");
     let (_, body) = app.get(&token, &format!("/v1/threads/{thread}")).await;
     assert_eq!(body["waiting_for_slot"], true);
@@ -615,7 +566,7 @@ async fn capacity_then_success_waits_with_one_notice_and_backs_off() {
     app.core.tick().await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(app.provider.total_creates(), 2, "not before the doubled backoff");
-    assert_eq!(notices(&app, thread, "provider_busy").await, 1);
+    assert_eq!(notices(&app.db.pool, thread, "provider_busy").await.len(), 1);
 
     app.provider.with(|s| s.capacity = false);
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -623,7 +574,7 @@ async fn capacity_then_success_waits_with_one_notice_and_backs_off() {
     let mut seen = 0;
     let _r = run(&app, &next_boot(&app, &mut seen).await).await;
     assert_eq!(app.state(thread).await, "active");
-    assert_eq!(notices(&app, thread, "provider_busy").await, 1);
+    assert_eq!(notices(&app.db.pool, thread, "provider_busy").await.len(), 1);
     assert_eq!(
         capacity_since(&app, thread).await,
         None,
@@ -731,7 +682,7 @@ async fn capacity_past_the_wait_fails_the_thread_and_spares_the_rest() {
         "{:?}",
         sent.elapsed()
     );
-    let r = row(&app, busy).await;
+    let r = app.row(busy).await;
     assert_eq!(r.waiting_for_slot_at, None);
     let detail: String = sqlx::query_scalar(
         "SELECT data->>'detail' FROM events WHERE thread_id = $1 AND type = 'thread.state'
@@ -742,7 +693,7 @@ async fn capacity_past_the_wait_fails_the_thread_and_spares_the_rest() {
     .await
     .unwrap();
     assert!(detail.contains("A new message tries again"), "{detail}");
-    assert_eq!(notices(&app, busy, "provider_busy").await, 1);
+    assert_eq!(notices(&app.db.pool, busy, "provider_busy").await.len(), 1);
     for r in &others {
         assert_eq!(app.state(r.thread).await, "active", "the others carry on");
     }
@@ -769,7 +720,7 @@ async fn pause_incomplete(app: &TestApp, r: Running) {
         .execute(&app.db.pool)
         .await
         .unwrap();
-    let r = row(app, thread).await;
+    let r = app.row(thread).await;
     assert!(!r.capsule_stale && r.holds_unsaved_work());
 }
 
@@ -783,13 +734,13 @@ async fn capacity_on_resume_keeps_the_paused_machine() {
     let mut seen = 0;
     let r = run(&app, &next_boot(&app, &mut seen).await).await;
     pause(&app, r, false).await;
-    let generation = row(&app, thread).await.generation;
+    let generation = app.row(thread).await.generation;
     let machines = app.provider.with(|s| s.live.len());
 
     app.provider.with(|s| s.resume_capacity = true);
     app.message(&token, thread, "m-2", "again").await;
     eventually("queued, warm", || async {
-        let r = row(&app, thread).await;
+        let r = app.row(thread).await;
         r.state == "warm" && r.waiting_for_slot_at.is_some()
     })
     .await;
@@ -798,8 +749,8 @@ async fn capacity_on_resume_keeps_the_paused_machine() {
         ["waking", "active", "pausing", "warm", "waking", "warm"]
     );
     assert_eq!(app.provider.with(|s| s.live.len()), machines, "nothing destroyed");
-    assert_eq!(row(&app, thread).await.generation, generation);
-    assert_eq!(notices(&app, thread, "provider_busy").await, 1);
+    assert_eq!(app.row(thread).await.generation, generation);
+    assert_eq!(notices(&app.db.pool, thread, "provider_busy").await.len(), 1);
 
     app.provider.with(|s| s.resume_capacity = false);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -807,7 +758,7 @@ async fn capacity_on_resume_keeps_the_paused_machine() {
     let r = run(&app, &next_boot(&app, &mut seen).await).await;
     assert_eq!(r.thread, thread);
     assert_eq!(app.provider.with(|s| s.resumed.len()), 1);
-    assert_eq!(row(&app, thread).await.generation, generation);
+    assert_eq!(app.row(thread).await.generation, generation);
 }
 
 /// C2 and C3: a machine whose latest capsule is incomplete, under a
@@ -828,7 +779,7 @@ async fn capacity_past_the_wait_on_resume_fails_keeping_an_incomplete_machine() 
     let mut seen = 0;
     let r = run(&app, &next_boot(&app, &mut seen).await).await;
     pause_incomplete(&app, r).await;
-    let generation = row(&app, thread).await.generation;
+    let generation = app.row(thread).await.generation;
 
     app.provider.with(|s| s.resume_capacity = true);
     app.message(&token, thread, "m-2", "again").await;
@@ -842,7 +793,7 @@ async fn capacity_past_the_wait_on_resume_fails_keeping_an_incomplete_machine() 
     assert!(failed.is_ok(), "never failed");
     assert!(app.provider.with(|s| s.destroyed.is_empty()), "nothing destroyed");
     assert_eq!(app.provider.total_creates(), 1, "no new machine");
-    assert_eq!(row(&app, thread).await.generation, generation);
+    assert_eq!(app.row(thread).await.generation, generation);
     // The sweep keeps it too.
     sqlx::query("UPDATE sandboxes SET created_at = now() - interval '2 hours' WHERE thread_id = $1")
         .bind(thread)
@@ -934,7 +885,7 @@ async fn a_repair_wake_under_a_full_provider_ends_warm_and_is_retried() {
     let r = run(&app, &next_boot(&app, &mut seen).await).await;
     assert_eq!(r.thread, thread);
     pause(&app, r, true).await;
-    assert!(!row(&app, thread).await.capsule_stale);
+    assert!(!app.row(thread).await.capsule_stale);
 }
 
 #[tokio::test]
@@ -1003,7 +954,7 @@ async fn a_capsule_stale_wake_never_takes_the_slot_from_a_waiting_message() {
     let r = run(&app, &next_boot(&app, &mut seen).await).await;
     assert_eq!(r.thread, stale);
     pause(&app, r, true).await;
-    assert!(!row(&app, stale).await.capsule_stale);
+    assert!(!app.row(stale).await.capsule_stale);
 }
 
 #[tokio::test]
@@ -1549,7 +1500,7 @@ async fn a_user_above_their_share_gives_back_an_idle_slot_to_a_waiting_user() {
 
     app.message(&y_token, y1, "m-y1", "go").await;
     eventually("y1 queued", || async { queued(&app, y).await == [y1] }).await;
-    let notes = notice_texts(&app, y1, "provider_busy").await;
+    let notes = notices(&app.db.pool, y1, "provider_busy").await;
     assert_eq!(notes.len(), 1);
     assert!(!notes[0].contains("provider"), "the service's own cap: {notes:?}");
     // X holds 2 of 2, share 1: its idle thread goes; the busy one stays.
@@ -1610,7 +1561,7 @@ async fn a_queued_thread_restarts_a_stopped_timer() {
 // ---- A sandbox cannot hold its machine by itself (S3) -----------------------
 
 async fn last_used_at(app: &TestApp, thread: Uuid) -> chrono::DateTime<chrono::Utc> {
-    row(app, thread).await.last_used_at
+    app.row(thread).await.last_used_at
 }
 
 #[tokio::test]
@@ -1628,7 +1579,7 @@ async fn a_turn_naming_no_owed_input_is_refused() {
     // The input has had its turn: a second one for it is refused.
     r.d.send(&turn_started(3, Uuid::new_v4(), &[seq])).await;
     assert_eq!(r.d.closed().await, 4400);
-    assert_eq!(row(&app, thread).await.open_turn_id, None);
+    assert_eq!(app.row(thread).await.open_turn_id, None);
 }
 
 #[tokio::test]
@@ -1669,11 +1620,11 @@ async fn the_daemons_input_mark_never_moves_backwards() {
     let seq = app.message(&token, thread, "m-1", "go").await;
     let mut seen = 0;
     let mut r = run(&app, &next_boot(&app, &mut seen).await).await;
-    assert_eq!(row(&app, thread).await.delivered_input_seq, seq);
+    assert_eq!(app.row(thread).await.delivered_input_seq, seq);
     r.d.send(&DaemonToControl::Status(status(None, 0))).await;
     r.d.send(&DaemonToControl::Status(status(None, seq + 100))).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let t = row(&app, thread).await;
+    let t = app.row(thread).await;
     assert_eq!(
         t.delivered_input_seq, seq,
         "neither backwards nor past the newest input"
@@ -1707,8 +1658,8 @@ async fn leave_an_input_untaken(app: &TestApp, commit: bool) -> (Uuid, String, R
     .await
     .unwrap();
     assert_eq!(cancelled, [(json!([untaken]), "no_events".to_owned())]);
-    assert_eq!(notices(app, thread, "unavailable").await, 1);
-    let t = row(app, thread).await;
+    assert_eq!(notices(&app.db.pool, thread, "unavailable").await.len(), 1);
+    let t = app.row(thread).await;
     assert_eq!(t.delivered_input_seq, t.last_input_seq, "the inputs wake nothing");
     (thread, token, Running { thread, d, restored })
 }
@@ -1727,7 +1678,7 @@ async fn inputs_left_untaken_stop_the_thread_keeping_unsaved_work() {
     let app = TestApp::start_with(db, unanswered).await;
     let (thread, token, r) = leave_an_input_untaken(&app, false).await;
     drop(r);
-    let t = row(&app, thread).await;
+    let t = app.row(thread).await;
     assert!(t.capsule_stale);
     assert!(
         app.provider.with(|s| s.destroyed.is_empty()),
@@ -1754,7 +1705,7 @@ async fn inputs_left_untaken_stop_the_thread_and_free_its_machine() {
         app.provider.with(|s| s.live.is_empty())
     })
     .await;
-    assert!(!row(&app, thread).await.capsule_stale);
+    assert!(!app.row(thread).await.capsule_stale);
 }
 
 /// The provider is full while one of the user's threads is paused on a
@@ -1818,7 +1769,7 @@ async fn a_paused_thread_without_saved_work_keeps_its_machine_for_a_full_provide
     app.provider.with(|s| s.capacity_keys.push(waiting.to_string()));
     app.message(&token, waiting, "m-2", "go").await;
     eventually("queued after the provider's answer", || async {
-        row(&app, waiting).await.waiting_for_slot_at.is_some()
+        app.row(waiting).await.waiting_for_slot_at.is_some()
     })
     .await;
     tick_for(&app, Duration::from_millis(300)).await;

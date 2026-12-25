@@ -9,15 +9,9 @@ use std::time::Duration;
 use common::*;
 use nanode_control::secrets::{KEY_BYTES, KeyRing};
 use nanode_proto::Empty;
-use nanode_proto::daemon::{ControlToDaemon, DaemonCall, DaemonRequest, DaemonToControl, Response};
+use nanode_proto::daemon::{ControlToDaemon, DaemonCall, Response};
 use serde_json::{Value, json};
 use uuid::Uuid;
-
-fn random_key() -> [u8; KEY_BYTES] {
-    let mut key = [0u8; KEY_BYTES];
-    aws_lc_rs::rand::fill(&mut key).unwrap();
-    key
-}
 
 /// A value made at run time, distinct enough to search for.
 fn value() -> String {
@@ -35,16 +29,8 @@ async fn start(db: TestDb, keys: Vec<(i32, [u8; KEY_BYTES])>) -> TestApp {
 }
 
 async fn put(app: &TestApp, token: &str, name: &str, value: &str) -> (u16, Value) {
-    let r = app
-        .http
-        .put(app.url(&format!("/v1/secrets/{name}")))
-        .bearer_auth(token)
-        .json(&json!({ "value": value }))
-        .send()
+    app.put(token, &format!("/v1/secrets/{name}"), json!({ "value": value }))
         .await
-        .unwrap();
-    let status = r.status().as_u16();
-    (status, r.json().await.unwrap_or(Value::Null))
 }
 
 async fn names(app: &TestApp, token: &str) -> Vec<String> {
@@ -60,17 +46,7 @@ async fn names(app: &TestApp, token: &str) -> Vec<String> {
 
 /// Ask for `secrets.list` as the daemon does, under `key`.
 async fn daemon_list(d: &mut DaemonConn, id: u64, key: &str) -> Response {
-    d.send(&DaemonToControl::Req(DaemonRequest {
-        id,
-        key: key.to_owned(),
-        call: DaemonCall::SecretsList(Empty {}),
-    }))
-    .await;
-    d.until(|m| match m {
-        ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
-        _ => None,
-    })
-    .await
+    d.request(id, key, DaemonCall::SecretsList(Empty {})).await
 }
 
 fn listed(res: &Response) -> Vec<(String, String)> {
@@ -463,27 +439,23 @@ async fn secrets_changed_reaches_the_users_daemons_only() {
             .count()
     };
     let quiet = Duration::from_millis(300);
-    a1.drain(quiet).await;
-    a2.drain(quiet).await;
-    bd.drain(quiet).await;
+    tokio::join!(a1.drain(quiet), a2.drain(quiet), bd.drain(quiet));
 
     assert_eq!(put(&app, &alice_token, "X", "v").await.0, 204);
-    assert_eq!(changed(&a1.drain(quiet).await), 1);
-    assert_eq!(changed(&a2.drain(quiet).await), 1);
-    assert_eq!(changed(&bd.drain(quiet).await), 0);
+    let (m1, m2, mb) = tokio::join!(a1.drain(quiet), a2.drain(quiet), bd.drain(quiet));
+    assert_eq!((changed(&m1), changed(&m2), changed(&mb)), (1, 1, 0));
 
     // The same value again changes nothing and sends nothing.
     assert_eq!(put(&app, &alice_token, "X", "v").await.0, 204);
-    assert_eq!(changed(&a1.drain(quiet).await), 0);
-    assert_eq!(changed(&a2.drain(quiet).await), 0);
+    let (m1, m2) = tokio::join!(a1.drain(quiet), a2.drain(quiet));
+    assert_eq!((changed(&m1), changed(&m2)), (0, 0));
     assert_eq!(put(&app, &alice_token, "X", "w").await.0, 204);
-    assert_eq!(changed(&a1.drain(quiet).await), 1);
-    assert_eq!(changed(&a2.drain(quiet).await), 1);
+    let (m1, m2) = tokio::join!(a1.drain(quiet), a2.drain(quiet));
+    assert_eq!((changed(&m1), changed(&m2)), (1, 1));
 
     assert_eq!(app.delete(&alice_token, "/v1/secrets/X").await.0, 204);
-    assert_eq!(changed(&a1.drain(quiet).await), 1);
-    assert_eq!(changed(&a2.drain(quiet).await), 1);
-    assert_eq!(changed(&bd.drain(quiet).await), 0);
+    let (m1, m2, mb) = tokio::join!(a1.drain(quiet), a2.drain(quiet), bd.drain(quiet));
+    assert_eq!((changed(&m1), changed(&m2), changed(&mb)), (1, 1, 0));
 
     // Nothing changed, nothing sent; a refused write sends nothing either.
     assert_eq!(app.delete(&alice_token, "/v1/secrets/X").await.0, 204);

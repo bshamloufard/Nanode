@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use common::*;
-use nanode_control::secrets::{KEY_BYTES, KeyRing};
+use nanode_control::secrets::KeyRing;
 use nanode_control::tokens::TokenKind;
 use nanode_fakes::anthropic::Endpoint;
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig};
@@ -26,12 +26,6 @@ use uuid::Uuid;
 const OPUS: &str = "claude-opus-5-5";
 const SONNET: &str = "claude-sonnet-5-5";
 const GPT: &str = "gpt-6.2-sol";
-
-fn random_key() -> [u8; KEY_BYTES] {
-    let mut key = [0u8; KEY_BYTES];
-    aws_lc_rs::rand::fill(&mut key).unwrap();
-    key
-}
 
 /// A token made at run time, distinct enough to search for.
 fn plan_token() -> String {
@@ -156,17 +150,8 @@ async fn plan_refused(w: &World) {
 
 /// Ask the control plane as the daemon does.
 async fn ask(d: &mut DaemonConn, id: u64, call: DaemonCall) -> Response {
-    d.send(&DaemonToControl::Req(DaemonRequest {
-        id,
-        key: format!("cp-{id}-{}", Uuid::new_v4().simple()),
-        call,
-    }))
-    .await;
-    d.until(|m| match m {
-        ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
-        _ => None,
-    })
-    .await
+    d.request(id, &format!("cp-{id}-{}", Uuid::new_v4().simple()), call)
+        .await
 }
 
 /// `claude_plan.get`'s answer, its `connected_at` checked (there exactly
@@ -419,7 +404,7 @@ async fn a_thread_made_before_keeps_pi_on_its_anthropic_model() {
         welcome.config.models
     );
 
-    let row = w.app.core.store.thread(thread).await.unwrap().unwrap();
+    let row = w.app.row(thread).await;
     let proxy_token = w
         .app
         .core
@@ -659,9 +644,7 @@ async fn claude_plan_changed_reaches_the_users_claude_code_daemons_only() {
     let bob_at =
         nanode_proto::time::parse_ts(w.anthropic(&bob).await["plan"]["connected_at"].as_str().unwrap())
             .unwrap();
-    for d in [&mut ad, &mut pd, &mut bd] {
-        d.drain(quiet).await;
-    }
+    tokio::join!(ad.drain(quiet), pd.drain(quiet), bd.drain(quiet));
 
     // A new plan, removing it, a new key, removing the key: each tells
     // Alice's Claude Code daemon, and no other.
@@ -693,9 +676,8 @@ async fn claude_plan_changed_reaches_the_users_claude_code_daemons_only() {
             .0,
         204
     );
-    assert_eq!(changes(&ad.drain(quiet).await), 0);
-    assert_eq!(changes(&pd.drain(quiet).await), 0);
-    assert_eq!(changes(&bd.drain(quiet).await), 0);
+    let (alices, pis, bobs) = tokio::join!(ad.drain(quiet), pd.drain(quiet), bd.drain(quiet));
+    assert_eq!((changes(&alices), changes(&pis), changes(&bobs)), (0, 0, 0));
 
     // A report that moves Bob's plan tells his Claude Code daemons; one
     // that changes nothing does not. (The notice may come before the
@@ -799,7 +781,7 @@ async fn a_claude_code_threads_calls_run_on_the_users_key_alone() {
     assert_eq!(cc["harness"], "claude_code");
     let thread: Uuid = cc["id"].as_str().unwrap().parse().unwrap();
     let (_d, _) = w.app.running_daemon(&token, thread).await;
-    let row = w.app.core.store.thread(thread).await.unwrap().unwrap();
+    let row = w.app.row(thread).await;
     let proxy_token = w
         .app
         .core

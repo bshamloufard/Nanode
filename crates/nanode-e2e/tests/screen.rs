@@ -180,6 +180,18 @@ fn browser_dirs(dir: &std::path::Path, group: Option<i32>) -> Vec<std::path::Pat
     dirs
 }
 
+/// The pause left nothing of the screen: no process of `group` or under
+/// `dir`, and none of the browser's directories `outside`.
+fn assert_screen_gone(dir: &std::path::Path, group: Option<i32>, outside: &[std::path::PathBuf]) {
+    let left = procs::screen_processes(dir, group);
+    assert!(
+        left.is_empty(),
+        "nothing of the screen after the pause:{}",
+        list(&left)
+    );
+    assert_gone(outside);
+}
+
 /// Checks the browser left none of `dirs` behind, a link included.
 fn assert_gone(dirs: &[std::path::PathBuf]) {
     let left: Vec<&std::path::PathBuf> = dirs
@@ -456,13 +468,7 @@ async fn the_agent_sends_a_video() {
     let outside = browser_dirs(&dir, group);
     sys.set_sleep_intervals(1, AWAKE.1).await;
     sys.wait_state(thread, "warm", STATE_LIMIT).await;
-    let left = procs::screen_processes(&dir, group);
-    assert!(
-        left.is_empty(),
-        "nothing of the screen after the pause:{}",
-        list(&left)
-    );
-    assert_gone(&outside);
+    assert_screen_gone(&dir, group, &outside);
     eprintln!("{NAME}: {:.1} s", began.elapsed().as_secs_f64());
     stop_and_check_clean(sys).await;
 }
@@ -805,13 +811,7 @@ async fn the_user_takes_control() {
         "the live view's WebSocket no longer opens"
     );
     assert!(vnc.closed_within(EVENT_LIMIT).await, "the open viewer was cut");
-    let left = procs::screen_processes(&dir, group);
-    assert!(
-        left.is_empty(),
-        "nothing of the screen after the pause:{}",
-        list(&left)
-    );
-    assert_gone(&outside);
+    assert_screen_gone(&dir, group, &outside);
     eprintln!("{NAME}: {:.1} s", began.elapsed().as_secs_f64());
     stop_and_check_clean(sys).await;
 }

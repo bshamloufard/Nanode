@@ -8,7 +8,6 @@ use common::{DEFAULT_INSTALLATION, DaemonConn, TestApp};
 use nanode_control::backend::StoreBackend;
 use nanode_control::seams::{GateError, ProxyBackend, PushedBranch, RefUpdate, RepoAccess, RepoName};
 use nanode_control::tokens::{Claims, TokenKind};
-use nanode_proto::daemon::ControlToDaemon;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -22,17 +21,13 @@ fn details(old: &str, new: &str) -> Value {
 /// Ask for a `push_default_branch` approval from the daemon; the result
 /// or the error code.
 async fn request(d: &mut DaemonConn, id: u64, details: Value) -> Result<Uuid, String> {
-    d.send_raw(
-        &json!({ "t": "req", "id": id, "key": format!("ap-{id}"), "method": "approval.request",
-            "params": { "kind": "push_default_branch", "summary": "Push main", "details": details } })
-        .to_string(),
-    )
-    .await;
     let res = d
-        .until(|m| match m {
-            ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
-            _ => None,
-        })
+        .request_json(
+            id,
+            &format!("ap-{id}"),
+            "approval.request",
+            json!({ "kind": "push_default_branch", "summary": "Push main", "details": details }),
+        )
         .await;
     match (res.result, res.error) {
         (Some(r), _) => Ok(r["approval_id"].as_str().unwrap().parse().unwrap()),
@@ -170,7 +165,7 @@ async fn an_accepted_push_is_written_as_git_pushed_events() {
         .send(&nanode_proto::client::ClientOp::Subscribe(
             nanode_proto::client::Subscribe {
                 thread_id: thread,
-                after_seq: Some(app.core.store.thread(thread).await.unwrap().unwrap().last_seq),
+                after_seq: Some(app.row(thread).await.last_seq),
             },
         ))
         .await;
@@ -257,14 +252,14 @@ async fn the_proxy_token_check_reads_the_thread() {
     };
 
     // Not running yet.
-    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let generation = app.row(thread).await.generation;
     assert_eq!(
         backend.authorize(&claims(thread, user, generation)).await,
         Err(GateError::ThreadNotRunning)
     );
 
     let (_d, _) = app.running_daemon(&token, thread).await;
-    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let generation = app.row(thread).await.generation;
     let grant = backend
         .authorize(&claims(thread, user, generation))
         .await

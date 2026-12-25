@@ -6,94 +6,25 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::{Blob, TestDb, begin_of, blob, manifest_of, write_capsule};
 use nanode_control::capsule::{CapsuleError, CapsuleLimits, CapsuleThread, Capsules, VerifyOutcome, service};
 use nanode_control::objects::memory::MemoryStore;
 use nanode_control::objects::{ObjectStore, blob_key, manifest_key, thread_prefix};
 use nanode_control::store::Store;
-use nanode_proto::capsule::{MANIFEST_SCHEMA, Manifest, Omitted, OmittedReason, Sha256Hex};
-use nanode_proto::daemon::{BlobSize, CapsuleBegin, CapsuleCommit};
+use nanode_proto::capsule::{MANIFEST_SCHEMA, Manifest, Omitted, OmittedReason};
+use nanode_proto::daemon::CapsuleCommit;
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-/// A blob: its bytes and digest.
-#[derive(Clone)]
-struct Blob {
-    sha: String,
-    data: Vec<u8>,
-}
-
-fn blob(content: &str) -> Blob {
-    let data = content.as_bytes().to_vec();
-    Blob {
-        sha: hex::encode(Sha256::digest(&data)),
-        data,
-    }
-}
-
-fn size(b: &Blob) -> u64 {
-    b.data.len() as u64
-}
-
-/// A manifest whose session log is `blobs[0]` and whose repositories hold
-/// the rest, one bundle each.
-fn manifest(thread_id: Uuid, last_input_seq: i64, blobs: &[&Blob]) -> Manifest {
-    let part = |b: &Blob, format: &str| json!({"blob": format!("sha256:{}", b.sha), "bytes": size(b), "format": format});
-    let repos: Vec<_> = blobs[1..]
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            json!({
-                "path": format!("repo{i}"),
-                "pushed": false,
-                "bundle": part(b, "git-bundle"),
-                "wip_index_commit": "a71b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b",
-                "wip_worktree_commit": "0d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6e5f4",
-            })
-        })
-        .collect();
-    let distinct: BTreeSet<&str> = blobs.iter().map(|b| b.sha.as_str()).collect();
-    let total: u64 = distinct
-        .iter()
-        .map(|s| blobs.iter().find(|b| b.sha == *s).map(|b| size(b)).unwrap_or(0))
-        .sum();
-    serde_json::from_value(json!({
-        "schema": MANIFEST_SCHEMA,
-        "thread_id": thread_id,
-        "created_at": "2026-12-03T01:02:03.123Z",
-        "at_seq": 5,
-        "last_input_seq": last_input_seq,
-        "daemon_version": "0.1.0",
-        "harness": {"name": "pi", "version": "1.7.0", "session": part(blobs[0], "tar+zstd"), "session_id": "s-1"},
-        "repos": repos,
-        "env": {"base_image": "nanode-base:2026-12-01", "installed": {"apt": [], "npm_global": [], "pip": [], "steps": []}},
-        "omitted": [],
-        "total_bytes": total,
-    }))
-    .expect("test manifest")
-}
-
-fn begin_of(blobs: &[&Blob]) -> CapsuleBegin {
-    CapsuleBegin {
-        blobs: blobs
-            .iter()
-            .map(|b| BlobSize {
-                sha256: Sha256Hex::parse(&b.sha).unwrap(),
-                bytes: size(b),
-            })
-            .collect(),
-    }
-}
-
 struct Fx {
-    db: common::TestDb,
+    db: TestDb,
     mem: Arc<MemoryStore>,
     caps: Arc<dyn Capsules>,
     thread: CapsuleThread,
 }
 
 impl Fx {
-    async fn new(db: common::TestDb, limits: CapsuleLimits) -> Self {
+    async fn new(db: TestDb, limits: CapsuleLimits) -> Self {
         let store = Store::new(db.pool.clone());
         let mem = Arc::new(MemoryStore::new());
         let caps = service(store.clone(), mem.clone() as Arc<dyn ObjectStore>, limits);
@@ -150,21 +81,7 @@ impl Fx {
 
     /// Begin, upload what was asked for, commit.
     async fn write(&self, last_input_seq: i64, blobs: &[&Blob]) -> Result<i64, CapsuleError> {
-        let begun = self.caps.begin(self.thread, begin_of(blobs)).await?;
-        for m in &begun.missing {
-            let b = blobs.iter().find(|b| b.sha == m.sha256.as_str()).unwrap();
-            self.upload(&[b]);
-        }
-        let out = self
-            .caps
-            .commit(
-                self.thread,
-                CapsuleCommit {
-                    manifest: manifest(self.thread.thread_id, last_input_seq, blobs),
-                },
-            )
-            .await?;
-        Ok(out.capsule_n)
+        write_capsule(&self.caps, &self.mem, self.thread, last_input_seq, blobs).await
     }
 
     async fn commit(&self, blobs: &[&Blob]) -> Result<i64, CapsuleError> {
@@ -173,7 +90,7 @@ impl Fx {
             .commit(
                 self.thread,
                 CapsuleCommit {
-                    manifest: manifest(self.thread.thread_id, 0, blobs),
+                    manifest: manifest_of(self.thread.thread_id, 0, blobs),
                 },
             )
             .await?;
@@ -266,7 +183,7 @@ async fn begin_offers_urls_only_for_missing_blobs_and_a_shared_capsule_uploads_o
         .commit(
             fx.thread,
             CapsuleCommit {
-                manifest: manifest(fx.thread.thread_id, 7, &[&a, &b, &c]),
+                manifest: manifest_of(fx.thread.thread_id, 7, &[&a, &b, &c]),
             },
         )
         .await
@@ -316,7 +233,7 @@ async fn begin_offers_urls_only_for_missing_blobs_and_a_shared_capsule_uploads_o
         .commit(
             fx.thread,
             CapsuleCommit {
-                manifest: manifest(fx.thread.thread_id, 2, &[&a, &c, &d]),
+                manifest: manifest_of(fx.thread.thread_id, 2, &[&a, &c, &d]),
             },
         )
         .await
@@ -350,18 +267,18 @@ async fn commit_refuses_what_capsule_md_says_it_must() {
 
     // Another thread's manifest.
     let other = fx.new_thread().await;
-    let e = commit(manifest(other.thread_id, 0, &[&a])).await.unwrap_err();
+    let e = commit(manifest_of(other.thread_id, 0, &[&a])).await.unwrap_err();
     assert!(matches!(e, CapsuleError::ManifestInvalid(_)), "{e:?}");
 
     // An unknown schema.
-    let mut m = manifest(fx.thread.thread_id, 0, &[&a]);
+    let mut m = manifest_of(fx.thread.thread_id, 0, &[&a]);
     m.schema = MANIFEST_SCHEMA + 1;
     let e = commit(m).await.unwrap_err();
     assert!(matches!(e, CapsuleError::ManifestInvalid(_)), "{e:?}");
 
     // A malformed blob reference never becomes a request.
     let mut raw = serde_json::to_value(CapsuleCommit {
-        manifest: manifest(fx.thread.thread_id, 0, &[&a]),
+        manifest: manifest_of(fx.thread.thread_id, 0, &[&a]),
     })
     .unwrap();
     raw["manifest"]["harness"]["session"]["blob"] = json!("sha256:ABC");
@@ -371,7 +288,7 @@ async fn commit_refuses_what_capsule_md_says_it_must() {
 
     // A blob storage lacks.
     let gone = blob("gone");
-    let e = commit(manifest(fx.thread.thread_id, 0, &[&a, &gone]))
+    let e = commit(manifest_of(fx.thread.thread_id, 0, &[&a, &gone]))
         .await
         .unwrap_err();
     assert!(
@@ -380,20 +297,20 @@ async fn commit_refuses_what_capsule_md_says_it_must() {
     );
 
     // A blob whose stored size disagrees with the manifest.
-    let mut m = manifest(fx.thread.thread_id, 0, &[&a]);
+    let mut m = manifest_of(fx.thread.thread_id, 0, &[&a]);
     m.harness.session.bytes = 5;
     let e = commit(m).await.unwrap_err();
     assert!(matches!(e, CapsuleError::ManifestInvalid(_)), "{e:?}");
 
     // A blob over the cap, and a capsule over the total.
-    let e = commit(manifest(fx.thread.thread_id, 0, &[&big]))
+    let e = commit(manifest_of(fx.thread.thread_id, 0, &[&big]))
         .await
         .unwrap_err();
     assert!(
         matches!(&e, CapsuleError::BlobTooLarge(s) if *s == big.sha),
         "{e:?}"
     );
-    let e = commit(manifest(fx.thread.thread_id, 0, &[&a, &b, &nine]))
+    let e = commit(manifest_of(fx.thread.thread_id, 0, &[&a, &b, &nine]))
         .await
         .unwrap_err();
     assert!(matches!(e, CapsuleError::QuotaExceeded), "{e:?}");
@@ -576,7 +493,7 @@ async fn verify_reads_each_good_blob_once_and_catches_bad_ones() {
     let begun = fx.caps.begin(fx.thread, begin_of(&[&a, &f])).await.unwrap();
     assert_eq!(begun.missing.len(), 1);
     fx.upload(&[&f]);
-    let mut m = manifest(fx.thread.thread_id, 0, &[&a, &f]);
+    let mut m = manifest_of(fx.thread.thread_id, 0, &[&a, &f]);
     for (path, reason) in [
         ("node_modules", OmittedReason::Cache),
         ("data/big.bin", OmittedReason::NotCaptured),
@@ -1036,7 +953,7 @@ async fn a_bad_blob_is_forgotten_so_the_next_write_uploads_it_again() {
 
     // A manifest that misstates the size of a committed blob does not
     // cost that blob.
-    let mut m = manifest(fx.thread.thread_id, 0, &[&a]);
+    let mut m = manifest_of(fx.thread.thread_id, 0, &[&a]);
     m.harness.session.bytes = 9;
     let e3 = fx
         .caps
