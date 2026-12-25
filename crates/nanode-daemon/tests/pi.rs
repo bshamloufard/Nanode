@@ -1050,7 +1050,8 @@ async fn a_daemon_away_from_the_control_plane_aborts_its_run() {
         .await;
     s.cp.set_refuse(true);
     s.cp.close(1001);
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Back only once the run was given up.
+    s.sb.wait_log("the control plane is out of reach", 1).await;
     s.cp.set_refuse(false);
     let done = s.cp.completed(turn).await;
     assert_eq!(done.data["status"], "aborted");
