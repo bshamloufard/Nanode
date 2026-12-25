@@ -8,36 +8,80 @@ use tokio::time::Instant;
 
 use super::wait::DEADLINE;
 
-/// `(pid, ppid, pgid, sid)` of every process.
-pub fn processes() -> Vec<(i32, i32, i32, i32)> {
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    dir.flatten()
-        .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
-        .filter_map(|pid| {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            let after = &stat[stat.rfind(')')? + 2..];
-            let f: Vec<&str> = after.split(' ').collect();
-            if f.first() == Some(&"Z") {
-                return None;
-            }
-            Some((
-                pid,
-                f.get(1)?.parse().ok()?,
-                f.get(2)?.parse().ok()?,
-                f.get(3)?.parse().ok()?,
-            ))
-        })
+/// A process, as `/proc/<pid>/stat` has it.
+#[derive(Debug)]
+pub struct Process {
+    pub pid: i32,
+    pub name: String,
+    /// `Z` is a zombie: it has ended and its parent has not asked how.
+    pub state: char,
+    pub ppid: i32,
+    pub pgid: i32,
+    pub sid: i32,
+}
+
+/// The process `pid`, a zombie included.
+pub fn process(pid: i32) -> Option<Process> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name stands in brackets and may hold spaces and brackets itself.
+    let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+    let mut after = stat[close + 1..].split_whitespace();
+    Some(Process {
+        pid,
+        name: stat[open + 1..close].to_owned(),
+        state: after.next()?.chars().next()?,
+        ppid: after.next()?.parse().ok()?,
+        pgid: after.next()?.parse().ok()?,
+        sid: after.next()?.parse().ok()?,
+    })
+}
+
+/// Every process, zombies included.
+pub fn processes_and_zombies() -> Vec<Process> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| process(e.file_name().to_str()?.parse().ok()?))
         .collect()
+}
+
+/// Every live process.
+pub fn processes() -> Vec<Process> {
+    let mut all = processes_and_zombies();
+    all.retain(|p| p.state != 'Z');
+    all
+}
+
+/// The command line of `pid`, its arguments with a space between them.
+pub fn command_line(pid: i32) -> String {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|c| String::from_utf8_lossy(&c).replace('\0', " ").trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// The live processes whose command line has `needle`.
+pub fn running(needle: &str) -> Vec<i32> {
+    processes()
+        .into_iter()
+        .map(|p| p.pid)
+        .filter(|pid| command_line(*pid).contains(needle))
+        .collect()
+}
+
+/// The user `pid` runs as.
+pub fn uid_of(pid: i32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let uids = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+    uids.split_whitespace().next()?.parse().ok()
 }
 
 /// The sessions of the daemon's terminals: its children that lead one.
 pub fn terminal_sessions(daemon: i32) -> Vec<i32> {
     processes()
         .into_iter()
-        .filter(|(pid, ppid, _, sid)| *ppid == daemon && sid == pid)
-        .map(|(pid, ..)| pid)
+        .filter(|p| p.ppid == daemon && p.sid == p.pid)
+        .map(|p| p.pid)
         .collect()
 }
 
@@ -45,51 +89,32 @@ pub fn terminal_sessions(daemon: i32) -> Vec<i32> {
 pub fn session_members(sessions: &[i32]) -> Vec<i32> {
     processes()
         .into_iter()
-        .filter(|(_, _, _, sid)| sessions.contains(sid))
-        .map(|(pid, ..)| pid)
+        .filter(|p| sessions.contains(&p.sid))
+        .map(|p| p.pid)
         .collect()
 }
 
 /// Kills every process of these sessions.
 pub fn kill_sessions(sessions: &[i32]) {
-    for (pid, _, pgid, sid) in processes() {
-        if sessions.contains(&sid) {
-            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
-            let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
+    for p in processes() {
+        if sessions.contains(&p.sid) {
+            let _ = killpg(Pid::from_raw(p.pgid), Signal::SIGKILL);
+            let _ = nix::sys::signal::kill(Pid::from_raw(p.pid), Signal::SIGKILL);
         }
     }
 }
 
 /// The pid of Pi under the daemon (at most one, unless it is restarting).
+/// Pi renames itself (`pi`), so it is found as the daemon's child that leads
+/// a process group of its own. A terminal's shell leads a session too, and a
+/// background task's and a subagent's carry the terminals' mark.
 pub fn pi_pids(daemon: i32) -> Vec<i32> {
-    let mut out = Vec::new();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return out;
-    };
-    for entry in dir.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        // The fields after the command name: state, ppid, ...
-        let Some(after) = stat.rfind(')').map(|i| &stat[i + 2..]) else {
-            continue;
-        };
-        let fields: Vec<&str> = after.split(' ').collect();
-        let ppid = fields.get(1).and_then(|p| p.parse::<i32>().ok());
-        let pgid = fields.get(2).and_then(|p| p.parse::<i32>().ok());
-        let sid = fields.get(3).and_then(|p| p.parse::<i32>().ok());
-        // Pi renames itself (`pi`), so it is found as the daemon's child that
-        // leads a process group of its own. A terminal's shell leads a
-        // session too, and a background task's and a subagent's carry the
-        // terminals' mark.
-        if ppid == Some(daemon) && pgid == Some(pid) && sid != Some(pid) && !is_task(pid) && !is_agent(pid) {
-            out.push(pid);
-        }
-    }
-    out
+    processes_and_zombies()
+        .into_iter()
+        .filter(|p| p.ppid == daemon && p.pgid == p.pid && p.sid != p.pid)
+        .map(|p| p.pid)
+        .filter(|pid| !is_task(*pid) && !is_agent(*pid))
+        .collect()
 }
 
 /// Whether `pid` is one of a background task's processes (it carries the
@@ -112,8 +137,8 @@ pub fn is_agent(pid: i32) -> bool {
 pub fn agent_groups(daemon: i32) -> Vec<i32> {
     processes()
         .into_iter()
-        .filter(|(pid, ppid, pgid, _)| *ppid == daemon && pgid == pid && is_agent(*pid))
-        .map(|(pid, ..)| pid)
+        .filter(|p| p.ppid == daemon && p.pgid == p.pid && is_agent(p.pid))
+        .map(|p| p.pid)
         .collect()
 }
 
@@ -121,8 +146,8 @@ pub fn agent_groups(daemon: i32) -> Vec<i32> {
 pub fn task_groups(daemon: i32) -> Vec<i32> {
     processes()
         .into_iter()
-        .filter(|(pid, ppid, pgid, _)| *ppid == daemon && pgid == pid && is_task(*pid))
-        .map(|(pid, ..)| pid)
+        .filter(|p| p.ppid == daemon && p.pgid == p.pid && is_task(p.pid))
+        .map(|p| p.pid)
         .collect()
 }
 

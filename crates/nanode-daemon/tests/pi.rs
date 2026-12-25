@@ -1196,33 +1196,21 @@ async fn a_daemon_away_from_the_control_plane_aborts_its_run() {
     assert!(took < 10_000, "aborted only after {took} ms");
 }
 
-/// `/proc/<pid>/stat` from field 3 (the state) on; `None` for a process
-/// that is gone or a zombie.
-fn live_stat(pid: i32) -> Option<Vec<String>> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let fields: Vec<String> = stat[stat.rfind(')')? + 1..]
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
-    (fields.first().map(String::as_str) != Some("Z")).then_some(fields)
+/// Whether `pid` runs: it is not gone, and not a zombie.
+fn is_live(pid: i32) -> bool {
+    common::process(pid).is_some_and(|p| p.state != 'Z')
 }
 
 /// The live processes below `root`.
 fn live_descendants(root: i32) -> Vec<i32> {
-    let all: Vec<(i32, i32)> = std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
-        .filter_map(|pid| Some((pid, live_stat(pid)?.get(1)?.parse().ok()?)))
-        .collect();
+    let all = common::processes();
     let mut out = Vec::new();
     let mut todo = vec![root];
     while let Some(parent) = todo.pop() {
-        for &(pid, ppid) in &all {
-            if ppid == parent && !out.contains(&pid) {
-                out.push(pid);
-                todo.push(pid);
+        for p in &all {
+            if p.ppid == parent && !out.contains(&p.pid) {
+                out.push(p.pid);
+                todo.push(p.pid);
             }
         }
     }
@@ -1273,15 +1261,15 @@ async fn a_harness_a_killed_daemon_left_running_is_ended_by_the_next() {
     // Only the daemon dies.
     kill(Pid::from_raw(daemon.pid), Signal::SIGKILL).expect("kill");
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(live_stat(old).is_some(), "the harness went with the daemon");
-    assert!(tools.iter().all(|pid| live_stat(*pid).is_some()));
+    assert!(is_live(old), "the harness went with the daemon");
+    assert!(tools.iter().all(|pid| is_live(*pid)));
 
     daemon = sb.spawn(&[ROOT_AGENT]);
     let new = wait_pi(daemon.pid, &[old]).await;
     cp.wait("the old harness and its child gone", |_| {
         std::iter::once(&old)
             .chain(&tools)
-            .all(|pid| live_stat(*pid).is_none())
+            .all(|pid| !is_live(*pid))
             .then_some(())
     })
     .await;

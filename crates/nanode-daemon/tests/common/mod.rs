@@ -24,8 +24,9 @@ pub use self::{
     harness::{ROOT_AGENT, pi, repo_root},
     model::{MODEL, ModelRequest, OTHER_MODEL, Reply, default_reply, last_user_text},
     processes::{
-        agent_groups, environ, is_agent, is_task, kill_sessions, pi_pids, processes, session_members,
-        task_groups, terminal_sessions, wait_pi,
+        Process, agent_groups, command_line, environ, is_agent, is_task, kill_sessions, pi_pids, process,
+        processes, processes_and_zombies, running, session_members, task_groups, terminal_sessions, uid_of,
+        wait_pi,
     },
     repository::make_repo,
     sandbox::{Daemon, Sandbox, local_call},

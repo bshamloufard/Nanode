@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{Cp, Reply, Sandbox, Setup, unique};
+use common::{Cp, Reply, Sandbox, Setup, running, unique};
 use nanode_proto::MessageMode;
 use nanode_proto::daemon::{ControlCall, DaemonEvent, HarnessStatus, Shutdown, TermDetach, TermResize};
 use nix::sys::signal::{Signal, kill};
@@ -466,19 +466,6 @@ async fn settled_activity(cp: &Cp) -> chrono::DateTime<chrono::Utc> {
     cp.statuses().last().expect("a status").last_activity_at
 }
 
-/// Pids whose command line holds `needle`.
-fn running(needle: &str) -> Vec<i32> {
-    common::processes()
-        .into_iter()
-        .map(|(pid, ..)| pid)
-        .filter(|pid| {
-            std::fs::read(format!("/proc/{pid}/cmdline"))
-                .map(|c| String::from_utf8_lossy(&c).replace('\0', " ").contains(needle))
-                .unwrap_or(false)
-        })
-        .collect()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_leaves_no_process_of_any_terminal() {
     let Some(mut m) = Machine::start("shutdown_leaves_no_process_of_any_terminal", &[]).await else {
@@ -853,10 +840,9 @@ struct KillMachines(PathBuf);
 impl Drop for KillMachines {
     fn drop(&mut self) {
         let needle = self.0.to_string_lossy().into_owned();
-        for (pid, ..) in common::processes() {
-            let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-            if String::from_utf8_lossy(&environ).contains(&needle) {
-                let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        for p in common::processes() {
+            if common::environ(p.pid).iter().any(|v| v.contains(&needle)) {
+                let _ = kill(Pid::from_raw(p.pid), Signal::SIGKILL);
             }
         }
         for entry in std::fs::read_dir(&self.0).into_iter().flatten().flatten() {
@@ -884,10 +870,7 @@ impl Drop for KillMachines {
 fn states(needle: &str) -> Vec<char> {
     running(needle)
         .into_iter()
-        .filter_map(|pid| {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            stat[stat.rfind(')')? + 2..].chars().next()
-        })
+        .filter_map(|pid| Some(common::process(pid)?.state))
         .collect()
 }
 

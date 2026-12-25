@@ -661,24 +661,9 @@ fn agent_user() -> Option<Vec<(&'static str, &'static str)>> {
 
 /// The processes whose command line is exactly `args`.
 fn running(args: &str) -> Vec<i32> {
-    common::processes()
-        .into_iter()
-        .map(|(pid, ..)| pid)
-        .filter(|pid| {
-            std::fs::read(format!("/proc/{pid}/cmdline"))
-                .map(|c| String::from_utf8_lossy(&c).replace('\0', " ").trim() == args)
-                .unwrap_or(false)
-        })
-        .collect()
-}
-
-fn uid_of(pid: i32) -> Option<u32> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("Uid:"))
-        .and_then(|l| l.split_whitespace().next())
-        .and_then(|u| u.parse().ok())
+    let mut pids = common::running(args);
+    pids.retain(|pid| common::command_line(*pid) == args);
+    pids
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -717,7 +702,7 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
     if let Some(user) = nix::unistd::User::from_name("nobody").ok().flatten()
         && nix::unistd::Uid::effective().is_root()
     {
-        assert_eq!(uid_of(sleep), Some(user.uid.as_raw()), "the agent user's");
+        assert_eq!(common::uid_of(sleep), Some(user.uid.as_raw()), "the agent user's");
     }
     // The runtime's blocking threads end after ten idle seconds; a task
     // started from one would die with it (`--pdeathsig`).

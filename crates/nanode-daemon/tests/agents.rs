@@ -9,7 +9,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{ROOT_AGENT, Reply, Setup, local_call, unique};
+use common::{ROOT_AGENT, Reply, Setup, local_call, running, unique};
 use nanode_proto::ErrorInfo;
 use nanode_proto::MessageMode;
 use nanode_proto::daemon::{DaemonCall, DaemonEvent};
@@ -169,19 +169,6 @@ fn items(s: &Setup, kind: &str) -> Vec<DaemonEvent> {
     unique(s.cp.events())
         .into_iter()
         .filter(|e| e.event_type == kind)
-        .collect()
-}
-
-/// The processes whose command line has `needle`.
-fn running(needle: &str) -> Vec<i32> {
-    common::processes()
-        .into_iter()
-        .map(|(pid, ..)| pid)
-        .filter(|pid| {
-            std::fs::read(format!("/proc/{pid}/cmdline"))
-                .map(|c| String::from_utf8_lossy(&c).replace('\0', " ").contains(needle))
-                .unwrap_or(false)
-        })
         .collect()
 }
 
@@ -1015,8 +1002,8 @@ async fn a_new_daemon_ends_what_an_earlier_ones_subagents_left() {
     let children = || {
         common::processes()
             .into_iter()
-            .filter(|(pid, ..)| {
-                let env = common::environ(*pid);
+            .filter(|p| {
+                let env = common::environ(p.pid);
                 env.iter().any(|v| v.starts_with("NANODE_AGENT_ID=")) && env.contains(&agent_dir)
             })
             .count()

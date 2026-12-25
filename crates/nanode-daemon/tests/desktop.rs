@@ -165,31 +165,11 @@ fn group(sb: &Sandbox) -> Option<i32> {
 
 /// `(pid, uid, name)` of every live process in group `pgid`.
 fn members(pgid: i32) -> Vec<(i32, u32, String)> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir("/proc").expect("proc").flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        let Some(close) = stat.rfind(')') else { continue };
-        let name = stat[stat.find('(').unwrap_or(0) + 1..close].to_owned();
-        let fields: Vec<&str> = stat[close + 2..].split(' ').collect();
-        if fields.first() == Some(&"Z") || fields.get(2).and_then(|p| p.parse::<i32>().ok()) != Some(pgid) {
-            continue;
-        }
-        let uid = std::fs::read_to_string(format!("/proc/{pid}/status"))
-            .ok()
-            .and_then(|s| {
-                s.lines()
-                    .find(|l| l.starts_with("Uid:"))
-                    .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
-            })
-            .unwrap_or(u32::MAX);
-        out.push((pid, uid, name));
-    }
-    out
+    common::processes()
+        .into_iter()
+        .filter(|p| p.pgid == pgid)
+        .map(|p| (p.pid, common::uid_of(p.pid).unwrap_or(u32::MAX), p.name))
+        .collect()
 }
 
 /// The processes of the sandbox in `root` whose name is one of the desktop's
@@ -200,11 +180,9 @@ fn on_display(root: &Path, display: &str) -> Vec<i32> {
     named_on(display)
         .into_iter()
         .filter(|pid| {
-            std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
-                environ.split(|b| *b == 0).any(|var| {
-                    var.strip_prefix(b"HOME=")
-                        .is_some_and(|v| Path::new(&*String::from_utf8_lossy(v)).starts_with(root))
-                })
+            common::environ(*pid).iter().any(|var| {
+                var.strip_prefix("HOME=")
+                    .is_some_and(|home| Path::new(home).starts_with(root))
             })
         })
         .collect()
@@ -213,26 +191,13 @@ fn on_display(root: &Path, display: &str) -> Vec<i32> {
 /// Processes anywhere whose name is one of the desktop's programs and whose
 /// command line names `display`.
 fn named_on(display: &str) -> Vec<i32> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir("/proc").expect("proc").flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-            continue;
-        };
-        let args: Vec<String> = cmdline
-            .split(|b| *b == 0)
-            .map(|a| String::from_utf8_lossy(a).into_owned())
-            .collect();
-        let program = args
-            .first()
-            .map(|a| a.rsplit('/').next().unwrap_or("").to_owned())
-            .unwrap_or_default();
-        if ["Xvfb", "x11vnc"].contains(&program.as_str()) && args.iter().any(|a| a == display) {
-            out.push(pid);
-        }
-    }
+    let mut out = common::running(display);
+    out.retain(|pid| {
+        let line = common::command_line(*pid);
+        let mut args = line.split(' ');
+        let program = args.next().and_then(|a| a.rsplit('/').next()).unwrap_or("");
+        ["Xvfb", "x11vnc"].contains(&program) && args.any(|a| a == display)
+    });
     out
 }
 
@@ -250,34 +215,15 @@ fn left_on_display(display: &str, ours: &[i32]) -> Vec<i32> {
 /// `(pid, pgid)` of every live browser process on `display`: started with a
 /// profile directory, with `DISPLAY` set to it.
 fn browser_on(display: &str) -> Vec<(i32, i32)> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir("/proc").expect("proc").flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        let (Ok(cmdline), Ok(environ), Ok(stat)) = (
-            std::fs::read(format!("/proc/{pid}/cmdline")),
-            std::fs::read(format!("/proc/{pid}/environ")),
-            std::fs::read_to_string(format!("/proc/{pid}/stat")),
-        ) else {
-            continue;
-        };
-        let wanted = format!("DISPLAY={display}");
-        if !String::from_utf8_lossy(&cmdline).contains("--user-data-dir=")
-            || !environ.split(|b| *b == 0).any(|v| v == wanted.as_bytes())
-        {
-            continue;
-        }
-        let Some(close) = stat.rfind(')') else { continue };
-        let fields: Vec<&str> = stat[close + 2..].split(' ').collect();
-        if fields.first() == Some(&"Z") {
-            continue;
-        }
-        if let Some(pgid) = fields.get(2).and_then(|p| p.parse().ok()) {
-            out.push((pid, pgid));
-        }
-    }
-    out
+    let wanted = format!("DISPLAY={display}");
+    common::processes()
+        .into_iter()
+        .filter(|p| {
+            common::command_line(p.pid).contains("--user-data-dir=")
+                && common::environ(p.pid).contains(&wanted)
+        })
+        .map(|p| (p.pid, p.pgid))
+        .collect()
 }
 
 /// Every TCP socket in LISTEN state held by `pids`, as `(address, port)`.
