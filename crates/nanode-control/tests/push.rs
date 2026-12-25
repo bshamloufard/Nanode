@@ -13,6 +13,7 @@ use common::*;
 use nanode_control::config::{ApnsConfig, Config};
 use nanode_control::push::live::LiveTimings;
 use nanode_control::push::{ApnsSettings, Pusher, apns::ApnsSender};
+use nanode_control::store::LastLook;
 use nanode_control::{Deps, ProviderHandle};
 use nanode_fakes::apns::{Answer, ApnsPush, FakeApns, FakeApnsConfig};
 use nanode_proto::Secret;
@@ -1616,9 +1617,23 @@ async fn an_activity_says_what_the_agent_waits_for_and_why_a_turn_failed() {
     let store = &w.app.core.store;
     let user = w.app.user_of(&token).await;
     let hour_ago = chrono::Utc::now() - chrono::TimeDelta::hours(1);
-    assert_eq!(store.live_threads(user, hour_ago).await.unwrap().len(), 1);
+    let mut look = LastLook::default();
+    let first = store.live_threads(user, hour_ago, &mut look).await.unwrap();
+    assert_eq!(first.len(), 1);
+    // Nothing moved: the same, from the last look.
+    let again = store.live_threads(user, hour_ago, &mut look).await.unwrap();
+    assert_eq!(again, first);
+    // It ended before what is asked for now.
+    let now = chrono::Utc::now();
+    assert!(store.live_threads(user, now, &mut look).await.unwrap().is_empty());
     store.mark_read(user, thread, seq).await.unwrap();
-    assert!(store.live_threads(user, hour_ago).await.unwrap().is_empty());
+    assert!(
+        store
+            .live_threads(user, hour_ago, &mut look)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// APNs refuses the activity for good (its topic, say): it is tried again

@@ -26,7 +26,6 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt as _;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use nanode_proto::Secret;
-use nanode_proto::client::Notify;
 use nanode_proto::events::Event;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -422,7 +421,7 @@ impl Inner {
     /// slot and take one again to resend.
     async fn deliver(&self, core: &Core, job: Job, slot: OwnedSemaphorePermit, slots: &Arc<Semaphore>) {
         let notify = match core.store.settings(job.user_id).await {
-            Ok(Some(s)) => serde_json::from_value::<Notify>(s.notify).unwrap_or_default(),
+            Ok(Some(settings)) => settings.notify(),
             Ok(None) => return,
             Err(e) => {
                 tracing::warn!(error = %e, thread_id = %job.thread_id, "push dropped: settings unreadable");

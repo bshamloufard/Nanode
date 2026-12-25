@@ -34,7 +34,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{DateTime, SubsecRound as _, TimeDelta, Utc};
 use futures_util::future::join_all;
 use nanode_proto::Secret;
-use nanode_proto::client::{LivePhase, LiveThread, Notify, RegisterLiveActivity};
+use nanode_proto::client::{LivePhase, LiveThread, RegisterLiveActivity};
 use nanode_proto::events::Event;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -46,7 +46,7 @@ use crate::api::{Body, User};
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::secrets::KEY_BYTES;
-use crate::store::{LiveActivity, StoreResult};
+use crate::store::{LastLook, LiveActivity, StoreResult};
 use crate::sync::lock;
 
 /// When activities are told.
@@ -334,6 +334,7 @@ pub(super) fn follow(inner: &Arc<Inner>, core: &Core, user_id: Uuid) {
             inbox: Arc::default(),
             told: HashMap::new(),
             untold: HashMap::new(),
+            looked: LastLook::default(),
         };
         let inbox = follower.inbox.clone();
         tokio::spawn(follower.run());
@@ -375,6 +376,8 @@ struct Follower {
     told: HashMap<Uuid, Told>,
     /// The devices whose last news did not arrive.
     untold: HashMap<Uuid, Untold>,
+    /// Where the threads were at the last look.
+    looked: LastLook,
 }
 
 /// What came of looking whether an activity has news to hear.
@@ -457,14 +460,18 @@ impl Follower {
         let threads = self
             .core
             .store
-            .live_threads(self.user_id, now - keep_ended)
+            .live_threads(self.user_id, now - keep_ended, &mut self.looked)
             .await?;
         self.catch_up(&threads, alerts).await;
-        let notify = match self.core.store.settings(self.user_id).await? {
-            Some(s) => serde_json::from_value::<Notify>(s.notify).unwrap_or_default(),
-            None => return Ok(None),
+        let wanted: Vec<&Alert> = if alerts.is_empty() {
+            Vec::new()
+        } else {
+            let Some(settings) = self.core.store.settings(self.user_id).await? else {
+                return Ok(None);
+            };
+            let notify = settings.notify();
+            alerts.iter().filter(|a| a.kind.wanted(&notify)).collect()
         };
-        let wanted: Vec<&Alert> = alerts.iter().filter(|a| a.kind.wanted(&notify)).collect();
 
         let this = &*self;
         let tellings = join_all(activities.iter().map(|activity| async {

@@ -54,7 +54,7 @@ pub use lifecycle::{
     ANY_STATE, CapacityTimes, CapacityWait, DeletedThread, DueThreads, Move, PauseAsk, PauseRule,
     RestoreFailed, ResumeRetry, WaitWhy, Waiter, WakeBegin, WakeStep, WakeWay,
 };
-pub use live::LiveActivity;
+pub use live::{LastLook, LiveActivity};
 pub use model_accounts::{AccountUpdate, ChatgptSignInRow, ModelAccountRow, NewModelAccount};
 pub use requests::{LinkedArtifact, StoredResponse};
 pub use sandboxes::{SandboxRow, SessionCheck};

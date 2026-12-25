@@ -49,8 +49,14 @@ impl SettingsRow {
                 .default_model
                 .clone()
                 .unwrap_or_else(|| server_default_model.to_owned()),
-            notify: serde_json::from_value(self.notify.clone()).unwrap_or_else(|_| Notify::default()),
+            notify: self.notify(),
         }
+    }
+
+    /// Which pushes the user wants; all of the defaults when what is stored
+    /// does not read.
+    pub fn notify(&self) -> Notify {
+        serde_json::from_value(self.notify.clone()).unwrap_or_default()
     }
 }
 
