@@ -447,3 +447,35 @@ async fn an_edit_in_the_same_instant_as_the_index_is_captured() {
     );
     assert_eq!(there.sh("ws/racy", "git show :b.txt"), "b2\n");
 }
+
+/// Git's short name of a branch is `heads/<name>` where a tag has the same
+/// name: that is another branch when it is checked out again.
+#[tokio::test]
+async fn a_branch_named_as_a_tag_comes_back_under_its_own_name() {
+    let world = World::new();
+    let cloud = Cloud::start().await;
+    world.sh(".", "git init -q --bare remote.git; git clone -q remote.git seed");
+    world.sh(
+        "seed",
+        "echo a > a.txt; git add a.txt; git commit -qm base; git push -q origin main",
+    );
+    let remote = world.root.join("remote.git");
+    world.sh("ws", &format!("git clone -q {} web", remote.display()));
+    world.sh(
+        "ws/web",
+        "git checkout -q -b v1; git push -q origin v1; git tag v1",
+    );
+
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    written.expect("written");
+    let repo = &cloud.last_manifest().repos[0];
+    assert_eq!(repo.branch.as_deref(), Some("v1"));
+    assert!(repo.pushed, "the remote has the branch's commit");
+
+    let there = World::new();
+    there.restore_from(&cloud).await.expect("restored");
+    assert_eq!(
+        there.sh("ws/web", "git symbolic-ref HEAD").trim(),
+        "refs/heads/v1"
+    );
+}

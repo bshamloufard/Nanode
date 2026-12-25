@@ -86,11 +86,12 @@ pub async fn capture(
         .await
         .ok();
     c.head_commit = c.head_commit.filter(|h| !h.is_empty());
+    // Never git's short names: `heads/<name>` where a tag has the same name.
     c.branch = git
-        .text(&dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .text(&dir, &["symbolic-ref", "--quiet", "HEAD"])
         .await
         .ok()
-        .filter(|b| !b.is_empty());
+        .and_then(|b| b.strip_prefix("refs/heads/").map(str::to_owned));
     c.remote = git
         .text(&dir, &["config", "--get", "remote.origin.url"])
         .await
@@ -140,13 +141,10 @@ async fn remote_state(
         let base = match default_base {
             Some(base) => Some(base.to_owned()),
             None => git
-                .text(
-                    dir,
-                    &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
-                )
+                .text(dir, &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
                 .await
                 .ok()
-                .and_then(|b| b.strip_prefix("origin/").map(str::to_owned)),
+                .and_then(|b| b.strip_prefix("refs/remotes/origin/").map(str::to_owned)),
         };
         if let Some(base) = base.filter(|b| valid_branch(b)) {
             // The remote-tracking ref is updated. When the fetch fails, the
@@ -317,7 +315,7 @@ async fn local_state(git: &Git, dir: &Path, c: &mut Captured) -> Result<(), Stri
         }
     }
     if let Ok(list) = git
-        .text(dir, &["for-each-ref", "--format=%(refname:short)", "refs/heads/"])
+        .text(dir, &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/"])
         .await
     {
         for branch in list.lines().filter(|b| !b.is_empty()) {
