@@ -229,24 +229,17 @@ pub async fn write(
     caller: &Caller,
     client: &reqwest::Client,
 ) -> (Result<Written, String>, Last) {
-    let built = match build(ctx, marks, &last, repair).await {
-        Ok(built) => built,
-        Err(e) => return (Err(e), last),
-    };
-    if !repair && last.n.is_some() && last.fingerprint.as_deref() == Some(built.fingerprint.as_str()) {
-        let _ = std::fs::remove_dir_all(ctx.work_dir());
-        return (Ok(Written::Skipped { n: last.n }), last);
+    let outcome = async {
+        let built = build(ctx, marks, &last, repair).await?;
+        if !repair && last.n.is_some() && last.fingerprint.as_ref() == Some(&built.fingerprint) {
+            return Ok(None);
+        }
+        send(&built, caller, client).await.map(|sent| Some((built, sent)))
     }
-    let result = send(&built, caller, client).await;
-    let _ = std::fs::remove_dir_all(ctx.work_dir());
-    match result {
-        Ok((n, uploaded)) => {
-            // Only the new capsule's bundles are kept.
-            for old in &last.bundles {
-                if !built.bundles.iter().any(|b| b.blob == old.blob) {
-                    let _ = std::fs::remove_file(ctx.keep_dir().join(old.blob.digest().as_str()));
-                }
-            }
+    .await;
+    let _ = tokio::fs::remove_dir_all(ctx.work_dir()).await;
+    let (written, now) = match outcome {
+        Ok(Some((built, (n, uploaded)))) => {
             let now = Last {
                 n: Some(n),
                 fingerprint: Some(built.fingerprint),
@@ -257,14 +250,22 @@ pub async fn write(
             }
             (Ok(Written::Committed { n, uploaded }), now)
         }
-        Err(e) => {
-            // New bundles that no capsule refers to go.
-            for b in &built.bundles {
-                if !last.bundles.iter().any(|old| old.blob == b.blob) {
-                    let _ = std::fs::remove_file(ctx.keep_dir().join(b.blob.digest().as_str()));
-                }
-            }
-            (Err(e), last)
+        Ok(None) => (Ok(Written::Skipped { n: last.n }), last),
+        Err(e) => (Err(e), last),
+    };
+    drop_other_bundles(ctx, &now.bundles).await;
+    (written, now)
+}
+
+/// Removes every kept bundle but `named`, those of the last capsule: no
+/// later one would look for them.
+async fn drop_other_bundles(ctx: &Ctx, named: &[KeptBundle]) {
+    let Ok(mut kept) = tokio::fs::read_dir(ctx.keep_dir()).await else {
+        return;
+    };
+    while let Ok(Some(file)) = kept.next_entry().await {
+        if !named.iter().any(|b| file.file_name() == b.blob.digest().as_str()) {
+            let _ = tokio::fs::remove_file(file.path()).await;
         }
     }
 }

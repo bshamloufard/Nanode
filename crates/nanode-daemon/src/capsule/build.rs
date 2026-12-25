@@ -241,9 +241,7 @@ async fn build_parts(ctx: &Ctx, last: &Last, repair: bool) -> Result<Parts, Stri
             }
         };
         if bundle.bytes > ctx.blob_cap {
-            if !last.bundles.iter().any(|b| b.blob == bundle.blob) {
-                let _ = std::fs::remove_file(ctx.keep_dir().join(bundle.blob.digest().as_str()));
-            }
+            let _ = std::fs::remove_file(ctx.keep_dir().join(bundle.blob.digest().as_str()));
             omitted.push(not_captured(
                 path,
                 Some(bundle.bytes),
@@ -487,13 +485,7 @@ async fn build_parts(ctx: &Ctx, last: &Last, repair: bool) -> Result<Parts, Stri
             used.extend(other.untracked.as_ref().map(|u| &u.blob));
         }
         files.retain(|blob, _| used.contains(&blob));
-        bundles.retain(|b| {
-            let keep = used.contains(&&b.blob);
-            if !keep && !last.bundles.iter().any(|old| old.blob == b.blob) {
-                let _ = std::fs::remove_file(ctx.keep_dir().join(b.blob.digest().as_str()));
-            }
-            keep
-        });
+        bundles.retain(|b| used.contains(&&b.blob));
         total_bytes = files.values().map(|(_, b)| *b).sum();
     }
     Ok(Parts {

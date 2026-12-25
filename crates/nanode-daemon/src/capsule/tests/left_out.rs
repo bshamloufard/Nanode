@@ -278,3 +278,25 @@ async fn an_index_that_is_a_pipe_costs_its_repository_and_not_the_capsule() {
     assert_eq!(paths, ["good"]);
     left_out(&manifest, "stuck");
 }
+
+/// A bundle is kept for the next capsule to reuse. One that no capsule
+/// names would stay on the disk for good.
+#[tokio::test]
+async fn a_write_that_fails_keeps_no_bundle_of_its_own() {
+    let world = World::new();
+    let cloud = Cloud::start().await;
+    world.sh(
+        "ws",
+        "git init -q web; cd web; echo a > a.txt; git add a.txt; git commit -qm one",
+    );
+    // The session log is a link, which is never followed.
+    world.sh(
+        "home/pi-sessions",
+        &format!("echo '{{}}' > ../elsewhere; ln -s ../elsewhere {THREAD}.jsonl"),
+    );
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    let e = written.expect_err("no session, no capsule");
+    assert!(e.contains("the session"), "{e}");
+    let kept = std::fs::read_dir(world.ctx.keep_dir()).expect("keep").count();
+    assert_eq!(kept, 0, "bundles left behind");
+}
