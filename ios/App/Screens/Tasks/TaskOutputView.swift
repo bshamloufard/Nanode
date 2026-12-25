@@ -24,9 +24,7 @@ struct TaskOutputView: View {
     @State private var loadingEarlier = false
     @State private var attempt = 0
 
-    @State private var stopping = false
-    @State private var stopProblem: TaskProblem?
-    @State private var stops = 0
+    @State private var stopping = TaskStopping()
 
     @State private var following = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -62,11 +60,8 @@ struct TaskOutputView: View {
             case .running, .stopped, .lost: return nil
             }
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: stops)
-        .onChange(of: status) { _, _ in
-            stopping = false
-            stopProblem = nil
-        }
+        .sensoryFeedback(.impact(weight: .light), trigger: stopping.taps)
+        .onChange(of: status) { stopping.ended() }
     }
 
     private struct ReadKey: Equatable {
@@ -173,7 +168,7 @@ struct TaskOutputView: View {
 
     private var bottomBar: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
-            if let said = stopProblem ?? (phase == .loaded ? stale : nil) {
+            if let said = stopping.problem ?? (phase == .loaded ? stale : nil) {
                 Text(said.text)
                     .flagged(.user)
                     .type(.caption)
@@ -193,10 +188,10 @@ struct TaskOutputView: View {
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if task.status.isRunning && reach == .live {
-                        Button { stop() } label: { BusyLabel(stopping ? "Stopping" : "Stop task", busy: stopping) }
-                            .buttonStyle(.action(.secondary, size: .small))
-                            .disabled(stopping)
-                            .accessibilityHint("Stops this task. The agent's turn carries on.")
+                        StopTaskButton(stopping: stopping, title: "Stop task") {
+                            stopping.stop { await actions.stop(threadID, taskID) }
+                        }
+                        .accessibilityHint("Stops this task. The agent's turn carries on.")
                     }
                 }
                 .padding(.leading, Spacing.xl)
@@ -207,20 +202,7 @@ struct TaskOutputView: View {
         }
         .floatingBarInset()
         .animation(Motion.tone, value: status)
-        .animation(Motion.disclose, value: stopProblem)
-    }
-
-    private func stop() {
-        stops += 1
-        stopping = true
-        stopProblem = nil
-        Task {
-            let failed = await actions.stop(threadID, taskID)
-            if let failed {
-                stopping = false
-                stopProblem = failed
-            }
-        }
+        .animation(Motion.disclose, value: stopping.problem)
     }
 
     // MARK: Reading

@@ -3,21 +3,14 @@ import SwiftUI
 
 /// What the demo's launch arguments ask of the screens (sample code only).
 enum DemoLaunch {
-    static var scene: String? {
-        let arguments = ProcessInfo.processInfo.arguments
-        guard let i = arguments.firstIndex(of: "-demoScene"), arguments.indices.contains(i + 1) else { return nil }
-        return arguments[i + 1]
-    }
+    static var scene: String? { LaunchArgument.value("-demoScene") }
 
     /// The machine's side opens at launch, for `-demoScene machine…` at
     /// its screen, for `files | diff | terminal | tasks-list` and
     /// `-demoSheet machine` at that row.
     static var machine: (row: MachineRow?, isWhole: Bool)? {
         #if DEBUG
-        let arguments = ProcessInfo.processInfo.arguments
-        if let i = arguments.firstIndex(of: "-demoSheet"), arguments.indices.contains(i + 1), arguments[i + 1] == "machine" {
-            return (.power, false)
-        }
+        if LaunchArgument.value("-demoSheet") == "machine" { return (.power, false) }
         return switch scene {
         case "files": (.files, false)
         case "diff": (.changes, true)
@@ -37,9 +30,7 @@ enum DemoLaunch {
     static var settings: (open: Bool, page: SettingsPage?) {
         #if DEBUG
         // The live app too, for checks on the stack: `-devSettings <page>`.
-        let arguments = ProcessInfo.processInfo.arguments
-        let dev = arguments.firstIndex(of: "-devSettings").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
-        switch dev ?? scene {
+        switch LaunchArgument.value("-devSettings") ?? scene {
         case "settings": return (true, nil)
         case "claude", "models", "models-plan": return (true, .provider(.anthropic))
         case "openai": return (true, .provider(.openai))

@@ -3,14 +3,6 @@ import XCTest
 /// Settings stand on glass: their pages, what is typed on them, and signing in.
 @MainActor
 final class SettingsTests: XCTestCase {
-    private func launch(_ scene: String) -> XCUIApplication {
-        continueAfterFailure = false
-        let app = XCUIApplication()
-        app.launchArguments = ["-demoScene", scene]
-        app.launch()
-        return app
-    }
-
     private func bar(_ app: XCUIApplication, _ title: String) -> XCUIElement { app.navigationBars[title] }
 
     private func pull(_ app: XCUIApplication) {

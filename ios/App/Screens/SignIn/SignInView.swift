@@ -10,8 +10,7 @@ struct SignInView: View {
     @State private var password = ""
     @State private var server: ServerAddresses = .empty
     @State private var showServer = false
-    @State private var busy = false
-    @State private var error: String?
+    @State private var sending = Sending()
     @FocusState private var field: Field?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -24,7 +23,7 @@ struct SignInView: View {
     private var isOnServer: Bool { [.controlPlane, .supabase, .key].contains(field) }
 
     private var canSubmit: Bool {
-        !busy && email.contains("@") && !password.isEmpty && server.isComplete
+        !sending.isSending && email.contains("@") && !password.isEmpty && server.isComplete
     }
 
     var body: some View {
@@ -60,7 +59,7 @@ struct SignInView: View {
                 .padding(.top, Spacing.xxl)
                 .off(isOnServer, takesTaps: true)
 
-                if let error {
+                if let error = sending.problem {
                     Text(error)
                         .fixedSize(horizontal: false, vertical: true)
                         .flagged(.failed)
@@ -72,7 +71,7 @@ struct SignInView: View {
                 }
 
                 Button(action: submit) {
-                    BusyLabel("Sign in", busy: busy)
+                    BusyLabel("Sign in", busy: sending.isSending)
                 }
                 .buttonStyle(.action(.primary, size: .large))
                 .disabled(!canSubmit)
@@ -93,7 +92,7 @@ struct SignInView: View {
             if email.isEmpty, let last = state.lastEmail { email = last }
             if !state.server.isComplete { showServer = true }
         }
-        .animation(Motion.rise(reduced: reduceMotion), value: error)
+        .animation(Motion.rise(reduced: reduceMotion), value: sending.problem)
     }
 
     private var serverDisclosure: some View {
@@ -113,11 +112,11 @@ struct SignInView: View {
 
             if showServer {
                 VStack(alignment: .leading, spacing: Spacing.m) {
-                    LabeledField(label: "Control plane URL", text: $server.controlPlaneURL, placeholder: "https://nanode.example.com")
+                    ServerField(label: "Control plane URL", text: $server.controlPlaneURL, placeholder: "https://nanode.example.com")
                         .focused($field, equals: .controlPlane)
-                    LabeledField(label: "Supabase URL", text: $server.supabaseURL, placeholder: "https://project.supabase.co")
+                    ServerField(label: "Supabase URL", text: $server.supabaseURL, placeholder: "https://project.supabase.co")
                         .focused($field, equals: .supabase)
-                    LabeledField(label: "Publishable key", text: $server.publishableKey, placeholder: "sb_publishable_…")
+                    ServerField(label: "Publishable key", text: $server.publishableKey, placeholder: "sb_publishable_…")
                         .focused($field, equals: .key)
                     Button {
                         server = .localStack
@@ -141,16 +140,10 @@ struct SignInView: View {
     private func submit() {
         guard canSubmit else { return }
         field = nil
-        busy = true
-        error = nil
         let (e, p, s) = (email.trimmingCharacters(in: .whitespaces), password, server)
-        Task {
-            do {
-                try await signIn(e, p, s)
-            } catch {
-                self.error = error.localizedDescription
-            }
-            busy = false
+        sending.send {
+            do { try await signIn(e, p, s) } catch { return error.localizedDescription }
+            return nil
         }
     }
 }
@@ -164,9 +157,9 @@ private struct InputField: View {
     var body: some View {
         Group {
             if secure {
-                SecureField("", text: $text, prompt: Text(placeholder).foregroundStyle(Palette.textTertiary))
+                SecureField("", text: $text, prompt: .fieldPrompt(placeholder, color: Palette.textTertiary))
             } else {
-                TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(Palette.textTertiary))
+                TextField("", text: $text, prompt: .fieldPrompt(placeholder, color: Palette.textTertiary))
             }
         }
         .type(.headline)
@@ -175,15 +168,15 @@ private struct InputField: View {
     }
 }
 
-private struct LabeledField: View {
+/// One of the server's addresses, or its key.
+private struct ServerField: View {
     let label: String
     @Binding var text: String
     let placeholder: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.s) {
-            SectionLabel(label)
-            TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(Palette.textFaint))
+        LabeledField(label) {
+            TextField("", text: $text, prompt: .fieldPrompt(placeholder))
                 .type(.mono)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)

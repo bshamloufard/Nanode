@@ -205,7 +205,7 @@ final class AccountController {
     /// builds) sends anyway, to see the server's `setting_out_of_range`.
     private static var checksRanges: Bool {
         #if DEBUG
-        !ProcessInfo.processInfo.arguments.contains("-devSkipRangeCheck")
+        !LaunchArgument.has("-devSkipRangeCheck")
         #else
         true
         #endif
@@ -304,26 +304,13 @@ final class AccountController {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if key.isEmpty { return "Paste a key." }
         if key.contains(where: \.isWhitespace) || key.utf8.count > 512 { return "That is not an API key." }
-        busyProviders.insert(provider)
-        publish()
-        defer {
-            busyProviders.remove(provider)
-            publish()
-        }
-        do {
-            let account = try await api.putAPIKey(provider: provider, key: Secret(key))
-            onMessage("\(account.name) is connected")
-            connected(account)
-            return nil
-        } catch {
-            if refused(error) { return "This account is being deleted." }
-            guard let api = error as? APIError else { return "Not saved. Try again." }
-            if api.isNetwork { return "Not saved: can't reach the server." }
-            switch api.code {
-            case .invalidAPIKey: return "\(providerName(provider)) did not accept that key."
-            case .modelError: return "\(providerName(provider)) could not be reached to check the key. Try again."
-            case .rateLimited: return "Too many tries. Wait a minute and try again."
-            default: return api.message.isEmpty ? "The server refused it." : api.message
+        return await connect(provider, done: { "\($0.name) is connected" }) {
+            try await api.putAPIKey(provider: provider, key: Secret(key))
+        } words: { code in
+            switch code {
+            case .invalidAPIKey: "\(providerName(provider)) did not accept that key."
+            case .modelError: "\(providerName(provider)) could not be reached to check the key. Try again."
+            default: nil
             }
         }
     }
@@ -377,27 +364,45 @@ final class AccountController {
         if !token.hasPrefix("sk-ant-oat") || token.contains(where: \.isWhitespace) || token.utf8.count > 512 {
             return "That is not what claude setup-token prints. It starts with sk-ant-oat."
         }
-        busyProviders.insert(.anthropic)
+        return await connect(.anthropic, done: { _ in "Your Claude plan is connected" }) {
+            try await api.putClaudePlan(token: Secret(token))
+        } words: { code in
+            code == .invalidRequest ? "That is not what claude setup-token prints. It starts with sk-ant-oat." : nil
+        }
+    }
+
+    /// One connect: the provider busy meanwhile, then `done` said and the
+    /// account kept. Nil when connected; otherwise why not, in `words` for
+    /// the codes that mean something of their own here.
+    private func connect(
+        _ provider: ModelProvider, done: (ProviderAccount) -> String,
+        _ call: @MainActor () async throws -> ProviderAccount, words: (ErrorCode) -> String?
+    ) async -> String? {
+        busyProviders.insert(provider)
         publish()
         defer {
-            busyProviders.remove(.anthropic)
+            busyProviders.remove(provider)
             publish()
         }
         do {
-            let account = try await api.putClaudePlan(token: Secret(token))
-            onMessage("Your Claude plan is connected")
+            let account = try await call()
+            onMessage(done(account))
             connected(account)
             return nil
         } catch {
-            if refused(error) { return "This account is being deleted." }
-            guard let api = error as? APIError else { return "Not saved. Try again." }
-            if api.isNetwork { return "Not saved: can't reach the server." }
-            switch api.code {
-            case .invalidRequest: return "That is not what claude setup-token prints. It starts with sk-ant-oat."
-            case .rateLimited: return "Too many tries. Wait a minute and try again."
-            default: return api.message.isEmpty ? "The server refused it." : api.message
+            return notSaved(error) { code in
+                words(code) ?? (code == .rateLimited ? "Too many tries. Wait a minute and try again." : nil)
             }
         }
+    }
+
+    /// Why a credential was not saved: `words` for the codes that mean
+    /// something of their own, else what the server said.
+    private func notSaved(_ error: any Error, words: (ErrorCode) -> String?) -> String {
+        if refused(error) { return "This account is being deleted." }
+        guard let api = error as? APIError else { return "Not saved. Try again." }
+        if api.isNetwork { return "Not saved: can't reach the server." }
+        return words(api.code) ?? (api.message.isEmpty ? "The server refused it." : api.message)
     }
 
     /// The server's answer for one provider after a connect: kept, and the
@@ -471,16 +476,14 @@ final class AccountController {
         do {
             try await api.putSecret(name: name, value: Secret(value))
         } catch {
-            if refused(error) { return "This account is being deleted." }
-            guard let api = error as? APIError else { return "Not saved. Try again." }
-            if api.isNetwork { return "Not saved: can't reach the server." }
-            switch api.code {
-            case .payloadTooLarge: return "That value is too large: at most 64 KB."
-            case .unavailable:
-                state.secrets.unavailable = true
-                return "Secrets are not available on this server."
-            default:
-                return api.message.isEmpty ? "The server refused it." : api.message
+            return notSaved(error) { code in
+                switch code {
+                case .payloadTooLarge: return "That value is too large: at most 64 KB."
+                case .unavailable:
+                    state.secrets.unavailable = true
+                    return "Secrets are not available on this server."
+                default: return nil
+                }
             }
         }
         // Saved: the list shows the name and the time, never the value.

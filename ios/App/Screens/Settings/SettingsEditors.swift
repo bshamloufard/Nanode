@@ -21,6 +21,14 @@ enum DurationUnit: Int64, CaseIterable, Identifiable {
     }
 }
 
+extension AnyTransition {
+    /// What opens under a row comes down from it as it fades in. With
+    /// Reduce Motion nothing slides: it only fades.
+    static func unfold(reduced: Bool) -> AnyTransition {
+        reduced ? .opacity : .opacity.combined(with: .move(edge: .top))
+    }
+}
+
 /// A row with a value that opens an editor under it on a tap. The editor
 /// takes digits (and a unit or a decimal point), checks nothing itself and
 /// hands the value to `commit`; the model checks the range and says it.
@@ -31,6 +39,7 @@ struct SettingsEditableRow<Editor: View>: View {
     let error: String?
     @Binding var isEditing: Bool
     @ViewBuilder var editor: Editor
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(spacing: 0) {
@@ -51,7 +60,7 @@ struct SettingsEditableRow<Editor: View>: View {
             if isEditing {
                 editor
                     .padding(.bottom, Spacing.m)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .transition(.unfold(reduced: reduceMotion))
             }
             if let error {
                 SettingsMessage(text: error)

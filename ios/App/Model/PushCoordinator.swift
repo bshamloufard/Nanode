@@ -94,7 +94,7 @@ final class PushCoordinator: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func didRegister(deviceToken: Data) {
-        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        let hex = deviceToken.hex
         token = hex
         onToken(hex)
     }
@@ -141,9 +141,8 @@ final class PushCoordinator: NSObject, UNUserNotificationCenterDelegate {
     /// script: `-devPushTap <payload.json>` runs a launch through the same
     /// path a tap on that payload takes.
     func simulateTapFromLaunchArguments() {
-        let arguments = ProcessInfo.processInfo.arguments
-        guard let i = arguments.firstIndex(of: "-devPushTap"), arguments.indices.contains(i + 1),
-              let data = FileManager.default.contents(atPath: arguments[i + 1]),
+        guard let path = LaunchArgument.value("-devPushTap"),
+              let data = FileManager.default.contents(atPath: path),
               let payload = try? JSONSerialization.jsonObject(with: data) as? [AnyHashable: Any] else { return }
         tapped(PushTarget(userInfo: payload))
     }

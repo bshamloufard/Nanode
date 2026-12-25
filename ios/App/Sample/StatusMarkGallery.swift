@@ -8,9 +8,7 @@ import SwiftUI
 struct StatusMarkGallery: View {
     /// What the launch arguments ask for, if anything.
     static var requested: String? {
-        let args = ProcessInfo.processInfo.arguments
-        guard let i = args.firstIndex(of: "-statusMarks") else { return nil }
-        return args.indices.contains(i + 1) ? args[i + 1] : ""
+        LaunchArgument.has("-statusMarks") ? LaunchArgument.value("-statusMarks") ?? "" : nil
     }
 
     let mode: String

@@ -3,10 +3,7 @@ import XCTest
 @MainActor
 final class SidebarGestureTests: XCTestCase {
     private func launch(scene: String = "node22") -> XCUIApplication {
-        continueAfterFailure = false
-        let app = XCUIApplication()
-        app.launchArguments = ["-demoScene", scene]
-        app.launch()
+        let app = launch(scene)
         XCTAssertTrue(app.buttons["Threads"].waitForExistence(timeout: 6))
         return app
     }
@@ -179,7 +176,7 @@ final class SidebarGestureTests: XCTestCase {
     func testTheMachineAlwaysOpensAtItsScreen() {
         let app = launch(scene: "done")
         app.swipeLeft()
-        let screen = row("Screen", in: app), changes = row("Changes", in: app)
+        let screen = app.button(startsWith: "Screen"), changes = app.button(startsWith: "Changes")
         XCTAssertTrue(screen.waitForExistence(timeout: 4))
         XCTAssertTrue(screen.isSelected)
         changes.tap()
@@ -195,7 +192,7 @@ final class SidebarGestureTests: XCTestCase {
     func testAPulledRowOpensAndGoesOnToTheWholePage() {
         let app = launch(scene: "done")
         app.swipeLeft()
-        let files = row("Files", in: app), power = row("Power and cost", in: app)
+        let files = app.button(startsWith: "Files"), power = app.button(startsWith: "Power and cost")
         XCTAssertTrue(files.waitForExistence(timeout: 4))
         // As far as the gap is high, and then on.
         pull(power, by: -0.38 * app.frame.height)
@@ -216,20 +213,16 @@ final class SidebarGestureTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["The agent still sees this machine"].waitForExistence(timeout: 2))
         XCTAssertFalse(app.buttons["Hand back"].exists)
         app.buttons["Not now"].tap()
-        XCTAssertTrue(row("Files", in: app).waitForExistence(timeout: 2))
+        XCTAssertTrue(app.button(startsWith: "Files").waitForExistence(timeout: 2))
         take.tap()
         XCTAssertTrue(app.buttons["Not now"].waitForExistence(timeout: 2))
         XCTAssertTrue(wait(until: { take.tap(); return app.buttons["Hand back"].waitForExistence(timeout: 2) }))
         app.swipeRight()
         XCTAssertTrue(app.buttons["Hand back"].isHittable)
         app.buttons["Hand back"].tap()
-        XCTAssertTrue(row("Files", in: app).waitForExistence(timeout: 4))
+        XCTAssertTrue(app.button(startsWith: "Files").waitForExistence(timeout: 4))
         app.swipeRight()
         XCTAssertTrue(app.buttons["Threads"].waitForExistence(timeout: 4))
-    }
-
-    private func row(_ name: String, in app: XCUIApplication) -> XCUIElement {
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
     }
 
     private func pull(_ row: XCUIElement, by distance: CGFloat) {

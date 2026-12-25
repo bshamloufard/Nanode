@@ -28,7 +28,7 @@ struct SettingsSheet: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
+            PageSwap(path.last) {
                 if let page = path.last {
                     self.page(page)
                         .toolbar {
@@ -38,13 +38,10 @@ struct SettingsSheet: View {
                         }
                         .accessibilityAction(.escape, goBack)
                         .simultaneousGesture(swipeBack)
-                        .id(page)
-                        .transition(.words)
                 } else {
-                    index.transition(.words)
+                    index
                 }
             }
-            .animation(Motion.swapIn, value: path)
             .leaves()
         }
         .environment(\.settingsPath, $path)
@@ -54,12 +51,8 @@ struct SettingsSheet: View {
             // Back from the system's settings: the permission may have changed.
             if phase == .active { actions.refreshNotifications() }
         }
-        .confirmationDialog("Sign out of Nanode?", isPresented: $confirmSignOut, titleVisibility: .visible) {
-            Button("Sign out", role: .destructive, action: signOut)
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Threads keep running on the server.")
-        }
+        .asks("Sign out of Nanode?", isPresented: $confirmSignOut, "Sign out",
+              message: "Threads keep running on the server.", act: signOut)
     }
 
     private func goBack() { path.removeLast() }

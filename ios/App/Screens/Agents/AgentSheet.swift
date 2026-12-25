@@ -20,9 +20,7 @@ struct AgentSheet: View {
 
     var body: some View {
         NavigationStack {
-            // Both are words on the same page, so one gives way to the
-            // other. A push would draw them through each other.
-            ZStack {
+            PageSwap(presentedPartID == nil) {
                 if let presentedPartID {
                     StepPage(
                         work: work, partID: Binding(get: { presentedPartID }, set: { self.presentedPartID = $0 }),
@@ -32,12 +30,10 @@ struct AgentSheet: View {
                             Button("Back to the helper", systemImage: "chevron.left") { self.presentedPartID = nil }
                         }
                     }
-                    .transition(.words)
                 } else {
-                    page.transition(.words)
+                    page
                 }
             }
-            .animation(Motion.swapIn, value: presentedPartID == nil)
             .leaves()
         }
         .confirmsLinks()

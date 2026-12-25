@@ -17,9 +17,7 @@ import XCTest
 final class SidebarSwipePerfTests: XCTestCase {
     @MainActor
     func testSidebarSwipe() {
-        let app = XCUIApplication()
-        app.launchArguments = ["-demoScene", "node22"]
-        app.launch()
+        let app = launch("node22")
         // The demo settles: its rows land and its marks draw.
         _ = app.wait(for: .runningForeground, timeout: 10)
         sleep(2)

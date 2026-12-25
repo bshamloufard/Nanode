@@ -22,6 +22,7 @@ struct GitHubPage: View {
     @State private var confirmUnlink = false
     @State private var pasted = ""
     @FocusState private var pasteFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var linking: GitHubLinkingState { state.linking }
     private var busy: Bool { linking.phase != .idle && linking.phase != .waitingForCode }
@@ -33,9 +34,7 @@ struct GitHubPage: View {
                 if linking.phase == .waitingForCode { paste }
                 if !linking.unavailable { buttons }
                 if let message = linking.message {
-                    Text(message)
-                        .smallPrint(Palette.textSecondary, flag: linking.messageIsError ? .failed : nil)
-                        .accessibilityLabel(linking.messageIsError ? "Error: \(message)" : message)
+                    SignInMessage(text: message, isError: linking.messageIsError)
                 }
                 repositories
             }
@@ -46,12 +45,10 @@ struct GitHubPage: View {
         .onChange(of: linking.phase) { _, phase in
             if phase != .waitingForCode { pasted = "" }
         }
-        .confirmationDialog("Unlink GitHub?", isPresented: $confirmUnlink, titleVisibility: .visible) {
-            Button("Unlink", role: .destructive, action: actions.unlink)
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Nanode forgets your GitHub account and its repositories. Threads keep their history, but their next git or GitHub step is refused until you link again. Nanode's app stays installed on GitHub until you remove it there.")
-        }
+        .asks(
+            "Unlink GitHub?", isPresented: $confirmUnlink, "Unlink",
+            message: "Nanode forgets your GitHub account and its repositories. Threads keep their history, but their next git or GitHub step is refused until you link again. Nanode's app stays installed on GitHub until you remove it there.",
+            act: actions.unlink)
     }
 
     // MARK: Status
@@ -129,7 +126,7 @@ struct GitHubPage: View {
             Text("Paste the link code the GitHub page just showed you")
                 .type(.callout)
                 .foregroundStyle(Palette.text)
-            TextField("", text: $pasted, prompt: Text("Link code").foregroundStyle(Palette.textFaint))
+            TextField("", text: $pasted, prompt: .fieldPrompt("Link code"))
                 .type(.mono)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -149,7 +146,7 @@ struct GitHubPage: View {
                     .disabled(pasted.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
-        .transition(.opacity.combined(with: .move(edge: .top)))
+        .transition(.unfold(reduced: reduceMotion))
     }
 
     private func submit() {

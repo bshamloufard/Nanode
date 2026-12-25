@@ -52,21 +52,10 @@ struct ProviderPage: View {
         .glassSheet(isPresented: $addingClaudePlan) {
             ClaudePlanSheet(save: actions.modelAccounts.saveClaudePlan)
         }
-        .confirmationDialog("Remove your API key?", isPresented: $removingKey, titleVisibility: .visible) {
-            Button("Remove", role: .destructive) { actions.modelAccounts.removeKey(id) }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            if let provider { Text(ProviderCopy.removeKeyMessage(provider)) }
-        }
-        .confirmationDialog(
-            "Disconnect your \(provider.map(ProviderCopy.planName) ?? "plan")?",
-            isPresented: $removingPlan, titleVisibility: .visible
-        ) {
-            Button("Disconnect", role: .destructive) { actions.modelAccounts.removePlan(id) }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            if let provider { Text(ProviderCopy.removePlanMessage(provider)) }
-        }
+        .asks("Remove your API key?", isPresented: $removingKey, "Remove",
+              message: provider.map(ProviderCopy.removeKeyMessage)) { actions.modelAccounts.removeKey(id) }
+        .asks("Disconnect your \(provider.map(ProviderCopy.planName) ?? "plan")?", isPresented: $removingPlan, "Disconnect",
+              message: provider.map(ProviderCopy.removePlanMessage)) { actions.modelAccounts.removePlan(id) }
     }
 }
 
@@ -139,9 +128,7 @@ private struct PlanSection: View {
                 }
             }
             if isChatGPT, let message = chatgpt.message {
-                Text(message)
-                    .smallPrint(Palette.textSecondary, flag: chatgpt.messageIsError ? .failed : nil)
-                    .accessibilityLabel(chatgpt.messageIsError ? "Error: \(message)" : message)
+                SignInMessage(text: message, isError: chatgpt.messageIsError)
             }
         }
     }

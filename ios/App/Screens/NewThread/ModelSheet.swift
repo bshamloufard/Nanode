@@ -47,14 +47,13 @@ struct ModelSheet: View {
     private var others: [ModelChoice] { anyFeatured ? offered.filter { !$0.featured } : [] }
 
     var body: some View {
-        ZStack {
+        PageSwap(page) {
             switch page {
-            case .featured: first.transition(.words)
-            case .effort: if let selected { efforts(of: selected).transition(.words) }
-            case .more: ChoicePage(title: "More models", back: goBack) { rows(others) }.transition(.words)
+            case .featured: first
+            case .effort: if let selected { efforts(of: selected) }
+            case .more: ChoicePage(title: "More models", back: goBack) { rows(others) }
             }
         }
-        .animation(Motion.swapIn, value: page)
     }
 
     private func goBack() { page = .featured }

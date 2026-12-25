@@ -1,8 +1,8 @@
+import Foundation
 import NanodeProto
-import SwiftUI
 
 /// What Settings says about each provider, in one place.
-enum ProviderCopy {
+nonisolated enum ProviderCopy {
     /// The provider as the app names it: by its models' name for Claude.
     static func name(_ provider: ModelProvider) -> String {
         switch provider {

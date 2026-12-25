@@ -263,6 +263,19 @@ targets:
       - path: App/DesignSystem/Motion/Loops.swift
       - path: App/DesignSystem/Tokens/Palette.swift
       - path: App/DesignSystem/Tokens/OKLCH.swift
+      # The account: signing in on the web, keys and plans, what Settings says.
+      - path: App/Model/AccountController.swift
+      - path: App/Model/GitHubLinker.swift
+      - path: App/Model/ChatGPTSignIn.swift
+      - path: App/Model/WebSignInSheet.swift
+      - path: App/Model/LoopbackReceiver.swift
+      - path: App/ViewState/SettingsState.swift
+      - path: App/ViewState/NewThreadState.swift
+      - path: App/ViewState/ProviderCopy.swift
+      - path: App/Model/LaunchArgument.swift
+      - path: App/Model/Hex.swift
+      - path: App/DesignSystem/Forms/Sending.swift
+      - path: App/Screens/Tasks/TaskStopping.swift
     dependencies:
       - package: NanodeKit
         product: NanodeProto

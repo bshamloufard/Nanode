@@ -1,19 +1,6 @@
 import NanodeProto
 import SwiftUI
 
-/// What happens to what is typed here, said before it is.
-private struct EntryNote: View {
-    let text: String
-    init(_ text: String) { self.text = text }
-
-    var body: some View {
-        Text(text)
-            .type(.callout, weight: .regular)
-            .foregroundStyle(Palette.textStrong)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
 /// A page outside the app.
 private struct OutsideLink: View {
     let title: String
@@ -42,47 +29,35 @@ struct APIKeySheet: View {
     let provider: ModelProvider
     let save: (_ provider: ModelProvider, _ key: String) async -> String?
     @State private var hasKey = false
-    @State private var saving = false
-    @State private var error: String?
+    @State private var sending = Sending()
     @State private var field = SecretFieldHandle()
     @Environment(\.leave) private var leave
 
     private var source: (page: String, url: URL?, placeholder: String) { ProviderCopy.keySource(provider) }
 
     var body: some View {
-        SettingsEntry(title: "\(ProviderCopy.name(provider)) API key", isSending: saving) {
+        SettingsEntry(title: "\(ProviderCopy.name(provider)) API key", isSending: sending.isSending) {
             EntryNote("Nanode checks the key with \(ProviderCopy.company(provider)), then keeps it encrypted on your server. It is never shown again, and never enters a machine.")
-            VStack(alignment: .leading, spacing: Spacing.s) {
-                SectionLabel("API key")
+            LabeledField("API key") {
                 SecretValueField(handle: field, hasText: $hasKey, placeholder: source.placeholder,
                                  label: "\(ProviderCopy.name(provider)) API key")
                     .inputField()
                 if let url = source.url { OutsideLink(title: source.page, url: url) }
             }
-            if let error { SettingsMessage(text: error) }
+            if let error = sending.problem { SettingsMessage(text: error) }
             Button(action: submit) {
-                BusyLabel(saving ? "Checking with \(ProviderCopy.company(provider))…" : "Connect", busy: saving)
+                BusyLabel(sending.isSending ? "Checking with \(ProviderCopy.company(provider))…" : "Connect", busy: sending.isSending)
             }
             .buttonStyle(.action(.primary, size: .large))
-            .disabled(saving || !hasKey)
+            .disabled(sending.isSending || !hasKey)
         }
         .onDisappear { field.clear() }
     }
 
     private func submit() {
-        guard !saving, let key = field.take() else { return }
-        saving = true
-        error = nil
-        Task {
-            let problem = await save(provider, key)
-            saving = false
-            if let problem {
-                // The key is gone from the field: it is pasted again.
-                error = problem
-            } else {
-                leave()
-            }
-        }
+        // Refused, the key is gone from the field: it is pasted again.
+        guard !sending.isSending, let key = field.take() else { return }
+        sending.send { await save(provider, key) } taken: { leave() }
     }
 }
 
@@ -94,8 +69,7 @@ struct APIKeySheet: View {
 struct ClaudePlanSheet: View {
     let save: (_ token: String) async -> String?
     @State private var hasToken = false
-    @State private var saving = false
-    @State private var error: String?
+    @State private var sending = Sending()
     @State private var copies = 0
     @State private var field = SecretFieldHandle()
     @Environment(\.leave) private var leave
@@ -103,10 +77,9 @@ struct ClaudePlanSheet: View {
     static let command = "claude setup-token"
 
     var body: some View {
-        SettingsEntry(title: "Claude plan", isSending: saving) {
+        SettingsEntry(title: "Claude plan", isSending: sending.isSending) {
             EntryNote("On a computer with Claude Code, run this command. It opens Anthropic's sign-in page, then prints a token that lasts a year.")
-            VStack(alignment: .leading, spacing: Spacing.s) {
-                SectionLabel("Command")
+            LabeledField("Command") {
                 Button {
                     UIPasteboard.general.string = Self.command
                     copies += 1
@@ -128,16 +101,15 @@ struct ClaudePlanSheet: View {
                     OutsideLink(title: "Install Claude Code", url: url)
                 }
             }
-            VStack(alignment: .leading, spacing: Spacing.s) {
-                SectionLabel("Token")
+            LabeledField("Token") {
                 SecretValueField(handle: field, hasText: $hasToken, placeholder: "sk-ant-oat01-…",
                                  label: "Claude Code token")
                     .inputField()
             }
-            if let error { SettingsMessage(text: error) }
-            Button(action: submit) { BusyLabel(saving ? "Connecting…" : "Connect", busy: saving) }
+            if let error = sending.problem { SettingsMessage(text: error) }
+            Button(action: submit) { BusyLabel(sending.isSending ? "Connecting…" : "Connect", busy: sending.isSending) }
                 .buttonStyle(.action(.primary, size: .large))
-                .disabled(saving || !hasToken)
+                .disabled(sending.isSending || !hasToken)
             Text("Nanode keeps the token encrypted and gives it only to Claude Code in your own machines. Your plan's limits apply, shared with your other Claude use.")
                 .smallPrint()
         }
@@ -146,17 +118,7 @@ struct ClaudePlanSheet: View {
     }
 
     private func submit() {
-        guard !saving, let token = field.take() else { return }
-        saving = true
-        error = nil
-        Task {
-            let problem = await save(token)
-            saving = false
-            if let problem {
-                error = problem
-            } else {
-                leave()
-            }
-        }
+        guard !sending.isSending, let token = field.take() else { return }
+        sending.send { await save(token) } taken: { leave() }
     }
 }

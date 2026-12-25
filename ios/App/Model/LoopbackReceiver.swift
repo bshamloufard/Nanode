@@ -1,6 +1,16 @@
 import Foundation
 import Network
 
+/// Where OpenAI sends the sign-in sheet back to. A test hands in one of its own.
+@MainActor
+protocol ReceivesSignIn: AnyObject {
+    /// Starts listening, and answers the redirect address to give OpenAI.
+    func start() async throws -> String
+    /// The callback, when it arrives; nil once stopped without one.
+    func callback() async -> LoopbackReceiver.Callback?
+    func stop()
+}
+
 /// One HTTP request to `http://127.0.0.1:<port>/auth/callback`, taken
 /// while a ChatGPT sign-in is open.
 ///
@@ -13,7 +23,7 @@ import Network
 /// answered with a page saying to go back to the app and handed over; any
 /// other request (a favicon) is answered 404 and ignored.
 @MainActor
-final class LoopbackReceiver {
+final class LoopbackReceiver: ReceivesSignIn {
     /// The query of the callback request.
     struct Callback: Sendable {
         let items: [URLQueryItem]

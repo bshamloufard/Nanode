@@ -4,24 +4,6 @@ import XCTest
 /// turn's changes, a message that is held.
 @MainActor
 final class GlassSheetTests: XCTestCase {
-    private func launch(_ scene: String) -> XCUIApplication {
-        continueAfterFailure = false
-        let app = XCUIApplication()
-        app.launchArguments = ["-demoScene", scene]
-        app.launch()
-        return app
-    }
-
-    private func button(_ app: XCUIApplication, startsWith words: String) -> XCUIElement {
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", words)).firstMatch
-    }
-
-    private func waitToTap(_ element: XCUIElement, timeout: TimeInterval = 5) {
-        let there = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: element)
-        XCTAssertEqual(XCTWaiter.wait(for: [there], timeout: timeout), .completed, "\(element) cannot be tapped")
-        element.tap()
-    }
-
     /// Goes on past where it lets go by `flick`.
     private func pull(_ app: XCUIApplication, from: CGFloat = 0.35, to: CGFloat, flick: Bool = false) {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: from)).press(
@@ -31,39 +13,39 @@ final class GlassSheetTests: XCTestCase {
 
     func testWhatIsChosenIsWhereItWorks() {
         let app = launch("new")
-        let chosen = button(app, startsWith: "Repository: northwind/checkout-web")
+        let chosen = app.button(startsWith: "Repository: northwind/checkout-web")
         waitToTap(chosen, timeout: 10)
         waitToTap(app.buttons["infra"])
         XCTAssertTrue(app.staticTexts["Where should it work?"].waitForNonExistence(timeout: 3))
-        XCTAssertTrue(button(app, startsWith: "Repository: northwind/infra").waitForExistence(timeout: 3))
+        XCTAssertTrue(app.button(startsWith: "Repository: northwind/infra").waitForExistence(timeout: 3))
     }
 
     func testTheRoomAboveIsTheWayOut() {
         let app = launch("new")
-        waitToTap(button(app, startsWith: "Repository: "), timeout: 10)
+        waitToTap(app.button(startsWith: "Repository: "), timeout: 10)
         waitToTap(app.buttons["Close"])
         XCTAssertTrue(app.staticTexts["Where should it work?"].waitForNonExistence(timeout: 3))
-        XCTAssertTrue(button(app, startsWith: "Repository: northwind/checkout-web").isHittable)
+        XCTAssertTrue(app.button(startsWith: "Repository: northwind/checkout-web").isHittable)
     }
 
     func testTheModelStaysOpenForItsEffort() {
         let app = launch("new")
         waitToTap(app.textViews.firstMatch, timeout: 10)
-        waitToTap(button(app, startsWith: "Model: "))
-        waitToTap(button(app, startsWith: "Effort"))
-        waitToTap(button(app, startsWith: "Max"))
+        waitToTap(app.button(startsWith: "Model: "))
+        waitToTap(app.button(startsWith: "Effort"))
+        waitToTap(app.button(startsWith: "Max"))
         // Back to the models by itself, with what was chosen.
         XCTAssertTrue(app.staticTexts["Model"].waitForExistence(timeout: 3))
-        XCTAssertTrue(button(app, startsWith: "Effort, Max").waitForExistence(timeout: 3))
+        XCTAssertTrue(app.button(startsWith: "Effort, Max").waitForExistence(timeout: 3))
         waitToTap(app.buttons["Close"])
-        XCTAssertTrue(button(app, startsWith: "Model: ").waitForExistence(timeout: 3))
-        XCTAssertTrue(button(app, startsWith: "Model: ").label.hasSuffix("Max"))
+        XCTAssertTrue(app.button(startsWith: "Model: ").waitForExistence(timeout: 3))
+        XCTAssertTrue(app.button(startsWith: "Model: ").label.hasSuffix("Max"))
     }
 
     func testAStepIsPulledDownToLeave() {
         let app = launch("node22")
-        waitToTap(button(app, startsWith: "Edited vitest.config.ts"), timeout: 10)
-        waitToTap(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "exclude:")).firstMatch)
+        waitToTap(app.button(startsWith: "Edited vitest.config.ts"), timeout: 10)
+        waitToTap(app.button(containing: "exclude:"))
         let next = app.buttons["Next step"]
         XCTAssertTrue(next.waitForExistence(timeout: 3))
         // Let go too soon, it stays.
@@ -73,12 +55,12 @@ final class GlassSheetTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["3 of 3"].waitForExistence(timeout: 3))
         pull(app, to: 0.8, flick: true)
         XCTAssertTrue(next.waitForNonExistence(timeout: 3))
-        XCTAssertTrue(button(app, startsWith: "Edited vitest.config.ts").isHittable)
+        XCTAssertTrue(app.button(startsWith: "Edited vitest.config.ts").isHittable)
     }
 
     func testChangesOpenAtTheFileThatWasTapped() {
         let app = launch("long")
-        waitToTap(button(app, startsWith: "src/receipt3.css"), timeout: 20)
+        waitToTap(app.button(startsWith: "src/receipt3.css"), timeout: 20)
         XCTAssertTrue(app.staticTexts["Changes"].waitForExistence(timeout: 5))
         pull(app, from: 0.7, to: 0.4)
         // Scrolled on, it is scrolled back before it is pulled away.

@@ -27,9 +27,7 @@ struct TaskRow: View {
     let actions: TaskActions
     let open: () -> Void
 
-    @State private var stopping = false
-    @State private var problem: TaskProblem?
-    @State private var stops = 0
+    @State private var stopping = TaskStopping()
 
     /// Two lines, and room for a finger.
     private static let height: CGFloat = 52
@@ -56,13 +54,13 @@ struct TaskRow: View {
                 .accessibilityHint("Shows its output")
 
                 if task.status.isRunning && reach == .live {
-                    Button { stop() } label: { BusyLabel(stopping ? "Stopping" : "Stop", busy: stopping) }
-                        .buttonStyle(.action(.secondary, size: .small))
-                        .disabled(stopping)
-                        .accessibilityLabel("Stop \(task.title)")
+                    StopTaskButton(stopping: stopping) {
+                        stopping.stop(animation: Motion.disclose) { await actions.stop(threadID, task.id) }
+                    }
+                    .accessibilityLabel("Stop \(task.title)")
                 }
             }
-            if let problem {
+            if let problem = stopping.problem {
                 Text(problem.text)
                     .flagged(.failed)
                     .type(.caption)
@@ -71,25 +69,20 @@ struct TaskRow: View {
                     .transition(.opacity)
             }
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: stops)
-        // The task ended: whatever was said about stopping it is over.
-        .onChange(of: task.status) { _, _ in
-            stopping = false
-            problem = nil
-        }
+        .sensoryFeedback(.impact(weight: .light), trigger: stopping.taps)
+        .onChange(of: task.status) { stopping.ended() }
     }
+}
 
-    private func stop() {
-        stops += 1
-        stopping = true
-        problem = nil
-        Task {
-            let failed = await actions.stop(threadID, task.id)
-            // Taken: the row stays "Stopping" until the task's end arrives.
-            if let failed {
-                stopping = false
-                withAnimation(Motion.disclose) { problem = failed }
-            }
-        }
+/// Stop, beside a task that runs.
+struct StopTaskButton: View {
+    let stopping: TaskStopping
+    var title = "Stop"
+    let stop: () -> Void
+
+    var body: some View {
+        Button(action: stop) { BusyLabel(stopping.isStopping ? "Stopping" : title, busy: stopping.isStopping) }
+            .buttonStyle(.action(.secondary, size: .small))
+            .disabled(stopping.isStopping)
     }
 }
