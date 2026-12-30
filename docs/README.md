@@ -30,6 +30,7 @@ the law, it is history that is old.
 - [research/](research/): what vendors' services were found to do, dated.
   Check a fact against the vendor before you build on it.
 - [brand/](brand/): the mark and the script that draws it.
+- [demo/](demo/script.md): the demo video, its script and what is real in it.
 
 ## History
 
