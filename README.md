@@ -1,14 +1,16 @@
-<p align="center">
-  <img src="docs/brand/nanode-mark.png" width="128" alt="Nanode logo">
-</p>
-
 <h1 align="center">Nanode</h1>
 
 <p align="center">
   <b>A cloud coding agent you run from your phone.</b>
 </p>
 
-<br>
+<p align="center">
+  <a href="https://github.com/bshamloufard/nanode/raw/main/docs/demo/nanode-demo.mp4"><img src="docs/demo/nanode-demo.webp" width="100%" alt="The demo: a task typed on an iPhone, the agent's machine live on the screen, taking control of it, the video it sends back, the pull request, and a failed CI run it fixes"></a>
+</p>
+
+<p align="center">
+  <sub><a href="https://github.com/bshamloufard/nanode/raw/main/docs/demo/nanode-demo.mp4">Download it in 4K, with sound</a> · Filmed in the iOS Simulator with a scripted model and a stand-in for GitHub: <a href="docs/demo/script.md">what is real in it</a></sub>
+</p>
 
 Give Nanode a task from your iPhone. It starts an agent on its own cloud
 machine, with a real desktop and browser. You can watch it work, step in
