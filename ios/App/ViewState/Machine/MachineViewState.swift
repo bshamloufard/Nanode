@@ -76,9 +76,13 @@ nonisolated struct MachineViewState: Sendable, Equatable {
 
     static let idle = MachineViewState(phase: .idle, control: .none, controlPending: false, offline: false)
 
+    /// Handed back here, and the backend has not said so yet: it still
+    /// says the user holds control.
+    var isHandingBack: Bool { control == .user && !takenHere && controlPending }
+
     /// The backend says the user holds control, but not because this visit
     /// asked (an earlier run, or another device).
-    var controlFromElsewhere: Bool { control == .user && !takenHere }
+    var controlFromElsewhere: Bool { control == .user && !takenHere && !isHandingBack }
 
     /// Whether the user may type and touch: the backend says the user
     /// holds control, this visit asked for it after the warning, and a page

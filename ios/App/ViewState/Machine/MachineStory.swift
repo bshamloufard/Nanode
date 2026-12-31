@@ -47,10 +47,12 @@ nonisolated struct MachineStory: Equatable {
         _ power: MachinePowerState, _ view: MachineViewState, _ shown: LiveViewPhase, _ canRetry: Bool,
         _ doing: MachineWork.Doing?
     ) {
+        // Handed back here: it reads so at once.
+        let userHolds = view.control == .user && !view.isHandingBack
         switch shown {
         case .idle, .loading:
             // What the agent does is known before its screen is.
-            self = view.control == .user ? Self(title: "", next: .wait) : Self(at: doing, power)
+            self = userHolds ? Self(title: "", next: .wait) : Self(at: doing, power)
             if title.isEmpty { title = "Opening the screen" } else { detail = "Opening the screen" }
             pausesAt = nil
             next = .wait
@@ -77,14 +79,14 @@ nonisolated struct MachineStory: Equatable {
             if view.controlFromElsewhere {
                 self = Self(
                     title: "Driven from elsewhere", detail: "You have control on another device.", next: .continueHere)
-            } else if view.control == .user {
+            } else if userHolds {
                 self = Self(title: "You're driving", detail: "The agent sees this too", next: .handBack)
             } else {
                 self = Self(at: doing, power)
             }
         }
         // Control held here while the screen is away: the way out stays.
-        if view.control == .user, !view.showsScreen || next == .retry || next == .wait { next = .handBack }
+        if userHolds, !view.showsScreen || next == .retry || next == .wait { next = .handBack }
         if view.controlPending, next == .wait { next = .takeControl }
     }
 

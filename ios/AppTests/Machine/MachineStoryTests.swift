@@ -58,6 +58,18 @@ struct MachineStoryTests {
         #expect(other.title == "Driven from elsewhere" && other.next == .continueHere)
     }
 
+    /// Between the tap on "Hand back" and the backend's answer, nobody on
+    /// another device has it.
+    @Test func handingBackReadsAsHandedBack() {
+        for shown in [LiveViewPhase.sample, .loading] {
+            let handing = story(shown) {
+                $0.control = .user
+                $0.controlPending = true
+            }
+            #expect(handing == story(shown) { $0.controlPending = true }, "\(shown)")
+        }
+    }
+
     @Test func retryIsOfferedOnlyWhereItHelps() {
         #expect(story(.unavailable).next == .retry)
         #expect(story(.unavailable, canRetry: false).next == .wait)

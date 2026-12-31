@@ -170,8 +170,9 @@ final class MachineController {
     func handBack() {
         guard let threadID else { return }
         askedForUser = false
-        state.takenHere = false
+        // Pending first: in between, it would read as held from elsewhere.
         state.controlPending = state.control == .user
+        state.takenHere = false
         handBackUntilConfirmed(threadID)
     }
 
