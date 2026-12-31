@@ -28,8 +28,13 @@ import Testing
         return controller
     }
 
-    private func update(_ controller: MachineController, _ thread: NanodeThread, connection: ConnectionStatus = .live) {
-        controller.update(threadID: thread.id, thread: thread, desktop: nil, connection: connection)
+    private func update(
+        _ controller: MachineController, _ thread: NanodeThread, heldBy: ControlHolder? = nil,
+        connection: ConnectionStatus = .live
+    ) {
+        controller.update(
+            threadID: thread.id, thread: thread, desktop: heldBy.map { DesktopInfo(running: true, control: $0) },
+            connection: connection)
     }
 
     @Test func aRetryInFlightIsTheOnlyRequest() async throws {
@@ -66,6 +71,30 @@ import Testing
             #expect(server.asked == 4)
             controller.leave()
         }
+    }
+
+    @Test func handingBackIsNeverControlFromElsewhere() async throws {
+        let server = LiveViewServer()
+        server.release()
+        let controller = try await controller(server)
+        update(controller, thread(), heldBy: .agent)
+        controller.setVisible(true)
+        try await eventually("the page shows") { showsPage(controller) }
+        var seen: [Bool] = []
+        controller.onChange = { seen.append($0.controlFromElsewhere) }
+        controller.takeControl()
+        update(controller, thread(), heldBy: .user)
+        #expect(controller.state.userInControl)
+        controller.handBack()
+        #expect(!controller.state.userInControl)
+        // The thread may change before the backend says who has it.
+        update(controller, thread(), heldBy: .user)
+        update(controller, thread(), heldBy: .agent)
+        #expect(!controller.state.controlPending && !seen.isEmpty && !seen.contains(true))
+        // Control that is then taken on another device is.
+        update(controller, thread(), heldBy: .user)
+        #expect(controller.state.controlFromElsewhere)
+        controller.leave()
     }
 
     private func showsPage(_ controller: MachineController) -> Bool {

@@ -5,7 +5,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/bshamloufard/nanode/raw/main/docs/demo/nanode-demo.mp4"><img src="docs/demo/nanode-demo.webp" width="100%" alt="The demo: a task typed on an iPhone, the agent's machine live on the screen, taking control of it, the video it sends back, the pull request, and a failed CI run it fixes"></a>
+  <a href="https://github.com/bshamloufard/nanode/raw/main/docs/demo/nanode-demo.mp4"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/demo/nanode-demo-dark.webp">
+    <img src="docs/demo/nanode-demo-light.webp" width="100%" alt="The demo: a task typed on an iPhone, the agent's machine live on the screen, taking control of it, the video it sends back, the pull request, and a failed CI run it fixes">
+  </picture></a>
 </p>
 
 <p align="center">

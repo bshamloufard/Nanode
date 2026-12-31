@@ -5,9 +5,12 @@ frames a second. One iPhone in the middle of the app's own grey (#161616).
 The list on the left names the features and marks the one on the screen; one
 sentence on the right says what it does. The only colour is the app's. Music
 and quiet clicks, no voice, so it also works muted.
-[nanode-demo.webp](nanode-demo.webp) is the same cut, silent, 1920 × 1080, 30
-frames a second. It plays by itself in the README, because GitHub does not play
-an mp4 that is stored in a repository.
+[nanode-demo-dark.webp](nanode-demo-dark.webp) and
+[nanode-demo-light.webp](nanode-demo-light.webp) are the same cut, silent,
+1728 × 1020, 30 frames a second. They have no background: the phone and the
+words stand on the page itself, so they fit GitHub's dark and light themes, and
+the README shows the one that matches. They play by themselves, because GitHub
+does not play an mp4 that is stored in a repository.
 
 One story, told in the order a person would live it: ask, watch, step in,
 get the result, walk away.
